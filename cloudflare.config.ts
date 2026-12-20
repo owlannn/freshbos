@@ -100,6 +100,7 @@ export default defineConfig((ctx) => ({
       ENVIRONMENT: bindings.text(
         ctx.mode === "development" || e2eStripe ? "development" : "production",
       ),
+      APP_URL: bindings.text("https://books.strixitservicesinc.com"),
       // Static assets (the client build and public/), read by the PDF writer for its CJK fallback
       // fonts (public/pdf-fonts, see src/server/services/pdf-font.ts).
       ASSETS: bindings.assets(),
