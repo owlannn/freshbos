@@ -7,6 +7,8 @@
  * How each record moves the balance the client owes:
  *  - an invoice (not a draft) adds its total;
  *  - a payment received subtracts its amount, all of it: an overpayment is money received too;
+ *  - a refund of a payment adds its amount on the day it was made. The payment stays at what was
+ *    received, so a statement up to an earlier day never changes;
  *  - a credit note subtracts its amount when it is issued;
  *  - an Overpayment credit is listed for information only: its money is already in the payment
  *    that overpaid, so subtracting it again would count it twice;
@@ -24,6 +26,7 @@ import { creditRefunds, isOverpaymentCreditType, overpaymentInvoiceSourceId } fr
 import type { Translate } from "./document-i18n";
 import { isRealIsoDate } from "./iso-date";
 import { currencyMinor, formatCurrencyMinor } from "./money";
+import { overpaymentSteps } from "./overpayment";
 
 export type StatementInvoiceInput = {
   sourceId: string;
@@ -49,6 +52,9 @@ export type StatementPaymentInput = {
   fromCredit?: boolean | null;
   creditNoteSourceId?: string | null;
   visibilityState?: number | null;
+  /** Of a refunded online payment: what came in (`amount` is what is left), and its refunds. */
+  received?: number;
+  refunds?: Array<{ date: string; amount: number }>;
 };
 
 export type StatementCreditInput = {
@@ -69,6 +75,7 @@ export type StatementCreditInput = {
 export type StatementRowKind =
   | "invoice"
   | "payment"
+  | "payment_refund"
   | "credit_note"
   | "overpayment_credit"
   | "credit_refund";
@@ -115,6 +122,8 @@ export type ClientStatement = {
   invoicedMinor: number;
   /** Payments received in the period. */
   paidMinor: number;
+  /** Payments refunded in the period. */
+  refundedMinor: number;
   /** Credit notes issued in the period, less credit refunded. */
   creditedMinor: number;
   /** Balance at the end of the period: what the client owes (negative: credit in their favour). */
@@ -133,6 +142,7 @@ const ORDER: Record<StatementRowKind, number> = {
   credit_note: 2,
   overpayment_credit: 3,
   credit_refund: 4,
+  payment_refund: 4,
 };
 
 const isDraft = (r: { status?: string | null; v3Status?: string | null }) =>
@@ -236,11 +246,9 @@ export function computeClientStatement(input: {
   }
   for (const p of input.payments) {
     if (isDeleted(p) || !inCurrency(p.currencyCode) || isCreditApplication(p)) continue;
-    const amount = currencyMinor(p.amount, currency);
+    const amount = currencyMinor(p.received ?? p.amount, currency);
     if (amount === 0) continue;
-    all.push({
-      date: day(p.date),
-      kind: "payment",
+    const row = {
       number: p.invoiceSourceId
         ? (invoiceNumbers.get(p.invoiceSourceId) ?? p.invoiceSourceId)
         : null,
@@ -248,12 +256,27 @@ export function computeClientStatement(input: {
       invoiceSourceId:
         p.invoiceSourceId && liveInvoices.has(p.invoiceSourceId) ? p.invoiceSourceId : null,
       dueDate: null,
+      infoMinor: 0,
+    };
+    all.push({
+      ...row,
+      date: day(p.date),
+      kind: "payment",
       method: p.type || null,
       description: p.note ?? "",
       chargeMinor: 0,
       creditMinor: amount,
-      infoMinor: 0,
     });
+    for (const refund of p.refunds ?? [])
+      all.push({
+        ...row,
+        date: day(refund.date),
+        kind: "payment_refund",
+        method: null,
+        description: "",
+        chargeMinor: currencyMinor(refund.amount, currency),
+        creditMinor: 0,
+      });
   }
   for (const cn of input.credits) {
     if (isDeleted(cn) || isDraft(cn) || !inCurrency(cn.currencyCode)) continue;
@@ -315,6 +338,7 @@ export function computeClientStatement(input: {
   let balance = 0;
   let invoicedMinor = 0;
   let paidMinor = 0;
+  let refundedMinor = 0;
   let creditedMinor = 0;
   const rows: StatementRow[] = [];
   for (const e of all) {
@@ -327,6 +351,7 @@ export function computeClientStatement(input: {
     balance += e.chargeMinor - e.creditMinor;
     if (e.kind === "invoice") invoicedMinor += e.chargeMinor;
     else if (e.kind === "payment") paidMinor += e.creditMinor;
+    else if (e.kind === "payment_refund") refundedMinor += e.chargeMinor;
     else if (e.kind === "credit_note") creditedMinor += e.creditMinor;
     else if (e.kind === "credit_refund") creditedMinor -= e.chargeMinor;
     rows.push({ ...e, balanceMinor: balance });
@@ -342,56 +367,46 @@ export function computeClientStatement(input: {
     list.push(p);
     paymentsByInvoice.set(p.invoiceSourceId, list);
   }
-  const overpaymentIncrements = (
-    inv: StatementInvoiceInput,
-    fallbackDate: string,
-  ): Array<{ date: string; minor: number }> => {
-    const totalMinor = currencyMinor(inv.amount, currency);
-    const out: Array<{ date: string; minor: number }> = [];
-    let paid = 0;
-    const sorted = [...(paymentsByInvoice.get(inv.sourceId) ?? [])].sort(
-      (a, b) =>
-        day(a.date).localeCompare(day(b.date)) ||
-        a.sourceId.localeCompare(b.sourceId, undefined, { numeric: true }),
-    );
-    for (const pay of sorted) {
-      const before = Math.max(0, paid - totalMinor);
-      paid += currencyMinor(pay.amount, currency);
-      const minor = Math.max(0, paid - totalMinor) - before;
-      if (minor === 0) continue;
-      const date = day(pay.date) || fallbackDate;
-      const last = out[out.length - 1];
-      if (last && last.date === date) last.minor += minor;
-      else out.push({ date, minor });
-    }
-    return out;
-  };
   let creditBalanceMinor = 0;
   for (const cn of input.credits) {
-    if (isDeleted(cn) || isDraft(cn) || !inCurrency(cn.currencyCode)) continue;
+    const overpayment = isOverpaymentCreditType(cn.creditType);
+    // An overpayment credit is removed when refunds use it up, but it was there until they did.
+    const removed = isDeleted(cn);
+    if ((removed && !overpayment) || isDraft(cn) || !inCurrency(cn.currencyCode)) continue;
     const cnDate = day(cn.date);
     if (!cnDate) continue;
-    const amount = currencyMinor(cn.amount, currency);
-    if (isOverpaymentCreditType(cn.creditType)) {
+    const amount = removed ? 0 : currencyMinor(cn.amount, currency);
+    if (overpayment) {
       const invId = overpaymentInvoiceSourceId(cn);
       const inv = invId ? invoiceById.get(invId) : undefined;
-      const increments =
+      const steps =
         inv && !isDeleted(inv) && inCurrency(inv.currencyCode)
-          ? overpaymentIncrements(inv, cnDate)
+          ? overpaymentSteps(
+              currencyMinor(inv.amount, currency),
+              amount,
+              (paymentsByInvoice.get(inv.sourceId) ?? []).flatMap((p) => [
+                {
+                  date: day(p.date) || cnDate,
+                  minor: currencyMinor(p.received ?? p.amount, currency),
+                },
+                ...(p.refunds ?? []).map((r) => ({
+                  date: day(r.date),
+                  minor: -currencyMinor(r.amount, currency),
+                })),
+              ]),
+            )
           : [];
       let arMinor = 0;
-      for (const step of increments) {
-        const minor = Math.min(step.minor, amount - arMinor);
-        if (minor <= 0) continue;
-        arMinor += minor;
-        if (onOrBeforeEnd(step.date)) creditBalanceMinor += minor;
+      for (const step of steps) {
+        arMinor += step.minor;
+        if (onOrBeforeEnd(step.date)) creditBalanceMinor += step.minor;
       }
       const cashPart = amount - arMinor;
       if (cashPart > 0 && onOrBeforeEnd(cnDate)) creditBalanceMinor += cashPart;
     } else if (onOrBeforeEnd(cnDate)) {
       creditBalanceMinor += amount;
     }
-    for (const refund of creditRefunds(cn.rawJson)) {
+    for (const refund of removed ? [] : creditRefunds(cn.rawJson)) {
       const rDate = day(refund.date);
       const refunded = currencyMinor(refund.amount, currency);
       if (refunded > 0 && onOrBeforeEnd(rDate)) creditBalanceMinor -= refunded;
@@ -411,8 +426,9 @@ export function computeClientStatement(input: {
     rows,
     invoicedMinor,
     paidMinor,
+    refundedMinor,
     creditedMinor,
-    closingMinor: openingMinor + invoicedMinor - paidMinor - creditedMinor,
+    closingMinor: openingMinor + invoicedMinor - paidMinor + refundedMinor - creditedMinor,
     creditBalanceMinor,
   };
 }
@@ -454,6 +470,7 @@ export function statementCurrencies(input: StatementInput): string[] {
 export type StatementLabels = {
   invoiceNo: (number: string) => string;
   payment: string;
+  paymentRefund: string;
   creditNoteNo: (number: string) => string;
   overpaymentCreditNo: (number: string) => string;
   creditRefundNo: (number: string) => string;
@@ -466,6 +483,7 @@ export function statementLabelsFor(T: Translate): StatementLabels {
   return {
     invoiceNo: (number) => T("invoiceNo", { number }),
     payment: T("payment"),
+    paymentRefund: T("paymentRefund"),
     creditNoteNo: (number) => T("creditNoteNo", { number }),
     overpaymentCreditNo: (number) => T("overpaymentCreditNo", { number }),
     creditRefundNo: (number) => T("creditRefundNo", { number }),
@@ -482,6 +500,8 @@ export function statementRowLabel(row: StatementRow, L: StatementLabels): string
       return L.invoiceNo(n);
     case "payment":
       return row.method ? `${L.payment} (${row.method})` : L.payment;
+    case "payment_refund":
+      return L.paymentRefund;
     case "credit_note":
       return L.creditNoteNo(n);
     case "overpayment_credit":
@@ -496,6 +516,7 @@ export function statementRowDescription(row: StatementRow, L: StatementLabels): 
   if (row.description) return row.description;
   if (row.kind === "payment")
     return row.number ? L.appliedToInvoice(row.number) : L.paymentReceived;
+  if (row.kind === "payment_refund" && row.number) return L.invoiceNo(row.number);
   return "";
 }
 

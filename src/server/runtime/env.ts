@@ -262,7 +262,11 @@ export function loadRuntimeConfig(env: WorkerEnv): RuntimeConfig {
   if (cached) return cached;
 
   const vars: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) if (typeof value === "string") vars[key] = value;
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") vars[key] = value;
+    else if (key === "UPDATE_CHECK" && (typeof value === "boolean" || typeof value === "number"))
+      vars[key] = String(value);
+  }
 
   const parsed = VarsSchema.safeParse(vars);
   if (!parsed.success) {
@@ -277,7 +281,8 @@ export function loadRuntimeConfig(env: WorkerEnv): RuntimeConfig {
   const config: RuntimeConfig = {
     runtimeEnv: {
       runtime: "worker",
-      appUrl: v.APP_URL ? v.APP_URL.replace(/\/$/, "") : null,
+      // Freshbos is served at the root of its address: a pasted page address would break every link.
+      appUrl: v.APP_URL ? httpOrigin(v.APP_URL) : null,
       production: v.ENVIRONMENT !== "development",
       allowedOrigins: (v.ALLOWED_ORIGINS ?? "")
         .split(",")

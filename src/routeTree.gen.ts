@@ -239,7 +239,6 @@ import { Route as ApiBackupsOffsiteTestRouteImport } from "./routes/api/backups/
 import { Route as ApiBackupsRestorePointsRestoreRouteImport } from "./routes/api/backups/restore-points/restore"
 import { Route as ApiBankingConnectionsSourceIdRouteImport } from "./routes/api/banking/connections/$sourceId"
 import { Route as ApiBankingPlaidExchangeRouteImport } from "./routes/api/banking/plaid/exchange"
-import { Route as ApiBankingPlaidExchangeTokenRouteImport } from "./routes/api/banking/plaid/exchange-token"
 import { Route as ApiBankingPlaidLinkTokenRouteImport } from "./routes/api/banking/plaid/link-token"
 import { Route as ApiBankingPlaidSandboxConnectRouteImport } from "./routes/api/banking/plaid/sandbox-connect"
 import { Route as ApiBankingReconciliationsSourceIdRouteImport } from "./routes/api/banking/reconciliations/$sourceId"
@@ -1572,12 +1571,6 @@ const ApiBankingPlaidExchangeRoute = ApiBankingPlaidExchangeRouteImport.update({
   path: "/api/banking/plaid/exchange",
   getParentRoute: () => rootRouteImport,
 } as any)
-const ApiBankingPlaidExchangeTokenRoute =
-  ApiBankingPlaidExchangeTokenRouteImport.update({
-    id: "/api/banking/plaid/exchange-token",
-    path: "/api/banking/plaid/exchange-token",
-    getParentRoute: () => rootRouteImport,
-  } as any)
 const ApiBankingPlaidLinkTokenRoute =
   ApiBankingPlaidLinkTokenRouteImport.update({
     id: "/api/banking/plaid/link-token",
@@ -2615,7 +2608,6 @@ export interface FileRoutesByFullPath {
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
   "/api/banking/connections/$sourceId": typeof ApiBankingConnectionsSourceIdRouteWithChildren
   "/api/banking/plaid/exchange": typeof ApiBankingPlaidExchangeRoute
-  "/api/banking/plaid/exchange-token": typeof ApiBankingPlaidExchangeTokenRoute
   "/api/banking/plaid/link-token": typeof ApiBankingPlaidLinkTokenRoute
   "/api/banking/plaid/sandbox-connect": typeof ApiBankingPlaidSandboxConnectRoute
   "/api/banking/reconciliations/$sourceId": typeof ApiBankingReconciliationsSourceIdRouteWithChildren
@@ -2985,7 +2977,6 @@ export interface FileRoutesByTo {
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
   "/api/banking/connections/$sourceId": typeof ApiBankingConnectionsSourceIdRouteWithChildren
   "/api/banking/plaid/exchange": typeof ApiBankingPlaidExchangeRoute
-  "/api/banking/plaid/exchange-token": typeof ApiBankingPlaidExchangeTokenRoute
   "/api/banking/plaid/link-token": typeof ApiBankingPlaidLinkTokenRoute
   "/api/banking/plaid/sandbox-connect": typeof ApiBankingPlaidSandboxConnectRoute
   "/api/banking/reconciliations/$sourceId": typeof ApiBankingReconciliationsSourceIdRouteWithChildren
@@ -3356,7 +3347,6 @@ export interface FileRoutesById {
   "/api/backups/restore-points/restore": typeof ApiBackupsRestorePointsRestoreRoute
   "/api/banking/connections/$sourceId": typeof ApiBankingConnectionsSourceIdRouteWithChildren
   "/api/banking/plaid/exchange": typeof ApiBankingPlaidExchangeRoute
-  "/api/banking/plaid/exchange-token": typeof ApiBankingPlaidExchangeTokenRoute
   "/api/banking/plaid/link-token": typeof ApiBankingPlaidLinkTokenRoute
   "/api/banking/plaid/sandbox-connect": typeof ApiBankingPlaidSandboxConnectRoute
   "/api/banking/reconciliations/$sourceId": typeof ApiBankingReconciliationsSourceIdRouteWithChildren
@@ -3728,7 +3718,6 @@ export interface FileRouteTypes {
     | "/api/backups/restore-points/restore"
     | "/api/banking/connections/$sourceId"
     | "/api/banking/plaid/exchange"
-    | "/api/banking/plaid/exchange-token"
     | "/api/banking/plaid/link-token"
     | "/api/banking/plaid/sandbox-connect"
     | "/api/banking/reconciliations/$sourceId"
@@ -4098,7 +4087,6 @@ export interface FileRouteTypes {
     | "/api/backups/restore-points/restore"
     | "/api/banking/connections/$sourceId"
     | "/api/banking/plaid/exchange"
-    | "/api/banking/plaid/exchange-token"
     | "/api/banking/plaid/link-token"
     | "/api/banking/plaid/sandbox-connect"
     | "/api/banking/reconciliations/$sourceId"
@@ -4468,7 +4456,6 @@ export interface FileRouteTypes {
     | "/api/backups/restore-points/restore"
     | "/api/banking/connections/$sourceId"
     | "/api/banking/plaid/exchange"
-    | "/api/banking/plaid/exchange-token"
     | "/api/banking/plaid/link-token"
     | "/api/banking/plaid/sandbox-connect"
     | "/api/banking/reconciliations/$sourceId"
@@ -4782,7 +4769,6 @@ export interface RootRouteChildren {
   ApiAuthOidcStatusRoute: typeof ApiAuthOidcStatusRoute
   ApiBankingConnectionsSourceIdRoute: typeof ApiBankingConnectionsSourceIdRouteWithChildren
   ApiBankingPlaidExchangeRoute: typeof ApiBankingPlaidExchangeRoute
-  ApiBankingPlaidExchangeTokenRoute: typeof ApiBankingPlaidExchangeTokenRoute
   ApiBankingPlaidLinkTokenRoute: typeof ApiBankingPlaidLinkTokenRoute
   ApiBankingPlaidSandboxConnectRoute: typeof ApiBankingPlaidSandboxConnectRoute
   ApiBankingSimplefinConnectRoute: typeof ApiBankingSimplefinConnectRoute
@@ -6437,13 +6423,6 @@ declare module "@tanstack/react-router" {
       path: "/api/banking/plaid/exchange"
       fullPath: "/api/banking/plaid/exchange"
       preLoaderRoute: typeof ApiBankingPlaidExchangeRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    "/api/banking/plaid/exchange-token": {
-      id: "/api/banking/plaid/exchange-token"
-      path: "/api/banking/plaid/exchange-token"
-      fullPath: "/api/banking/plaid/exchange-token"
-      preLoaderRoute: typeof ApiBankingPlaidExchangeTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
     "/api/banking/plaid/link-token": {
@@ -8526,7 +8505,6 @@ const rootRouteChildren: RootRouteChildren = {
   ApiBankingConnectionsSourceIdRoute:
     ApiBankingConnectionsSourceIdRouteWithChildren,
   ApiBankingPlaidExchangeRoute: ApiBankingPlaidExchangeRoute,
-  ApiBankingPlaidExchangeTokenRoute: ApiBankingPlaidExchangeTokenRoute,
   ApiBankingPlaidLinkTokenRoute: ApiBankingPlaidLinkTokenRoute,
   ApiBankingPlaidSandboxConnectRoute: ApiBankingPlaidSandboxConnectRoute,
   ApiBankingSimplefinConnectRoute: ApiBankingSimplefinConnectRoute,

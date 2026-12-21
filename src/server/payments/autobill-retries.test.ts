@@ -504,6 +504,34 @@ describe("retrying failed automatic charges", () => {
     expect(s.state(inv).status).toBe("paid");
   });
 
+  it.each([
+    ["issues a draft", 0, "sent"],
+    ["leaves an archived draft as it is", 2, "draft"],
+  ])("%s when its card is charged on the retry", async (_what, visibilityState, shown) => {
+    const s = await setup();
+    fakeStripe({ charges: ["decline", "succeed"] });
+    s.saveMethod("card");
+    const { sourceId } = createTypedResource(s.t.db, "invoices", {
+      clientSourceId: s.client.sourceId,
+      status: "draft",
+      createDate: "2027-01-01",
+      lines: [{ name: "Consulting", qty: 1, unitCost: 100 }],
+    }) as { sourceId: string };
+    await s.charge(sourceId);
+    expect(s.state(sourceId).status).toBe("retrying");
+    expect(s.invoice(sourceId).displayStatus).toBe("draft");
+    s.t.db
+      .update(schema.invoices)
+      .set({ visibilityState })
+      .where(eq(schema.invoices.sourceId, sourceId))
+      .run();
+
+    await s.retries(later(AUTOBILL_RETRY_DELAY_MS + 1000));
+    expect(s.state(sourceId).status).toBe("pending");
+    expect(s.retryRows(sourceId)[0].status).toBe("done");
+    expect(s.invoice(sourceId).displayStatus).toBe(shown);
+  });
+
   it("declines the invoice when the retry fails too, and tells the owner and the client", async () => {
     const s = await setup();
     const stripe = fakeStripe({ charges: ["decline", "decline"] });

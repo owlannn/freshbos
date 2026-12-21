@@ -47,6 +47,8 @@ export type ImportContext = {
    */
   hasStoredFile?: (entry: DownloadedFileManifestEntry) => boolean;
   identity: ImportIdentity;
+  /** The import overwrites what was imported before (ImportMode "refresh"). */
+  overwrites?: boolean;
   /**
    * The same database through Drizzle. When it is set, every import write is checked against the
    * books on or before the lock date (lockedPostingsFingerprint, compared before and after each

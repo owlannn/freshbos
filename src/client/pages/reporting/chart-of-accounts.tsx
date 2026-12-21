@@ -574,8 +574,9 @@ export function ChartOfAccountsPage() {
               style={{ right: 0, top: "calc(100% + 6px)", width: 260, padding: 14 }}
             >
               <div className="field" style={{ marginBottom: 10 }}>
-                <label>Currency</label>
+                <label htmlFor="coa-currency">Currency</label>
                 <select
+                  id="coa-currency"
                   className="select"
                   value={currency}
                   onChange={(e) => setCurrencySel(e.target.value)}
@@ -775,15 +776,21 @@ export function ChartOfAccountsPage() {
               }}
             >
               <h3 style={{ margin: 0, fontSize: 18 }}>New Account / Sub-Account</h3>
-              <button type="button" className="icon-btn" onClick={() => setShowNewModal(false)}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Close"
+                onClick={() => setShowNewModal(false)}
+              >
                 <X size={16} />
               </button>
             </div>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
               <div className="field" style={{ gridColumn: "1 / -1" }}>
-                <label>Parent Account</label>
+                <label htmlFor="coa-new-parent">Parent Account</label>
                 <select
+                  id="coa-new-parent"
                   className="select"
                   value={newParentId}
                   onChange={(e) => setNewParentId(e.target.value)}
@@ -798,8 +805,11 @@ export function ChartOfAccountsPage() {
               </div>
 
               <div className="field" style={{ gridColumn: "1 / -1" }}>
-                <label>{newParentId ? "Sub-Account Name" : "Account Name"}</label>
+                <label htmlFor="coa-new-name">
+                  {newParentId ? "Sub-Account Name" : "Account Name"}
+                </label>
                 <input
+                  id="coa-new-name"
                   className="input"
                   placeholder="e.g. Checking Account or Software Subscriptions"
                   value={newName}
@@ -808,8 +818,11 @@ export function ChartOfAccountsPage() {
               </div>
 
               <div className="field">
-                <label>{newParentId ? "Sub-Account Number (optional)" : "Account Number"}</label>
+                <label htmlFor="coa-new-number">
+                  {newParentId ? "Sub-Account Number (optional)" : "Account Number"}
+                </label>
                 <input
+                  id="coa-new-number"
                   className="input"
                   placeholder={newParentId ? "e.g. 2" : "e.g. 6100"}
                   value={newNumber}
@@ -819,8 +832,9 @@ export function ChartOfAccountsPage() {
 
               {!newParentId && (
                 <div className="field">
-                  <label>Account Type</label>
+                  <label htmlFor="coa-new-type">Account Type</label>
                   <select
+                    id="coa-new-type"
                     className="select"
                     value={newType}
                     onChange={(e) => setNewType(e.target.value as AccountType)}

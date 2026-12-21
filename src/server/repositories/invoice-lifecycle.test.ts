@@ -401,7 +401,7 @@ describe("invoice status", () => {
     expect([cur.paymentStatus, cur.outstanding]).toEqual(["paid", "0.00"]);
   });
 
-  it("archive hides an invoice from balances, restore brings it back", async () => {
+  it("archive keeps an unpaid invoice in the client's balances, restore brings it back", async () => {
     const db = setup();
     const c = newClient(db);
     const inv = newInvoice(db, {
@@ -414,7 +414,7 @@ describe("invoice status", () => {
 
     await executeResourceAction(db, "invoices", inv.sourceId, "archive");
     expect(invoice(db, inv.sourceId).visibilityState).toBe(2);
-    expect(balance(client(db, c.sourceId).outstandingBalanceJson)).toEqual(["0.00 USD"]);
+    expect(balance(client(db, c.sourceId).outstandingBalanceJson)).toEqual(["80.00 USD"]);
 
     await executeResourceAction(db, "invoices", inv.sourceId, "restore");
     expect(invoice(db, inv.sourceId).visibilityState).toBe(0);

@@ -57,6 +57,7 @@ import {
   resolveDocumentLocale,
 } from "../../shared/document-i18n";
 import type { DocumentStringKey, Translate } from "../../shared/document-i18n";
+import { requestedDepositMinor } from "../../shared/deposit";
 import {
   currencyMinor,
   formatCurrencyMinor,
@@ -76,7 +77,8 @@ import {
 import type { ClientStatement } from "../../shared/client-statement";
 import type { ReportTable } from "../../shared/report-export";
 import type { InstallmentStatus } from "../../shared/payment-schedule";
-import { invoiceSchedule } from "../repositories/payment-schedule";
+import { invoiceLateFeeMinor, invoiceSchedule } from "../repositories/payment-schedule";
+import { loadReportRefunds } from "../repositories/report-refunds";
 import { splitInvoicePayments } from "../../shared/overpayment";
 
 /** Escape a value for HTML text and attribute contexts. Every interpolated value must go through this. */
@@ -1022,7 +1024,12 @@ function invoicePaperParts(db: DatabaseClient, sourceId: string): PaperParts | n
           <td class="val">${esc(fmtMoney(totalAmount, currency))}</td>
         </tr>
         ${(() => {
-          const d = depositOf(rawObj, totalAmount);
+          const d = depositOf(
+            rawObj,
+            totalAmount,
+            currency,
+            invoiceLateFeeMinor(db, effectiveSourceId),
+          );
           return d
             ? `<tr>
                 <td class="label">${esc(depositLabel(d))}</td>
@@ -1203,7 +1210,7 @@ export function renderEstimatePdfHtml(
           </div>`,
     )
     .join("");
-  const estDeposit = depositOf(rawObj, totalAmount);
+  const estDeposit = depositOf(rawObj, totalAmount, currency);
 
   const bodyHtml = `
     ${senderBlockHtml(sender)}
@@ -1378,13 +1385,24 @@ function clientStatementInput(
       .from(table)
       .where(and(eq(table.clientSourceId, clientSourceId), sql`${table.visibilityState} IS NOT 1`))
       .all() as T[];
+  const refunds = loadReportRefunds(db);
   return {
     currency,
     start: opts?.start,
     end: opts?.end,
     invoices: rows<typeof invoices.$inferSelect>(invoices),
-    payments: rows<typeof payments.$inferSelect>(payments),
-    credits: rows<typeof creditNotes.$inferSelect>(creditNotes),
+    payments: rows<typeof payments.$inferSelect>(payments).map((p) => {
+      const received = refunds.received.get(`payments:${p.sourceId}`);
+      if (received === undefined) return p;
+      const own = refunds.lines.filter((l) => l.table === "payments" && l.sourceId === p.sourceId);
+      return { ...p, received, refunds: own };
+    }),
+    // Removed ones too: the client had an overpayment credit until a refund used it up.
+    credits: db
+      .select()
+      .from(creditNotes)
+      .where(eq(creditNotes.clientSourceId, clientSourceId))
+      .all(),
   };
 }
 
@@ -1519,6 +1537,14 @@ export function renderClientStatementHtml(
           <td class="val">${esc(fmtMoney(fromMinorNum(x.paidMinor, x.currency), x.currency))}</td>
         </tr>
         ${
+          x.refundedMinor !== 0
+            ? `<tr>
+          <td class="label">${esc(R.t("totalRefunds"))}</td>
+          <td class="val">${esc(fmtMoney(fromMinorNum(x.refundedMinor, x.currency), x.currency))}</td>
+        </tr>`
+            : ""
+        }
+        ${
           x.creditedMinor !== 0
             ? `<tr>
           <td class="label">${esc(R.t("creditsIssued"))}</td>
@@ -1572,6 +1598,14 @@ export function renderClientStatementHtml(
           <div class="meta-label">${esc(R.t("totalPaid"))}</div>
           <div class="meta-value">${esc(fmtMoney(totalPaid, currency))}</div>
         </div>
+        ${
+          st.refundedMinor !== 0
+            ? `<div class="meta-sub">
+          <div class="meta-label">${esc(R.t("totalRefunds"))}</div>
+          <div class="meta-value">${esc(fmtMoney(fromMinorNum(st.refundedMinor, currency), currency))}</div>
+        </div>`
+            : ""
+        }
       </div>
       <div class="amount-due-box">
         <div class="meta-label">${esc(R.t("balanceDue"))} (${esc(currency)})</div>
@@ -2465,15 +2499,14 @@ class PdfDocumentBuilder {
       objects.push(...rest);
     });
 
-    // Image XObjects (the logo). Stream bytes go in as a "binary" string, one char per byte.
+    // Image XObjects (the logo, a proposal's photos). Their bytes are kept apart until the end: as
+    // text, a few phone photos would take several times their size in memory.
     const imageRefs: string[] = [];
+    const imageBytes = new Map<number, Uint8Array>();
     for (const [i, img] of this.images.entries()) {
-      let bin = "";
-      for (let off = 0; off < img.data.length; off += 0x8000) {
-        bin += String.fromCharCode(...img.data.subarray(off, off + 0x8000));
-      }
+      imageBytes.set(objects.length, img.data);
       objects.push(
-        `<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace ${img.colorSpace} /BitsPerComponent 8 /Filter ${img.filter}${img.extra ? ` ${img.extra}` : ""} /Length ${img.data.length} >>\nstream\n${bin}\nendstream`,
+        `<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} /ColorSpace ${img.colorSpace} /BitsPerComponent 8 /Filter ${img.filter}${img.extra ? ` ${img.extra}` : ""} /Length ${img.data.length} >>\nstream\n`,
       );
       imageRefs.push(`/Im${i + 1} ${objects.length} 0 R`);
     }
@@ -2563,15 +2596,25 @@ class PdfDocumentBuilder {
     objects[0] = `<< /Type /Catalog /Pages 2 0 R /Lang ${pdfTextString(lang)} /MarkInfo << /Marked true >> /StructTreeRoot ${structRootId} 0 R /ViewerPreferences << /DisplayDocTitle true >> /Metadata ${metadataId} 0 R >>`;
     objects[1] = `<< /Type /Pages /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${pageObjIds.length} >>`;
 
-    const chunks: string[] = ["%PDF-1.7\n%âãÏÓ\n"];
+    const chunks: Uint8Array[] = [];
     const offsets: number[] = [0];
-    let currentOffset = Buffer.byteLength(chunks[0], "binary");
+    let currentOffset = 0;
+    const add = (part: string | Uint8Array) => {
+      const bytes = typeof part === "string" ? Buffer.from(part, "latin1") : part;
+      chunks.push(bytes);
+      currentOffset += bytes.byteLength;
+    };
+    add("%PDF-1.7\n%âãÏÓ\n");
 
     for (let i = 0; i < objects.length; i++) {
       offsets.push(currentOffset);
-      const objStr = `${i + 1} 0 obj\n${objects[i]}\nendobj\n`;
-      chunks.push(objStr);
-      currentOffset += Buffer.byteLength(objStr, "binary");
+      add(`${i + 1} 0 obj\n${objects[i]}`);
+      const image = imageBytes.get(i);
+      if (image) {
+        add(image);
+        add("\nendstream");
+      }
+      add("\nendobj\n");
     }
 
     const xrefOffset = currentOffset;
@@ -2587,8 +2630,8 @@ class PdfDocumentBuilder {
       "%%EOF\n",
     );
 
-    chunks.push(xrefLines.join("\n"));
-    return Buffer.from(chunks.join(""), "binary");
+    add(xrefLines.join("\n"));
+    return Buffer.concat(chunks);
   }
 }
 
@@ -3121,17 +3164,17 @@ function scheduleTextLines(
   });
 }
 
-/** Deposit requested on a document (amount, or percent of the total), if any. */
+/** Deposit requested on a document, if any: what Checkout charges for it (shared/deposit.ts). */
 function depositOf(
   raw: Record<string, unknown>,
   total: number,
+  currencyCode: string,
+  lateFeeMinor = 0,
 ): { amount: number; percent: number } | null {
-  const percent = num(raw.depositPercent ?? raw.deposit_percentage ?? raw.deposit_percent);
-  let amount = num(raw.depositAmount ?? raw.deposit_amount);
-  if (amount <= 0 && percent > 0) amount = Math.round(total * percent) / 100;
-  // Never more than the total, as Checkout charges it (shared/deposit.ts).
-  amount = Math.min(amount, Math.max(0, total));
-  return amount > 0 ? { amount, percent } : null;
+  const baseMinor = currencyMinor(total, currencyCode) - lateFeeMinor;
+  const { percent, amountMinor } = requestedDepositMinor(raw, baseMinor, { currencyCode });
+  if (amountMinor <= 0) return null;
+  return { amount: Number(formatCurrencyMinor(amountMinor, currencyCode)), percent };
 }
 
 function depositLabel(d: { percent: number }): string {
@@ -3409,7 +3452,12 @@ function renderInvoicePdfBuffer(
   pdf.end();
   pdf.y -= 19;
 
-  const invDeposit = depositOf(rawObj, totalAmount);
+  const invDeposit = depositOf(
+    rawObj,
+    totalAmount,
+    currency,
+    invoiceLateFeeMinor(db, effectiveSourceId),
+  );
   if (invDeposit) {
     pdf.begin("TR");
     pdf.drawText(depositLabel(invDeposit), labelX, pdf.y, {
@@ -3619,7 +3667,10 @@ function renderEstimatePdfBuffer(
           bold: true,
         },
       ],
-      [validUntil ? { label: upper("validUntil"), value: fmtDate(validUntil) } : null, null],
+      [
+        validUntil ? { label: upper("validUntil"), value: fmtDate(validUntil) } : null,
+        est.poNumber ? { label: upper("poNumber"), value: est.poNumber } : null,
+      ],
     ],
     {
       label: `${totalLabel.toLocaleUpperCase(R.locale)} (${currency})`,
@@ -3737,7 +3788,7 @@ function renderEstimatePdfBuffer(
   pdf.drawLine(320, pdf.y - 2.5, 564, pdf.y - 2.5, 1.0, INK_RGB);
   pdf.y -= 24;
 
-  const estDeposit = depositOf(rawObj, totalAmount);
+  const estDeposit = depositOf(rawObj, totalAmount, currency);
   if (estDeposit) {
     pdf.begin("TR");
     pdf.drawText(depositLabel(estDeposit), labelX, pdf.y, {
@@ -3821,6 +3872,15 @@ function renderClientStatementPdfBuffer(
       [
         periodText ? { label: upper("period"), value: periodText, fontSize: 9 } : null,
         { label: upper("totalPaid"), value: pdfMoney(totalPaid, currency) },
+      ],
+      [
+        null,
+        st.refundedMinor !== 0
+          ? {
+              label: upper("totalRefunds"),
+              value: pdfMoney(fromMinorNum(st.refundedMinor, currency), currency),
+            }
+          : null,
       ],
     ],
     { label: `${upper("balanceDue")} (${currency})`, value: pdfMoney(balanceDue, currency) },
@@ -3993,6 +4053,7 @@ function renderClientStatementPdfBuffer(
     if (x.start) drawSummaryRow(R.t("openingBalance"), x.openingMinor);
     drawSummaryRow(R.t("totalInvoiced"), x.invoicedMinor);
     drawSummaryRow(R.t("totalPaymentsReceived"), x.paidMinor);
+    if (x.refundedMinor !== 0) drawSummaryRow(R.t("totalRefunds"), x.refundedMinor);
     if (x.creditedMinor !== 0) drawSummaryRow(R.t("creditsIssued"), x.creditedMinor);
     pdf.drawLine(320, pdf.y, 564, pdf.y, 1.0, INK_RGB);
     pdf.y -= 15;

@@ -289,6 +289,18 @@ describe("categorizing expenses", () => {
     expect(scrubDescription("Invoice 2026-12-01 #A12")).toBe("Invoice # #A12");
   });
 
+  it("removes card and account numbers from the merchant too, and leaves shop names alone", async () => {
+    const calls = fakeBinding();
+    const { deps, addExpense } = setup();
+    const names = ["PAYPAL TRANSFER 4111 1111 1111 1111", "7-Eleven Store 12345", "1-800-Flowers"];
+    for (const name of names) addExpense(name);
+    await categorizeExpenses(deps);
+    const sent = calls.map(
+      (c) => (c.inputs.state.transaction as { merchant?: string }).merchant ?? "",
+    );
+    expect(sent.sort()).toEqual(["1-800-Flowers", "7-Eleven Store 12345", "PAYPAL TRANSFER #"]);
+  });
+
   it("understands the wrapped answer shape of third-party models on Workers AI", async () => {
     fakeBinding({ wrapped: true });
     const { deps, addExpense, categoryOf } = setup({

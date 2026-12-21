@@ -251,6 +251,36 @@ describe("#971 Profitability Summary", () => {
     expect(val(after, "Website", "unbilled")).toBe(0);
   });
 
+  it("values time to the fils in dinars, as the invoice does", async () => {
+    app.db.update(schema.businessSettings).set({ baseCurrency: "KWD" }).run();
+    app.db.update(schema.clients).set({ currencyCode: "KWD" }).run();
+    const alex = createTeamMemberRecord(
+      app.db,
+      {
+        firstName: "Alex",
+        lastName: "Example",
+        email: "alex@example.com",
+        role: "employee",
+        costRate: 10.1,
+      },
+      { status: "Active" },
+    );
+    project("p-1", "Website", "c-acme", { rateAmount: "10.10" });
+    // 0.25 h × 10.100 = 2.525
+    time("t-1", "p-1", { duration: 900, identitySourceId: alex.userSourceId });
+    const invoice = await api("POST", "resources/projects/p-1/actions/generate_invoice", {
+      currencyCode: "KWD",
+    });
+    app.db
+      .update(schema.invoices)
+      .set({ createDate: "2026-06-01" })
+      .where(eq(schema.invoices.sourceId, invoice.invoiceSourceId ?? invoice.sourceId))
+      .run();
+    const before = report("profitability-summary", { asOf: "2026-03-31", currency: "KWD" });
+    expect(val(before, "Website", "unbilled")).toBe(2.525);
+    expect(val(before, "Website", "labour")).toBe(2.525);
+  });
+
   it("counts a flat rate's price as Unbilled until it is billed", async () => {
     project("p-flat", "Flat site", "c-acme", {
       projectType: "fixed_price",

@@ -66,6 +66,28 @@ test("submitting a checkout link twice starts one request and allows a retry", a
   await context.close();
 });
 
+test("a checkout link that can't be paid online says so before anything is filled in", async ({
+  browser,
+}) => {
+  const { page, context } = await clientBrowser(browser);
+  await page.route("**/api/public/checkout-links/dinar", (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          name: "Design",
+          amount: "80.000",
+          currencyCode: "KWD",
+          onlinePayment: { available: false, provider: null },
+        },
+      },
+    }),
+  );
+  await page.goto("/checkout/dinar");
+  await expect(page.getByText("Online payment isn't available for this link.")).toBeVisible();
+  await expect(page.getByRole("button", { name: /Continue to payment/ })).toHaveCount(0);
+  await context.close();
+});
+
 test("a checkout link's tip explains its one error and holds Continue until corrected", async ({
   browser,
 }) => {

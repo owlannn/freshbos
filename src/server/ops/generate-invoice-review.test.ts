@@ -597,4 +597,49 @@ describe("Restoring a deleted time invoice (#242)", () => {
     const refused = await t.request("POST", `/api/resources/invoices/${first}/actions/restore`, {});
     expect(refused.status).toBe(409);
   });
+
+  it("comes back when a flat-rate project billed in parts stays within its price", async () => {
+    const { t, project } = await setup();
+    project("p-parts", "Site", {
+      clientSourceId: "c-acme",
+      projectType: "fixed_price",
+      fixedPriceAmount: "1000",
+    });
+    const bill = async (amount: number) => {
+      const res = await t.request("POST", "/api/resources/invoices", {
+        clientSourceId: "c-acme",
+        status: "sent",
+        lines: [{ name: "Site", qty: 1, unitCost: amount, projectSourceId: "p-parts" }],
+      });
+      expect(res.status, JSON.stringify(res.json)).toBe(201);
+      return res.json.data.sourceId as string;
+    };
+    const restore = (id: string) =>
+      t.request("POST", `/api/resources/invoices/${id}/actions/restore`, {});
+    const billed = () =>
+      t.db.select().from(schema.projects).where(eq(schema.projects.sourceId, "p-parts")).get()
+        ?.billedAmount;
+
+    const first = await bill(300);
+    await bill(400);
+    await t.request("DELETE", `/api/resources/invoices/${first}`);
+    expect(billed()).toBe("400.00");
+    const restored = await restore(first);
+    expect(restored.status, JSON.stringify(restored.json)).toBe(200);
+    expect(billed()).toBe("700.00");
+
+    // Up to the price is fine, a cent above it isn't.
+    await t.request("DELETE", `/api/resources/invoices/${first}`);
+    const more = await bill(300.01);
+    const refused = await restore(first);
+    expect(refused.status).toBe(409);
+    expect(JSON.stringify(refused.json)).toContain(
+      "its flat-rate project Site would be billed more than its price of 1000.00",
+    );
+    expect(invoiceRow(t, first)?.visibilityState).toBe(1);
+    await t.request("DELETE", `/api/resources/invoices/${more}`);
+    await bill(300);
+    expect((await restore(first)).status).toBe(200);
+    expect(billed()).toBe("1000.00");
+  });
 });

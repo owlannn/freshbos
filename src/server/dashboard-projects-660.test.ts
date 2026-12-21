@@ -926,6 +926,11 @@ describe("whole yen (#660)", () => {
       0,
     );
     expect(pnl).toBe(1409);
+    // Only the total changed: 2,000 × 10 / 110 = 181.82.
+    const { expenseSourceId } = tax[0];
+    await api("PUT", `resources/expenses/${expenseSourceId}`, { amount: 2000 });
+    const [changed] = app.db.select().from(schema.expenseTaxes).all();
+    expect(Number(changed.taxAmount)).toBe(182);
   });
 
   it("a JPY tax row stored with cents (before #660) counts as whole yen", async () => {

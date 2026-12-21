@@ -179,6 +179,32 @@ test("the timer stays with the business it was filled in", async ({ page, browse
   await owner.context.close();
 });
 
+test("a new expense starts in the currency last used in that business", async ({
+  page,
+  browser,
+}) => {
+  const owner = await newLogin(page, browser, { role: "owner" });
+  const p = owner.page;
+  const name = uniq("Maple Studio");
+  const made = await p.request.post("/api/businesses", {
+    data: { name, country: "CA", currency: "CAD", timezone: "UTC" },
+    headers: { Origin: new URL(p.url()).origin, "X-Freshbos-Business": owner.home.id },
+  });
+  expect(made.status()).toBe(201);
+  const total = p.getByRole("textbox", { name: /^Total \(tax included\)/ });
+  // An expense in USD, in the first business.
+  await p.goto("/expenses/new");
+  await p.getByRole("combobox", { name: "Merchant / Vendor *" }).fill("Paper Supply Co");
+  await total.fill("10");
+  await p.getByRole("button", { name: "Save Expense" }).click();
+  await expect(p).toHaveURL(/\/expenses(\/\d+)?$/);
+
+  await switchTo(p, name);
+  await p.goto("/expenses/new");
+  await expect(total).toHaveAccessibleName(/CAD/);
+  await owner.context.close();
+});
+
 test("an existing login is invited to a second business: accept, roles per business, leave", async ({
   page,
   browser,

@@ -60,3 +60,33 @@ test("a text-selection drag out of an expenses dialog keeps it open; a backdrop 
   await clickBackdrop(page, dialog);
   await expect(dialog).toBeHidden();
 });
+
+test("Escape in an open list closes the list, not the dialog around it", async ({ page }) => {
+  await page.goto("/retainers?new=retainer");
+  const dialog = page.getByRole("dialog", { name: "New Retainer" });
+  const terms = dialog.getByLabel("Description / Terms");
+  await terms.fill("Monthly design retainer for Acme Inc.");
+  const list = dialog.getByLabel("Billing Frequency");
+  const before = await list.inputValue();
+
+  await list.click();
+  await expect(list.locator("option").first()).toBeVisible();
+  // The list is drawn by the page, in the site's own style, not by the system.
+  expect(await list.evaluate((el) => getComputedStyle(el, "::picker(select)").borderRadius)).toBe(
+    "8px",
+  );
+  await page.keyboard.press("Escape");
+  await expect.poll(() => list.evaluate((el) => el.matches(":open"))).toBe(false);
+  await expect(terms).toHaveValue("Monthly design retainer for Acme Inc.");
+  await expect(list).toHaveValue(before);
+
+  // Choosing with the keyboard still works.
+  await list.press("ArrowDown");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(dialog).toBeVisible();
+  await expect(list).not.toHaveValue(before);
+
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});

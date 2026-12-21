@@ -93,18 +93,18 @@ export function ServicesChecklist({
                 />
               </>
             ) : null}
-            <button type="button" className="btn sm" onClick={() => setAll(true)}>
+            <button type="button" className="btn sm services-bulk-btn" onClick={() => setAll(true)}>
               Select All
             </button>
             <button
               type="button"
-              className="btn sm"
+              className="btn sm services-bulk-btn"
               disabled={!shown.some((s) => picked.has(String(s.sourceId)))}
               onClick={() => setAll(false)}
             >
               Clear
             </button>
-            <span className="muted" style={{ fontSize: 12.5 }} aria-live="polite">
+            <span className="sr-only" aria-live="polite">
               {picked.size ? `${picked.size} selected` : emptyLabel}
             </span>
           </div>

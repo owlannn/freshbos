@@ -206,7 +206,11 @@ function contactLine(company: PaperCompanyInfo, t: Translate): ReactNode {
   return (
     <>
       {t("contactSenderAt", { name })}{" "}
-      {company.email ? <a href={`mailto:${company.email}`}>{company.email}</a> : null}
+      {company.email ? (
+        <a className="text-link" href={`mailto:${company.email}`}>
+          {company.email}
+        </a>
+      ) : null}
       {company.email && company.phone ? " · " : ""}
       {company.phone ?? ""}
     </>
@@ -629,7 +633,7 @@ export function PublicInvoicePortalPage() {
     lines: documentLines(payload.lines, inv),
     // The totals the server stored (same as the PDF and the business's own view).
     ...storedSheetTotals(payload.lines, inv, payload.business),
-    ...documentDeposit(inv, total), // the server sends the deposit; raw JSON stays private
+    ...documentDeposit(inv, total, currency), // the server sends the deposit; raw JSON stays private
     ...(deposit ? { depositStatus: deposit.status } : {}),
     ...(payload.paymentSchedule?.length ? { paymentSchedule: payload.paymentSchedule } : {}),
     amountPaid: paid,
@@ -1143,7 +1147,7 @@ export function PublicEstimatePortalPage() {
     company,
     lines: documentLines(payload.lines, est),
     ...storedSheetTotals(payload.lines, est, payload.business),
-    ...documentDeposit(est, num(est.amount)),
+    ...documentDeposit(est, num(est.amount), currency),
     ...(payload.deposit && payload.deposit.status !== "due"
       ? { depositStatus: payload.deposit.status }
       : {}),
@@ -1416,6 +1420,8 @@ type PublicCheckoutLink = Raw & {
   business?: Raw;
   /** Settings → Payment Options → Accept tips. */
   allowTips?: boolean;
+  /** Whether Stripe is set up and can charge the link's currency. */
+  onlinePayment?: { available?: boolean };
 };
 
 export function PublicCheckoutPage() {
@@ -1585,7 +1591,7 @@ export function PublicCheckoutPage() {
           </div>
         </div>
 
-        {state === "unavailable" ? (
+        {state === "unavailable" || link.onlinePayment?.available === false ? (
           <div className="card pad" style={{ padding: 20, fontSize: 14 }}>
             <strong>Online payment isn't available for this link.</strong>
             <div style={{ marginTop: 6 }}>{contactLine(company, documentTranslator("en"))}</div>

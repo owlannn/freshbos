@@ -22,7 +22,7 @@
  * (QTY_DECIMALS) price a minute at $50/h as $0.83 (0.016667 h), where 4 decimals gave $0.84 (#763).
  */
 
-import { lineAmountMinor, QTY_DECIMALS } from "./money";
+import { lineAmountIn, QTY_DECIMALS } from "./money";
 
 export type BillingMethod = "project_rate" | "service_rate" | "team_member_rate" | "business_rate";
 export type RateSource =
@@ -141,11 +141,11 @@ export function addHours(a: number, b: number): number {
   return Math.round((a + b) * HOURS_SCALE) / HOURS_SCALE;
 }
 
-/** Money value of `seconds` at `rate`: hours (6 decimals) x rate, rounded once to the cent. */
-export function timeEntryValue(seconds: number, rate: number): number {
+/** Money value of `seconds` at `rate`: hours (6 decimals) x rate, rounded once to what the currency keeps. */
+export function timeEntryValue(seconds: number, rate: number, currency?: string | null): number {
   if (!(rate > 0)) return 0;
-  // Exactly an invoice line's amount (src/shared/document-math.ts): qty x unit cost, rounded once to the cent.
-  return lineAmountMinor(entryHours(seconds), rate) / 100;
+  // Exactly an invoice line's amount (src/shared/document-math.ts): qty x unit cost, rounded once.
+  return lineAmountIn(entryHours(seconds), rate, currency);
 }
 
 export const RATE_SOURCE_LABEL: Record<RateSource, string> = {

@@ -585,6 +585,7 @@ describe("Google Drive OAuth flow and security", () => {
     expect(state.startsWith(`${businessId}.`)).toBe(true);
     expect(cb.status).toBe(303);
     expect(cb.headers.get("location")).toBe("/settings/backups?google=connected");
+    expect(cb.headers.get("set-cookie")).toContain(`freshbos_business=${businessId}`);
 
     // Business #2 is connected; Business #1 is untouched!
     const secondBackend = t1.world.backends.get(`business:${businessId}`)!;

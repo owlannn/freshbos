@@ -78,6 +78,7 @@ import { fromMinor, toMinor } from "../../shared/business";
 import {
   currencyMinor,
   formatCurrencyMinor,
+  moneyText,
   roundMinorToCurrency,
   storedMoney,
 } from "../../shared/money";
@@ -1673,8 +1674,14 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                   // Tax-inclusive: tax = amount * rate / (100 + rate). Pre-tax: tax = amount * rate / 100.
                   // In the currency's minor units: fils for KWD (#601).
                   const divisor = newTaxInclusive ? 100 + t.percent : 100;
-                  return formatCurrencyMinor(
-                    Math.round((currencyMinor(amt, taxCurrency) * t.percent) / divisor),
+                  return moneyText(
+                    formatCurrencyMinor(
+                      roundMinorToCurrency(
+                        Math.round((currencyMinor(amt, taxCurrency) * t.percent) / divisor),
+                        taxCurrency,
+                      ),
+                      taxCurrency,
+                    ),
                     taxCurrency,
                   );
                 })()}
@@ -2782,19 +2789,27 @@ function ExpenseDetailReceiptDrawer({
             alignItems: "center",
             justifyContent: "space-between",
             flexWrap: "wrap",
-            rowGap: 12,
+            gap: "12px 8px",
             padding: "16px 24px",
             borderBottom: "1px solid var(--border)",
             background: "var(--surface-subtle)",
           }}
         >
-          <div style={{ flex: "1 1 220px", display: "flex", alignItems: "center", gap: 12 }}>
+          <div
+            style={{
+              flex: "1 1 160px",
+              minWidth: 0,
+              display: "flex",
+              alignItems: "center",
+              gap: 12,
+            }}
+          >
             <CategoryIcon
               category={String(
                 detail?.category?.title ?? exp.category_name ?? "Uncategorized Expenses",
               )}
             />
-            <div>
+            <div style={{ minWidth: 0 }}>
               <h2
                 style={{
                   margin: 0,
@@ -2812,58 +2827,58 @@ function ExpenseDetailReceiptDrawer({
             </div>
           </div>
 
-          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
-            <button
-              type="button"
-              className="btn"
-              onClick={async () => {
-                const isHidden = Number(exp.visibility_state ?? 0) !== 0;
-                try {
-                  await updateExpense.mutateAsync({
-                    sourceId,
-                    patch: { visibilityState: isHidden ? 0 : 2 },
-                  });
-                  toast(
-                    isHidden
-                      ? "Expense restored"
-                      : "Expense archived. Find it under View Archived Expenses.",
-                    "success",
-                  );
-                  onClose();
-                } catch (err) {
-                  toast(
-                    `Could not ${isHidden ? "restore" : "archive"} expense: ${(err as Error).message}`,
-                    "error",
-                  );
-                }
-              }}
-            >
-              <Archive size={14} />{" "}
-              {Number(exp.visibility_state ?? 0) !== 0 ? "Restore" : "Archive"}
-            </button>
-            {Number(exp.visibility_state ?? 0) !== 1 && (
+          <div className="expense-detail-actions">
+            <Dropdown label="More Actions">
               <button
                 type="button"
-                className="btn danger"
                 onClick={async () => {
-                  if (
-                    !window.confirm(
-                      "Delete this expense? It leaves your lists and reports. You can restore it from the deleted expenses list.",
-                    )
-                  )
-                    return;
+                  const isHidden = Number(exp.visibility_state ?? 0) !== 0;
                   try {
-                    await deleteExpense.mutateAsync(sourceId);
-                    toast("Expense deleted", "success");
+                    await updateExpense.mutateAsync({
+                      sourceId,
+                      patch: { visibilityState: isHidden ? 0 : 2 },
+                    });
+                    toast(
+                      isHidden
+                        ? "Expense restored"
+                        : "Expense archived. Find it under View Archived Expenses.",
+                      "success",
+                    );
                     onClose();
                   } catch (err) {
-                    toast(`Could not delete expense: ${(err as Error).message}`, "error");
+                    toast(
+                      `Could not ${isHidden ? "restore" : "archive"} expense: ${(err as Error).message}`,
+                      "error",
+                    );
                   }
                 }}
               >
-                <Trash2 size={14} /> Delete
+                <Archive size={14} />{" "}
+                {Number(exp.visibility_state ?? 0) !== 0 ? "Restore" : "Archive"}
               </button>
-            )}
+              {Number(exp.visibility_state ?? 0) !== 1 && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (
+                      !window.confirm(
+                        "Delete this expense? It leaves your lists and reports. You can restore it from the deleted expenses list.",
+                      )
+                    )
+                      return;
+                    try {
+                      await deleteExpense.mutateAsync(sourceId);
+                      toast("Expense deleted", "success");
+                      onClose();
+                    } catch (err) {
+                      toast(`Could not delete expense: ${(err as Error).message}`, "error");
+                    }
+                  }}
+                >
+                  <Trash2 size={14} /> Delete
+                </button>
+              )}
+            </Dropdown>
             <button
               type="button"
               className="btn primary"
@@ -2872,10 +2887,10 @@ function ExpenseDetailReceiptDrawer({
             >
               <Check size={15} /> {updateExpense.isPending ? "Saving…" : "Save Changes"}
             </button>
-            <button type="button" className="btn ghost" onClick={onClose} aria-label="Close">
-              <X size={18} />
-            </button>
           </div>
+          <button type="button" className="btn ghost" onClick={onClose} aria-label="Close">
+            <X size={18} />
+          </button>
         </div>
 
         {/* Split Body: Left = Editable Expense Fields, Right = Live Receipt Binary Viewer */}
@@ -3084,7 +3099,7 @@ function ExpenseDetailReceiptDrawer({
                   border: "1px solid var(--green-border)",
                   borderRadius: 6,
                   fontSize: 12,
-                  color: "var(--green)",
+                  color: "var(--success)",
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700 }}>
@@ -3100,7 +3115,6 @@ function ExpenseDetailReceiptDrawer({
                       marginTop: 2,
                       fontFamily: "monospace",
                       fontSize: 11,
-                      opacity: 0.85,
                     }}
                   >
                     SHA-256: {String(primaryAttachment.sha256).slice(0, 24)}…
@@ -3821,7 +3835,7 @@ function ImportExpensesCsvModal({
       }
     >
       <div className="field">
-        <label>
+        <label htmlFor="expense-import-csv">
           Upload CSV File or Paste Rows (columns: date, vendor, category, amount, currency, notes)
         </label>
         <FileButton
@@ -3839,6 +3853,7 @@ function ImportExpensesCsvModal({
           }}
         />
         <textarea
+          id="expense-import-csv"
           className="textarea"
           rows={7}
           value={csvText}
@@ -4488,6 +4503,7 @@ function UploadReceiptToExpenseModal({
               you save it.{" "}
               {draft.fileSourceId && !inboxItem ? (
                 <a
+                  className="text-link"
                   href={tabUrl(`/api/files/${encodeURIComponent(draft.fileSourceId)}/content`)}
                   target="_blank"
                   rel="noreferrer"
@@ -4545,8 +4561,9 @@ function UploadReceiptToExpenseModal({
           ) : null}
 
           <div className="field">
-            <label>Merchant *</label>
+            <label htmlFor="receipt-merchant">Merchant *</label>
             <input
+              id="receipt-merchant"
               className="input"
               value={vendor}
               onChange={(e) => setVendor(e.target.value)}
@@ -4556,8 +4573,9 @@ function UploadReceiptToExpenseModal({
 
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div className="field">
-              <label>Category</label>
+              <label htmlFor="receipt-category">Category</label>
               <select
+                id="receipt-category"
                 className="select"
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
@@ -4589,8 +4607,9 @@ function UploadReceiptToExpenseModal({
               />
             </div>
             <div className="field">
-              <label>Currency</label>
+              <label htmlFor="receipt-currency">Currency</label>
               <select
+                id="receipt-currency"
                 className="select"
                 value={currency}
                 onChange={(e) => setCurrency(e.target.value)}
@@ -4621,8 +4640,9 @@ function UploadReceiptToExpenseModal({
           ) : null}
 
           <div className="field">
-            <label>Notes</label>
+            <label htmlFor="receipt-notes">Notes</label>
             <input
+              id="receipt-notes"
               className="input"
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
@@ -6094,16 +6114,18 @@ export function VendorsPage() {
               </Field>
             </div>
             <div className="field">
-              <label>Contact First Name</label>
+              <label htmlFor="vendor-first-name">Contact First Name</label>
               <input
+                id="vendor-first-name"
                 className="input"
                 value={contactFirst}
                 onChange={(e) => setContactFirst(e.target.value)}
               />
             </div>
             <div className="field">
-              <label>Contact Last Name</label>
+              <label htmlFor="vendor-last-name">Contact Last Name</label>
               <input
+                id="vendor-last-name"
                 className="input"
                 value={contactLast}
                 onChange={(e) => setContactLast(e.target.value)}
@@ -6118,20 +6140,27 @@ export function VendorsPage() {
               />
             </Field>
             <div className="field">
-              <label>Phone Number</label>
-              <input className="input" value={phone} onChange={(e) => setPhone(e.target.value)} />
+              <label htmlFor="vendor-phone">Phone Number</label>
+              <input
+                id="vendor-phone"
+                className="input"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+              />
             </div>
             <div className="field">
-              <label>Account Number</label>
+              <label htmlFor="vendor-account-number">Account Number</label>
               <input
+                id="vendor-account-number"
                 className="input"
                 value={accountNumber}
                 onChange={(e) => setAccountNumber(e.target.value)}
               />
             </div>
             <div className="field">
-              <label>Website</label>
+              <label htmlFor="vendor-website">Website</label>
               <input
+                id="vendor-website"
                 className="input"
                 placeholder="https://"
                 value={website}
@@ -6554,7 +6583,12 @@ export function UploadsPage() {
           </div>
           <div
             className="ui-cell-sub"
-            style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--green)" }}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 4,
+              color: "var(--success)",
+            }}
           >
             <CheckCircle2 size={12} />{" "}
             {f.storage_status === "downloaded" ? "Verified Local" : "Stored"}

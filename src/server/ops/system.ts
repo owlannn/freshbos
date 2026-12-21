@@ -126,7 +126,8 @@ function fixesSecurityAdvisory(ctx: OpContext, latest: string): boolean {
 
 /** UPDATE_CHECK=off: no update banner, and no security emails (src/server/notifications/security-alerts.ts). */
 export function updateChecksOff(vars: Record<string, unknown> | undefined): boolean {
-  return String(vars?.UPDATE_CHECK ?? "").toLowerCase() === "off";
+  const value = String(vars?.UPDATE_CHECK ?? "");
+  return ["off", "false", "0", "no"].includes(value.trim().toLowerCase());
 }
 
 /**

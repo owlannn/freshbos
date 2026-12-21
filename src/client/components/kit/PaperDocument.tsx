@@ -45,6 +45,7 @@ import {
   MAX_INSTALLMENTS,
   MIN_INSTALLMENTS,
   convertedSchedule,
+  evenInstallmentAmountsMinor,
   evenSchedule,
   installmentAmountsMinor,
   resizedInstallments,
@@ -65,7 +66,9 @@ import {
   statementRowLabel,
 } from "../../../shared/client-statement";
 import type { ClientStatement } from "../../../shared/client-statement";
+import { requestedDepositMinor } from "../../../shared/deposit";
 import {
+  currencyMinor,
   formatCurrencyMinor,
   formatMinor,
   moneyScale,
@@ -412,6 +415,25 @@ export function switchDepositMode(
   const fromFlat =
     current.base > 0 ? Math.round((current.amount / current.base) * 10_000) / 100 : 0;
   return { mode, percent: percent > 0 ? percent : Math.min(100, Math.max(0, fromFlat)), flat };
+}
+
+/**
+ * The deposit the editor previews and sends, worked out with the same rule as saving and Checkout
+ * (requestedDepositMinor in shared/deposit.ts).
+ */
+export function editorDepositAmount(input: {
+  mode: "percent" | "amount";
+  percent: number;
+  flat: number;
+  depositBase: number;
+  currencyCode?: string | null;
+}): number {
+  const { amountMinor } = requestedDepositMinor(
+    input.mode === "percent" ? { depositPercent: input.percent } : { depositAmount: input.flat },
+    currencyMinor(input.depositBase, input.currencyCode),
+    { currencyCode: input.currencyCode },
+  );
+  return Number(formatCurrencyMinor(amountMinor, input.currencyCode));
 }
 
 export function DocumentStatusBanner({
@@ -1196,6 +1218,8 @@ export interface PaperDocumentEditorProps {
    * deposit are read-only and say why; notes, terms and dates stay editable.
    */
   linesLockedReason?: string;
+  /** Why the currency can't change (an invoice with payments): read-only, and says why. */
+  currencyLockedReason?: string;
   /**
    * Edit Client (#519): saves the chosen client's details and returns them; the document shows the
    * new name and address. Throw to report a failure. Without it there's no Edit Client.
@@ -1245,6 +1269,7 @@ export function PaperDocumentEditor({
   onClientChange,
   onOnlinePaymentsChange,
   linesLockedReason,
+  currencyLockedReason,
   onUpdateClient,
   onCreateTax,
   saveControl,
@@ -1591,13 +1616,13 @@ export function PaperDocumentEditor({
   // Amounts round to the currency's scale: thousandths for KWD (#460), else cents.
   const scaleFactor = 10 ** moneyScale(currencyCode);
   const amountDue = Math.max(0, Math.round((total - amountPaid) * scaleFactor) / scaleFactor);
-  const depositAmount =
-    depositMode === "percent"
-      ? depositPercent > 0
-        ? // Of the total without late fees: a late fee never raises the deposit.
-          Math.round((totals.depositBase * depositPercent * scaleFactor) / 100) / scaleFactor
-        : 0
-      : Math.min(Math.max(0, Math.round(depositFlat * scaleFactor) / scaleFactor), total);
+  const depositAmount = editorDepositAmount({
+    mode: depositMode,
+    percent: depositPercent,
+    flat: depositFlat,
+    depositBase: totals.depositBase,
+    currencyCode,
+  });
   const hasDeposit = depositMode === "percent" ? depositPercent > 0 : depositFlat > 0;
   // The schedule covers the total without late fees, like a percentage deposit.
   const scheduleBaseMinor = Math.round(totals.depositBase * scaleFactor);
@@ -1647,14 +1672,14 @@ export function PaperDocumentEditor({
       // Keep the dates already chosen; a new installment comes a month after the one before it.
       const installments = resizedInstallments(prev.installments, even.installments);
       if (prev.mode === "amount" && installments.length) {
-        const each = Math.floor(scheduleBaseMinor / installments.length);
+        const scale = moneyScale(currencyCode);
+        const amounts = evenInstallmentAmountsMinor(
+          scheduleBaseMinor,
+          installments.length,
+          currencyCode,
+        );
         installments.forEach((inst, i) => {
-          inst.value = formatMinor(
-            i === installments.length - 1
-              ? scheduleBaseMinor - each * (installments.length - 1)
-              : each,
-            moneyScale(currencyCode),
-          );
+          inst.value = formatMinor(amounts[i], scale);
         });
       }
       return { mode: prev.mode, installments };
@@ -2078,7 +2103,8 @@ export function PaperDocumentEditor({
                             onClick={() => {
                               clientSeeded.current = true;
                               setSelectedClient(c);
-                              if (c.currencyCode) setCurrencyCode(c.currencyCode);
+                              if (c.currencyCode && !currencyLockedReason)
+                                setCurrencyCode(c.currencyCode);
                               setClientPickerOpen(false);
                             }}
                             style={{
@@ -2271,6 +2297,7 @@ export function PaperDocumentEditor({
                 <div className="ui-paper-label">PO Number</div>
                 <input
                   type="text"
+                  aria-label="PO Number"
                   className="input"
                   placeholder="Optional"
                   style={{
@@ -2352,6 +2379,7 @@ export function PaperDocumentEditor({
                   <div style={{ display: "flex", gap: 8 }}>
                     <input
                       className="input"
+                      aria-label={`Section ${idx + 1} title`}
                       style={{ fontWeight: 600 }}
                       value={sec.title}
                       onChange={(e) =>
@@ -2364,6 +2392,7 @@ export function PaperDocumentEditor({
                       <button
                         type="button"
                         className="btn btn-ghost btn-sm"
+                        aria-label={`Remove section ${idx + 1}`}
                         onClick={() =>
                           setProposalSections((prev) => prev.filter((_, i) => i !== idx))
                         }
@@ -3043,12 +3072,13 @@ export function PaperDocumentEditor({
                                 setDepositFlat(v);
                                 setCapNote(null);
                               }}
-                              // More than the total is saved as the total: show that here.
+                              // More than the total without late fees is saved as that: show it here.
                               onBlur={() => {
-                                if (depositFlat > total && total >= 0) {
-                                  setDepositFlat(total);
+                                const most = totals.depositBase;
+                                if (depositFlat > most && most >= 0) {
+                                  setDepositFlat(most);
                                   setCapNote(
-                                    `A deposit can't be more than the total, so it's ${formatMoney(total, currencyCode)}.`,
+                                    `A deposit can't be more than the total${most < total ? " without late fees" : ""}, so it's ${formatMoney(most, currencyCode)}.`,
                                   );
                                 }
                               }}
@@ -3253,6 +3283,7 @@ export function PaperDocumentEditor({
             <div>
               <div className="ui-paper-label">Notes</div>
               <GrowingTextarea
+                aria-label="Notes"
                 className="textarea"
                 minHeight={58}
                 maxHeight={600}
@@ -3271,6 +3302,7 @@ export function PaperDocumentEditor({
             <div>
               <div className="ui-paper-label">Terms</div>
               <GrowingTextarea
+                aria-label="Terms"
                 className="textarea"
                 minHeight={58}
                 maxHeight={600}
@@ -3651,6 +3683,8 @@ export function PaperDocumentEditor({
                     aria-label="Currency"
                     style={{ height: 32, fontSize: 12.5, width: "100%", maxWidth: "100%" }}
                     value={currencyCode}
+                    disabled={Boolean(currencyLockedReason)}
+                    aria-describedby={currencyLockedReason ? "ui-paper-currency-locked" : undefined}
                     onChange={(e) => {
                       currencyPicked.current = true;
                       setCurrencyCode(e.target.value);
@@ -3662,6 +3696,14 @@ export function PaperDocumentEditor({
                       </option>
                     ))}
                   </select>
+                  {currencyLockedReason ? (
+                    <div
+                      id="ui-paper-currency-locked"
+                      style={{ fontSize: 11.5, color: "#475569", marginTop: 4 }}
+                    >
+                      {currencyLockedReason}
+                    </div>
+                  ) : null}
                 </div>
               </div>
             ) : null}
@@ -3817,7 +3859,7 @@ function StatementLedger({
           ) : (
             st.rows.map((r, i) => {
               const linkPaymentDescription = Boolean(
-                r.kind === "payment" &&
+                (r.kind === "payment" || r.kind === "payment_refund") &&
                 !r.description &&
                 r.number &&
                 r.invoiceSourceId &&
@@ -3879,6 +3921,12 @@ function StatementLedger({
             <span className="ui-paper-totals-label">{t("totalPaymentsReceived")}</span>
             <span className="ui-paper-totals-val">{money(st.paidMinor)}</span>
           </div>
+          {st.refundedMinor !== 0 ? (
+            <div className="ui-paper-totals-row">
+              <span className="ui-paper-totals-label">{t("totalRefunds")}</span>
+              <span className="ui-paper-totals-val">{money(st.refundedMinor)}</span>
+            </div>
+          ) : null}
           {st.creditedMinor !== 0 ? (
             <div className="ui-paper-totals-row">
               <span className="ui-paper-totals-label">{t("creditsIssued")}</span>

@@ -46,6 +46,7 @@ import {
   isPrepaymentCreditType,
   overpaymentInvoiceSourceId,
 } from "../../shared/credits";
+import { overpaymentSteps } from "../../shared/overpayment";
 import {
   createAccountMapper,
   isCashAccountName,
@@ -890,44 +891,34 @@ export function loadLedgerLines(db: DatabaseClient, opts: DerivedLedgerOptions):
     list.push(pay);
     paymentsByInvoice.set(pay.invoiceSourceId, list);
   }
-  /**
-   * The excess each payment adds to an invoice's overpayment (minor units, by date): the change
-   * in max(0, paid so far − total). A later payment adds only its own excess, so a report as of an
-   * earlier date keeps the receivable and credit it had then (#212, reported by ApicVir).
-   */
-  const overpaymentIncrements = (
-    inv: LedgerInvoice,
-    fallbackDate: string,
-  ): Array<{ date: string; minor: number }> => {
+  /** When an invoice's overpayment came in and, with refunds, went out again (minor units). */
+  const overpaymentStepsOf = (inv: LedgerInvoice, creditMinor: number, fallbackDate: string) => {
     // Minor units of the invoice's currency; its payments are in the same currency.
     const currency = cur(inv.currencyCode);
-    const totalMinor = minorIn(inv.amount, currency);
-    const out: Array<{ date: string; minor: number }> = [];
-    let paid = 0;
-    const sorted = [...(paymentsByInvoice.get(inv.sourceId) ?? [])].sort(
-      (a, b) =>
-        (a.date ?? "").localeCompare(b.date ?? "") ||
-        a.sourceId.localeCompare(b.sourceId, undefined, { numeric: true }),
+    return overpaymentSteps(
+      minorIn(inv.amount, currency),
+      creditMinor,
+      (paymentsByInvoice.get(inv.sourceId) ?? []).flatMap((pay) => [
+        {
+          date: (pay.date ?? "").slice(0, 10) || fallbackDate,
+          minor: minorIn(receivedOf("payments", pay.sourceId, pay.amount), currency),
+        },
+        ...(refundLinesOf.get(`payments:${pay.sourceId}`) ?? []).map((r) => ({
+          date: r.date,
+          minor: -minorIn(r.amount, currency),
+        })),
+      ]),
     );
-    for (const pay of sorted) {
-      const before = Math.max(0, paid - totalMinor);
-      paid += minorIn(pay.amount, currency);
-      const minor = Math.max(0, paid - totalMinor) - before;
-      if (minor === 0) continue;
-      const date = (pay.date ?? "").slice(0, 10) || fallbackDate;
-      const last = out[out.length - 1];
-      if (last && last.date === date) last.minor += minor;
-      else out.push({ date, minor });
-    }
-    return out;
   };
 
   for (const cn of db.select().from(creditNotes).all()) {
-    if (cn.visibilityState === 1 || !cn.date) continue;
+    const overpayment = isOverpaymentCreditType(cn.creditType);
+    // An overpayment credit is removed when refunds use it up, but it was there until they did.
+    const removed = cn.visibilityState === 1;
+    if (!cn.date || (removed && !overpayment)) continue;
     const status = (cn.v3Status ?? cn.status ?? "").toLowerCase();
     if (status === "draft") continue;
-    const amount = num(cn.amount);
-    const overpayment = isOverpaymentCreditType(cn.creditType);
+    const amount = removed ? 0 : num(cn.amount);
     const prepayment = isPrepaymentCreditType(cn.creditType);
     // A prepayment is money on account (#390), except in a period closed before that change,
     // which keeps the sales reduction it was closed with.
@@ -944,7 +935,7 @@ export function loadLedgerLines(db: DatabaseClient, opts: DerivedLedgerOptions):
     };
 
     // ---- Credit refunds (any credit type): Dr Client Credits / Cr Cash ----
-    for (const r of creditRefunds(cn.rawJson)) {
+    for (const r of removed ? [] : creditRefunds(cn.rawJson)) {
       if (!r.date) continue;
       const entryId = `credit-refund-${cn.sourceId}-${r.id}`;
       const rc = { ...common, entryId, date: r.date.slice(0, 10) };
@@ -980,28 +971,33 @@ export function loadLedgerLines(db: DatabaseClient, opts: DerivedLedgerOptions):
       const inv = invId ? invoiceById.get(invId) : undefined;
       // Each payment's excess moves on that payment's date, up to the credit's amount; any part of
       // the credit no overpayment explains is money received on account, on the credit's date.
-      const increments =
-        inv && inv.visibilityState !== 1 ? overpaymentIncrements(inv, common.date) : [];
+      // A refund of a payment moves back what it takes off the overpayment, on the refund's date.
+      const steps =
+        inv && inv.visibilityState !== 1
+          ? overpaymentStepsOf(inv, minorIn(amount, common.currencyCode), common.date)
+          : [];
       let arMinor = 0;
-      increments.forEach((step, i) => {
-        const minor = Math.min(step.minor, minorIn(amount, common.currencyCode) - arMinor);
-        if (minor <= 0) return;
-        arMinor += minor;
-        const oc = { ...common, entryId: i === 0 ? entryId : `${entryId}-${i}`, date: step.date };
+      steps.forEach((step, i) => {
+        arMinor += step.minor;
+        const refunded = step.minor < 0;
+        const value = major(Math.abs(step.minor), common.currencyCode);
+        const oc = {
+          ...common,
+          entryId: i === 0 ? entryId : `${entryId}-${i}`,
+          date: step.date,
+          description: refunded ? `Refund of ${label}` : label,
+          detailType: refunded ? "credit-refund" : detailType,
+        };
         post({
           ...oc,
           role: "ar",
-          description: label,
-          detailType,
-          debit: major(minor, common.currencyCode),
+          ...(refunded ? { credit: value } : { debit: value }),
           invoiceSourceId: inv?.sourceId ?? null,
         });
         post({
           ...oc,
           role: "clientCredit",
-          description: label,
-          detailType,
-          credit: major(minor, common.currencyCode),
+          ...(refunded ? { debit: value } : { credit: value }),
         });
       });
       const cashPart = sub(amount, major(arMinor, common.currencyCode));

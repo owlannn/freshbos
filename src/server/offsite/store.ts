@@ -4,6 +4,8 @@
  * point another install at this bucket, and the secrets are sealed with this install's key).
  */
 import type { SqliteDatabase } from "../../db/d1-adapter";
+import { JSON_LIST_SQL, jsonListParam } from "../../db/sql-lists";
+import { oauthStatePrefix } from "../business-id";
 import { perDatabase } from "../runtime/per-database";
 import { randomToken, sha256Hex } from "../security/passwords";
 import { openSealedSecret, sealSecret } from "../security/secret-box";
@@ -474,8 +476,7 @@ export function createOffsiteOAuthState(
 ): string {
   ensureOffsiteTables(sqlite);
   sqlite.prepare(`DELETE FROM ${OFFSITE_OAUTH_STATES_TABLE} WHERE expires_at <= ?`).run(now);
-  const prefix = options.businessId ? `${options.businessId}.` : "primary.";
-  const state = `${prefix}${randomToken(32)}`;
+  const state = `${oauthStatePrefix(options.businessId)}${randomToken(32)}`;
   sqlite
     .prepare(
       `INSERT INTO ${OFFSITE_OAUTH_STATES_TABLE}
@@ -551,13 +552,13 @@ export function patchOffsiteState(sqlite: SqliteDatabase, patch: Partial<Record<
 export function alreadyCopied(
   sqlite: SqliteDatabase,
   key: string,
-  size: number,
+  size: number | null,
   etag: string | null | undefined,
 ): boolean {
   const r = sqlite
     .prepare(`SELECT size, etag FROM ${OFFSITE_FILES_TABLE} WHERE key = ?`)
     .get(key) as { size: number; etag: string | null } | undefined;
-  if (!r || Number(r.size) !== size) return false;
+  if (!r || (size !== null && Number(r.size) !== size)) return false;
   return etag === undefined || (r.etag ?? null) === (etag ?? null);
 }
 
@@ -645,6 +646,8 @@ export type PendingRestoreFile = {
   key: string;
   contentType: string;
   attempts: number;
+  /** The file's size as the restored `files` table has it, or 0 when it isn't there. */
+  size: number;
 };
 
 function restoreRow(sqlite: SqliteDatabase): Row | null {
@@ -793,17 +796,24 @@ export function listPendingRestoreFiles(
   limit: number,
 ): PendingRestoreFile[] {
   ensureOffsiteTables(sqlite);
-  return (
-    sqlite
-      .prepare(
-        `SELECT key, content_type, attempts FROM ${OFFSITE_RESTORE_FILES_TABLE}
-         WHERE status = 'pending' ORDER BY key LIMIT ?`,
-      )
-      .all(limit) as Array<{ key: string; content_type: string; attempts: number }>
-  ).map((r) => ({
+  const rows = sqlite
+    .prepare(
+      `SELECT key, content_type, attempts FROM ${OFFSITE_RESTORE_FILES_TABLE}
+       WHERE status = 'pending' ORDER BY key LIMIT ?`,
+    )
+    .all(limit) as Array<{ key: string; content_type: string; attempts: number }>;
+  const known = sqlite
+    .prepare(
+      `SELECT local_path AS key, MAX(byte_length) AS size FROM files
+       WHERE local_path IN ${JSON_LIST_SQL} GROUP BY local_path`,
+    )
+    .all(jsonListParam(rows.map((r) => r.key))) as Array<{ key: string; size: number | null }>;
+  const sizes = new Map(known.map((r) => [r.key, Number(r.size) || 0]));
+  return rows.map((r) => ({
     key: r.key,
     contentType: r.content_type || "application/octet-stream",
     attempts: Number(r.attempts ?? 0),
+    size: sizes.get(r.key) ?? 0,
   }));
 }
 
@@ -813,6 +823,13 @@ export function countPendingRestoreFiles(sqlite: SqliteDatabase): number {
     .prepare(`SELECT COUNT(*) AS n FROM ${OFFSITE_RESTORE_FILES_TABLE} WHERE status = 'pending'`)
     .get() as { n: number };
   return Number(row?.n ?? 0);
+}
+
+/** Counts a try at a file before it starts, so one that takes the Worker down with it counts too. */
+export function countRestoreFileAttempt(sqlite: SqliteDatabase, key: string): void {
+  sqlite
+    .prepare(`UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET attempts = attempts + 1 WHERE key = ?`)
+    .run(key);
 }
 
 export function recordRestoreFileOutcome(
@@ -831,7 +848,7 @@ export function recordRestoreFileOutcome(
     if (outcome.status === "done") {
       sqlite
         .prepare(
-          `UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET status = 'done', attempts = attempts + 1, last_error = NULL WHERE key = ?`,
+          `UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET status = 'done', last_error = NULL WHERE key = ?`,
         )
         .run(key);
       sqlite
@@ -844,7 +861,7 @@ export function recordRestoreFileOutcome(
     } else if (outcome.status === "missing") {
       sqlite
         .prepare(
-          `UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET status = 'missing', attempts = attempts + 1, last_error = NULL WHERE key = ?`,
+          `UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET status = 'missing', last_error = NULL WHERE key = ?`,
         )
         .run(key);
       sqlite
@@ -858,7 +875,7 @@ export function recordRestoreFileOutcome(
       const msg = outcome.error.slice(0, 500);
       sqlite
         .prepare(
-          `UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET status = 'failed', attempts = attempts + 1, last_error = ? WHERE key = ?`,
+          `UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET status = 'failed', last_error = ? WHERE key = ?`,
         )
         .run(msg, key);
       sqlite
@@ -871,9 +888,7 @@ export function recordRestoreFileOutcome(
     } else {
       const msg = outcome.error.slice(0, 500);
       sqlite
-        .prepare(
-          `UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET attempts = attempts + 1, last_error = ? WHERE key = ?`,
-        )
+        .prepare(`UPDATE ${OFFSITE_RESTORE_FILES_TABLE} SET last_error = ? WHERE key = ?`)
         .run(msg, key);
       sqlite
         .prepare(

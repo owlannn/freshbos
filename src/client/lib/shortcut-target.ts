@@ -34,3 +34,18 @@ export function shortcutIgnoredFor(target: EventTarget | null | undefined): bool
   const role = el.getAttribute?.("role");
   return Boolean(role && IGNORED_ROLES.has(role));
 }
+
+/**
+ * An open select's list is part of the page where the browser lets it be styled (styles.css,
+ * "appearance: base-select"), so keys pressed in it reach the page too: Escape closed the dialog
+ * around it. They stay with the list, as they do in a list the system draws.
+ */
+export function keepKeysInOpenSelects(): void {
+  window.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.target instanceof HTMLOptionElement) e.stopPropagation();
+    },
+    true,
+  );
+}

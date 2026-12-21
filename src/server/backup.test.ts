@@ -11,7 +11,8 @@ import type { ParsedBackup, Row } from "../scripts/lib/backup-file";
 import path from "node:path";
 import { fileDestination } from "../scripts/lib/backup-download";
 import { appTables, exportTablePage, listExportTables, MAX_SQL_STATEMENT_BYTES } from "./ops/admin";
-import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "./test-utils";
+import { sha256Hex } from "../shared/agreements";
+import { createTestApp, signAgreement, TEST_BUSINESS, TEST_OWNER } from "./test-utils";
 
 const TOKEN = "a-very-long-admin-seed-token";
 const auth = { Authorization: `Bearer ${TOKEN}` };
@@ -589,6 +590,41 @@ describe("BACKUP_TOKEN", () => {
       expect(res.headers.get("content-type")).toBe("application/octet-stream");
       expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes);
       expect(asked).toEqual(["receipts/r-1.pdf"]);
+    });
+
+    it("brings a signed agreement's PDF back byte for byte", async () => {
+      const source = app({ backupToken: BACKUP });
+      await setUp(source);
+      const signed = await signAgreement(source);
+      const pdf = source.storage.objects.get(signed.key)!;
+      source.backend.bindings = {
+        FILES: {
+          get: async (key: string) => {
+            const bytes = source.storage.objects.get(key);
+            return bytes
+              ? { body: new Response(new Uint8Array(bytes)).body, size: bytes.byteLength }
+              : null;
+          },
+        },
+      };
+      const backup = await backUp(source);
+      expect(backup.r2FileKeys).toEqual([signed.key]);
+      const downloaded = await fetchFile(source, signed.key, backupAuth);
+      expect(downloaded.status).toBe(200);
+      const saved = new Uint8Array(await downloaded.arrayBuffer());
+      expect(saved).toEqual(pdf);
+
+      // A new deployment: the database is restored, then files/ is uploaded to its empty bucket.
+      const target = app();
+      await restoreInto(target, backup.sql);
+      target.storage.objects.set(signed.key, saved);
+      await signIn(target);
+      const own = await target.app.request(
+        `https://books.example.com/api/agreements/${signed.sourceId}/pdf`,
+        { headers: { Cookie: target.getCookie() } },
+      );
+      expect(own.status).toBe(200);
+      expect(await sha256Hex(new Uint8Array(await own.arrayBuffer()))).toBe(signed.hash);
     });
 
     it("returns a file kept in the database", async () => {

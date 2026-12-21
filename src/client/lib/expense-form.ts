@@ -2,6 +2,7 @@
 import type { GenericRow } from "./api";
 import { projectClientId, projectsForClient } from "../pages/ops/projects";
 import { readStorage, writeStorage } from "./storage";
+import { businessStorageKey } from "./tab-business";
 import { clientIdParam } from "./new-document-search";
 import { projectExpenseMarkup } from "../../shared/project-settings";
 
@@ -25,15 +26,18 @@ export function validateNewExpenseSearch(search: Record<string, unknown>): NewEx
 
 const LAST_CURRENCY_KEY = "freshbos:last-expense-currency";
 
-/** The currency of the last expense created here (FreshBooks remembers it), or `fallback`. */
+/**
+ * The currency of the last expense created here in this business (FreshBooks remembers it), or
+ * `fallback`.
+ */
 export function lastExpenseCurrency(fallback: string): string {
-  const v = readStorage(LAST_CURRENCY_KEY);
+  const v = readStorage(businessStorageKey(LAST_CURRENCY_KEY));
   return v && /^[A-Z]{3}$/.test(v) ? v : fallback;
 }
 
 export function rememberExpenseCurrency(code: string | null | undefined): void {
   const v = (code ?? "").trim().toUpperCase();
-  if (/^[A-Z]{3}$/.test(v)) writeStorage(LAST_CURRENCY_KEY, v);
+  if (/^[A-Z]{3}$/.test(v)) writeStorage(businessStorageKey(LAST_CURRENCY_KEY), v);
 }
 
 /**

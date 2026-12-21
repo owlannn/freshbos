@@ -15,9 +15,8 @@
 import { useRef, useState } from "react";
 import { tabUrl } from "../lib/tab-business";
 import type { FormEvent } from "react";
-import { Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, Download, History, RotateCcw, Upload } from "lucide-react";
+import { Download, History, RotateCcw, Upload } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
 import { parseBackupSql, restoreBackup } from "../../scripts/lib/backup-file";
 import { ApiError, apiGet, apiSend, errorMessage } from "../lib/api";
@@ -26,6 +25,7 @@ import { Modal } from "../components/form-bits";
 import { useToast } from "../components/toast";
 import { useSession } from "../lib/session";
 import { OffsiteBackupsSection } from "./offsite-backups-section";
+import { SettingsPageFrame } from "./settings/settings-nav";
 
 type RestorePoint = {
   id: number;
@@ -95,14 +95,21 @@ export function BackupsSettingsPage() {
   const [moment, setMoment] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
+  const description = "Restore points, and a copy of this business's books to keep somewhere safe.";
+
   if (!isOwner) {
     return (
-      <div className="card pad" style={{ maxWidth: 720 }}>
-        Only the account owner can back up and restore {APP_NAME}.
-      </div>
+      <SettingsPageFrame section="backups" title="Backups" description={description}>
+        <div className="card pad">Only the account owner can back up and restore {APP_NAME}.</div>
+      </SettingsPageFrame>
     );
   }
-  if (isLoading) return <Loading />;
+  if (isLoading)
+    return (
+      <SettingsPageFrame section="backups" title="Backups" description={description}>
+        <Loading />
+      </SettingsPageFrame>
+    );
 
   const undoPoint = data?.restorePoints.find((p) => p.id === data.undoPointId) ?? null;
   const momentDate = moment ? new Date(moment) : null;
@@ -119,31 +126,7 @@ export function BackupsSettingsPage() {
   const docsUrl = data?.docsUrl;
 
   return (
-    <div
-      style={{
-        maxWidth: 820,
-        minWidth: 0,
-        display: "grid",
-        gridTemplateColumns: "minmax(0, 1fr)",
-        gap: 20,
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-        <Link
-          to="/settings"
-          className="btn btn-secondary"
-          style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-        >
-          <ArrowLeft size={14} /> Settings
-        </Link>
-        <div style={{ minWidth: 0 }}>
-          <h1 style={{ margin: 0, fontSize: 22 }}>Backups</h1>
-          <p className="muted" style={{ margin: "2px 0 0", fontSize: 13.5 }}>
-            Restore points, and a copy of this business's books to keep somewhere safe.
-          </p>
-        </div>
-      </div>
-
+    <SettingsPageFrame section="backups" title="Backups" description={description}>
       {error ? (
         <div className="notice warn" role="alert">
           {errorMessage(error, "Couldn't load backups.")}
@@ -342,7 +325,7 @@ export function BackupsSettingsPage() {
           }}
         />
       ) : null}
-    </div>
+    </SettingsPageFrame>
   );
 }
 
@@ -352,7 +335,7 @@ function R2Note({ docsUrl }: { docsUrl: string | undefined }) {
       Uploaded files kept in your R2 bucket (receipts, attachments, logos) aren't in this file
       (off-site backups and <code>pnpm run backup</code> copy them).{" "}
       {docsUrl ? (
-        <a href={docsUrl} target="_blank" rel="noopener noreferrer">
+        <a className="text-link" href={docsUrl} target="_blank" rel="noopener noreferrer">
           How to back them up
         </a>
       ) : null}

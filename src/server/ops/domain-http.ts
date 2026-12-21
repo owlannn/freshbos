@@ -241,6 +241,9 @@ export async function readStatement(request: Request): Promise<StatementInput> {
       autoConvertExpenses: auto !== null ? auto !== "false" && auto !== "0" : true,
       amountSign: field(form.get("amountSign")) as StatementInput["amountSign"],
       importFrom: optionalDate(field(form.get("importFrom"))),
+      importPossibleDuplicates: ["true", "1"].includes(
+        String(form.get("importPossibleDuplicates")),
+      ),
     };
   } else {
     const body = parseJsonObject(raw);
@@ -261,6 +264,7 @@ export async function readStatement(request: Request): Promise<StatementInput> {
         body.autoConvertExpenses !== undefined ? Boolean(body.autoConvertExpenses) : true,
       amountSign: textOf(body.amountSign) as StatementInput["amountSign"],
       importFrom: optionalDate(body.importFrom),
+      importPossibleDuplicates: body.importPossibleDuplicates === true,
     };
   }
   const parsed = StatementInput.safeParse(input);

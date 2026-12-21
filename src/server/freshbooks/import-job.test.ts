@@ -4,6 +4,7 @@
  * alarm steps, and re-run it. All data is fictional.
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { BUSINESS_COOKIE, BUSINESS_HEADER } from "../business-id";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { checkApiEndpointPermission, resolveMemberPermissions } from "../services/auth-service";
 import { consumeOAuthState, createOAuthState, OAUTH_STATE_TTL_MS } from "./store";
@@ -697,6 +698,56 @@ describe("Import from FreshBooks (in-app)", () => {
     );
     expect(fb.state.issued).toBe(0);
   });
+
+  it("comes back to the business it was started in, whichever one another tab switched to", async () => {
+    const { t: app, fb } = await setupApp();
+    const made = await app.request("POST", "/api/businesses", {
+      name: "Second Studio",
+      country: "US",
+      currency: "USD",
+      timezone: "America/New_York",
+    });
+    expect(made.status, JSON.stringify(made.json)).toBe(201);
+    const second = made.json.businessId as string;
+    const signedIn = app.getCookie();
+    /** Connects in a tab on `tab` (null: the first business) while the cookie remembers `last`. */
+    const signIn = async (tab: string | null, last: string | null) => {
+      const cookie = last ? `${signedIn}; ${BUSINESS_COOKIE}=${last}` : signedIn;
+      const started = await app.request(
+        "POST",
+        "/api/import/freshbooks/connect",
+        { clientId: CLIENT_ID, clientSecret: CLIENT_SECRET },
+        tab ? { Cookie: signedIn, [BUSINESS_HEADER]: tab } : { Cookie: signedIn },
+      );
+      expect(started.status, JSON.stringify(started.json)).toBe(200);
+      const state = new URL(started.json.authorizeUrl).searchParams.get("state")!;
+      return app.app.request(
+        `https://books.example.com/api/import/freshbooks/callback?code=good-code&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: cookie } },
+      );
+    };
+    const connected = async (business: string | null) =>
+      Boolean(
+        (
+          await app.request(
+            "GET",
+            "/api/import/freshbooks",
+            undefined,
+            business ? { Cookie: signedIn, [BUSINESS_HEADER]: business } : { Cookie: signedIn },
+          )
+        ).json.connection?.connected,
+      );
+
+    const toSecond = await signIn(second, null);
+    expect(toSecond.headers.get("location")).toBe("/settings/import?connected=1");
+    expect(toSecond.headers.get("set-cookie")).toContain(`${BUSINESS_COOKIE}=${second}`);
+    expect([await connected(null), await connected(second)]).toEqual([false, true]);
+
+    const toFirst = await signIn(null, second);
+    expect(toFirst.headers.get("location")).toBe("/settings/import?connected=1");
+    expect(await connected(null)).toBe(true);
+    expect(fb.state.issued).toBe(2);
+  });
 });
 
 describe("OAuth state", () => {
@@ -705,23 +756,23 @@ describe("OAuth state", () => {
     const session = { userSourceId: "u-1", token: "session-a" };
     const now = Date.now();
 
-    const s1 = createOAuthState(app.sqlite, session, now);
+    const s1 = createOAuthState(app.sqlite, session, null, now);
     expect(consumeOAuthState(app.sqlite, s1, session, now + 1000)).toBe(true);
     expect(consumeOAuthState(app.sqlite, s1, session, now + 1000)).toBe(false);
 
-    const s2 = createOAuthState(app.sqlite, session, now);
+    const s2 = createOAuthState(app.sqlite, session, null, now);
     expect(consumeOAuthState(app.sqlite, s2, { ...session, token: "session-b" }, now)).toBe(false);
     // A failed attempt burns it too.
     expect(consumeOAuthState(app.sqlite, s2, session, now)).toBe(false);
 
-    const s3 = createOAuthState(app.sqlite, session, now);
+    const s3 = createOAuthState(app.sqlite, session, null, now);
     expect(consumeOAuthState(app.sqlite, s3, { ...session, userSourceId: "u-2" }, now)).toBe(false);
 
-    const s4 = createOAuthState(app.sqlite, session, now);
+    const s4 = createOAuthState(app.sqlite, session, null, now);
     expect(consumeOAuthState(app.sqlite, s4, session, now + OAUTH_STATE_TTL_MS + 1)).toBe(false);
 
     // Stored hashed.
-    const s5 = createOAuthState(app.sqlite, session, now);
+    const s5 = createOAuthState(app.sqlite, session, null, now);
     expect(
       JSON.stringify(app.sqlite.prepare("SELECT * FROM freshbooks_oauth_states").all()),
     ).not.toContain(s5);

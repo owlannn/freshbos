@@ -56,7 +56,7 @@ API keys are write-only: they're encrypted with `SETTINGS_ENCRYPTION_KEY` and ne
 
 ## Privacy
 
-Only the merchant, the description (with card and account numbers removed), the amount, currency and date are sent. Client names, notes about clients and bank account details are never sent. Expenses your rules already categorize are never sent. With Cloudflare Workers AI, nothing leaves your Cloudflare account's inference.
+Only the merchant and the description (both with card and account numbers removed), the amount, currency and date are sent. Client names, notes about clients and bank account details are never sent. Expenses your rules already categorize are never sent. With Cloudflare Workers AI, nothing leaves your Cloudflare account's inference.
 
 ## Local development
 

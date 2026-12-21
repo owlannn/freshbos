@@ -83,6 +83,61 @@ describe("Clients list on the server", () => {
     expect(whole.rows[0]).toMatchObject({ rawJson: expect.anything() });
   });
 
+  it("agrees with the balances stored on the client, archived and deleted invoices included", async () => {
+    t = createTestApp();
+    const app = t;
+    await app.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
+    const id = (await app.request("POST", "/api/resources/clients", { organization: "Acme Inc." }))
+      .json.data.sourceId as string;
+    const invoice = async (amount: number, status: string, extra: Record<string, unknown> = {}) =>
+      (
+        await app.request("POST", "/api/resources/invoices", {
+          clientSourceId: id,
+          status,
+          createDate: "2020-01-01",
+          dueDate: "2999-01-01",
+          lines: [{ name: "Work", qty: 1, unitCost: amount }],
+          ...extra,
+        })
+      ).json.data.sourceId as string;
+    const archive = async (invoiceId: string) =>
+      expect(
+        (await app.request("POST", `/api/resources/invoices/${invoiceId}/actions/archive`, {}))
+          .status,
+      ).toBe(200);
+    await invoice(100, "sent");
+    await invoice(7, "draft");
+    await invoice(15, "sent", { currencyCode: "EUR" });
+    await app.request("POST", "/api/resources/creditNotes", { clientSourceId: id, amount: "5" });
+    await archive(await invoice(40, "sent", { dueDate: "2020-02-01" }));
+    await archive(await invoice(9, "draft"));
+    await app.request("DELETE", `/api/resources/invoices/${await invoice(1000, "sent")}`);
+
+    const [listed] = (await app.request("GET", "/api/clients/list?limit=50")).json.data.rows;
+    const stored = (await app.request("GET", `/api/resources/clients/${id}`)).json.data;
+    const thousandths = (column: string) =>
+      Object.fromEntries(
+        (stored[column] as Array<{ amount: { amount: string; code: string } }>).map((b) => [
+          b.amount.code,
+          Number(b.amount.amount) * 1000,
+        ]),
+      );
+    expect(listed.balances).toEqual({
+      outstanding: { USD: 140000, EUR: 15000 },
+      overdue: { USD: 40000 },
+      draft: { USD: 7000 },
+      credit: { USD: 5000 },
+      billed: { USD: 140000, EUR: 15000 },
+    });
+    expect({
+      outstanding: thousandths("outstandingBalanceJson"),
+      overdue: thousandths("overdueBalanceJson"),
+      draft: thousandths("draftBalanceJson"),
+      credit: thousandths("creditBalanceJson"),
+      billed: thousandths("grandTotalBalanceJson"),
+    }).toEqual(listed.balances);
+  });
+
   it("pages the Sent Emails tab", async () => {
     t = createTestApp();
     await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });

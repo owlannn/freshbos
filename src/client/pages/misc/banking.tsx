@@ -45,7 +45,7 @@ import { BankExpenseDialog } from "./BankExpenseDialog";
 import { useDuplicateExpenseCheck } from "../../components/duplicate-expense-check";
 import { hasCategorySuggestion } from "./bank-expense";
 import { ImportFromField } from "./ImportFromField";
-import { isBeforeImportFrom } from "../../../shared/bank-import-from";
+import { importedOtherWayAround, isBeforeImportFrom } from "../../../shared/bank-import-from";
 import { assertNoRefusedAmount } from "../../lib/refused-amount";
 
 type Row = GenericRow & Record<string, unknown>;
@@ -1085,6 +1085,7 @@ function ConnectionCard({
                             >
                               <span className="muted">Possible duplicate of </span>
                               <Link
+                                className="text-link"
                                 to="/expenses/$expenseId"
                                 params={{ expenseId: tx.suggestedExpense.sourceId }}
                               >
@@ -1716,6 +1717,9 @@ type PreviewRow = {
   currencyCode: string;
   categoryName: string;
   isDuplicate?: boolean;
+  /** The date of the row in the account it may be the same as, day and month swapped. */
+  possibleDuplicateOf?: string;
+  isOppositeImported?: boolean;
 };
 
 const NEW_ACCOUNT = "__new__";
@@ -1756,6 +1760,7 @@ function ImportBankStatementModal({
   const [content, setContent] = useState("");
   const [filename, setFilename] = useState<string | undefined>(undefined);
   const [createExpenses, setCreateExpenses] = useState(false);
+  const [importPossible, setImportPossible] = useState(false);
   const [preview, setPreview] = useState<PreviewRow[] | null>(null);
   const [previewInfo, setPreviewInfo] = useState<{
     format: string;
@@ -1815,6 +1820,7 @@ function ImportBankStatementModal({
     }
     setBusy("preview");
     setError(null);
+    setImportPossible(false);
     try {
       const res = await postJson<Record<string, unknown>>("/api/banking/parse-preview", {
         content,
@@ -1840,6 +1846,8 @@ function ImportBankStatementModal({
           currencyCode: str(t.currencyCode),
           categoryName: str(t.categoryName),
           isDuplicate: Boolean(t.isDuplicate),
+          possibleDuplicateOf: str(t.possibleDuplicateOf),
+          isOppositeImported: Boolean(t.isOppositeImported),
         })),
       );
       setPreviewInfo({
@@ -1890,6 +1898,7 @@ function ImportBankStatementModal({
         autoConvertExpenses: createExpenses,
         amountSign,
         importFrom,
+        importPossibleDuplicates: importPossible,
       });
       const imported = num(res.importedTransactionsCount);
       const skipped = num(res.skippedDuplicatesCount);
@@ -1913,7 +1922,11 @@ function ImportBankStatementModal({
   };
 
   const beforeStart = (r: PreviewRow) => isBeforeImportFrom(r.date, importFrom);
-  const newCount = preview?.filter((r) => !r.isDuplicate && !beforeStart(r)).length ?? 0;
+  const possibleCount =
+    preview?.filter((r) => r.possibleDuplicateOf && !beforeStart(r)).length ?? 0;
+  const leftOut = (r: PreviewRow) =>
+    r.isDuplicate || beforeStart(r) || Boolean(r.possibleDuplicateOf && !importPossible);
+  const newCount = preview?.filter((r) => !leftOut(r)).length ?? 0;
 
   return (
     <Modal
@@ -1950,7 +1963,7 @@ function ImportBankStatementModal({
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
         <p className="muted" style={{ margin: 0, fontSize: 13 }}>
           Upload an OFX, QFX or CSV statement exported from your bank. Transactions already imported
-          (same bank transaction id, or same date, amount and merchant) are skipped.
+          (same bank transaction id, or same date, amount, direction and merchant) are skipped.
         </p>
 
         <div className="form-grid">
@@ -2068,6 +2081,7 @@ function ImportBankStatementModal({
                 <span style={{ fontSize: 12.5 }}>Amounts:</span>
                 <div style={{ minWidth: 260 }}>
                   <Select
+                    ariaLabel="Amounts"
                     value={amountSign}
                     options={AMOUNT_SIGN_OPTIONS}
                     onChange={(v) => {
@@ -2086,6 +2100,22 @@ function ImportBankStatementModal({
                         : "Detected: positive is money in"}
                   </span>
                 ) : null}
+              </div>
+            ) : null}
+            {importedOtherWayAround(preview, importFrom) ? (
+              <div className="notice warn" role="status" style={{ marginBottom: 8, fontSize: 13 }}>
+                Every row to import matches a transaction already on this account with money in and
+                money out the other way around. If you imported this file already, importing adds
+                duplicates; if these are same-day refunds, continue.
+              </div>
+            ) : null}
+            {possibleCount > 0 ? (
+              <div style={{ marginBottom: 8 }}>
+                <Toggle
+                  checked={importPossible}
+                  onChange={setImportPossible}
+                  label={`Also import ${possibleCount} possible ${possibleCount === 1 ? "duplicate" : "duplicates"} (same amount and text, day and month swapped)`}
+                />
               </div>
             ) : null}
             <div
@@ -2108,11 +2138,8 @@ function ImportBankStatementModal({
                 </thead>
                 <tbody>
                   {preview.map((r, i) => (
-                    <tr
-                      key={`${r.fitId}-${i}`}
-                      style={{ opacity: r.isDuplicate || beforeStart(r) ? 0.5 : 1 }}
-                    >
-                      <td>{r.date}</td>
+                    <tr key={`${r.fitId}-${i}`} style={{ opacity: leftOut(r) ? 0.5 : 1 }}>
+                      <td style={{ whiteSpace: "nowrap" }}>{r.date}</td>
                       <td>{r.merchant || r.description}</td>
                       <td className="muted">{r.categoryName || "—"}</td>
                       <td
@@ -2125,13 +2152,20 @@ function ImportBankStatementModal({
                         {money(Math.abs(r.amount), r.currencyCode || currencyForImport)}
                       </td>
                       <td className="muted">
-                        {r.isDuplicate
-                          ? "Duplicate"
-                          : beforeStart(r)
-                            ? "Before start date"
-                            : r.amount < 0
-                              ? "Money in"
-                              : "Money out"}
+                        {r.isDuplicate ? (
+                          "Duplicate"
+                        ) : beforeStart(r) ? (
+                          "Before start date"
+                        ) : r.possibleDuplicateOf ? (
+                          <>
+                            Possible duplicate of{" "}
+                            <span style={{ whiteSpace: "nowrap" }}>{r.possibleDuplicateOf}</span>
+                          </>
+                        ) : r.amount < 0 ? (
+                          "Money in"
+                        ) : (
+                          "Money out"
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -2530,7 +2564,12 @@ function ConnectBankModal({
             <p className="muted" style={{ margin: 0, fontSize: 13 }}>
               SimpleFIN Bridge is a low-cost read-only feed for many US banks. Create a setup token
               at{" "}
-              <a href="https://beta-bridge.simplefin.org/" target="_blank" rel="noreferrer">
+              <a
+                className="text-link"
+                href="https://beta-bridge.simplefin.org/"
+                target="_blank"
+                rel="noreferrer"
+              >
                 bridge.simplefin.org
               </a>{" "}
               and paste it below. The token is exchanged once on the server and never shown again.
@@ -2566,7 +2605,12 @@ function ConnectBankModal({
             ) : (
               <div style={{ fontSize: 13, color: "var(--amber)" }}>
                 Plaid isn't configured yet. Add your Plaid client ID and secret in{" "}
-                <Link to="/settings/$section" params={{ section: "payments" }} onClick={onClose}>
+                <Link
+                  className="text-link"
+                  to="/settings/$section"
+                  params={{ section: "payments" }}
+                  onClick={onClose}
+                >
                   Settings → Online Payments
                 </Link>
                 .

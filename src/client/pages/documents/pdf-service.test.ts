@@ -124,6 +124,7 @@ describe("pdf-service", () => {
         currencyCode: "EUR",
         amount: "200.00",
         createDate: "2026-02-01",
+        poNumber: "PO-4711",
         rawJson: {
           documentType: "proposal",
           dueDate: "2026-03-01",
@@ -135,11 +136,13 @@ describe("pdf-service", () => {
       .run();
     const html = renderEstimatePdfHtml(db, "est-1") ?? "";
     expect(html).toContain("Valid Until");
+    expect(html).toContain("PO-4711");
     expect(html).toContain("Proposal Number");
     expect(html).toContain("Build the &lt;thing&gt;");
     expect(html).toContain("Deposit requested (25%)");
     const pdf = readablePdf(generateEstimatePdfBuffer(db, "est-1")!);
     expect(pdf).toContain("VALID UNTIL");
+    expect(pdf).toContain("PO-4711");
     expect(pdf).toContain("SCOPE");
     expect(pdf).toContain(String.raw`Deposit requested \(25%\)`);
   });

@@ -4,6 +4,7 @@ import {
   copiedInvoiceSettings,
   copyLine,
   copyLines,
+  depositStillDue,
   documentDeposit,
   invoiceDeposit,
 } from "./line-taxes";
@@ -58,6 +59,17 @@ describe("invoiceDeposit", () => {
     });
     expect(invoiceDeposit({ depositAmount: 50 }, 200, 20).depositStatus).toBe("partial");
     expect(invoiceDeposit({ depositAmount: 50 }, 200, 50).depositStatus).toBe("paid");
+  });
+
+  it("counts in the currency's own decimals", () => {
+    const deposit = invoiceDeposit({ depositAmount: 2.501 }, 5.002, 1, "KWD");
+    expect(depositStillDue(deposit, 1, "KWD")).toBe(1.501);
+    expect(invoiceDeposit({ depositAmount: 2.501 }, 5.002, 2.5, "KWD").depositStatus).toBe(
+      "partial",
+    );
+    // An import with only a percentage.
+    expect(documentDeposit({ deposit_percentage: "50" }, 10.005, "KWD").depositAmount).toBe(5.003);
+    expect(documentDeposit({ deposit_percentage: "50" }, 131, "JPY").depositAmount).toBe(66);
   });
 });
 

@@ -377,6 +377,25 @@ describe("KWD invoice payments by card (#523)", () => {
     expect(s.income()).toEqual([]);
   });
 
+  it("offers an accepted estimate's KWD 12.345 deposit as 12.350 and charges it at the first try", async () => {
+    const s = await setup();
+    const made = await s.t.request("POST", "/api/resources/estimates", {
+      clientSourceId: "c1",
+      status: "sent",
+      currencyCode: "KWD",
+      depositPercent: 50,
+      lines: [{ name: "Work", qty: 1, unitCost: "24.690" }],
+    });
+    expect(made.status, JSON.stringify(made.json)).toBe(201);
+    s.t.db.update(schema.estimates).set({ accepted: true }).run();
+    const token = getOrCreatePublicToken(s.t.sqlite, "estimate", made.json.data.sourceId);
+    const shown = await s.call("GET", `/api/public/estimates/${token}`);
+    expect(shown.json.data.deposit).toMatchObject({ amount: "12.345", due: "12.350" });
+    const res = await s.call("POST", `/api/public/estimates/${token}/checkout`, { pay: "deposit" });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(s.stripe.last().amount_total).toBe(12_350);
+  });
+
   it("takes partial KWD amounts in steps of 0.010 only", async () => {
     const s = await setup();
     writeSettingsSection(s.t.db, "payment-options", { allowPartial: true });

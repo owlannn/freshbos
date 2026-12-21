@@ -226,7 +226,7 @@ export async function decideCategory(
     state: {
       business,
       transaction: {
-        merchant: input.merchant || undefined,
+        merchant: scrubDescription(input.merchant) || undefined,
         description: scrubDescription(input.description) || undefined,
         amount: Number.isFinite(amount) ? Math.abs(amount) : undefined,
         currency: input.currency || undefined,

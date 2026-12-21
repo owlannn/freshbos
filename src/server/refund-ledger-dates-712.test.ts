@@ -15,6 +15,18 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../db/schema";
 import { createTypedResource } from "./repositories/resources";
 import { runReport } from "./repositories/reports";
+import {
+  statementLabelsFor,
+  statementRowDescription,
+  statementRowLabel,
+} from "../shared/client-statement";
+import { documentTranslator } from "../shared/document-i18n";
+import { overlappingTextBoxes, pdfTextBoxes } from "./pdf-test-text";
+import {
+  generateClientStatementPdfBuffer,
+  loadClientStatement,
+  renderClientStatementHtml,
+} from "./services/pdf-service";
 import { writeSettingsSection } from "./settings-store";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "./test-utils";
 
@@ -143,8 +155,123 @@ async function setup() {
       ),
     };
   };
-  return { t, payment, refundInStripe, report, pl, sheet, paidOn: payment().date! };
+  /** The client's credit on a date, everywhere it's shown, and whether the trial balance adds up. */
+  const credit = (end: string) => ({
+    ledger: 0 - Math.round(tb(end, "Client Credits") * 100) / 100,
+    report: row(report("credit-balance", "2026-01-01", end), "Acme Inc."),
+    statement: loadClientStatement(t.db, client.sourceId, "USD", { end }).creditBalanceMinor / 100,
+    difference:
+      Math.round(
+        report("trial-balance", "2026-01-01", end)
+          .rows.filter((r) => r.kind === "line")
+          .reduce((n, r) => n + Number(r.cells[1] ?? 0) - Number(r.cells[2] ?? 0), 0) * 100,
+      ) / 100,
+  });
+  const statement = (start: string, end: string) =>
+    loadClientStatement(t.db, client.sourceId, "USD", { start, end });
+  return {
+    t,
+    clientSourceId: String(client.sourceId),
+    statement,
+    invoiceSourceId,
+    payment,
+    refundInStripe,
+    report,
+    pl,
+    sheet,
+    credit,
+    paidOn: payment().date!,
+  };
 }
+
+describe("a refund on the client's statement", () => {
+  const L = statementLabelsFor(documentTranslator("en"));
+  const START = "2026-01-01";
+
+  it("has its own line on its own day, and the payment stays at what was received", async () => {
+    const s = await setup();
+    const d0 = s.paidOn;
+    const before = s.statement(START, d0);
+    const d1 = await s.refundInStripe(3000, 40);
+    const d2 = await s.refundInStripe(8000, 70);
+    const st = s.statement(START, d2);
+    expect(
+      st.rows.map((r) => [
+        r.date,
+        statementRowLabel(r, L),
+        statementRowDescription(r, L),
+        r.chargeMinor,
+        r.creditMinor,
+        r.balanceMinor,
+      ]),
+    ).toEqual([
+      [START, "Invoice #0000001", "Consulting", 10000, 0, 10000],
+      [d0, "Payment (Credit Card)", expect.any(String), 0, 10000, 0],
+      [d1, "Refund", "Invoice #0000001", 3000, 0, 3000],
+      // The other $10.00 of this refund was the tip, which was never on the statement.
+      [d2, "Refund", "Invoice #0000001", 7000, 0, 10000],
+    ]);
+    // A statement up to an earlier day is what it was before the refunds.
+    expect(s.statement(START, d0)).toEqual(before);
+    // One that starts after the payment brings the right balance forward.
+    const later = s.statement(d1, d1);
+    expect([later.openingMinor, later.rows.length, later.closingMinor]).toEqual([0, 1, 3000]);
+    expect(s.statement(d2, d2).openingMinor).toBe(3000);
+    // The balance is what the books say is owed on each day.
+    for (const day of [d0, d1, d2])
+      expect([day, s.statement(START, day).closingMinor / 100]).toEqual([day, s.sheet(day).ar]);
+  });
+
+  it("agrees with the books when the refunded payment had become the client's credit", async () => {
+    const s = await setup();
+    createTypedResource(s.t.db, "payments", {
+      invoiceSourceId: s.invoiceSourceId,
+      amount: "100.00",
+      date: "2026-01-05",
+      type: "Check",
+    });
+    const d0 = s.paidOn;
+    const d1 = await s.refundInStripe(2000, 40);
+    const d2 = await s.refundInStripe(8000, 70);
+    const balances = [d0, d1, d2].map((day) => s.statement(START, day).closingMinor / 100);
+    expect(balances).toEqual([-100, -80, 0]);
+    expect(balances).toEqual([d0, d1, d2].map((day) => s.sheet(day).ar - s.credit(day).ledger));
+  });
+
+  it("totals payments received and refunds apart, on the page and in the PDF", async () => {
+    const s = await setup();
+    const d0 = s.paidOn;
+    const d1 = await s.refundInStripe(3000, 40);
+    const totals = (start: string, end: string) => {
+      const st = s.statement(start, end);
+      expect(st.closingMinor).toBe(
+        st.openingMinor + st.invoicedMinor - st.paidMinor + st.refundedMinor - st.creditedMinor,
+      );
+      return [st.paidMinor, st.refundedMinor];
+    };
+    expect(totals(START, d0)).toEqual([10000, 0]);
+    expect(totals(START, d1)).toEqual([10000, 3000]);
+    expect(totals(d1, d1)).toEqual([0, 3000]);
+
+    // "Refunds" stands at the top and at the bottom, only when the period has any.
+    const page = (end: string) =>
+      renderClientStatementHtml(s.t.db, s.clientSourceId, { start: START, end })!;
+    expect(page(d1).match(/>Refunds<[^$]*\$30\.00</g)).toHaveLength(2);
+    expect(page(d0)).not.toContain(">Refunds<");
+    const pdf = (end: string) =>
+      pdfTextBoxes(
+        generateClientStatementPdfBuffer(s.t.db, s.clientSourceId, { start: START, end })!,
+      );
+    const texts = pdf(d1).map((b) => b.text);
+    expect(texts.filter((x) => /^refunds$/i.test(x))).toEqual(["REFUNDS", "Refunds"]);
+    expect(texts.filter((x) => x === "$30.00").length).toBeGreaterThanOrEqual(3);
+    expect(pdf(d0).filter((b) => /^refunds$/i.test(b.text))).toEqual([]);
+    for (const language of ["en", "de"]) {
+      s.t.db.update(schema.clients).set({ language }).run();
+      expect([language, overlappingTextBoxes(pdf(d1))]).toEqual([language, []]);
+    }
+  });
+});
 
 describe("a refund posts on its own date in the books (#712)", () => {
   it("cash P&L, Balance Sheet, aging and the General Ledger keep the payment's date as it was", async () => {
@@ -181,6 +308,47 @@ describe("a refund posts on its own date in the books (#712)", () => {
     expect(glDay1).not.toContain("Refund of other income");
     expect(JSON.stringify(s.report("general-ledger", d2, d2).rows)).toContain(
       "Refund of other income",
+    );
+  });
+
+  // The invoice was paid by check too, so the online $100.00 became the client's credit on d0.
+  // $20.00 of it is refunded on d1 and the other $80.00 on d2.
+  it("a refund of a double payment leaves the credit in the locked period as it was", async () => {
+    const s = await setup();
+    const d0 = s.paidOn;
+    createTypedResource(s.t.db, "payments", {
+      invoiceSourceId: s.invoiceSourceId,
+      amount: "100.00",
+      date: "2026-01-05",
+      type: "Check",
+    });
+    writeSettingsSection(s.t.db, "accounting", { financialLockDate: d0 });
+    const credit = (amount: number) => ({
+      ledger: amount,
+      report: amount,
+      statement: amount,
+      difference: 0,
+    });
+    const closed = { cash: 210, ar: 0, assets: 210, aging: 0 };
+    expect([s.sheet(d0), s.credit(d0)]).toEqual([closed, credit(100)]);
+
+    const d1 = await s.refundInStripe(2000, 40);
+    expect([s.sheet(d0), s.credit(d0)]).toEqual([closed, credit(100)]);
+    expect([s.sheet(d1), s.credit(d1)]).toEqual([
+      { cash: 190, ar: 0, assets: 190, aging: 0 },
+      credit(80),
+    ]);
+
+    // Refunding the rest removes the credit.
+    const d2 = await s.refundInStripe(8000, 70);
+    expect([s.sheet(d0), s.credit(d0)]).toEqual([closed, credit(100)]);
+    expect(s.credit(d1)).toEqual(credit(80));
+    expect([s.sheet(d2), s.credit(d2)]).toEqual([
+      { cash: 110, ar: 0, assets: 110, aging: 0 },
+      credit(0),
+    ]);
+    expect(JSON.stringify(s.report("general-ledger", d2, d2).rows)).toContain(
+      "Refund of Overpayment credit",
     );
   });
 });

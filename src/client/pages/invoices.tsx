@@ -975,11 +975,7 @@ export function InvoicesPage() {
               <Calendar size={15} /> Retainers
             </button>
           </Dropdown>
-          <Link
-            to="/invoices/new"
-            className="btn primary"
-            style={{ fontWeight: 600, padding: "9px 18px" }}
-          >
+          <Link to="/invoices/new" className="btn primary">
             New Invoice
           </Link>
         </div>
@@ -1906,8 +1902,9 @@ function ImportInvoicesCsvModal({
                 />
               </div>
               <div className="field">
-                <label>CSV Content</label>
+                <label htmlFor="invoice-import-csv">CSV Content</label>
                 <textarea
+                  id="invoice-import-csv"
                   className="textarea"
                   rows={4}
                   value={csvText}
@@ -1931,11 +1928,12 @@ function ImportInvoicesCsvModal({
                   >
                     {CSV_COLUMNS.map((c) => (
                       <div className="field" key={c.key}>
-                        <label>
+                        <label htmlFor={`invoice-import-${c.key}`}>
                           {c.label}
                           {c.key === "client" || c.key === "amount" ? " *" : ""}
                         </label>
                         <select
+                          id={`invoice-import-${c.key}`}
                           className="select"
                           value={columnFor(c.key)}
                           onChange={(e) => setMapping((m) => ({ ...m, [c.key]: e.target.value }))}
@@ -2899,7 +2897,7 @@ export function InvoiceDetailPage() {
             discountAmount: stored.discountAmount,
             taxes: stored.taxes,
             total: totalAmount,
-            ...invoiceDeposit(raw, totalAmount, amountPaid),
+            ...invoiceDeposit(raw, totalAmount, amountPaid, currency),
             paymentSchedule: invoiceScheduleRows({
               rawJson: raw,
               lines: paperLines,
@@ -3268,7 +3266,11 @@ export function InvoiceDetailPage() {
         amountFormatted={moneyCode(amountDue, currency)}
         amount={amountDue}
         currencyCode={currency}
-        depositDue={depositStillDue(invoiceDeposit(raw, totalAmount, amountPaid), amountPaid)}
+        depositDue={depositStillDue(
+          invoiceDeposit(raw, totalAmount, amountPaid, currency),
+          amountPaid,
+          currency,
+        )}
         attachmentCount={attachments.data?.length ?? 0}
         onSent={async ({ to, cc, subject, message, attachPdf, includeAttachments }) => {
           const sendRes = await postResourceAction("invoices", inv.sourceId, "send_by_email", {

@@ -6,11 +6,12 @@
  * (taxesOnAmountMinor in document-math).
  *
  * All sums are done in integer minor units of the currency (cents; fils for KWD and the other
- * three-decimal currencies, #481) so the subtotal plus the taxes always equals the total. Without a
- * currency the amounts are in cents, as before.
+ * three-decimal currencies, #481) so the subtotal plus the taxes always equals the total. A tax
+ * worked out from its rate is whole units in JPY and the like. Without a currency the amounts are in
+ * cents, as before.
  */
 import { fromMinor, toMinor } from "./business";
-import { formatMinor, moneyScale } from "./money";
+import { formatMinor, moneyScale, roundMinorToCurrency } from "./money";
 import { lineCompounding, taxesOnAmountMinor } from "./document-math";
 
 export type ExpenseTaxLine = {
@@ -54,6 +55,7 @@ function amountsOn(
     subtotalMinor,
     taxes.map((t) => ({ name: t.name, percent: t.percent })),
     isCompound,
+    currency,
   );
   return taxes.map((t, i) => (rateOf(t) > 0 ? byRate[i] : cents(t.amount, currency)));
 }
@@ -127,7 +129,7 @@ export function splitExpenseTotal<T extends ExpenseTaxLine>(
     const compoundAt = swap ? 0 : 1;
     const primaryAt = 1 - compoundAt;
     const backOut = (minor: number, percent: number) =>
-      Math.round((minor * percent) / (100 + percent));
+      roundMinorToCurrency(Math.round((minor * percent) / (100 + percent)), currency);
     const minor = [0, 0];
     minor[compoundAt] = backOut(totalMinor, rateOf(taxes[compoundAt]));
     minor[primaryAt] = backOut(totalMinor - minor[compoundAt], rateOf(taxes[primaryAt]));

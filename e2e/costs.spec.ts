@@ -155,3 +155,62 @@ test("Save Expense stops on a refused amount and focuses it", async ({ page, con
   ]);
   await expect(page).not.toHaveURL(/\/expenses\/new$/);
 });
+
+test("JPY expense with 10% included tax rounds to whole yen and saves after switching currency", async ({
+  page,
+}) => {
+  const tax = uniq("CT");
+  await create(page, "taxes", { name: tax, amount: "10" });
+  const vendor = uniq("Tokyo Paper Co");
+
+  // Inline New Expense panel: placeholder rounds to whole yen (91, not 90.91 or 91.00).
+  await page.goto("/expenses");
+  await page.getByRole("button", { name: "New Expense", exact: true }).first().click();
+  await page.getByRole("menuitem", { name: "Single Expense (Inline)" }).click();
+  await page.locator("#inline-expense-currency").selectOption("JPY");
+  await page.locator("#inline-expense-amount").fill("1000");
+  await page.locator("#inline-expense-tax").selectOption({ label: `${tax} (10%)` });
+  await expect(page.locator("#inline-expense-tax-amount")).toHaveAttribute("placeholder", "91");
+
+  // Full Expense Form: USD -> EUR keeps a typed tax beside a rate; switching to JPY recalculates whole yen.
+  await page.goto("/expenses/new");
+  await page.getByRole("combobox", { name: "Merchant / Vendor *" }).fill(vendor);
+  await page.getByRole("textbox", { name: /^Total \(tax included\)/ }).fill("100");
+  await page.getByRole("button", { name: `+ ${tax} (10%)` }).click();
+  await expect(page.getByRole("main")).toContainText(/Subtotal\s*\$90\.91\s*\+\s*\$9\.09 tax/);
+  await page.locator(".expense-tax-row .money-input input").fill("9.10");
+  await expect(page.getByRole("main")).toContainText(/Subtotal\s*\$90\.90\s*\+\s*\$9\.10 tax/);
+  await page.getByRole("button", { name: /^Currency\b/ }).click();
+  await page.getByRole("option", { name: /^EUR\b/ }).click();
+  await expect(page.getByRole("main")).toContainText(/Subtotal\s*€90\.90\s*\+\s*€9\.10 tax/);
+  await page.getByRole("textbox", { name: /^Total \(tax included\)/ }).fill("1000");
+  await expect(page.getByRole("main")).toContainText(/Subtotal\s*€909\.09\s*\+\s*€90\.91 tax/);
+  await page.getByRole("button", { name: /^Currency\b/ }).click();
+  await page.getByRole("option", { name: /^JPY\b/ }).click();
+  await expect(page.getByRole("main")).toContainText(/Subtotal\s*¥909\s*\+\s*¥91 tax/);
+  await page.getByRole("button", { name: "Save Expense" }).click();
+  const duplicate = page.getByRole("dialog", { name: "Possible duplicate expense" });
+  await Promise.race([
+    page.waitForURL((u) => !u.pathname.endsWith("/expenses/new")),
+    duplicate.waitFor().then(() => duplicate.getByRole("button", { name: "Save anyway" }).click()),
+  ]);
+  await expect(page).not.toHaveURL(/\/expenses\/new$/);
+
+  const { data: expenses } = await api(page, "GET", "/api/resources/expenses");
+  const expense = expenses.find((e: any) => e.vendor === vendor);
+  expect(expense).toBeTruthy();
+  expect(expense.currencyCode).toBe("JPY");
+  expect(expense.amount).toBe("1000.00");
+  expect(expense.rawJson.subtotalAmount).toBe("909.00");
+  expect(expense.rawJson.taxAmount1.amount).toBe("91.00");
+
+  // Reopen the saved JPY expense in the full edit form, change only the note, and save.
+  await page.goto(`/expenses/${expense.sourceId}/edit`);
+  await page.getByLabel("Description / Notes").fill("Edited note");
+  await page.getByRole("button", { name: "Save Expense" }).click();
+  await expect(page).not.toHaveURL(/\/edit$/);
+  const { data: updated } = await api(page, "GET", `/api/resources/expenses/${expense.sourceId}`);
+  expect(updated.notes).toBe("Edited note");
+  expect(updated.amount).toBe("1000.00");
+  expect(updated.rawJson.taxAmount1.amount).toBe("91.00");
+});

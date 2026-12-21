@@ -110,6 +110,40 @@ describe("computeClientStatement", () => {
     expect(st.rows.map((r) => r.balanceMinor)).toEqual([15000, 12000]);
   });
 
+  it("exports a refund as a line of its own, also when all of the payment went back", () => {
+    const st = computeClientStatement({
+      currency: "USD",
+      invoices: [inv("0001", "100.00", "2026-01-05")],
+      payments: [
+        {
+          sourceId: "p1",
+          invoiceSourceId: "0001",
+          amount: "0.00",
+          received: 100,
+          refunds: [{ date: "2026-02-20", amount: 100 }],
+          date: "2026-01-10",
+          type: "Credit Card",
+        },
+      ],
+      credits: [],
+    });
+    expect(
+      statementCsvRows(st, documentTranslator("en"), "2026-02-28").map((r) => [
+        r.Date,
+        r.Document,
+        r.Description,
+        r.Amount,
+        r["Payment / Credit"],
+        r.Balance,
+      ]),
+    ).toEqual([
+      ["2026-01-05", "Invoice #0001", "", "100.00", "", "100.00"],
+      ["2026-01-10", "Payment (Credit Card)", "Applied to invoice #0001", "", "100.00", "0.00"],
+      ["2026-02-20", "Refund", "Invoice #0001", "100.00", "", "100.00"],
+      ["2026-02-28", "Balance Due (USD)", undefined, undefined, undefined, "100.00"],
+    ]);
+  });
+
   it("ignores a period that isn't a date", () => {
     const st = computeClientStatement({
       currency: "USD",

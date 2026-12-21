@@ -10,18 +10,8 @@
 import { formatDate as formatBusinessDay } from "../lib/format";
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  ArrowLeft,
-  Check,
-  Copy,
-  KeyRound,
-  Link2,
-  MessageSquareText,
-  Plus,
-  Trash2,
-} from "lucide-react";
+import { Check, Copy, KeyRound, Link2, MessageSquareText, Plus, Trash2 } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
 import { MCP_EXAMPLE_PROMPTS, TOKEN_PLACEHOLDER, mcpClientGuides } from "../../shared/mcp-connect";
 import type { McpClientGuide } from "../../shared/mcp-connect";
@@ -30,6 +20,7 @@ import { LoadError, Loading, onTabListKeyDown } from "../components/ui";
 import { useToast } from "../components/toast";
 import { useSession } from "../lib/session";
 import { DecimalInput } from "../components/decimal-input";
+import { SettingsPageFrame } from "./settings/settings-nav";
 
 type ApiTokenRecord = {
   id: string;
@@ -56,7 +47,15 @@ type ConnectedApp = {
 const TOKENS_KEY = ["auth-tokens"] as const;
 const APPS_KEY = ["connected-apps"] as const;
 
-function CopyBox({ value, multiline = false }: { value: string; multiline?: boolean }) {
+function CopyButton({
+  value,
+  ariaLabel,
+  overlay = false,
+}: {
+  value: string;
+  ariaLabel?: string;
+  overlay?: boolean;
+}) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
@@ -67,7 +66,21 @@ function CopyBox({ value, multiline = false }: { value: string; multiline?: bool
       // Clipboard API unavailable
     }
   };
+  return (
+    <button
+      type="button"
+      className="btn btn-secondary sm mcp-copy-btn"
+      onClick={copy}
+      aria-label={ariaLabel}
+      style={overlay ? { position: "absolute", top: 8, right: 8 } : undefined}
+    >
+      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
 
+function CopyBox({ value, multiline = false }: { value: string; multiline?: boolean }) {
   if (multiline) {
     return (
       <div style={{ position: "relative", minWidth: 0, maxWidth: "100%" }}>
@@ -86,14 +99,7 @@ function CopyBox({ value, multiline = false }: { value: string; multiline?: bool
         >
           <code>{value}</code>
         </pre>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={copy}
-          style={{ position: "absolute", top: 8, right: 8, padding: "4px 10px", fontSize: 12 }}
-        >
-          {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}
-        </button>
+        <CopyButton value={value} overlay />
       </div>
     );
   }
@@ -114,9 +120,7 @@ function CopyBox({ value, multiline = false }: { value: string; multiline?: bool
       >
         {value}
       </code>
-      <button type="button" className="btn btn-secondary" onClick={copy}>
-        {copied ? <Check size={14} /> : <Copy size={14} />} {copied ? "Copied" : "Copy"}
-      </button>
+      <CopyButton value={value} />
     </div>
   );
 }
@@ -247,41 +251,31 @@ export function McpSettingsPage() {
     }
   };
 
+  const description = `Connect an AI assistant to your ${APP_NAME} books to ask questions, run reports and draft invoices.`;
+
   // Only the first time: Retry in the token list keeps the page on screen.
-  if (tokensQuery.isPending && !tokensQuery.errorUpdateCount) return <Loading />;
+  if (tokensQuery.isPending && !tokensQuery.errorUpdateCount)
+    return (
+      <SettingsPageFrame
+        section="mcp"
+        title="AI Assistants & MCP"
+        description={description}
+        showNav={canOpenSettings}
+      >
+        <Loading />
+      </SettingsPageFrame>
+    );
 
   const tokens = tokensQuery.data?.data ?? [];
   const apps = appsQuery.data?.data ?? [];
 
   return (
-    <div
-      style={{
-        maxWidth: 820,
-        minWidth: 0,
-        display: "grid",
-        gridTemplateColumns: "minmax(0, 1fr)",
-        gap: 20,
-      }}
+    <SettingsPageFrame
+      section="mcp"
+      title="AI Assistants & MCP"
+      description={description}
+      showNav={canOpenSettings}
     >
-      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-        {canOpenSettings ? (
-          <Link
-            to="/settings"
-            className="btn btn-secondary"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-          >
-            <ArrowLeft size={14} /> Settings
-          </Link>
-        ) : null}
-        <div style={{ minWidth: 0 }}>
-          <h1 style={{ margin: 0, fontSize: 22 }}>AI Assistants &amp; MCP</h1>
-          <p className="muted" style={{ margin: "2px 0 0", fontSize: 13.5 }}>
-            Connect an AI assistant to your {APP_NAME} books to ask questions, run reports and draft
-            invoices.
-          </p>
-        </div>
-      </div>
-
       <section
         className="card"
         style={{ padding: 20, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}
@@ -565,7 +559,7 @@ export function McpSettingsPage() {
           </div>
         )}
       </section>
-    </div>
+    </SettingsPageFrame>
   );
 }
 
@@ -653,27 +647,7 @@ function ConnectGuides({ guides }: { guides: McpClientGuide[] }) {
 }
 
 function CopyPromptButton({ prompt }: { prompt: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(prompt);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Clipboard API unavailable
-    }
-  };
-  return (
-    <button
-      type="button"
-      className="btn btn-secondary"
-      onClick={copy}
-      aria-label={`Copy prompt: ${prompt}`}
-      style={{ padding: "4px 10px", fontSize: 12, flexShrink: 0 }}
-    >
-      {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}
-    </button>
-  );
+  return <CopyButton value={prompt} ariaLabel={`Copy prompt: ${prompt}`} />;
 }
 
 function ExamplePrompts() {

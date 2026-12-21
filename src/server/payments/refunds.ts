@@ -52,6 +52,7 @@ import {
   recomputeInvoiceBalances,
 } from "../repositories/resources";
 import { assertDateUnlocked } from "../repositories/lock-date";
+import { businessDate } from "../settings-store";
 import {
   assertPaymentAmountChangeable,
   isRecordReconciled,
@@ -426,11 +427,18 @@ export function applyStripeRefunds(
     if (deltaMinor !== 0) assertPaymentAmountChangeable(db, payment.sourceId);
     // Locked books (Settings → Accounting): a refund posts on its own date (#712), so the payment's
     // locked period never changes. Only a refund dated in locked books itself is refused.
+    // It says which one: an earlier refund made at Stripe or PayPal can stop one made now.
+    const currency = (payment.currencyCode || order.currencyCode || "").toUpperCase();
     const extrasChange = extras.some((e) => e.changes);
     if (deltaMinor !== 0 || extrasChange)
       for (const r of refunds) {
         const was = COUNTED.has(byIdBefore.get(r.id)?.status ?? "");
-        if (was !== COUNTED.has(r.status)) assertDateUnlocked(db, r.date, "refund");
+        if (was !== COUNTED.has(r.status))
+          assertDateUnlocked(
+            db,
+            r.date,
+            `refund of ${storedMoney(r.amount, currency)} ${currency} made on ${businessDate(db, r.date)}`,
+          );
       }
     // And for the rounding and tip income, which are reversed with it.
     for (const e of extras) {
@@ -445,7 +453,6 @@ export function applyStripeRefunds(
       audit.watch("otherIncomes", e.income.sourceId);
     }
     const amountMinor = Math.max(0, toThousandths(payment.amount) - deltaMinor);
-    const currency = (payment.currencyCode || order.currencyCode || "").toUpperCase();
     raw.stripe_refunds = refunds;
     raw.refunded_amount = fromThousandths(appliedMinor);
     if (raw.original_amount === undefined)

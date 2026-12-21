@@ -7,6 +7,7 @@
  * returns them to an op's response: `publicConnection` is the only view the API exposes.
  */
 import type { SqliteDatabase } from "../../db/d1-adapter";
+import { oauthStatePrefix } from "../business-id";
 import { randomToken, sha256Hex } from "../security/passwords";
 import { isEncryptionEnabled, openSecret, sealSecret } from "../security/secret-box";
 import type { FreshBooksBusiness, FreshBooksTokens } from "./client";
@@ -261,10 +262,11 @@ export function loadCredentials(sqlite: SqliteDatabase): FreshBooksCredentials |
 export function createOAuthState(
   sqlite: SqliteDatabase,
   session: { userSourceId: string; token: string },
+  businessId: string | null,
   now = Date.now(),
 ): string {
   sqlite.prepare("DELETE FROM freshbooks_oauth_states WHERE expires_at <= ?").run(now);
-  const state = randomToken(32);
+  const state = `${oauthStatePrefix(businessId)}${randomToken(32)}`;
   sqlite
     .prepare(
       `INSERT INTO freshbooks_oauth_states (state_hash, user_source_id, session_hash, expires_at, created_at)

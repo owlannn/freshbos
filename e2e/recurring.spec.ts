@@ -1,4 +1,47 @@
-import { api, createClient, expect, pickClient, test } from "./helpers";
+import { api, create, createClient, expect, pickClient, test } from "./helpers";
+
+test("going from one template straight to another from the bell, then saving", async ({ page }) => {
+  const client = await createClient(page);
+  const template = (name: string) =>
+    create(page, "recurringProfiles", {
+      clientSourceId: client.sourceId,
+      frequency: "m",
+      nextDate: "2099-01-01",
+      lines: [{ name, qty: 1, unitCost: 100 }],
+    });
+  const items = [await template("First retainer"), await template("Second retainer")].map(
+    ({ sourceId }, i) => ({
+      id: `template-${i}`,
+      title: `Template ${i + 1} couldn't create its invoice`,
+      message: "",
+      read: true,
+      createdAt: new Date().toISOString(),
+      linkUrl: `/recurring-templates/${sourceId}/edit`,
+    }),
+  );
+  await page.route(/\/api\/notifications(\?.*)?$/, (route) =>
+    route.fulfill({ json: { data: items, unreadCount: 0, unseenCount: 0 } }),
+  );
+  const open = async (title: string) => {
+    await page.getByRole("button", { name: /^Notifications/ }).click();
+    await page.locator(".notif-item").filter({ hasText: title }).click();
+  };
+  const item = page.getByRole("combobox", { name: "Item name" });
+
+  await page.goto("/");
+  await open("Template 1");
+  await expect(item).toHaveValue("First retainer");
+  await open("Template 2");
+  await expect(item).toHaveValue("Second retainer");
+  await page.getByRole("textbox", { name: "Rate" }).fill("250");
+  const saved = page.waitForResponse(
+    (r) => r.url().includes("/api/resources/recurringProfiles/") && r.request().method() === "PUT",
+  );
+  await page.getByRole("button", { name: "Save Recurring Template" }).click();
+  const res = await saved;
+  expect(res.url()).toContain(`/${items[1].linkUrl.split("/")[2]}`);
+  expect(res.status(), `saving the second template answered ${res.status()}`).toBe(200);
+});
 
 test("recurring template: create, pause and resume", async ({ page }) => {
   const client = await createClient(page);

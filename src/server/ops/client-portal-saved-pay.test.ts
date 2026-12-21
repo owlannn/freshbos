@@ -867,6 +867,8 @@ describe("paying several invoices with the saved method in one charge (#604)", (
     expect(s.paymentsOf("a2").map((p) => p.amount)).toEqual(["250.50"]);
     expect(isInvoicePayable(s.inv("a1"))).toBe(false);
     expect((s.inv("a1").rawJson as any).card_charge).toBeUndefined();
+    const types = [...s.paymentsOf("a1"), ...s.paymentsOf("a2")].map((p) => p.type);
+    expect(types).toEqual(["ACH", "ACH"]);
   });
 
   it("is for the account holder's own session only", async () => {

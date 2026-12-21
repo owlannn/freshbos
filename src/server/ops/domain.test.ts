@@ -1217,6 +1217,16 @@ describe("banking and apps", () => {
     expect(bigOfx.json.error).toMatch(/Split it/);
   });
 
+  it("doesn't read more than 1 MB to connect a bank", async () => {
+    const { t } = await setupOwner();
+    for (const path of ["plaid/exchange", "plaid/sandbox-connect", "simplefin/connect"])
+      expect(
+        (await t.request("POST", `/api/banking/${path}`, { publicToken: "x".repeat(1024 * 1024) }))
+          .status,
+        path,
+      ).toBe(413);
+  });
+
   it("explains missing live-feed configuration instead of failing silently", async () => {
     const { call } = await setupOwner();
     const link = await call("POST", "/api/banking/plaid/link-token", "banking.plaidLinkToken");

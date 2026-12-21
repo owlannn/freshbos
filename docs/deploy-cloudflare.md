@@ -267,7 +267,7 @@ or one of your backup codes, which is then used up):
   backup. Anyone who also belongs to another business keeps their sign-in as it is (password, two-factor, sessions and access tokens).
 
 Every download and restore is written to the activity log. **Files in R2
-(receipts, logos, attachments) are not in `database.sql`**: `pnpm run backup`
+(receipts, logos, attachments, signed agreements) are not in `database.sql`**: `pnpm run backup`
 (below) downloads them too, or turn on versioning for the bucket.
 
 **From the command line:** take your own backups with the export endpoint. It
@@ -301,10 +301,10 @@ If a table's exported rows don't add up to its row count, the backup stops with
 `The backup is incomplete` and writes nothing. Run it again (rows added or
 deleted while it ran can cause this too).
 
-- `files/`: every file stored in R2 (receipts, logos, attachments), saved under
-  its key, downloaded with the same token from `GET /api/admin/export-file?key=`.
-  It needs no Cloudflare login. Only keys the business's own file records name
-  are served. If any file can't be downloaded, the backup lists it in
+- `files/`: every file stored in R2 (receipts, logos, attachments, signed
+  agreements), saved under its key, downloaded with the same token from
+  `GET /api/admin/export-file?key=`. It needs no Cloudflare login. Only keys the
+  business's own records name are served. If any file can't be downloaded, the backup lists it in
   `missing-files.txt` and exits with an error (the database part is complete).
   Without an R2 bucket, files are stored in the database and are already inside
   `database.sql`.

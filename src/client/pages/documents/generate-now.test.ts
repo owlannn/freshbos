@@ -13,7 +13,21 @@ describe("generateNowMessage", () => {
     expect(generateNowMessage({ sent: true, autoBill: { status: "charging" } }).message).toBe(
       "Generated the invoice and emailed it to the client; charging the client's saved card.",
     );
-    expect(generateNowMessage({ sent: false, sendError: "Email isn't set up" })).toMatchObject({
+    expect(generateNowMessage({ sent: false, sendError: "Email isn't set up" })).toEqual({
+      message:
+        "Generated the invoice, but it couldn't be emailed (Email isn't set up). It's a draft for you to send.",
+      tone: "error",
+    });
+    // Charged, so it isn't a draft.
+    expect(
+      generateNowMessage({
+        sent: false,
+        sendError: "Email isn't set up",
+        autoBill: { status: "charging" },
+      }),
+    ).toEqual({
+      message:
+        "Generated the invoice, but it couldn't be emailed (Email isn't set up); charging the client's saved card.",
       tone: "error",
     });
     expect(

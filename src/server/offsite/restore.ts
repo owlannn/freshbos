@@ -16,6 +16,7 @@ import type { RestorePoint } from "../backups/restore-points";
 import type { FileStorage } from "../file-storage";
 import { createStreamingRestore, runRestore } from "../ops/admin-restore";
 import { OpError } from "../ops/types";
+import { STORED_FILES_SQL } from "../storage/stored-files";
 import type { HostResolver } from "../webhooks/destination";
 import { isNotFoundError, OffsiteStorageError } from "./destination";
 import type { OffsiteDestination } from "./destination";
@@ -33,6 +34,7 @@ import { createS3Client } from "./s3-client";
 import type { Fetch } from "./s3-client";
 import {
   countPendingRestoreFiles,
+  countRestoreFileAttempt,
   finishOffsiteFileRestore,
   listPendingRestoreFiles,
   normalizePrefix,
@@ -210,7 +212,9 @@ export async function restoreOffsiteDatabase(deps: {
 
 /**
  * Resolves the R2 file keys to copy back after a database restore, paired with each file's
- * media type from the restored `files` table (excluding files stored inline in `file_blobs`).
+ * media type (excluding files stored inline in `file_blobs`): what the backup's manifest lists and
+ * what the restored records name. A backup from before signed PDFs were copied doesn't list them,
+ * but a later one may have copied them.
  */
 export function collectFilesToRestore(
   sqlite: SqliteDatabase,
@@ -218,10 +222,9 @@ export function collectFilesToRestore(
 ): Array<{ key: string; contentType: string }> {
   const dbRows = sqlite
     .prepare(
-      `SELECT local_path AS key, MAX(media_type) AS media_type FROM files
-       WHERE local_path IS NOT NULL AND local_path != ''
-         AND local_path NOT IN (SELECT key FROM file_blobs)
-       GROUP BY local_path ORDER BY local_path`,
+      `SELECT key, MAX(media_type) AS media_type FROM (${STORED_FILES_SQL})
+       WHERE key NOT IN (SELECT key FROM file_blobs)
+       GROUP BY key ORDER BY key`,
     )
     .all() as Array<{ key: string; media_type: string | null }>;
   const mediaTypes = new Map<string, string>();
@@ -235,8 +238,7 @@ export function collectFilesToRestore(
       (r) => r.key,
     ),
   );
-  const rawKeys = manifestFileKeys !== null ? manifestFileKeys : dbRows.map((r) => r.key);
-  const unique = [...new Set(rawKeys)]
+  const unique = [...new Set([...(manifestFileKeys ?? []), ...dbRows.map((r) => r.key)])]
     .filter((k) => isSafeStorageKey(k) && !inlineKeys.has(k))
     .sort();
   return unique.map((key) => ({
@@ -263,31 +265,37 @@ export type OffsiteRestoreStepDeps = {
   batchSize?: number;
 };
 
+/**
+ * The file's bytes, written as they are decrypted into one buffer of `size` bytes (what the restored
+ * database says the file has): a 50 MB file held twice is most of a Worker's 128 MB. A size that is
+ * missing or wrong only costs the buffer a bigger copy.
+ */
 async function decryptStreamToBytes(
   stream: ReadableStream<Uint8Array>,
   keyFor: (salt: Uint8Array, iterations: number) => Promise<CryptoKey>,
+  size: number,
 ): Promise<Uint8Array> {
-  const chunks: Uint8Array[] = [];
+  let out = new Uint8Array(Math.min(Math.max(size, 0), MAX_RESTORE_FILE_BYTES));
   let total = 0;
   try {
     for await (const part of decryptChunks(streamOf(stream), keyFor)) {
-      total += part.byteLength;
-      if (total > MAX_RESTORE_FILE_BYTES) {
+      const end = total + part.byteLength;
+      if (end > MAX_RESTORE_FILE_BYTES) {
         throw new BackupDecryptError("A backed-up file exceeds the maximum allowed file size.");
       }
-      chunks.push(part);
+      if (end > out.byteLength) {
+        const bigger = new Uint8Array(Math.min(end * 2, MAX_RESTORE_FILE_BYTES));
+        bigger.set(out.subarray(0, total));
+        out = bigger;
+      }
+      out.set(part, total);
+      total = end;
     }
   } catch (err) {
     await stream.cancel().catch(() => undefined);
     throw err;
   }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const part of chunks) {
-    out.set(part, offset);
-    offset += part.byteLength;
-  }
-  return out;
+  return out.subarray(0, total);
 }
 
 /**
@@ -376,10 +384,18 @@ export async function runOffsiteRestoreStep(deps: OffsiteRestoreStepDeps): Promi
     if (now() - started > budget) {
       return now();
     }
+    // Still pending after the last try: the Worker stopped during each one (out of memory, say).
+    // Without this the restore would start on the same file for ever and never reach the rest.
+    if (file.attempts >= MAX_FILE_ATTEMPTS) {
+      const error = `${file.key} couldn't be copied back: the copy stopped partway ${MAX_FILE_ATTEMPTS} times.`;
+      recordRestoreFileOutcome(deps.sqlite, file.key, { status: "failed", error }, new Date(now()));
+      continue;
+    }
+    countRestoreFileAttempt(deps.sqlite, file.key);
     const objectKey = `${job.pathPrefix}${FILES_FOLDER}${file.key}.enc`;
     try {
       const stream = await client.getObjectStream(objectKey);
-      const bytes = await decryptStreamToBytes(stream, keyFor);
+      const bytes = await decryptStreamToBytes(stream, keyFor, file.size);
       await deps.storage.put(file.key, bytes, file.contentType);
       recordRestoreFileOutcome(
         deps.sqlite,

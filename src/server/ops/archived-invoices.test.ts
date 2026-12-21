@@ -8,12 +8,15 @@ import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { eq } from "drizzle-orm";
 import { invoices } from "../../db/schema";
 import { runReport } from "../repositories/reports";
+import { configureEmailBinding } from "../services/email-service";
+import { writeSettingsSection } from "../settings-store";
 import { opCaller } from "./domain-test-helpers";
 
 let t: ReturnType<typeof createTestApp> | undefined;
 afterEach(() => {
   t?.close();
   t = undefined;
+  configureEmailBinding(null);
 });
 
 async function withArchivedInvoice() {
@@ -171,6 +174,35 @@ describe("archived invoices", () => {
     expect(
       (await t.request("POST", `/api/resources/invoices/${draft}/actions/mark_sent`, {})).status,
     ).toBe(200);
+  });
+
+  it("isn't emailed through /api/emails/send either, until unarchived", async () => {
+    const { t, put, active, archived } = await withArchivedInvoice();
+    const sent: string[] = [];
+    configureEmailBinding({
+      send: async (m) => {
+        sent.push(m.subject);
+        return { messageId: "<m@example.com>" };
+      },
+    });
+    writeSettingsSection(t.db, "emails", {
+      provider: "cloudflare",
+      smtpFrom: "billing@example.com",
+    });
+    const email = (entitySourceId: string) =>
+      t.request("POST", "/api/emails/send", {
+        entityType: "invoice",
+        entitySourceId,
+        toEmail: "jane@example.com",
+      });
+    const refused = await email(archived);
+    expect(refused.status).toBe(409);
+    expect(JSON.stringify(refused.json)).toMatch(/archived.*Unarchive it first/);
+    expect(sent).toEqual([]);
+    expect((await email(active)).status).toBe(200);
+    expect((await put({ visibilityState: 0 })).status).toBe(200);
+    expect((await email(archived)).status).toBe(200);
+    expect(sent).toHaveLength(2);
   });
 
   it("Accounts Aging leaves out the same invoices the dashboard does (#242)", async () => {

@@ -24,7 +24,7 @@
  * Signer emails carry the signing link, so they go straight through the transport; the copy kept
  * in the client's email history has the link left out.
  */
-import { and, asc, desc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, isNull, or } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import type { SqliteDatabase } from "../../db/d1-adapter";
 import {
@@ -40,6 +40,7 @@ import {
   recurringProfiles,
   sentEmails,
 } from "../../db/schema";
+import { inJsonArray } from "../../db/sql-lists";
 import { addressLines, clientAddress } from "../../shared/address";
 import { agreementTranslator } from "../../shared/agreement-i18n";
 import type { AgreementTranslate } from "../../shared/agreement-i18n";
@@ -78,6 +79,7 @@ import { businessToday, loadReportBusinessInfo } from "../repositories/business-
 import { syncInlineImageLinks } from "../repositories/files";
 import { assertTransactionUnlocked } from "../repositories/lock-date";
 import {
+  assertInvoiceNotArchived,
   executeResourceAction,
   inTransaction,
   updateTypedResource,
@@ -2012,13 +2014,15 @@ async function runOnSignedActions(deps: AgreementDeps, row: AgreementRow) {
           (s) => String(s ?? "").toLowerCase() === "draft",
         )
       : false;
-    if (!inv) out.invoice = { ok: false, error: "The invoice no longer exists." };
+    if (!inv || Number(inv.visibilityState ?? 0) === 1)
+      out.invoice = { ok: false, error: "The invoice no longer exists." };
     else if (inv.clientSourceId && inv.clientSourceId !== row.clientSourceId)
       out.invoice = { ok: false, error: "The invoice belongs to another client." };
     else if (!draft) out.invoice = { ok: false, error: "The invoice was already sent." };
     else {
       try {
         assertTransactionUnlocked(deps.db, "invoices", inv.sourceId);
+        assertInvoiceNotArchived(deps.db, inv.sourceId);
         await sendEmail(deps.db, {
           entityType: "invoice",
           entitySourceId: inv.sourceId,
@@ -2071,7 +2075,8 @@ async function runOnSignedActions(deps: AgreementDeps, row: AgreementRow) {
 
 /**
  * The signed PDF from storage, checked against the SHA-256 taken when it was made: a stored file
- * that changed is refused. A missing one is made again (the same signatures and trail).
+ * that changed is refused. A missing one is made again, but only stored and served when it's the
+ * same file: the SHA-256 proves what was signed, so it's never replaced.
  */
 export async function signedPdf(deps: AgreementDeps, row: AgreementRow): Promise<Uint8Array> {
   if (row.status === "completed" && (!row.signedPdfKey || !row.signedPdfHash)) {
@@ -2092,8 +2097,13 @@ export async function signedPdf(deps: AgreementDeps, row: AgreementRow): Promise
   const stored = await deps.storage.get(row.signedPdfKey);
   if (!stored) {
     const bytes = await renderAgreementPdf(deps, row);
+    if ((await sha256Hex(bytes)) !== row.signedPdfHash)
+      throw new AgreementError(
+        409,
+        "The signed PDF is missing from file storage, and a new one wouldn't be the same file. It can be put back from a backup. The copy emailed to the signers is the signed one, and the agreement's page still shows what was signed, by whom and when.",
+        "pdf_missing",
+      );
     await deps.storage.put(row.signedPdfKey, bytes, "application/pdf");
-    setAgreement(deps.db, row.sourceId, { signedPdfHash: await sha256Hex(bytes) });
     return bytes;
   }
   const bytes =
@@ -2285,7 +2295,7 @@ export function agreementsPendingAt(
     .select()
     .from(agreementSigners)
     .where(
-      inArray(
+      inJsonArray(
         agreementSigners.agreementSourceId,
         open.map((r) => r.sourceId),
       ),

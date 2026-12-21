@@ -5,6 +5,7 @@ import type { DatabaseClient } from "../../db/client";
 import { migrateDatabase } from "../../db/migrations";
 import * as schema from "../../db/schema";
 import { createTestApp } from "../test-utils";
+import { configureBankingEnv, plaidWebhookUrl } from "../services/banking-service";
 import { bankRefreshPendingAt } from "./bank-refresh";
 import { handlePlaidWebhookEvent, verifyPlaidWebhook } from "./plaid-webhook";
 import type { PlaidJwk } from "./plaid-webhook";
@@ -258,6 +259,17 @@ describe("Plaid webhook events", () => {
     expect(flags()).toEqual(["2026-12-18T10:00:00.000Z", "2026-12-18T10:00:00.000Z", null]);
     // Still syncing as before.
     expect(rows().map((r) => r.status)).toEqual(["connected", "connected", "connected"]);
+  });
+});
+
+describe("plaidWebhookUrl", () => {
+  afterEach(() => configureBankingEnv({}));
+
+  it("is the site's webhook address, whatever page APP_URL names", () => {
+    for (const value of ["https://books.example.com", "https://books.example.com/dashboard/"]) {
+      configureBankingEnv({ APP_URL: value });
+      expect(plaidWebhookUrl(), value).toBe("https://books.example.com/api/webhooks/plaid");
+    }
   });
 });
 

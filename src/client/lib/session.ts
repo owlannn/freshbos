@@ -5,6 +5,7 @@ import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiSend, ensureOk } from "./api";
 import { initials } from "./format";
+import { currentPushSubscription } from "./pwa";
 
 export type SessionPermissions = {
   role?: string;
@@ -158,23 +159,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   });
 }
 
-/** Looks up the active browser push subscription without hanging if no service worker is ready. */
-async function browserPushSubscription(timeoutMs = 500): Promise<PushSubscription | null> {
-  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return null;
-  try {
-    const sw = navigator.serviceWorker;
-    const regPromise =
-      typeof sw.getRegistration === "function"
-        ? sw.getRegistration("/").then((r) => r ?? sw.ready)
-        : sw.ready;
-    const reg = await withTimeout(regPromise, timeoutMs);
-    if (!reg?.pushManager) return null;
-    return await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
-  } catch {
-    return null;
-  }
-}
-
 export const SESSION_QUERY_KEY = ["auth-session"] as const;
 
 export function useSession() {
@@ -210,7 +194,8 @@ export function useSession() {
   };
 
   const logout = async () => {
-    const pushSub = await browserPushSubscription();
+    // Long enough for a slow device; a push service that never answers must not stop the sign-out.
+    const pushSub = await withTimeout(currentPushSubscription(), 5000);
     const pushEndpoint = pushSub?.endpoint || undefined;
     await apiSend("/api/auth/logout", "POST", pushEndpoint ? { pushEndpoint } : undefined);
     if (pushSub) {
