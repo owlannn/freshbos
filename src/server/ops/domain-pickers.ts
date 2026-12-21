@@ -56,7 +56,15 @@ export const ClientPickInput = z.object({
   limit: z.number().int().min(1).max(PICK_LIMIT_MAX).optional(),
   /** Archived clients too (vis_state 2), e.g. a filter over past records. */
   includeArchived: z.boolean().optional(),
+  /** Deleted clients too (vis_state 1): the Audit Log's Client filter. */
+  includeDeleted: z.boolean().optional(),
 });
+
+/** The clients a search may find: active, plus archived and deleted ones when asked. */
+function visibleStates(includeArchived?: boolean, includeDeleted?: boolean): SQL {
+  const states = [0, ...(includeArchived ? [2] : []), ...(includeDeleted ? [1] : [])];
+  return or(inArray(clients.visibilityState, states), sql`${clients.visibilityState} is null`)!;
+}
 
 /** LIKE pattern for `q`, with %, _ and \ matched literally. */
 export function likePattern(q: string): string {
@@ -79,7 +87,7 @@ function seesEveryClient(ctx: OpContext): boolean {
 export const pickClients = defineOp({
   access: "session",
   input: ClientPickInput,
-  run: (ctx, { q, ids: idText, names: nameText, limit, includeArchived }) => {
+  run: (ctx, { q, ids: idText, names: nameText, limit, includeArchived, includeDeleted }) => {
     const { db } = ctx;
     const ids = parseIds(idText);
     const names = parseNames(nameText);
@@ -111,11 +119,7 @@ export const pickClients = defineOp({
       return { data: filterVisible(ctx, "clients", rows).map(withName) };
     }
     const max = limit ?? 20;
-    const parts: SQL[] = [
-      includeArchived
-        ? inArray(clients.visibilityState, [0, 2])
-        : or(eq(clients.visibilityState, 0), sql`${clients.visibilityState} is null`)!,
-    ];
+    const parts: SQL[] = [visibleStates(includeArchived, includeDeleted)];
     if (q) {
       const pattern = likePattern(q);
       parts.push(

@@ -32,8 +32,10 @@ export type BillLineDraft = {
 
 export type BillTaxOption = { name: string; percent: string | null; compound?: boolean };
 
+export type VendorTaxDefaults = { taxName: string; taxName2: string };
+
 let seq = 0;
-export function blankBillLine(category = ""): BillLineDraft {
+export function blankBillLine(category = "", defaults?: Partial<VendorTaxDefaults>): BillLineDraft {
   seq += 1;
   return {
     key: `line-${seq}`,
@@ -41,11 +43,63 @@ export function blankBillLine(category = ""): BillLineDraft {
     description: "",
     rate: "",
     quantity: "1",
-    taxName: "",
+    taxName: defaults?.taxName ?? "",
     taxAmount: "",
-    taxName2: "",
+    taxName2: defaults?.taxName2 ?? "",
     taxAmount2: "",
   };
+}
+
+/**
+ * A vendor's default sales taxes (stored on bill_vendors.default_tax1 / default_tax2, #998).
+ * When `activeTaxes` is provided, resolves canonical names and skips taxes that are no longer active.
+ */
+export function vendorDefaultTaxes(
+  vendor: unknown,
+  activeTaxes?: ReadonlyArray<BillTaxOption>,
+): VendorTaxDefaults {
+  if (!vendor || typeof vendor !== "object") return { taxName: "", taxName2: "" };
+  const row = vendor as Record<string, unknown>;
+  const raw =
+    row.rawJson && typeof row.rawJson === "object"
+      ? (row.rawJson as Record<string, unknown>)
+      : row.raw_json && typeof row.raw_json === "object"
+        ? (row.raw_json as Record<string, unknown>)
+        : {};
+  const resolve = (value: unknown): string => {
+    const name = typeof value === "string" ? value.trim() : "";
+    if (!name) return "";
+    if (!activeTaxes) return name;
+    const hit = activeTaxes.find((t) => t.name.trim().toLowerCase() === name.toLowerCase());
+    return hit ? hit.name : "";
+  };
+  const t1 = resolve(row.defaultTax1 ?? row.default_tax1 ?? raw.default_tax1);
+  const t2Raw = resolve(row.defaultTax2 ?? row.default_tax2 ?? raw.default_tax2);
+  const t2 = t2Raw && t2Raw.toLowerCase() !== t1.toLowerCase() ? t2Raw : "";
+  if (!t1 && t2) return { taxName: t2, taxName2: "" };
+  return { taxName: t1, taxName2: t2 };
+}
+
+/**
+ * Applies a newly picked vendor's default taxes to new bill lines that haven't been manually given
+ * taxes (either blank or still carrying the previous vendor's untouched defaults).
+ */
+export function applyVendorTaxesToBillLines(
+  lines: BillLineDraft[],
+  next: VendorTaxDefaults,
+  prev: VendorTaxDefaults = { taxName: "", taxName2: "" },
+): BillLineDraft[] {
+  const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  return lines.map((l) => {
+    if (l.taxAmount.trim() || l.taxAmount2.trim()) return l;
+    const empty = !l.taxName.trim() && !l.taxName2.trim();
+    const matchesPrev =
+      (prev.taxName !== "" || prev.taxName2 !== "") &&
+      same(l.taxName, prev.taxName) &&
+      same(l.taxName2, prev.taxName2);
+    if (!empty && !matchesPrev) return l;
+    return { ...l, taxName: next.taxName, taxName2: next.taxName2 };
+  });
 }
 
 const minor = (v: string, currency?: string | null): number => {

@@ -4,7 +4,7 @@
 // is listed under "View deleted" and can be restored from there, as in FreshBooks. Delete is refused for
 // invoices that have payments recorded. Every destructive action asks for confirmation first.
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiGet, apiSend } from "../../lib/api";
+import { apiGet, apiSend, invalidateResource } from "../../lib/api";
 import { useToast } from "../../components/toast";
 
 export type LifecycleResource = "invoices" | "estimates";
@@ -107,9 +107,7 @@ export function useDocumentLifecycle(resource: LifecycleResource) {
   const label = LABEL[resource];
 
   const refresh = () => {
-    qc.invalidateQueries({ queryKey: ["resources", resource] });
-    qc.invalidateQueries({ queryKey: ["resource", resource] });
-    qc.invalidateQueries({ queryKey: ["dashboard"] });
+    invalidateResource(qc, resource);
   };
 
   /**

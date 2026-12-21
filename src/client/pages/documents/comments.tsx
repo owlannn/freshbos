@@ -225,7 +225,7 @@ export function DocumentComments({
                 padding: "10px 12px",
                 borderRadius: 8,
                 marginBottom: 8,
-                background: c.fromClient ? "#f1f5f9" : "#eff6ff",
+                background: c.fromClient ? "var(--surface-muted)" : "var(--info-bg)",
               }}
             >
               {renderComment(c)}
@@ -236,7 +236,7 @@ export function DocumentComments({
                     listStyle: "none",
                     padding: "0 0 0 12px",
                     margin: "8px 0 0",
-                    borderLeft: "2px solid #cbd5e1",
+                    borderLeft: "2px solid var(--border-strong)",
                   }}
                 >
                   {replies.map((r) => (

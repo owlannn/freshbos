@@ -19,12 +19,12 @@ const RICH_TEXT_CSS = `
 .ui-rich-text ul, .ui-rich-text ol { padding-left: 22px; }
 .ui-rich-text h2 { font-size: 1.2em; margin: 14px 0 6px; }
 .ui-rich-text h3 { font-size: 1.08em; margin: 12px 0 6px; }
-.ui-rich-text blockquote { border-left: 3px solid #cbd5e1; padding-left: 10px; color: #64748b; }
+.ui-rich-text blockquote { border-left: 3px solid var(--border-strong); padding-left: 10px; color: var(--text-muted); }
 .ui-rich-text img { display: block; max-width: 100%; height: auto; margin: 8px 0; border-radius: 4px; }
 .ui-rich-text a { color: inherit; text-decoration: underline; }
 .ui-rich-editor { min-height: 90px; padding: 8px 10px; outline: none; }
 .ui-rich-editor:empty::before { content: attr(data-placeholder); color: var(--text-faint); }
-.ui-rich-toolbar { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px; border-bottom: 1px solid var(--border, #e2e8f0); }
+.ui-rich-toolbar { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px; border-bottom: 1px solid var(--border); }
 .ui-rich-toolbar button { min-width: 28px; }
 `;
 
@@ -277,7 +277,7 @@ export function RichTextEditor({
         </div>
       ) : null}
       {error ? (
-        <div role="alert" style={{ padding: "4px 10px", color: "var(--danger, #b91c1c)" }}>
+        <div role="alert" style={{ padding: "4px 10px", color: "var(--danger)" }}>
           {error}
         </div>
       ) : null}

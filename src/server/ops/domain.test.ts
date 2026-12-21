@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { bankConnections, bankReconciliations, estimates, invoices } from "../../db/schema";
 import { writeSettingsSection } from "../settings-store";
+import { createTeamMemberRecord } from "../services/auth-service";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { opCaller } from "./domain-test-helpers";
 
@@ -170,6 +171,128 @@ describe("generic resources API", () => {
       );
       expect(refused.status, JSON.stringify(body)).toBe(400);
     }
+  });
+
+  it("keeps a bank account's balance unknown until one is given", async () => {
+    const { t, call } = await setupOwner();
+    const add = async (sourceId: string, extra: Record<string, unknown> = {}) =>
+      (
+        await call("POST", "/api/resources/bankConnections", "resources.create", {
+          resource: "bankConnections",
+          body: { sourceId, institutionName: "Example Bank", ...extra },
+        })
+      ).json;
+    const put = (sourceId: string, body: Record<string, unknown>) =>
+      call("PUT", `/api/resources/bankConnections/${sourceId}`, "resources.update", {
+        resource: "bankConnections",
+        sourceId,
+        body,
+      });
+    expect((await add("none")).data.balance).toBeNull();
+    expect((await add("null", { balance: null })).data.balance).toBeNull();
+    expect((await add("blank", { balance: " " })).data.balance).toBeNull();
+    expect((await add("zero", { balance: 0 })).data.balance).toBe("0.00");
+    expect((await add("some", { balance: "12.5" })).data.balance).toBe("12.50");
+    expect((await add("bad", { balance: "abc" })).error).toBe("balance must be a number");
+
+    // Another edit leaves it unknown; a balance given later is kept, and can be cleared.
+    expect((await put("none", { accountName: "Operating" })).json.data.balance).toBeNull();
+    expect((await put("none", { balance: "0" })).json.data.balance).toBe("0.00");
+    expect((await put("none", { balance: null })).json.data.balance).toBeNull();
+    expect((await put("some", { balance: "abc" })).status).toBe(400);
+
+    // Importing a statement without a balance column doesn't give it one.
+    await call("POST", "/api/banking/import-statement", "banking.importStatement", {
+      content: "Date,Description,Amount\n2026-12-02,Paper Store,-25.00\n2026-12-03,Deposit,100.00",
+      filename: "s.csv",
+      bankConnectionSourceId: "none",
+      autoConvertExpenses: false,
+    });
+    const list = await call("GET", "/api/resources/bankConnections", "resources.list", {
+      resource: "bankConnections",
+    });
+    const rows = list.json.data as Array<Record<string, unknown>>;
+    expect(Object.fromEntries(rows.map((r) => [r.sourceId, r.balance]))).toEqual({
+      none: null,
+      null: null,
+      blank: null,
+      zero: "0.00",
+      some: "12.50",
+    });
+    expect(
+      t.db
+        .select()
+        .from(bankConnections)
+        .all()
+        .map((c) => c.balance),
+    ).toEqual([null, null, null, "0.00", "12.50"]);
+  });
+
+  it("reads the zero older versions saved for a bank account without a balance as unknown", async () => {
+    const { t, call } = await setupOwner();
+    // As saved then: 0.00 in the column and in raw_json, given or not.
+    for (const [sourceId, balance] of [
+      ["old-zero", "0.00"],
+      ["old-some", "40.00"],
+    ] as const)
+      t.db
+        .insert(bankConnections)
+        .values({
+          sourceId,
+          institutionName: "Example Bank",
+          accountName: "Operating",
+          currencyCode: "USD",
+          balance,
+          status: "manual",
+          rawJson: { source_id: sourceId, balance, status: "manual" },
+        })
+        .run();
+    const read = async (sourceId: string) =>
+      (
+        await call("GET", `/api/resources/bankConnections/${sourceId}`, "resources.get", {
+          resource: "bankConnections",
+          sourceId,
+        })
+      ).json.data;
+    const put = async (body: Record<string, unknown>) =>
+      (
+        await call("PUT", "/api/resources/bankConnections/old-zero", "resources.update", {
+          resource: "bankConnections",
+          sourceId: "old-zero",
+          body,
+        })
+      ).json.data.balance;
+    expect((await read("old-zero")).balance).toBeNull();
+    expect((await read("old-zero")).rawJson).not.toHaveProperty("balance");
+    expect((await read("old-some")).balance).toBe("40.00");
+    const list = await call("GET", "/api/resources/bankConnections", "resources.list", {
+      resource: "bankConnections",
+    });
+    expect(list.json.data[0]).toMatchObject({ balance: null, amount: null });
+    const dashboard = await call("GET", "/api/dashboard", "dashboard.summary", {});
+    expect(dashboard.json.bankConnections).toMatchObject([
+      { sourceId: "old-zero", balance: null },
+      { sourceId: "old-some", balance: "40.00" },
+    ]);
+
+    // A statement that says $0.00 is a real zero, and so is one given from now on.
+    const imported = await call(
+      "POST",
+      "/api/banking/import-statement",
+      "banking.importStatement",
+      {
+        content:
+          "OFXHEADER:100\n<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>USD<BANKACCTFROM><BANKID>111<ACCTID>3333</BANKACCTFROM><BANKTRANLIST><STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261218<TRNAMT>-5.00<FITID>T1<NAME>PAPER STORE</STMTTRN></BANKTRANLIST><LEDGERBAL><BALAMT>0.00<DTASOF>20261218</LEDGERBAL></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+        filename: "s.ofx",
+        bankConnectionSourceId: "old-zero",
+        autoConvertExpenses: false,
+      },
+    );
+    expect(imported.json.importedTransactionsCount).toBe(1);
+    expect((await read("old-zero")).balance).toBe("0.00");
+    expect(await put({ balance: null })).toBeNull();
+    expect(await put({ accountName: "Main" })).toBeNull();
+    expect(await put({ balance: 0 })).toBe("0.00");
   });
 
   it("changes a bank account to a card only while it has no finished reconciliation", async () => {
@@ -440,7 +563,7 @@ describe("document and payment rules", () => {
 
   it("validates payments and refuses to delete invoices that have payments", async () => {
     const { call } = await setupOwner();
-    const inv = await createInvoice(call);
+    const inv = await createInvoice(call, { status: "sent" });
     const pay = (body: Record<string, unknown>) =>
       call("POST", "/api/resources/payments", "resources.create", { resource: "payments", body });
     expect((await pay({ invoiceSourceId: inv.sourceId, amount: 0 })).status).toBe(400);
@@ -778,6 +901,32 @@ describe("email and notifications", () => {
     expect((await call("GET", "/api/emails", "emails.list", {})).json).toEqual({ data: [] });
   });
 
+  it("a member with Estimates but not Invoices sends estimates only", async () => {
+    const { t } = await setupOwner();
+    const member = createTeamMemberRecord(
+      t.db,
+      {
+        email: "sales@example.com",
+        firstName: "Sam",
+        role: "employee",
+        customPermissions: { modules: { estimates: true } },
+      },
+      { status: "Active" },
+    );
+    t.setCookie(t.sessionCookie(member.userSourceId));
+    const send = (entityType: string) =>
+      t.request("POST", "/api/emails/send", {
+        toEmail: "client@example.com",
+        subject: "Hi",
+        entityType,
+        entitySourceId: "doc-1",
+      });
+    expect((await send("invoice")).status).toBe(403);
+    expect((await send("statement")).status).toBe(403);
+    // Allowed through to sending, which isn't set up here.
+    expect((await send("estimate")).status).toBe(503);
+  });
+
   it("words reminders, late fees and recurring invoices sent on their own", async () => {
     const { t, call } = await setupOwner();
     t.db
@@ -1047,6 +1196,25 @@ describe("banking and apps", () => {
     );
     expect(imported.status).toBe(200);
     expect(imported.json.importedTransactionsCount).toBe(1);
+  });
+
+  it("refuses a statement with more than 10,000 transactions, as FreshBooks does", async () => {
+    const { call } = await setupOwner();
+    const rows = (n: number) =>
+      `Date,Description,Amount\n${Array.from({ length: n }, (_, i) => `2026-01-02,Coffee ${i},-4.50`).join("\n")}\n`;
+    const big = await call("POST", "/api/banking/parse-preview", "banking.parsePreview", {
+      content: rows(10_001),
+      filename: "s.csv",
+    });
+    expect(big.status).toBe(400);
+    expect(big.json.error).toMatch(/more than 10,000 transactions/);
+    const ofx = `<OFX>${"<STMTTRN><TRNAMT>-1.00<DTPOSTED>20260102</STMTTRN>".repeat(10_001)}</OFX>`;
+    const bigOfx = await call("POST", "/api/banking/import-statement", "banking.importStatement", {
+      content: ofx,
+      filename: "s.ofx",
+    });
+    expect(bigOfx.status).toBe(400);
+    expect(bigOfx.json.error).toMatch(/Split it/);
   });
 
   it("explains missing live-feed configuration instead of failing silently", async () => {

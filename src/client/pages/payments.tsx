@@ -26,9 +26,13 @@ import {
   Upload,
   X,
 } from "lucide-react";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import {
   apiGet,
+  apiSend,
   clientNameMap,
+  invalidateFinancialViews,
+  newRequestId,
   useCreateResource,
   useDeleteResource,
   useResourceList,
@@ -83,6 +87,7 @@ import {
 } from "../components/refund-payment-modal";
 import { useToast } from "../components/toast";
 import { stripeConvertedFeeNote } from "../../shared/gateway-amounts";
+import { useMyBusinesses } from "../lib/businesses";
 import { useCanRead, useCanRequest } from "../lib/can";
 import { exportCsv, parseCsv, readFileText } from "../lib/csv";
 import { defaultCurrency, formatDate, formatDateShort, money } from "../lib/format";
@@ -103,14 +108,17 @@ import {
 import { currencyOptions, parseAmount, useBaseCurrency } from "./ops/shared";
 import { fetchShareLink } from "./documents/share-link";
 import {
+  clearInvalidCreditLineProjects,
   creditDraftProblem,
+  creditDraftsFromInvoice,
   creditDraftToApiLines,
   creditDraftTotals,
   creditNotePreviewLines,
+  creditNoteProjectChoices,
   creditNoteToDrafts,
   emptyCreditLine,
 } from "./documents/credit-note-lines";
-import { isOverpaymentCreditType } from "../../shared/credits";
+import { isMoneyOnAccountCreditType, isOverpaymentCreditType } from "../../shared/credits";
 import type { CreditLineDraft } from "./documents/credit-note-lines";
 import { compoundTaxLookup } from "../../shared/document-math";
 import { ONLINE_STATUSES, parseMaybeJson } from "../../shared/online-payment-list";
@@ -199,6 +207,34 @@ function paymentsListUrl(
   return `/api/payments/list?${qs.toString()}`;
 }
 
+/**
+ * Empty message for Payments → Checkout Link Payments (#1079): only suggest creating a link when
+ * none exist yet.
+ */
+export function checkoutLinkPaymentsEmptyMessage(
+  checkoutLinkCount: number,
+  linksLoading = false,
+): string {
+  if (linksLoading) return "No checkout link payments recorded yet.";
+  if (checkoutLinkCount > 0) {
+    return "No checkout link payments recorded yet. Share your checkout link to start collecting payments.";
+  }
+  return "No checkout link payments recorded yet. Create a Checkout Link to start collecting payments.";
+}
+
+/**
+ * Copyable URL shown inside CheckoutLinkModal (#1090): only an already-saved link with a stored
+ * slug can be copied, so users can't copy a dead URL before saving or one that breaks if the name
+ * changes before creation.
+ */
+export function checkoutModalShareUrl(
+  initial: { urlSlug?: string | null } | null,
+  checkoutUrl: (slug: string) => string,
+): string {
+  if (!initial?.urlSlug) return "";
+  return checkoutUrl(initial.urlSlug);
+}
+
 function usePaymentsPage(table: ListServerQuery | null, checkout: boolean) {
   return useQuery({
     // Under ["resources", "payments"], so every payment change refreshes it.
@@ -206,7 +242,10 @@ function usePaymentsPage(table: ListServerQuery | null, checkout: boolean) {
     enabled: table !== null,
     queryFn: () =>
       apiGet<{ data: PaymentsPageData }>(paymentsListUrl(table, checkout)).then((r) => r.data),
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, previousQuery) => {
+      const prevTable = previousQuery?.queryKey?.[4] as ListServerQuery | null | undefined;
+      return prevTable?.view === table?.view ? previous : undefined;
+    },
   });
 }
 
@@ -347,6 +386,7 @@ export function PaymentsPage() {
   const canDeleteOtherIncome = can("DELETE", "/api/resources/otherIncomes/x");
   const canDeleteCredits = can("DELETE", "/api/resources/creditNotes/x");
   const canEditCredits = can("PUT", "/api/resources/creditNotes/x");
+  const canCreateCredits = can("POST", "/api/resources/creditNotes");
   // More Actions → reports and payment settings, for roles that may open them.
   const canSeeReports = can("GET", "/api/reports/payments-collected");
   const canSeeSettings = can("PUT", "/api/settings/payments");
@@ -387,6 +427,8 @@ export function PaymentsPage() {
   const [payNotes, setPayNotes] = useState("");
   // "Send client a payment notification email" (new payments only), as in FreshBooks.
   const [payNotifyClient, setPayNotifyClient] = useState(false);
+  // A new id each time the bar opens for a new payment: Save clicked twice records it once.
+  const [payRequestId, setPayRequestId] = useState("");
   const [payAmount, setPayAmount] = useState("");
   const [payCurrency, setPayCurrency] = useState(() => defaultCurrency());
 
@@ -481,6 +523,7 @@ export function PaymentsPage() {
     setPayNotifyClient(false);
     setPayAmount("");
     setPayCurrency(baseCurrency);
+    setPayRequestId(newRequestId());
     setInlinePaymentOpen(true);
   };
 
@@ -649,6 +692,7 @@ export function PaymentsPage() {
           amount,
           currencyCode: invCurrency,
           sendClientNotification: payNotifyClient,
+          [CLIENT_REQUEST_ID_KEY]: payRequestId,
         });
         toast("Invoice payment recorded", "success");
       }
@@ -758,7 +802,7 @@ export function PaymentsPage() {
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 5,
-                    color: "#4f46e5",
+                    color: "var(--accent)",
                     fontWeight: 500,
                   }}
                 >
@@ -1210,7 +1254,7 @@ export function PaymentsPage() {
               <div
                 className="card pad"
                 style={{
-                  background: "#f8fafc",
+                  background: "var(--surface-subtle)",
                   border: "2px solid var(--ui-green)",
                   borderRadius: 8,
                   padding: "14px 16px",
@@ -1477,7 +1521,7 @@ export function PaymentsPage() {
               },
             },
           ]}
-          loading={paymentsQuery.isLoading}
+          loading={paymentsTable === null || paymentsQuery.isLoading}
           loadError={paymentsQuery.data ? undefined : paymentsQuery.error}
           onRetry={() => void paymentsQuery.refetch()}
           resourceLabel="Invoice Payments"
@@ -1494,7 +1538,7 @@ export function PaymentsPage() {
               alignItems: "center",
               justifyContent: "space-between",
               gap: 16,
-              background: "linear-gradient(90deg, #f0f9ff 0%, #ffffff 100%)",
+              background: "linear-gradient(90deg, var(--info-bg) 0%, var(--surface) 100%)",
             }}
           >
             <div>
@@ -1525,7 +1569,7 @@ export function PaymentsPage() {
             rowKey={(p) => p.sourceId}
             onQuickAdd={() => navigate({ to: "/checkout-links" })}
             quickAddTitle="Create a Checkout Link"
-            loading={checkoutPaymentsQuery.isLoading}
+            loading={checkoutTable === null || checkoutPaymentsQuery.isLoading}
             loadError={checkoutPaymentsQuery.data ? undefined : checkoutPaymentsQuery.error}
             onRetry={() => void checkoutPaymentsQuery.refetch()}
             server={{
@@ -1533,7 +1577,10 @@ export function PaymentsPage() {
               onQueryChange: setCheckoutTable,
               selectAll: () => allPayments(checkoutTable, true),
             }}
-            emptyMessage="No checkout link payments recorded yet. Create a Checkout Link to start collecting payments."
+            emptyMessage={checkoutLinkPaymentsEmptyMessage(
+              checkoutLinkRows.length,
+              checkoutLinksQuery.isLoading,
+            )}
             resourceLabel="Checkout Link Payments"
           />
         </div>
@@ -1656,7 +1703,7 @@ export function PaymentsPage() {
                   else toast(`Deleted ${rows.length} entries`, "success");
                 }
           }
-          loading={otherIncomesQuery.isLoading}
+          loading={otherTable === null || otherIncomesQuery.isLoading}
           loadError={otherIncomesQuery.data ? undefined : otherIncomesQuery.error}
           onRetry={() => void otherIncomesQuery.refetch()}
           emptyMessage="No other income recorded yet. Click [+] above to log non-invoice income."
@@ -1743,8 +1790,35 @@ export function PaymentsPage() {
               icon: <DollarSign size={14} />,
               onClick: (r) => setApplyingCreditNote(r),
             },
+            {
+              label: "Duplicate",
+              icon: <Copy size={14} />,
+              isVisible: (r) =>
+                canCreateCredits &&
+                !isMoneyOnAccountCreditType(
+                  (r as unknown as { creditType?: string | null }).creditType ??
+                    r.rawJson?.credit_type,
+                ),
+              onClick: async (r) => {
+                try {
+                  await apiSend(
+                    `/api/resources/creditNotes/${encodeURIComponent(r.sourceId)}/actions/duplicate`,
+                    "POST",
+                    {},
+                  );
+                  await Promise.all([
+                    qc.invalidateQueries({ queryKey: ["resources", "creditNotes"] }),
+                    qc.invalidateQueries({ queryKey: ["resources", "clients"] }),
+                    invalidateFinancialViews(qc),
+                  ]);
+                  toast("Credit note duplicated", "success");
+                } catch (err) {
+                  toast(`Could not duplicate credit note: ${(err as Error).message}`, "error");
+                }
+              },
+            },
           ]}
-          loading={creditNotesQuery.isLoading}
+          loading={creditTable === null || creditNotesQuery.isLoading}
           loadError={creditNotesQuery.data ? undefined : creditNotesQuery.error}
           onRetry={() => void creditNotesQuery.refetch()}
           emptyMessage="No credit notes found."
@@ -1839,6 +1913,7 @@ export function PaymentsPage() {
               qc.invalidateQueries({ queryKey: ["resources", "creditNotes"] }),
               qc.invalidateQueries({ queryKey: ["resources", "invoices"] }),
               qc.invalidateQueries({ queryKey: ["resources", "clients"] }),
+              invalidateFinancialViews(qc),
             ]);
             toast(`Applied ${money(amount, currencyCode)} from Credit Note #${cnNum}`, "success");
             setApplyingCreditNote(null);
@@ -1936,10 +2011,37 @@ function CreditNotePreviewModal({
   const amt = Number(creditNote.amount ?? (raw.amount as Raw | undefined)?.amount ?? 0);
   const desc = String(raw.description ?? raw.notes ?? "Credit Adjustment");
   const cType = String(raw.credit_type ?? creditNote.type ?? "overpayment");
+  const can = useCanRequest();
   const preview = creditNotePreviewLines(creditNote, {
     name: cType === "overpayment" ? "Invoice Overpayment Credit" : "Prepayment / Credit Note",
     description: desc,
   });
+  const hasLineProjects = preview.lines.some((l) => Boolean(l.projectSourceId));
+  const projectsQuery = useResourceList<GenericRow>("projects", undefined, {
+    list: { clientSourceId: creditNote.clientSourceId ?? undefined, includeArchived: true },
+    enabled:
+      hasLineProjects &&
+      Boolean(creditNote.clientSourceId) &&
+      can("GET", "/api/resources/projects"),
+  });
+  const projectNameById = useMemo(
+    () =>
+      new Map((projectsQuery.data ?? []).map((p) => [p.sourceId, String(p.title || p.sourceId)])),
+    [projectsQuery.data],
+  );
+  const previewLines = useMemo(
+    () =>
+      preview.lines.map((l) => ({
+        ...l,
+        ...(l.projectSourceId
+          ? {
+              projectName:
+                projectNameById.get(l.projectSourceId) ?? `Project #${l.projectSourceId}`,
+            }
+          : {}),
+      })),
+    [preview.lines, projectNameById],
+  );
 
   const docData: PaperDocumentData = {
     type: "credit_note",
@@ -1966,7 +2068,7 @@ function CreditNotePreviewModal({
       country: String(raw.country ?? ""),
     },
     // The credit's own lines and taxes (a taxable credit note), or one line for the amount.
-    lines: preview.lines,
+    lines: previewLines,
     subtotal: preview.totals.subtotal,
     taxes: preview.totals.taxes,
     total: preview.totals.total,
@@ -1976,7 +2078,7 @@ function CreditNotePreviewModal({
   };
 
   return (
-    <ModalBackdrop className="modal-overlay" onClose={onClose}>
+    <ModalBackdrop className="modal-overlay print-sheet" onClose={onClose}>
       <DialogBox
         onClose={onClose}
 
@@ -2004,7 +2106,7 @@ function CreditNotePreviewModal({
         </div>
         <div
           className="modal-body"
-          style={{ overflowY: "auto", background: "#f1f5f9", padding: 24 }}
+          style={{ overflowY: "auto", background: "var(--surface-muted)", padding: 24 }}
         >
           <PaperDocumentSheet
             data={docData}
@@ -2096,12 +2198,70 @@ function NewCreditNoteModal({
   const updateLine = (id: string, patch: Partial<CreditLineDraft>) =>
     setLines((ls) => ls.map((l) => (l.id === id ? { ...l, ...patch } : l)));
   const [notifyClient, setNotifyClient] = useState(false);
+  const [fromInvoiceId, setFromInvoiceId] = useState("");
+  const can = useCanRequest();
+  const canReadProjects = can("GET", "/api/resources/projects");
+  const canReadInvoices = can("GET", "/api/resources/invoices");
+  const baseCurrency = useBaseCurrency();
 
   const selectedClient = usePickedClient(clientSourceId || undefined);
   const clientDisplay =
     selectedClient?.organization ||
     [selectedClient?.firstName, selectedClient?.lastName].filter(Boolean).join(" ") ||
     "Client";
+
+  const projectsQuery = useResourceList<GenericRow>("projects", undefined, {
+    list: { clientSourceId: clientSourceId || undefined, includeArchived: editing },
+    enabled: Boolean(clientSourceId) && canReadProjects,
+  });
+  const invoicesQuery = useResourceList<InvoiceRow>("invoices", undefined, {
+    list: { clientSourceId: clientSourceId || undefined },
+    enabled: !editing && Boolean(clientSourceId) && canReadInvoices,
+  });
+  const clientInvoices = useMemo(
+    () =>
+      (invoicesQuery.data ?? []).filter(
+        (inv) => inv.clientSourceId === clientSourceId && Number(inv.visibilityState ?? 0) !== 1,
+      ),
+    [invoicesQuery.data, clientSourceId],
+  );
+  const existingLineProjectIds = useMemo(
+    () =>
+      editing
+        ? new Set(
+            creditNoteToDrafts(existing!)
+              .map((l) => l.projectSourceId)
+              .filter(Boolean),
+          )
+        : undefined,
+    [editing, existing],
+  );
+  const projectOptions = useMemo(
+    () =>
+      creditNoteProjectChoices(projectsQuery.data ?? [], {
+        clientSourceId,
+        creditCurrency: currencyCode,
+        clientCurrency: selectedClient?.currencyCode,
+        businessCurrency: baseCurrency,
+        keepIds: existingLineProjectIds,
+      }),
+    [
+      projectsQuery.data,
+      clientSourceId,
+      currencyCode,
+      selectedClient?.currencyCode,
+      baseCurrency,
+      existingLineProjectIds,
+    ],
+  );
+  const validProjectIds = useMemo(
+    () => new Set(projectOptions.map((p) => p.sourceId)),
+    [projectOptions],
+  );
+  useEffect(() => {
+    if (editing || !projectsQuery.data || (clientSourceId && !selectedClient)) return;
+    setLines((ls) => clearInvalidCreditLineProjects(ls, validProjectIds));
+  }, [editing, projectsQuery.data, clientSourceId, selectedClient, validProjectIds]);
 
   return (
     <Modal
@@ -2167,7 +2327,9 @@ function NewCreditNoteModal({
             disabled={editing}
             onChange={(id, cl) => {
               setClientSourceId(id);
+              setFromInvoiceId("");
               if (cl?.currencyCode) setCurrencyCode(cl.currencyCode);
+              setLines((ls) => clearInvalidCreditLineProjects(ls, new Set()));
             }}
           />
         </Field>
@@ -2202,7 +2364,20 @@ function NewCreditNoteModal({
             className="select"
             value={currencyCode}
             disabled={editing}
-            onChange={(e) => setCurrencyCode(e.target.value)}
+            onChange={(e) => {
+              const nextCurrency = e.target.value;
+              setCurrencyCode(nextCurrency);
+              if (!projectsQuery.data) return;
+              const nextChoices = creditNoteProjectChoices(projectsQuery.data, {
+                clientSourceId,
+                creditCurrency: nextCurrency,
+                clientCurrency: selectedClient?.currencyCode,
+                businessCurrency: baseCurrency,
+              });
+              setLines((ls) =>
+                clearInvalidCreditLineProjects(ls, new Set(nextChoices.map((p) => p.sourceId))),
+              );
+            }}
           >
             {currencyOptions(currencyCode, defaultCurrency()).map((c) => (
               <option key={c} value={c}>
@@ -2211,6 +2386,47 @@ function NewCreditNoteModal({
             ))}
           </select>
         </Field>
+        {!editing && clientInvoices.length > 0 && (
+          <Field label="Copy Lines From Invoice">
+            <select
+              className="select"
+              aria-label="Copy lines from invoice"
+              value={fromInvoiceId}
+              onChange={(e) => {
+                const invId = e.target.value;
+                setFromInvoiceId(invId);
+                const inv = clientInvoices.find((i) => i.sourceId === invId);
+                if (!inv) return;
+                const invCurrency = (inv.currencyCode || currencyCode).toUpperCase();
+                setCurrencyCode(invCurrency);
+                const nextValid = projectsQuery.data
+                  ? new Set(
+                      creditNoteProjectChoices(projectsQuery.data, {
+                        clientSourceId,
+                        creditCurrency: invCurrency,
+                        clientCurrency: selectedClient?.currencyCode,
+                        businessCurrency: baseCurrency,
+                      }).map((p) => p.sourceId),
+                    )
+                  : undefined;
+                setLines(creditDraftsFromInvoice(inv, nextValid));
+                setDescription((prev) =>
+                  !prev.trim() || prev.startsWith("Credit for Invoice #")
+                    ? `Credit for Invoice #${inv.invoiceNumber || inv.sourceId}`
+                    : prev,
+                );
+              }}
+            >
+              <option value="">None (enter lines manually)</option>
+              {clientInvoices.map((inv) => (
+                <option key={inv.sourceId} value={inv.sourceId}>
+                  #{inv.invoiceNumber || inv.sourceId} —{" "}
+                  {money(inv.amount, inv.currencyCode || baseCurrency)}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
         <TextField
           label="Description"
           value={description}
@@ -2325,6 +2541,33 @@ function NewCreditNoteModal({
                   </button>
                 )}
               </div>
+              {canReadProjects && (
+                <select
+                  className="select"
+                  style={{ gridColumn: "1 / -1" }}
+                  aria-label={`Line ${idx + 1} project`}
+                  value={l.projectSourceId}
+                  disabled={!clientSourceId || (projectOptions.length === 0 && !l.projectSourceId)}
+                  onChange={(e) => updateLine(l.id, { projectSourceId: e.target.value })}
+                >
+                  <option value="">
+                    {!clientSourceId
+                      ? "No Project (select a client first)"
+                      : projectOptions.length === 0 && !l.projectSourceId
+                        ? `No projects in ${currencyCode}`
+                        : "No Project"}
+                  </option>
+                  {projectOptions.map((p) => (
+                    <option key={p.sourceId} value={p.sourceId}>
+                      {p.title || p.sourceId}
+                    </option>
+                  ))}
+                  {l.projectSourceId &&
+                    !projectOptions.some((p) => p.sourceId === l.projectSourceId) && (
+                      <option value={l.projectSourceId}>Project #{l.projectSourceId}</option>
+                    )}
+                </select>
+              )}
             </div>
           );
         })}
@@ -2558,7 +2801,7 @@ function ApplyCreditToInvoiceModal({
             onChange={setAmount}
           />
           {amountError && (
-            <div style={{ color: "var(--danger, #b91c1c)", fontSize: 12.5, marginTop: 4 }}>
+            <div style={{ color: "var(--danger)", fontSize: 12.5, marginTop: 4 }}>
               {amountError}
             </div>
           )}
@@ -2699,7 +2942,7 @@ function ImportPaymentsCsvModal({
           style={{
             margin: "8px 0 0",
             paddingLeft: 18,
-            color: "var(--danger, #b91c1c)",
+            color: "var(--danger)",
             fontSize: 12.5,
           }}
         >
@@ -2848,7 +3091,7 @@ export function OnlinePaymentsPage() {
                 width: 44,
                 height: 44,
                 borderRadius: 10,
-                background: "#e2e8f0",
+                background: "var(--surface-muted)",
                 color: "var(--ui-navy)",
                 display: "grid",
                 placeItems: "center",
@@ -2907,8 +3150,8 @@ export function OnlinePaymentsPage() {
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            background: "#ffffff",
-            border: "1px solid #cbd5e1",
+            background: "var(--surface)",
+            border: "1px solid var(--border-strong)",
             borderRadius: 6,
             padding: "6px 12px",
             marginBottom: 14,
@@ -2948,7 +3191,7 @@ export function OnlinePaymentsPage() {
             onClick={() => setFilterDrawerOpen((v) => !v)}
             style={{
               border: 0,
-              background: filterDrawerOpen ? "#f1f5f9" : "transparent",
+              background: filterDrawerOpen ? "var(--surface-hover)" : "transparent",
               color: "var(--ui-navy)",
               fontWeight: 700,
               fontSize: 13.5,
@@ -3316,7 +3559,18 @@ type CheckoutLinkRow = GenericRow & {
   active?: boolean | number | null;
 };
 
+function useCheckoutUrl() {
+  const current = useMyBusinesses().data?.data.find((b) => b.current);
+  // Until the business list loads, Copy and Open ask the server for the link (fetchShareLink).
+  return (slug: string) => {
+    if (!current || slug.length < 16) return "";
+    const suffix = current.primary ? "" : `?business=${encodeURIComponent(current.businessId)}`;
+    return `${window.location.origin}/checkout/${encodeURIComponent(slug)}${suffix}`;
+  };
+}
+
 export function CheckoutLinksPage() {
+  const checkoutUrl = useCheckoutUrl();
   const navigate = useNavigate();
   const toast = useToast();
   const baseCurrency = useBaseCurrency();
@@ -3360,9 +3614,7 @@ export function CheckoutLinksPage() {
   /** Only long random slugs resolve publicly (the server ignores short or guessable ones). */
   const getCheckoutUrl = (link: CheckoutLinkRow): string | null => {
     const slug = getSlugValue(link);
-    return slug && slug !== link.sourceId && slug.length >= 16
-      ? `${window.location.origin}/checkout/${slug}`
-      : null;
+    return slug !== link.sourceId ? checkoutUrl(slug) || null : null;
   };
 
   /** The public URL: the link's own slug when it's unguessable, otherwise a server-issued share token. */
@@ -3434,7 +3686,7 @@ export function CheckoutLinksPage() {
             {url ? (
               <code
                 style={{
-                  background: "#f1f5f9",
+                  background: "var(--surface-muted)",
                   padding: "3px 8px",
                   borderRadius: 4,
                   fontSize: 12,
@@ -3700,7 +3952,10 @@ function CheckoutLinkModal({
   }, [name, initial?.urlSlug, randomSuffix]);
 
   // Older/imported links can have short slugs that the public route ignores; those get a share token instead.
-  const shareUrl = slug.length >= 16 ? `${window.location.origin}/checkout/${slug}` : "";
+  // A new (unsaved) link cannot be copied yet (#1090): copying before creation gives a 404 URL,
+  // and editing the item name before saving would invalidate any pre-copied slug.
+  const checkoutUrl = useCheckoutUrl();
+  const shareUrl = checkoutModalShareUrl(initial, checkoutUrl);
 
   return (
     <Modal
@@ -3778,9 +4033,12 @@ function CheckoutLinkModal({
               className="input"
               readOnly
               value={
-                shareUrl || "Save, then use Copy Checkout Link in the list to get this link's URL"
+                shareUrl ||
+                (initial
+                  ? "Save, then use Copy Checkout Link in the list to get this link's URL"
+                  : "Save to create this checkout link, then use Copy Checkout Link in the list to get its URL")
               }
-              style={{ flex: 1, background: "#f8fafc" }}
+              style={{ flex: 1, background: "var(--surface-subtle)" }}
             />
             <button
               type="button"

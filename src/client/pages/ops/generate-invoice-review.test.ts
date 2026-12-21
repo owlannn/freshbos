@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
   DEFAULT_REVIEW,
-  hoursLabel,
   rangeDates,
   rankClientsForInvoicing,
   reviewBody,
@@ -112,12 +111,6 @@ describe("the client step", () => {
     expect(ranked.map((r) => r.client.sourceId)).toEqual(["y", "z", "a", "b"]);
     expect(ranked[1].summary?.amount).toBe(100);
     expect(ranked[2].summary).toBeUndefined();
-  });
-
-  it("shows hours as h and m", () => {
-    expect(hoursLabel(9000)).toBe("2h 30m");
-    expect(hoursLabel(3599)).toBe("1h 00m");
-    expect(hoursLabel(0)).toBe("0h 00m");
   });
 });
 

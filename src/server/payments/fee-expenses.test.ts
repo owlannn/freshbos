@@ -259,3 +259,46 @@ describe("processing fees as expenses", () => {
     expect(r.status).toBe(400);
   });
 });
+
+describe("how many fee expenses saving adds (#785)", () => {
+  const preview = (from: string) =>
+    t.request("GET", `/api/settings/payment-options/fee-expenses-preview?from=${from}`);
+
+  it("counts the payments switching it on would record, and records that many", async () => {
+    order("stripe-1", "2026-03-01", "3.20");
+    order("stripe-2", "2026-04-01", "2.10");
+    order("paypal-3", "2026-04-02", "3.98", { gateway: "PayPal" });
+    order("stripe-4", "2026-04-03", "0.00");
+    order("stripe-5", "2026-04-04", null);
+    order("stripe-6", "2026-04-05", "0.001"); // rounds to zero
+    order("12345", "2026-04-05", "9.99"); // imported from FreshBooks
+    const r = await preview("2026-04-01");
+    expect(r.status).toBe(200);
+    expect(r.json.data).toEqual({ from: "2026-04-01", count: 2 });
+    expect((await preview("2026-03-01")).json.data.count).toBe(3);
+    await switchOn("2026-04-01");
+    expect(fees()).toHaveLength(2);
+    // Those now have their expense.
+    expect((await preview("2026-03-01")).json.data.count).toBe(1);
+  });
+
+  it("refuses a date that isn't one", async () => {
+    expect((await preview("2026-02-30")).status).toBe(400);
+    expect((await preview("")).status).toBe(400);
+  });
+
+  it("is for owners and admins", async () => {
+    const { checkApiEndpointPermission } = await import("../../shared/api-permissions");
+    const { resolveMemberPermissions } = await import("../services/auth-service");
+    const path = "/api/settings/payment-options/fee-expenses-preview";
+    const allowed = (role: "owner" | "admin" | "manager" | "employee" | "contractor") =>
+      checkApiEndpointPermission("GET", path, {
+        ...resolveMemberPermissions(role, undefined),
+        role,
+      }).allowed;
+    expect(allowed("owner")).toBe(true);
+    expect(allowed("admin")).toBe(true);
+    for (const role of ["manager", "employee", "contractor"] as const)
+      expect(allowed(role), role).toBe(false);
+  });
+});

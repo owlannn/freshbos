@@ -1,4 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { giveNewBankAccountLedgerAccount } from "../banking/ledger-account";
 import { nonPrimaryBusinessId } from "../business-context";
 import type { DatabaseClient } from "../../db/client";
 import {
@@ -34,6 +35,7 @@ import {
   simplefinTransactionId,
 } from "../../shared/simplefin-ids";
 import {
+  dropOneWayTransfer,
   forgetBankTransaction,
   isBankTransactionReconciled,
   nonExpenseMatchedTransactionIds,
@@ -48,7 +50,14 @@ import { createTypedResource } from "../repositories/resources";
 import { multipleMatchIds } from "../repositories/bank-match-records";
 import { lookalikeManualExpense } from "../repositories/expense-duplicates";
 import { businessDate, readSettings } from "../settings-store";
-import { parseCsvStatement } from "./bank-statement-csv";
+import { isRealIsoDate } from "../../shared/iso-date";
+import {
+  detectDecimalComma,
+  MAX_STATEMENT_ROWS,
+  parseCsvStatement,
+  parseMoneyCell,
+  tooManyStatementRows,
+} from "./bank-statement-csv";
 import type { AmountSign, CsvStatementParse } from "./bank-statement-csv";
 
 export type MerchantRule = {
@@ -901,6 +910,7 @@ export function runExpenseCategorizer(
       .map((c) => [c.sourceId, c]),
   );
   let bankTransactionsCategorized = 0;
+  let createdExpensesCount = 0;
   // Transactions matched to a payment or marked as a transfer, owner's equity or loan never become expenses.
   const otherwiseMatched = nonExpenseMatchedTransactionIds(db);
   for (const tx of db.select().from(bankTransactions).all()) {
@@ -917,38 +927,33 @@ export function runExpenseCategorizer(
       amount: tx.amount,
       currencyCode: tx.currencyCode,
     });
-    bankTransactionsCategorized++;
-    if (dryRun) continue;
-
-    let matchedExpId = tx.matchedExpenseSourceId;
-    let hold: Record<string, unknown> | null = null;
-    // A transfer or card payment held back for review stays unmatched.
     const conn = tx.bankConnectionSourceId
       ? connectionsById.get(tx.bankConnectionSourceId)
       : undefined;
-    if (
-      !matchedExpId &&
+    // A transfer or card payment held back for review stays unmatched.
+    const canBecomeExpense =
+      !tx.matchedExpenseSourceId &&
       Number(tx.amount) > 0 &&
       !reviewReasonOf(tx.rawJson) &&
       !recordWasDeleted(tx.rawJson) &&
-      canAutoCreateExpense(db, tx.date)
-    ) {
-      // An expense entered by hand for the same spending: held with a Match suggestion (#301).
-      hold = duplicateHold(db, {
-        date: tx.date,
-        amount: Math.abs(Number(tx.amount)),
-        currencyCode: tx.currencyCode || conn?.currencyCode || defaults.baseCurrency,
-        merchant: tx.merchant || cleanMerchantDisplayName(tx.description),
-      });
-    }
-    if (
-      !hold &&
-      !matchedExpId &&
-      Number(tx.amount) > 0 &&
-      !reviewReasonOf(tx.rawJson) &&
-      !recordWasDeleted(tx.rawJson) &&
-      canAutoCreateExpense(db, tx.date)
-    ) {
+      canAutoCreateExpense(db, tx.date);
+    // An expense entered by hand for the same spending: held with a Match suggestion (#301).
+    const hold = canBecomeExpense
+      ? duplicateHold(db, {
+          date: tx.date,
+          amount: Math.abs(Number(tx.amount)),
+          currencyCode: tx.currencyCode || conn?.currencyCode || defaults.baseCurrency,
+          merchant: tx.merchant || cleanMerchantDisplayName(tx.description),
+        })
+      : null;
+    // One that stays held only counts when its category changes, or it would be counted on every run.
+    if (!predicted || canBecomeExpense || rawObj.predictedCategoryName !== pred.categoryName)
+      bankTransactionsCategorized++;
+    if (canBecomeExpense && !hold) createdExpensesCount++;
+    if (dryRun) continue;
+
+    let matchedExpId = tx.matchedExpenseSourceId;
+    if (canBecomeExpense && !hold) {
       matchedExpId = createExpenseFromBankTx(db, {
         txSourceId: tx.sourceId,
         date: tx.date || todayISO(defaults.timezone),
@@ -989,6 +994,8 @@ export function runExpenseCategorizer(
     categorizedCount,
     taxBackfilledCount,
     bankTransactionsCategorized,
+    /** Expenses made from those bank transactions (or that would be, in a dry run). */
+    createdExpensesCount,
     rulesCount: model.totalRules,
     sampleRules: model.sampleRules.slice(0, 15),
     categorizedItems: categorizedItems.slice(0, 50),
@@ -1033,6 +1040,8 @@ export function createExpenseFromBankTx(
   // Lock Date (#211): every expense made from a bank line passes here, so none lands in a closed
   // period. Automatic callers check `canAutoCreateExpense` first and leave such lines unmatched.
   assertDateUnlocked(db, opts.date, "expense");
+  // The line gets this expense: a dead one-way transfer link would outlive it (and block a restore).
+  dropOneWayTransfer(db, opts.txSourceId);
   // "local-" ids mark records created in Freshbos; FreshBooks imports never touch them.
   const expId = `local-bank-${crypto.randomUUID()}`;
   const nowFb = new Date().toISOString().replace("T", " ").slice(0, 19);
@@ -1153,47 +1162,54 @@ function slugify(value: string | null | undefined): string {
 // B. OFX / QFX / QBO & CSV Statement Parser
 // ============================================================================
 
-function normalizeDateString(raw: string, timeZone: string): string {
-  const s = (raw || "").trim();
-  if (!s) return todayISO(timeZone);
+const MONTHS =
+  "january february march april may june july august september october november december".split(
+    " ",
+  );
 
-  // OFX YYYYMMDD[HHMMSS...]
-  const ofxMatch = s.match(/^(\d{4})(\d{2})(\d{2})/);
-  if (ofxMatch) {
-    return `${ofxMatch[1]}-${ofxMatch[2]}-${ofxMatch[3]}`;
+function statementDate(raw: string, line: number): string {
+  const s = raw.trim();
+  function checked(year: string, month: string, day: string) {
+    const iso = `${year.length === 2 ? "20" + year : year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`;
+    if (isRealIsoDate(iso)) return iso;
+    return invalid();
   }
-
-  // ISO YYYY-MM-DD
-  const isoMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (isoMatch) {
-    return `${isoMatch[1]}-${isoMatch[2].padStart(2, "0")}-${isoMatch[3].padStart(2, "0")}`;
+  function invalid(): never {
+    throw new Error(
+      `Row ${line} has an invalid date (${s || "missing"}). Fix it before importing.`,
+    );
   }
-
-  // DD.MM.YYYY (dotted dates are day-first)
-  const dotMatch = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{2,4})/);
-  if (dotMatch) {
-    const year = dotMatch[3].length === 2 ? `20${dotMatch[3]}` : dotMatch[3];
-    return `${year}-${dotMatch[2].padStart(2, "0")}-${dotMatch[1].padStart(2, "0")}`;
+  // OFX may append a partial time, fractional seconds or just a timezone to the posting day.
+  const compact = s.match(/^(\d{4})(\d{2})(\d{2})(?:\d{2}){0,3}(?:\.\d+)?(?:\[[^\]]+\])?$/);
+  if (compact) return checked(compact[1], compact[2], compact[3]);
+  const date = s.replace(/[T\s]\d{1,2}:\d{2}.*$/i, "").trim();
+  const iso = date.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (iso) return checked(iso[1], iso[2], iso[3]);
+  const numeric = date.match(/^(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})$/);
+  if (numeric) {
+    const [, first, sep, second, year] = numeric;
+    return sep === "." || Number(first) > 12
+      ? checked(year, second, first)
+      : checked(year, first, second);
   }
-
-  // MM/DD/YYYY or DD/MM/YYYY
-  const slashMatch = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})/);
-  if (slashMatch) {
-    let year = slashMatch[3];
-    if (year.length === 2) year = `20${year}`;
-    const p1 = Number(slashMatch[1]);
-    const p2 = Number(slashMatch[2]);
-    // If p1 > 12, it's DD/MM/YYYY
-    const month = p1 > 12 ? p2 : p1;
-    const day = p1 > 12 ? p1 : p2;
-    return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+  const named = date
+    .toLowerCase()
+    .replace(/^(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+/, "")
+    .replace(/\bsept\b/, "sep")
+    .match(/^([a-z]+|\d{1,4})[\s./-]+([a-z]+|\d{1,2}),?[\s./-]+(\d{1,4})$/);
+  if (named) {
+    const [, first, second, last] = named;
+    const yearFirst = /^\d{4}$/.test(first);
+    const [name, day] = /^\d/.test(first) ? [second, yearFirst ? last : first] : [first, second];
+    const month = MONTHS.findIndex((m) => m === name || m.slice(0, 3) === name);
+    const year = yearFirst ? first : last;
+    return checked(
+      year.length === 2 && Number(year) >= 50 ? "19" + year : year,
+      String(month + 1),
+      day,
+    );
   }
-
-  const parsed = new Date(s);
-  if (!Number.isNaN(parsed.getTime())) {
-    return todayISO(timeZone, parsed);
-  }
-  return todayISO(timeZone);
+  return invalid();
 }
 
 /** OFX transaction types that are money in, used only when a file's amounts carry no sign. */
@@ -1254,7 +1270,6 @@ export function parseStatementRaw(
   transactions: ParsedStatementTransaction[];
 } {
   const content = (payload.content || "").trim();
-  const statementTz = businessTimezone(db);
   const ext = (payload.filename || "").toLowerCase();
   const isOfx =
     payload.format === "ofx" ||
@@ -1313,19 +1328,27 @@ export function parseStatementRaw(
       getBankingDefaults(db).baseCurrency
     ).toUpperCase();
     const balStr = extractOfxTag(content, "BALAMT");
-    const ledgerBalance = balStr !== null && !Number.isNaN(Number(balStr)) ? Number(balStr) : null;
-
-    const parts = content.split(/<STMTTRN>/i).slice(1);
+    const parts = content
+      .split(/<STMTTRN>/i)
+      .slice(1)
+      .map((part) => part.split(/<\/STMTTRN>|<\/BANKTRANLIST>/i)[0]);
+    if (parts.length > MAX_STATEMENT_ROWS) throw tooManyStatementRows();
+    const amounts = parts.map((block) => extractOfxTag(block, "TRNAMT") ?? "");
+    const decimalComma = detectDecimalComma([...amounts, balStr ?? ""]);
+    const ledgerBalance = parseMoneyCell(balStr ?? "", decimalComma, currencyCode);
     const transactions: ParsedStatementTransaction[] = [];
-    const ofxSigned = parts.some((part) => /<TRNAMT>\s*-/i.test(part));
+    const parsedAmounts = amounts.map((amount, idx) => {
+      const value = parseMoneyCell(amount, decimalComma, currencyCode);
+      if (value === null) throw new Error(`Row ${idx + 1} has an invalid amount.`);
+      return value;
+    });
+    const ofxSigned = parsedAmounts.some((amount) => amount < 0);
 
     for (let idx = 0; idx < parts.length; idx++) {
-      const rawBlock = parts[idx].split(/<\/STMTTRN>|<\/BANKTRANLIST>/i)[0];
+      const rawBlock = parts[idx];
       const trnType = (extractOfxTag(rawBlock, "TRNTYPE") || "DEBIT").toUpperCase();
-      const dtPosted = normalizeDateString(extractOfxTag(rawBlock, "DTPOSTED") || "", statementTz);
-      const trnAmtRaw = Number(
-        (extractOfxTag(rawBlock, "TRNAMT") || "0").replaceAll(/[^0-9.-]/g, ""),
-      );
+      const dtPosted = statementDate(extractOfxTag(rawBlock, "DTPOSTED") ?? "", idx + 1);
+      const trnAmtRaw = parsedAmounts[idx];
       // A made-up id when the bank gives none: the amount in the currency's decimals, so two lines
       // that differ by a fils differ (#601). The id older imports made, at 2 decimals, still
       // matches the line they stored.
@@ -1392,10 +1415,11 @@ export function parseStatementRaw(
     payload.defaultCurrency || getBankingDefaults(db).baseCurrency
   ).toUpperCase();
   const transactions: ParsedStatementTransaction[] = [];
-  const csv = parseCsvStatement(content, payload.amountSign ?? "auto");
+  const csv = parseCsvStatement(content, payload.amountSign ?? "auto", currencyCode);
+  if (csv.rows.length > MAX_STATEMENT_ROWS) throw tooManyStatementRows();
 
   for (const row of csv.rows) {
-    const date = normalizeDateString(row.rawDate, statementTz);
+    const date = statementDate(row.rawDate, row.line);
     const description = row.description || row.merchant || "Bank Transaction";
     const merchant = cleanMerchantDisplayName(row.merchant || description);
     const rowCurrency = (row.currency || currencyCode).toUpperCase();
@@ -1503,6 +1527,7 @@ export function parseAndImportBankStatement(
         },
       })
       .run();
+    giveNewBankAccountLedgerAccount(db, connectionSourceId);
     conn = db
       .select()
       .from(bankConnections)
@@ -1661,7 +1686,11 @@ export function parseAndImportBankStatement(
       .set({
         lastSyncedAt: nowIso,
         ...(parsed.ledgerBalance !== null
-          ? { balance: storedMoney(parsed.ledgerBalance, parsed.currencyCode) }
+          ? {
+              balance: storedMoney(parsed.ledgerBalance, parsed.currencyCode),
+              // The one the account was added with is out of date (see bankConnectionRow).
+              rawJson: { ...(isRecord(conn.rawJson) ? conn.rawJson : {}), balance: undefined },
+            }
           : {}),
       })
       .where(eq(bankConnections.sourceId, connectionSourceId))
@@ -2316,7 +2345,7 @@ async function fetchAndImportSimpleFinAccounts(
     const currency = (
       acct.currency && /^[A-Za-z]{3}$/.test(acct.currency) ? acct.currency : defaults.baseCurrency
     ).toUpperCase();
-    const balance = storedMoney(acct.balance ?? 0, currency);
+    const balance = acct.balance == null ? null : storedMoney(acct.balance, currency);
     // SimpleFIN doesn't give the account's last digits (its id is not an account number).
     const mask = null;
     // Nor its type: it is guessed from the name once, and then kept, so that a type changed in
@@ -2368,6 +2397,7 @@ async function fetchAndImportSimpleFinAccounts(
         },
       })
       .run();
+    if (!current) giveNewBankAccountLedgerAccount(db, connId);
     await storeBankCredentials(db, connId, "simplefin", { accessUrl });
 
     for (const tx of acct.transactions ?? []) {
@@ -2961,7 +2991,8 @@ export async function exchangePlaidPublicToken(
     taken.add(connId);
     const acctName = plaidAccountName(acct);
     const currency = (acct.balances?.iso_currency_code || defaults.baseCurrency).toUpperCase();
-    const balance = storedMoney(acct.balances?.current ?? 0, currency);
+    const current = acct.balances?.current;
+    const balance = current == null ? null : storedMoney(current, currency);
     const prevRaw = isRecord(existing?.rawJson) ? existing.rawJson : {};
     const relinked = Boolean(existing && prevRaw.itemId && prevRaw.itemId !== itemId);
 
@@ -3031,6 +3062,7 @@ export async function exchangePlaidPublicToken(
           rawJson: connRaw,
         })
         .run();
+      giveNewBankAccountLedgerAccount(db, connId);
     }
     await storeBankCredentials(db, connId, "plaid", { accessToken });
 
@@ -3302,6 +3334,7 @@ export async function addPlaidItemAccounts(
           rawJson: connRaw,
         })
         .run();
+      giveNewBankAccountLedgerAccount(db, connId);
     }
     await storeBankCredentials(db, connId, "plaid", { accessToken: secret.accessToken });
     added.push(connId);

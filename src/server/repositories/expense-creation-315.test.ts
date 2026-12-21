@@ -4,11 +4,11 @@
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as schema from "../../db/schema";
-import { splitExpenseTotal } from "../../shared/expense-tax";
+import { expenseTaxesOnSubtotal, splitExpenseTotal } from "../../shared/expense-tax";
 import { getBusinessProfile, writeSettingsSection } from "../settings-store";
 import { createTestApp } from "../test-utils";
 import { runReport } from "./reports";
-import { createTypedResource } from "./resources";
+import { createTypedResource, updateTypedResource } from "./resources";
 
 let t: ReturnType<typeof createTestApp> | undefined;
 afterEach(() => {
@@ -27,6 +27,28 @@ function setup() {
 const any = (v: unknown) => v as Record<string, any>;
 
 describe("expense creation (#315)", () => {
+  it("rounds pre-tax expense rates as the form does on create and edit", () => {
+    const db = setup();
+    const fields = { taxInclusive: false, taxName1: "Sales Tax", taxPercent1: "1.005" };
+    const created = any(
+      createTypedResource(db, "expenses", { ...fields, vendor: "Paper Co", amount: "100.00" }),
+    );
+    const edited = any(
+      updateTypedResource(db, "expenses", created.sourceId, { ...fields, amount: "300.00" }),
+    );
+    for (const [expense, subtotal, tax, total] of [
+      [created, "100.00", "1.01", "101.01"],
+      [edited, "300.00", "3.02", "303.02"],
+    ] as const) {
+      const form = expenseTaxesOnSubtotal(subtotal, [
+        { name: fields.taxName1, percent: fields.taxPercent1 },
+      ]);
+      expect(form[0].amount).toBe(tax);
+      expect(expense.taxes[0].taxAmount ?? expense.taxes[0].amount).toBe(form[0].amount);
+      expect(expense.amount).toBe(total);
+    }
+  });
+
   it("splits a tax-included compound total the same in the form and the API", () => {
     const db = setup();
     createTypedResource(db, "taxes", { name: "GST", amount: "5" });

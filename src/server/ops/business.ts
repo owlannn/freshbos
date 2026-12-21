@@ -11,8 +11,10 @@ import {
   getTeamMemberByUserId,
   ROLE_DEFINITIONS,
   TeamMemberError,
+  updateTeamMemberRecord,
 } from "../services/auth-service";
 import { markHasPassword } from "../services/auth-store";
+import { deleteUserSubscriptions } from "../notifications/push";
 import { sendSignInEmailConfirmation } from "./auth";
 import { computeNeedsSetup } from "./session";
 import { establishBusiness, SetupInput } from "./setup";
@@ -56,7 +58,7 @@ export const BusinessProfileUpdateInput = z.object({
 export const updateProfile = defineOp({
   access: "session",
   input: BusinessProfileUpdateInput,
-  run: (ctx, body) => {
+  run: async (ctx, body) => {
     const auth = ctx.session!;
     if (auth.member.level < ROLE_DEFINITIONS.admin.level) {
       throw new OpError(403, "Only owners and admins can change the business profile");
@@ -66,6 +68,8 @@ export const updateProfile = defineOp({
     if (body.timezone && !isValidTimezone(body.timezone))
       throw new OpError(400, "Unknown timezone");
     const profile = updateBusinessProfile(ctx.db, body as Record<string, string>);
+    // Other businesses' menus list this one by name (#861).
+    if (body.name) await ctx.services.identity.setBusinessName(profile.name);
     ctx.services.recordEvent("business_profile.update", "settings-api", {
       userSourceId: auth.userSourceId,
       fields: Object.keys(body),
@@ -85,17 +89,24 @@ export const listBusinesses = defineOp({
     const current = await ctx.services.identity.businessId();
     const list = await ctx.services.identity.listBusinessesOf(auth.userSourceId);
     const name = getBusinessProfile(ctx.db).name;
-    const data = list.map((b) => ({
-      ...b,
-      name: b.businessId === current ? name || b.name : b.name,
-      current: b.businessId === current,
-    }));
+    // The directory's copy of this business's name can be stale (named at its first start, before
+    // setup, or renamed since): put it right, so the person's other businesses list it too (#861).
+    const listed = list.find((b) => b.businessId === current);
+    if (name && listed && listed.name !== name) await ctx.services.identity.setBusinessName(name);
+    const switches = mayListOtherBusinesses(auth);
+    const data = list
+      .filter((b) => switches || b.businessId === current || b.status === "invited")
+      .map((b) => ({
+        ...b,
+        name: b.businessId === current ? name || b.name : b.name,
+        current: b.businessId === current,
+      }));
     return {
       ok: true as const,
       data,
       current,
       activeBusiness: data.find((b) => b.current) ?? null,
-      canCreate: ownsABusiness(auth, list),
+      canCreate: mayCreateBusiness(auth),
     };
   },
 });
@@ -103,18 +114,21 @@ export const listBusinesses = defineOp({
 export const CreateBusinessInput = SetupInput.shape.business;
 
 /**
- * Who may create a business (Wes's decision on #290): an Owner of at least one business on the
- * install, from any business they're in. Someone who is only an employee or contractor everywhere
- * can't.
+ * Who may create a business: a member with Create New Business Entities in this business. Owners
+ * always have it (Wes's decision on #290: any Owner can create a business); an owner can give it to
+ * someone else. It's checked here, in the business they're in: an owner of another business who is
+ * only a contractor here creates theirs from the business they own.
  */
-function ownsABusiness(
-  auth: NonNullable<OpContext["session"]>,
-  memberships: Array<{ status: string; roleLabel: string | null }>,
-): boolean {
-  if (auth.member.role === "owner") return true;
-  return memberships.some(
-    (b) => b.status === "active" && b.roleLabel === ROLE_DEFINITIONS.owner.label,
-  );
+function mayCreateBusiness(auth: NonNullable<OpContext["session"]>): boolean {
+  return auth.member.permissions.capabilities.canCreateBusiness === true;
+}
+
+/**
+ * Switch & Manage Multiple Businesses: without it, this business's switcher lists only this
+ * business (and invitations, which the inviting business answers). Every role has it by default.
+ */
+function mayListOtherBusinesses(auth: NonNullable<OpContext["session"]>): boolean {
+  return auth.member.permissions.capabilities.canManageMultipleBusinesses === true;
 }
 
 /**
@@ -133,15 +147,24 @@ export const EmailSetup = z
     smtpPass: z.string().max(1024),
     smtpFrom: z.string().max(320),
     apiKey: z.string().max(1024),
+    transportChangedByRole: z.literal("owner"),
   })
   .partial();
 export type EmailSetup = z.infer<typeof EmailSetup>;
 
 /** This business's email setup, to copy into a new business (only what is set). */
-export function emailSetupToCopy(db: OpContext["db"]): EmailSetup | null {
+export function emailSetupToCopy(
+  db: OpContext["db"],
+  { includeOwnerConfirmation = false }: { includeOwnerConfirmation?: boolean } = {},
+): EmailSetup | null {
   const emails = (readSettings(db) as Record<string, any>).emails ?? {};
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(EmailSetup.shape) as Array<keyof EmailSetup>) {
+    if (key === "transportChangedByRole") {
+      if (includeOwnerConfirmation && emails.transportChangedByRole === "owner")
+        out.transportChangedByRole = "owner";
+      continue;
+    }
     const value = emails[key];
     if (typeof value === "string" ? value.trim() !== "" : typeof value === "boolean")
       out[key] = typeof value === "string" ? value.trim() : value;
@@ -154,7 +177,8 @@ export function emailSetupToCopy(db: OpContext["db"]): EmailSetup | null {
 }
 
 /**
- * POST /api/businesses: anyone signed in creates another business, with themselves as its owner. The route
+ * POST /api/businesses: a member with Create New Business Entities creates another business, with
+ * themselves as its owner. The route
  * then sets it up in its own Durable Object (initialize).
  */
 export const createBusiness = defineOp({
@@ -165,8 +189,11 @@ export const createBusiness = defineOp({
     // A personal access token or a connected app acts in this business only: never makes another.
     if (auth.apiTokenId || auth.oauthGrantId)
       throw new OpError(403, "Create a business while signed in to Freshbos.");
-    if (!ownsABusiness(auth, await ctx.services.identity.listBusinessesOf(auth.userSourceId)))
-      throw new OpError(403, "Only an owner of a business can create another business.");
+    if (!mayCreateBusiness(auth))
+      throw new OpError(
+        403,
+        "You don't have permission to create a business from this one (Create New Business Entities).",
+      );
     const created = await ctx.services.identity.createBusiness(auth.userSourceId, input.name);
     ctx.services.recordEvent("business.created", "settings-api", {
       userSourceId: auth.userSourceId,
@@ -179,7 +206,10 @@ export const createBusiness = defineOp({
       businessId: created.businessId,
       /** For the new business's own setup (src/routes/api/businesses.ts); never sent to the browser. */
       // Only someone who manages this business's settings takes its mail server along.
-      emails: auth.member.level >= ROLE_DEFINITIONS.admin.level ? emailSetupToCopy(ctx.db) : null,
+      emails:
+        auth.member.level >= ROLE_DEFINITIONS.admin.level
+          ? emailSetupToCopy(ctx.db, { includeOwnerConfirmation: auth.member.role === "owner" })
+          : null,
       owner: {
         firstName: auth.member.firstName || auth.member.fullName || "Owner",
         lastName: auth.member.lastName,
@@ -216,11 +246,15 @@ export const initializeBusiness = defineOp({
     const owner = establishBusiness(ctx.db, input, { userSourceId: userId });
     if (owner.userSourceId !== userId) throw new OpError(409, "This business is already set up.");
     markHasPassword(ctx.sqlite, userId);
+    await ctx.services.identity.setBusinessName(input.business.name);
     if (input.emails) {
       // Replies reach this business (its email: the owner's), not the one whose From it copied.
       const replyTo = input.emails.smtpFrom ? getBusinessProfile(ctx.db).email : "";
       writeSettingsSection(ctx.db, "emails", {
         ...input.emails,
+        ...(input.emails.transportChangedByRole === "owner"
+          ? { transportChangedByUserId: userId }
+          : {}),
         ...(replyTo ? { replyToEmail: replyTo } : {}),
       });
     }
@@ -266,12 +300,25 @@ export const acceptInvitation = defineOp({
     }
     if (!accepted) throw new OpError(404, "No invitation to this business.");
     activateInvitedMember(ctx.db, member.userSourceId);
+    // Until now the member had the name the inviter typed; from here on, their own (My Account).
+    await adoptOwnName(ctx, member.userSourceId);
     ctx.services.recordEvent("auth.invite_accepted", "auth-api", {
       userSourceId: member.userSourceId,
     });
     return { ok: true as const, businessId: await ctx.services.identity.businessId() };
   },
 });
+
+/** The person's own name (My Account, else their login's) on their member record here. */
+async function adoptOwnName(ctx: OpContext, userSourceId: string): Promise<void> {
+  const own = await ctx.services.identity.nameOf(userSourceId);
+  if (!own) return;
+  try {
+    updateTeamMemberRecord(ctx.db, userSourceId, own);
+  } catch (err) {
+    console.warn("Couldn't take the member's own name:", err);
+  }
+}
 
 /** POST /api/businesses/:id/decline: turns an invitation down. */
 export const declineInvitation = defineOp({
@@ -280,8 +327,11 @@ export const declineInvitation = defineOp({
     const member = await invitedMember(ctx);
     await ctx.services.identity.declineInvitation(member.userSourceId);
     deleteTeamMemberRecord(ctx.db, member.userSourceId);
+    // The member is gone, so the bell names them from here (#834).
     ctx.services.recordEvent("team_members.invite_declined", "auth-api", {
       userSourceId: member.userSourceId,
+      name: member.fullName || null,
+      email: member.email || null,
     });
     return { ok: true as const };
   },
@@ -305,6 +355,7 @@ export const leaveBusiness = defineOp({
       throw err;
     }
     await ctx.services.identity.removeMember(auth.userSourceId);
+    deleteUserSubscriptions(ctx.db, auth.userSourceId);
     // Still signed in: their other businesses stay open.
     ctx.services.recordEvent("team_members.left", "team-api", { userSourceId: auth.userSourceId });
     return { ok: true as const };

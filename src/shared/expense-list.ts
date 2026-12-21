@@ -18,6 +18,7 @@ export type ExpenseListRow = {
   /** The parent category's name when the category is a sub-category ("" otherwise). */
   categoryParent?: string;
   billable: boolean;
+  isPersonal?: boolean;
   hasReceipt: boolean;
   /** Stored visibility: 0 active, 1 deleted, 2 archived. */
   visibilityState: number;
@@ -38,6 +39,11 @@ export type ExpenseListFilters = {
   merchant?: string;
   /** A currency code: only expenses in that currency (the dashboard's Spending is per currency, #636). */
   currency?: string;
+  /**
+   * "1": the category and merchant match exactly, as a report row means them (#1010 review): no
+   * sub-categories under a parent, no "Example Air" for "Example".
+   */
+  exact?: "1" | "";
 };
 
 const viewOf = (vis: number) => (vis === 1 ? "deleted" : vis === 2 ? "archived" : "active");
@@ -54,7 +60,11 @@ export function filterExpenseList(rows: ExpenseListRow[], f: ExpenseListFilters)
       !(wanted === "active" && f.archived === "include" && view === "archived")
     )
       return false;
-    if (f.category && e.categoryName !== f.category && e.categoryParent !== f.category)
+    if (
+      f.category &&
+      e.categoryName !== f.category &&
+      (f.exact === "1" || e.categoryParent !== f.category)
+    )
       return false;
     if (f.client && (e.clientSourceId ?? "") !== f.client) return false;
     if (f.billable === "billable" && !e.billable) return false;
@@ -64,7 +74,10 @@ export function filterExpenseList(rows: ExpenseListRow[], f: ExpenseListFilters)
     if (f.dateFrom && (e.date ?? "") < f.dateFrom) return false;
     if (f.dateTo && (e.date ?? "") > f.dateTo) return false;
     if (currency && e.currencyCode.toUpperCase() !== currency) return false;
-    if (merchant && !e.vendor.toLowerCase().includes(merchant)) return false;
+    if (merchant) {
+      const vendor = e.vendor.toLowerCase();
+      if (f.exact === "1" ? vendor.trim() !== merchant : !vendor.includes(merchant)) return false;
+    }
     if (q) {
       const hay =
         `${e.vendor} ${e.categoryName} ${e.notes} ${e.clientName} ${e.date ?? ""} ${e.amount ?? ""}`.toLowerCase();

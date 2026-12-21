@@ -287,11 +287,14 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
   return html;
 }
 
-/** The ids of the stored files a section's images refer to. */
+/**
+ * The ids of the stored files a section's images refer to: the ones the text keeps once
+ * sanitised, whatever quoting the input used (the sanitiser writes them back double-quoted).
+ */
 export function richTextFileIds(html: unknown): string[] {
   if (typeof html !== "string") return [];
   const ids = new Set<string>();
-  for (const m of html.matchAll(/<img\b[^>]*\bdata-file-id="([^"]+)"/gi)) {
+  for (const m of sanitizeRichText(html).matchAll(/<img\b[^>]*\bdata-file-id="([^"]+)"/gi)) {
     const id = decodeEntities(m[1]);
     if (FILE_ID.test(id)) ids.add(id);
   }

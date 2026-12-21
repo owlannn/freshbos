@@ -3,7 +3,7 @@
 import { useCallback, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { fromMinor, toMinor } from "../../../shared/business";
-import { ApiError, apiGet, apiSend } from "../../lib/api";
+import { ApiError, apiGet, apiSend, invalidateFinancialViews } from "../../lib/api";
 import type { ClientRow, ExpenseRow, GenericRow, Raw } from "../../lib/api";
 import { entryHours } from "../../../shared/time-rates";
 import { useCanRead } from "../../lib/can";
@@ -335,7 +335,7 @@ export function useProjectInvoicing(opts: {
         setBusy(false);
         await qc.invalidateQueries({ queryKey: ["resources"] });
         await qc.invalidateQueries({ queryKey: ["expenses"] });
-        await qc.invalidateQueries({ queryKey: ["dashboard"] });
+        await invalidateFinancialViews(qc);
       }
     },
     [canReadClients, baseCurrency, toast, qc],

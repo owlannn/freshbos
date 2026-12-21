@@ -85,6 +85,14 @@ export function profitabilityFigures(report: ProfitabilityReport | undefined): {
   return { revenue: n(2), expenses: n(3), labour: n(4), profit: n(5) };
 }
 
+/**
+ * The link to the project's Project Profitability report. That report is As Of (#971), so it is
+ * as of the far future: the same all-time figures as the card (an As Of report ignores All Time).
+ */
+export function profitabilityReportSearch(projectId: string) {
+  return { project: projectId, asOf: "9999-12-31" };
+}
+
 function Figure({ label, value, red }: { label: string; value: string; red?: boolean }) {
   return (
     <div>
@@ -155,6 +163,7 @@ export function ProjectReports({
   const byMember = grouped(entryIdentityId, memberName);
   const byService = grouped(entryServiceId, serviceName);
   const search = { project: projectId, preset: "allTime" } as never;
+  const profitSearch = profitabilityReportSearch(projectId) as never;
 
   return (
     <div style={{ display: "grid", gap: 16 }}>
@@ -217,7 +226,7 @@ export function ProjectReports({
             <Link
               to="/reports/$reportId"
               params={{ reportId: "project-profitability" }}
-              search={search}
+              search={profitSearch}
             >
               Project Profitability report
             </Link>

@@ -461,6 +461,50 @@ describe("Link saved cards from Stripe", () => {
     expect(res.status).toBe(200);
     expect(getSavedCard(t.db, "102")).toBeNull();
   });
+
+  it("handles more than 100 candidate client ids and shared-email contacts in preview", async () => {
+    const t = await setup();
+    const customers = Array.from({ length: 22 }, (_, i) => ({
+      id: `cus_${i}`,
+      metadata: Object.fromEntries(
+        Array.from({ length: 5 }, (_, j) => [`p${j}_client_id`, `bulk-${5 * i + j}`]),
+      ),
+      invoice_settings: { default_payment_method: card(`pm_${i}`, "9999") },
+    }));
+    for (let i = 0; i < 110; i++) {
+      const id = `bulk-${i}`;
+      t.db
+        .insert(schema.clients)
+        .values({ sourceId: id, organization: `Bulk ${i}`, rawJson: {} })
+        .run();
+      t.db
+        .insert(schema.clientContacts)
+        .values({
+          clientSourceId: id,
+          sourceId: `ct-bulk-${i}`,
+          email: "many@example.com",
+          rawJson: {},
+        })
+        .run();
+    }
+    fakeStripe([
+      ...customers,
+      {
+        id: "cus_many_email",
+        email: "many@example.com",
+        metadata: {},
+        invoice_settings: { default_payment_method: card("pm_many_email", "8888") },
+      },
+    ]);
+    const res = await preview(t);
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(res.json.data[21]).toMatchObject({
+      status: "ready",
+      candidates: [{ sourceId: "bulk-105" }],
+    });
+    expect(res.json.data[22].status).toBe("ambiguous");
+    expect(res.json.data[22].candidates).toHaveLength(110);
+  });
 });
 
 describe("isExpired", () => {

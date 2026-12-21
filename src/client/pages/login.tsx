@@ -4,6 +4,7 @@ import type { FormEvent, ReactNode } from "react";
 import { APP_NAME, FEEDBACK_URL } from "../../shared/app-info";
 import { LogoMark } from "../components/Logo";
 import { ApiError, apiGet, apiSend, errorMessage } from "../lib/api";
+import { takeOidcError } from "../lib/oidc-error";
 import { usePageTitle } from "../lib/page-title";
 import { passwordProblem, MIN_PASSWORD_LENGTH } from "../lib/session";
 
@@ -117,6 +118,36 @@ function LoginForm({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsSecondFactor, setNeedsSecondFactor] = useState(false);
+  const [oidc, setOidc] = useState<{ enabled: boolean; providerName: string | null }>({
+    enabled: false,
+    providerName: null,
+  });
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const oidcError = params.has("oidcError");
+    // Signed in through SSO with two-factor authentication on: the code step comes next.
+    const twoFactor = params.get("twoFactor") === "1";
+    if (oidcError) setError(takeOidcError());
+    if (twoFactor) setNeedsSecondFactor(true);
+    if (oidcError || twoFactor) {
+      params.delete("oidcError");
+      params.delete("twoFactor");
+      const next = params.toString();
+      window.history.replaceState(null, "", next ? `/login?${next}` : "/login");
+    }
+    let live = true;
+    apiGet<{ enabled?: boolean; providerName?: string | null }>("/api/auth/oidc/status")
+      .then((res) => {
+        if (live && res?.enabled) {
+          setOidc({ enabled: true, providerName: res.providerName ?? "SSO" });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
 
   if (needsSecondFactor) {
     return (
@@ -163,6 +194,30 @@ function LoginForm({
     <form onSubmit={handleSubmit} className="auth-form" noValidate>
       <h1 className="auth-title">Sign in</h1>
       <FormError message={error} id="login-error" />
+      {oidc.enabled ? (
+        <>
+          <a
+            href="/api/auth/oidc/start"
+            className="btn auth-submit"
+            style={{ textAlign: "center" }}
+          >
+            Sign in with {oidc.providerName || "SSO"}
+          </a>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              color: "var(--text-muted)",
+              fontSize: 12.5,
+            }}
+          >
+            <span style={{ flex: 1, height: 1, background: "var(--border)" }} />
+            <span>or</span>
+            <span style={{ flex: 1, height: 1, background: "var(--border)" }} />
+          </div>
+        </>
+      ) : null}
       <div className="field">
         <label htmlFor="login-identifier">Email or username</label>
         <input
@@ -394,19 +449,25 @@ function ResetPasswordForm({
   onSignedIn: () => Promise<void>;
 }) {
   // Check the link when the page opens, so a used or expired one says so straight away instead of
-  // after a new password has been typed (#523).
+  // after a new password has been typed (#523). The check answers the same neutral purpose for
+  // new and existing logins (#954), so the invitee chooses whether to set a password or sign in.
   const [linkState, setLinkState] = useState<ResetLinkState>(token ? "checking" : "invalid");
   // The business that invited them (#749), when the link names one they belong to.
   const [businessName, setBusinessName] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [tokenPurpose, setTokenPurpose] = useState<"invite" | "reset" | null>(null);
+  const [inviteStep, setInviteStep] = useState<"set-password" | "sign-in">("set-password");
   useEffect(() => {
     if (!token) return;
     let live = true;
-    apiGet<{ valid?: boolean; business?: string }>(
+    apiGet<{ valid?: boolean; business?: string; email?: string; purpose?: "invite" | "reset" }>(
       `/api/auth/reset-password?token=${encodeURIComponent(token)}`,
     )
       .then((r) => {
         if (!live) return;
         setBusinessName(typeof r.business === "string" ? r.business : "");
+        setInviteEmail(typeof r.email === "string" ? r.email : "");
+        setTokenPurpose(r.purpose === "invite" || r.purpose === "reset" ? r.purpose : null);
         setLinkState(r.valid === false ? "invalid" : "valid");
       })
       .catch((err) => live && setLinkState(resetLinkStateFromError(err)));
@@ -414,6 +475,7 @@ function ResetPasswordForm({
       live = false;
     };
   }, [token]);
+  const isInvite = invite || tokenPurpose === "invite";
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -443,7 +505,7 @@ function ResetPasswordForm({
       setError(
         errorMessage(
           err,
-          invite
+          isInvite
             ? "This invite link is invalid or has expired. Ask the person who invited you to send a new one."
             : "This reset link is invalid or has expired.",
         ),
@@ -466,7 +528,7 @@ function ResetPasswordForm({
       <div className="auth-form">
         <h1 className="auth-title">This link is invalid or has expired</h1>
         <p className="muted" style={{ marginTop: 0 }}>
-          {invite
+          {isInvite
             ? "It may have been used already. Ask the person who invited you to send a new one, or request a password reset link for your email."
             : "Each link works once and expires after a short time. Request a new one with your email."}
         </p>
@@ -483,9 +545,9 @@ function ResetPasswordForm({
   if (done) {
     return (
       <div className="auth-form">
-        <h1 className="auth-title">{invite ? "Password set" : "Password updated"}</h1>
+        <h1 className="auth-title">{isInvite ? "Password set" : "Password updated"}</h1>
         <p className="muted">
-          {invite
+          {isInvite
             ? "Your account is ready. Sign in with your email and new password."
             : "You can now sign in with your new password."}
         </p>
@@ -496,10 +558,26 @@ function ResetPasswordForm({
     );
   }
 
+  if (isInvite && inviteStep === "sign-in") {
+    return (
+      <InviteSignInForm
+        token={token}
+        businessName={businessName}
+        initialEmail={inviteEmail}
+        onForgot={onForgot}
+        onSignedIn={onSignedIn}
+        onSetPassword={() => {
+          setInviteStep("set-password");
+          setError(null);
+        }}
+      />
+    );
+  }
+
   return (
     <form onSubmit={handleSubmit} className="auth-form" noValidate>
-      <h1 className="auth-title">{invite ? "Set your password" : "Choose a new password"}</h1>
-      {invite ? (
+      <h1 className="auth-title">{isInvite ? "Set your password" : "Choose a new password"}</h1>
+      {isInvite ? (
         <p className="muted" style={{ marginTop: 0 }}>
           You've been invited to{" "}
           {businessName ? (
@@ -509,18 +587,20 @@ function ResetPasswordForm({
           ) : (
             APP_NAME
           )}
-          . Choose a password to finish setting up your account.
+          . Choose a password to finish setting up your account, or sign in if you already have one.
         </p>
       ) : null}
       <FormError message={error} id="reset-error" />
       <div className="field">
-        <label htmlFor="reset-password">{invite ? "Password" : "New password"}</label>
+        <label htmlFor="reset-password">{isInvite ? "Password" : "New password"}</label>
         <input
           id="reset-password"
+          name="new-password"
           {...invalidProps(error, "reset-error")}
           type="password"
           className="input"
           autoComplete="new-password"
+          required
           autoFocus
           value={password}
           onChange={(e) => setPassword(e.target.value)}
@@ -529,23 +609,165 @@ function ResetPasswordForm({
       </div>
       <div className="field">
         <label htmlFor="reset-confirm">
-          {invite ? "Confirm password" : "Confirm new password"}
+          {isInvite ? "Confirm password" : "Confirm new password"}
         </label>
         <input
           id="reset-confirm"
+          name="confirm-password"
           {...invalidProps(error, "reset-error")}
           type="password"
           className="input"
           autoComplete="new-password"
+          required
           value={confirm}
           onChange={(e) => setConfirm(e.target.value)}
         />
       </div>
       <button type="submit" className="btn primary auth-submit" disabled={submitting || !token}>
-        {submitting ? "Saving…" : invite ? "Set password" : "Set new password"}
+        {submitting ? "Saving…" : isInvite ? "Set password" : "Set new password"}
       </button>
+      {isInvite ? (
+        <button
+          type="button"
+          className="link-btn"
+          onClick={() => {
+            setInviteStep("sign-in");
+            setError(null);
+          }}
+        >
+          Already have a {APP_NAME} account? Sign in to accept
+        </button>
+      ) : null}
       <button type="button" className="link-btn" onClick={onDone}>
         Back to sign in
+      </button>
+    </form>
+  );
+}
+
+/**
+ * Existing-account branch of a unified invite link (#954): signs in with the person's existing
+ * password without modifying it, accepting the pending invitation when their email is confirmed
+ * (or confirmed by this emailed invite link).
+ */
+function InviteSignInForm({
+  token,
+  businessName,
+  initialEmail,
+  onForgot,
+  onSignedIn,
+  onSetPassword,
+}: {
+  token: string;
+  businessName: string;
+  initialEmail: string;
+  onForgot: () => void;
+  onSignedIn: () => Promise<void>;
+  onSetPassword: () => void;
+}) {
+  const [email, setEmail] = useState(initialEmail);
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [needsSecondFactor, setNeedsSecondFactor] = useState(false);
+
+  if (needsSecondFactor) {
+    return (
+      <TwoFactorForm
+        onAuthenticated={onSignedIn}
+        onBack={() => {
+          setNeedsSecondFactor(false);
+          setPassword("");
+        }}
+      />
+    );
+  }
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!email.trim() || !password) {
+      setError("Enter your email and password.");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await apiSend<{ twoFactorRequired?: boolean; switchBusiness?: string }>(
+        "/api/auth/login",
+        "POST",
+        { identifier: email.trim(), password, inviteToken: token },
+      );
+      setPassword("");
+      if (res.switchBusiness) setTabBusiness(res.switchBusiness);
+      if (res.twoFactorRequired) {
+        setNeedsSecondFactor(true);
+        return;
+      }
+      await onSignedIn();
+    } catch (err) {
+      setError(errorMessage(err, "Sign-in failed. Check your details and try again."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="auth-form" noValidate>
+      <h1 className="auth-title">Sign in to accept</h1>
+      <p className="muted" style={{ marginTop: 0 }}>
+        Sign in with your {APP_NAME} account to{" "}
+        {businessName ? (
+          <>
+            join <strong>{businessName}</strong>
+          </>
+        ) : (
+          "accept your invitation"
+        )}
+        .
+      </p>
+      <FormError message={error} id="invite-login-error" />
+      <div className="field">
+        <label htmlFor="invite-login-email">Email</label>
+        <input
+          id="invite-login-email"
+          name="email"
+          {...invalidProps(error, "invite-login-error")}
+          type="email"
+          className="input"
+          autoComplete="username"
+          spellCheck={false}
+          required
+          autoFocus={!initialEmail}
+          placeholder="jane@example.com"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+        />
+      </div>
+      <div className="field">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+          <label htmlFor="invite-login-password">Password</label>
+          <button type="button" className="link-btn" onClick={onForgot}>
+            Forgot password?
+          </button>
+        </div>
+        <input
+          id="invite-login-password"
+          name="password"
+          {...invalidProps(error, "invite-login-error")}
+          type="password"
+          className="input"
+          autoComplete="current-password"
+          required
+          autoFocus={Boolean(initialEmail)}
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+        />
+      </div>
+      <button type="submit" className="btn primary auth-submit" disabled={submitting}>
+        {submitting ? "Signing in…" : "Sign in and accept"}
+      </button>
+      <button type="button" className="link-btn" onClick={onSetPassword}>
+        New to {APP_NAME}? Set your password instead
       </button>
     </form>
   );

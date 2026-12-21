@@ -21,6 +21,11 @@ describe("parseMoneyCell", () => {
     ["45.00-", -45],
     ["45.00 DR", -45],
     ["45.00 CR", 45],
+    ["(USD) 45.00", 45],
+    ["Rs. 1,234", 1234],
+    ["Rs. 500", 500],
+    ["Fr. 1,234.50", 1234.5],
+    [".50", 0.5],
     ["1.234,56", 1234.56],
     ["1,234", 1234],
     ["12,50", 12.5],
@@ -38,6 +43,38 @@ describe("parseMoneyCell", () => {
 describe("bank statement CSV layouts", () => {
   // Was a bug: with one signed Amount column every row was a charge, so a +660 deposit imported
   // as "Money out $660" and the statement could never reconcile.
+  it("uses the file's decimal separator for three trailing digits", () => {
+    const header = "Date\tDescription\tCurrency\tAmount\n";
+    const rows = (other: string) =>
+      parseCsvStatement(
+        header + "2026-12-01\tDeposit\tKWD\t1,234\n2026-12-02\tShop\tKWD\t" + other,
+      ).rows.map((r) => [r.direction, r.amount]);
+    expect(rows("-45.00 DR")).toEqual([
+      ["in", 1234],
+      ["out", 45],
+    ]);
+    expect(rows("45,00 DR.")).toEqual([
+      ["in", 1.234],
+      ["out", 45],
+    ]);
+  });
+
+  it("reads dot groups on whole amounts with a decimal comma", () => {
+    const content =
+      "Date;Description;Amount\n02.12.2026;Big;1.234.567\n03.12.2026;Shop;1.234\n04.12.2026;Coffee;-45,50";
+    expect(parseCsvStatement(content).rows.map((r) => r.amount)).toEqual([1234567, 1234, 45.5]);
+    expect(
+      parseCsvStatement("Date;Amount\n02.12.2026;1.234\n03.12.2026;-4,500", "auto", "KWD").rows.map(
+        (r) => r.amount,
+      ),
+    ).toEqual([1234, 4.5]);
+  });
+
+  it("ignores punctuation in empty credit columns", () => {
+    const content = "Date\tDebit\tCredit\n2026-12-02\t1,234\tnone, pending";
+    expect(parseCsvStatement(content).rows[0].amount).toBe(1234);
+  });
+
   it("reads a signed Amount column as positive = money in", () => {
     expect(summary("signed-amount.csv")).toEqual([
       ["in", 660, "Deposit Acme Inc"],

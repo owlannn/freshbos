@@ -64,7 +64,7 @@ export function GettingStartedCard({ state }: { state: GettingStartedState }) {
             {s.done ? (
               <CheckCircle2
                 size={20}
-                style={{ color: "var(--success, #16a34a)", flexShrink: 0, marginTop: 2 }}
+                style={{ color: "var(--success)", flexShrink: 0, marginTop: 2 }}
                 aria-label="Done"
               />
             ) : (

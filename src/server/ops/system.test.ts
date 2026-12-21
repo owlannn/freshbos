@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { SECURITY_ADVISORY_WHERE_SQL } from "../../db/security-advisory-index";
 import { REPO_URL } from "../../shared/app-info";
 import { compareVersions } from "../../shared/version";
+import { claimNotificationAlert } from "../notifications/preferences";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { resetReleaseCache, updateLinks } from "./system";
 
@@ -69,6 +71,35 @@ describe("update check", () => {
       updateAvailable: false,
     });
     t2.close();
+  });
+
+  it("says when the new release fixes a security advisory the daily check stored, asking GitHub once", async () => {
+    const fetchMock = vi.fn(async () => Response.json({ tag_name: "v999.0.0" }));
+    const t = await owner(fetchMock);
+    const update = async () => (await t.request("GET", "/api/system/update")).json;
+    expect(await update()).toMatchObject({ updateAvailable: true, security: false });
+    // What the security check stores (src/server/notifications/security-alerts.ts).
+    const advisory = (ghsaId: string, fixedVersion: string) => {
+      claimNotificationAlert(t.sqlite, `security_advisory:${ghsaId}`);
+      t.services.recordEvent("security.advisory_published", "updates", {
+        advisories: [{ ghsaId, severity: "high", fixedVersion }],
+      });
+    };
+    advisory("GHSA-aaaa-bbbb-cccc", "1000.0.0"); // fixed only in a later release
+    advisory("GHSA-dddd-eeee-ffff", "0.0.0"); // already fixed in this version
+    expect(await update()).toMatchObject({ security: false });
+    advisory("GHSA-gggg-hhhh-jjjj", "998.0.0");
+    expect(await update()).toMatchObject({ security: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const plan = (
+      t.sqlite
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT "payload_json" FROM "app_events" WHERE ${SECURITY_ADVISORY_WHERE_SQL}`,
+        )
+        .all() as Array<{ detail: string }>
+    ).map((r) => r.detail);
+    expect(plan.join("\n")).toContain("app_events_security_advisory_idx");
+    t.close();
   });
 });
 

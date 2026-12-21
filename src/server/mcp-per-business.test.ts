@@ -61,7 +61,11 @@ async function registerClaude(app: App): Promise<string> {
 }
 
 /** Authorize + consent (as the app's signed-in member) + code exchange, for `resource`. */
-async function connect(app: App, clientId: string, resource: string): Promise<string> {
+async function connectWithTokens(
+  app: App,
+  clientId: string,
+  resource: string,
+): Promise<{ accessToken: string; refreshToken: string }> {
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const query = new URLSearchParams({
@@ -96,7 +100,14 @@ async function connect(app: App, clientId: string, resource: string): Promise<st
     }).toString(),
   });
   expect(tokens.status, JSON.stringify(tokens.json)).toBe(200);
-  return tokens.json.access_token as string;
+  return {
+    accessToken: tokens.json.access_token as string,
+    refreshToken: tokens.json.refresh_token as string,
+  };
+}
+
+async function connect(app: App, clientId: string, resource: string): Promise<string> {
+  return (await connectWithTokens(app, clientId, resource)).accessToken;
 }
 
 /** Business #1's id (from the directory). */
@@ -280,5 +291,78 @@ describe("an MCP connector per business", { timeout: 30_000 }, () => {
         .status,
     ).toBe(200);
     expect((await toolsList(acme, globexPath, globexToken)).status).toBe(401);
+  });
+
+  it("archiving or suspending a member revokes only that business's OAuth grant and tokens", async () => {
+    const acme = createTestApp();
+    apps.push(acme);
+    await setUp(acme, TEST_OWNER.email, "Acme Inc.");
+    const globex = createSecondBusiness(acme);
+    apps.push(globex);
+    await setUp(globex, "owner@globex.example.com", "Globex Ltd.");
+    const globexId = globex.businessId!;
+    const globexPath = `/api/mcp/${globexId}`;
+
+    // Jane (Acme owner) also joins Globex as an admin.
+    const invited = await globex.request("POST", "/api/team-members", {
+      firstName: "Jane",
+      email: TEST_OWNER.email,
+      role: "admin",
+    });
+    expect(invited.status).toBe(201);
+    const janeId = invited.json.data.userSourceId as string;
+    acme.verifySignInEmail(TEST_OWNER.email);
+    expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(200);
+
+    // Jane connects the same app to both Acme and Globex.
+    const clientId = await registerClaude(acme);
+    const acmeTokens = await connectWithTokens(acme, clientId, `${ORIGIN}/api/mcp`);
+    const globexTokens = await connectWithTokens(acme, clientId, `${ORIGIN}${globexPath}`);
+    expect((await toolsList(acme, "/api/mcp", acmeTokens.accessToken)).status).toBe(200);
+    expect((await toolsList(acme, globexPath, globexTokens.accessToken)).status).toBe(200);
+
+    const refreshFor = (refreshToken: string, resource: string) =>
+      raw(acme, "/api/auth/oauth2/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+          client_id: clientId,
+          resource,
+        }).toString(),
+      });
+
+    // Globex archives Jane.
+    const archived = await globex.request("PUT", `/api/team-members/${janeId}`, {
+      status: "Archived",
+      visibilityState: 1,
+    });
+    expect(archived.status, JSON.stringify(archived.json)).toBe(200);
+
+    // Globex access token and refresh token fail, while Acme's access and refresh tokens keep working.
+    expect((await toolsList(acme, globexPath, globexTokens.accessToken)).status).toBe(401);
+    const globexRefresh = await refreshFor(globexTokens.refreshToken, `${ORIGIN}${globexPath}`);
+    expect(globexRefresh.status).toBe(400);
+    expect(globexRefresh.json.error).toBe("invalid_grant");
+
+    expect((await toolsList(acme, "/api/mcp", acmeTokens.accessToken)).status).toBe(200);
+    const acmeRefresh = await refreshFor(acmeTokens.refreshToken, `${ORIGIN}/api/mcp`);
+    expect(acmeRefresh.status, JSON.stringify(acmeRefresh.json)).toBe(200);
+    expect((await toolsList(acme, "/api/mcp", acmeRefresh.json.access_token)).status).toBe(200);
+
+    // Restoring Jane in Globex does not reactivate her old Globex tokens.
+    const restored = await globex.request("PUT", `/api/team-members/${janeId}`, {
+      status: "Active",
+      visibilityState: 0,
+    });
+    expect(restored.status).toBe(200);
+    expect((await toolsList(acme, globexPath, globexTokens.accessToken)).status).toBe(401);
+    const globexRefreshAfterRestore = await refreshFor(
+      globexTokens.refreshToken,
+      `${ORIGIN}${globexPath}`,
+    );
+    expect(globexRefreshAfterRestore.status).toBe(400);
+    expect(globexRefreshAfterRestore.json.error).toBe("invalid_grant");
   });
 });

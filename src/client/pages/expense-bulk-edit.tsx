@@ -6,7 +6,7 @@
  */
 import { useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { apiSend } from "../lib/api";
+import { apiSend, invalidateFinancialViews } from "../lib/api";
 import type { ExpenseRow, GenericRow } from "../lib/api";
 import { Modal } from "../components/form-bits";
 import { ClientPicker } from "../components/client-picker";
@@ -114,6 +114,7 @@ export function BulkEditExpensesModal({
       const n = await bulkUpdateExpenses(rows, body);
       await qc.invalidateQueries({ queryKey: ["expenses"] });
       await qc.invalidateQueries({ queryKey: ["expense-detail"] });
+      await invalidateFinancialViews(qc);
       toast(`Updated ${n} expense${n === 1 ? "" : "s"}`, "success");
       onDone();
     } catch (err) {

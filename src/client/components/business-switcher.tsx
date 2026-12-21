@@ -10,7 +10,7 @@ import { useBusinessProfile } from "../lib/business";
 import { useBusinessActions, useMyBusinesses } from "../lib/businesses";
 import type { MyBusiness } from "../lib/businesses";
 import { errorMessage } from "../lib/api";
-import { Field } from "./form-bits";
+import { DialogBox, Field, ModalBackdrop } from "./form-bits";
 import { Select } from "./inputs";
 import {
   browserTimeZone,
@@ -31,6 +31,7 @@ export function BusinessSwitcher({
   const [open, setOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const buttonRef = useRef<HTMLButtonElement>(null);
   const businesses = useMyBusinesses();
   const actions = useBusinessActions();
   const [error, setError] = useState<string | null>(null);
@@ -60,6 +61,7 @@ export function BusinessSwitcher({
   return (
     <div ref={ref} style={{ position: "relative", width: "calc(100% - 24px)" }}>
       <button
+        ref={buttonRef}
         type="button"
         className="biz-switcher"
         style={{ width: "100%" }}
@@ -134,7 +136,11 @@ export function BusinessSwitcher({
               type="button"
               role="menuitem"
               style={itemStyle}
-              onClick={() => setCreating(true)}
+              onClick={() => {
+                // The menu closes, so it isn't left open behind the dialog (#862).
+                setOpen(false);
+                setCreating(true);
+              }}
             >
               <Plus size={14} aria-hidden="true" /> Create a business
             </button>
@@ -154,7 +160,14 @@ export function BusinessSwitcher({
           </Link>
         </div>
       ) : null}
-      {creating ? <CreateBusinessDialog onClose={() => setCreating(false)} /> : null}
+      {creating ? (
+        <CreateBusinessDialog
+          onClose={() => {
+            setCreating(false);
+            buttonRef.current?.focus();
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -208,77 +221,80 @@ export function CreateBusinessDialog({ onClose }: { onClose: () => void }) {
     }
   };
   return (
-    <div className="modal-backdrop" role="presentation">
-      <form
+    <ModalBackdrop className="modal-backdrop" role="presentation">
+      {/* Focus stays inside, Escape closes, as in every dialog (#862). */}
+      <DialogBox
         className="modal"
-        role="dialog"
-        aria-modal="true"
         aria-labelledby="create-business-title"
-        onSubmit={submit}
+        onClose={() => {
+          if (!saving) onClose();
+        }}
       >
-        <div className="modal-head">
-          <h2 id="create-business-title" style={{ margin: 0, fontSize: 18 }}>
-            Create a business
-          </h2>
-        </div>
-        <div className="modal-body" style={{ display: "grid", gap: 12 }}>
-          <label style={{ display: "grid", gap: 4 }}>
-            <span>Business name</span>
-            <input
-              className="input"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              required
-              maxLength={200}
-              autoFocus
-            />
-          </label>
-          <Field label="Country">
-            <Select
-              value={values.country}
-              options={countryOptions(values.country)}
-              onChange={setCountry}
-              placeholder="Select a country…"
-              searchable
-            />
-          </Field>
-          <Field label="Base Currency">
-            <Select
-              value={values.currency}
-              options={currencyOptions(values.currency)}
-              onChange={setCurrency}
-              placeholder="Select a currency…"
-              searchable
-            />
-          </Field>
-          <Field label="Time Zone">
-            <Select
-              value={values.timezone}
-              options={timeZoneOptions(values.timezone)}
-              onChange={setTimezone}
-              searchable
-            />
-          </Field>
-          <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-            You'll be its owner. It sends email the way this business does; change that in its
-            Settings → Email.
-          </p>
-          {error ? (
-            <div className="notice warn" role="alert">
-              {error}
-            </div>
-          ) : null}
-        </div>
-        <div className="modal-foot">
-          <button type="button" className="btn ghost" onClick={onClose} disabled={saving}>
-            Cancel
-          </button>
-          <button type="submit" className="btn" disabled={saving || !name.trim()}>
-            {saving ? "Creating…" : "Create business"}
-          </button>
-        </div>
-      </form>
-    </div>
+        <form onSubmit={submit} style={{ display: "contents" }}>
+          <div className="modal-head">
+            <h2 id="create-business-title" style={{ margin: 0, fontSize: 18 }}>
+              Create a business
+            </h2>
+          </div>
+          <div className="modal-body" style={{ display: "grid", gap: 12 }}>
+            <label style={{ display: "grid", gap: 4 }}>
+              <span>Business name</span>
+              <input
+                className="input"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                required
+                maxLength={200}
+                autoFocus
+              />
+            </label>
+            <Field label="Country">
+              <Select
+                value={values.country}
+                options={countryOptions(values.country)}
+                onChange={setCountry}
+                placeholder="Select a country…"
+                searchable
+              />
+            </Field>
+            <Field label="Base Currency">
+              <Select
+                value={values.currency}
+                options={currencyOptions(values.currency)}
+                onChange={setCurrency}
+                placeholder="Select a currency…"
+                searchable
+              />
+            </Field>
+            <Field label="Time Zone">
+              <Select
+                value={values.timezone}
+                options={timeZoneOptions(values.timezone)}
+                onChange={setTimezone}
+                searchable
+              />
+            </Field>
+            <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+              You'll be its owner. It sends email the way this business does; change that in its
+              Settings → Email.
+            </p>
+            {error ? (
+              <div className="notice warn" role="alert">
+                {error}
+              </div>
+            ) : null}
+          </div>
+          <div className="modal-foot">
+            <button type="button" className="btn ghost" onClick={onClose} disabled={saving}>
+              Cancel
+            </button>
+            <button type="submit" className="btn" disabled={saving || !name.trim()}>
+              {saving ? "Creating…" : "Create business"}
+            </button>
+          </div>
+        </form>
+      </DialogBox>
+    </ModalBackdrop>
   );
 }
 
@@ -290,7 +306,7 @@ const menuStyle: React.CSSProperties = {
   zIndex: 30,
   padding: "6px 0",
   display: "grid",
-  color: "var(--text, #1e293b)",
+  color: "var(--text)",
 };
 
 const itemStyle: React.CSSProperties = {

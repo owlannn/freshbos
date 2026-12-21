@@ -33,6 +33,7 @@ import { assertVisible, canSeeClient } from "../ops/record-scope";
 import type { OpContext } from "../ops/types";
 import { getResource, stripCredentialKeys } from "../repositories/resources";
 import type { ResourceName } from "../repositories/resources";
+import { readBodyPrefix } from "../request-body";
 import { openSecret, sealSecret } from "../security/secret-box";
 import { getTeamMemberByUserId } from "../services/auth-service";
 import type { TeamMemberRecord } from "../services/auth-service";
@@ -578,10 +579,8 @@ async function attempt(
       body: row.payload,
     });
     const durationMs = Date.now() - started;
-    const body = await res
-      .text()
-      .then((t) => t.slice(0, RESPONSE_SNIPPET))
-      .catch(() => "");
+    // Only the start of the answer is kept: the rest is never read (a huge answer stays out of memory).
+    const body = (await readBodyPrefix(res, RESPONSE_SNIPPET * 4)).slice(0, RESPONSE_SNIPPET);
     if (res.status >= 200 && res.status < 300)
       return { ok: true, retry: false, status: res.status, body, durationMs };
     if ((res.status >= 300 && res.status < 400) || res.type === "opaqueredirect")

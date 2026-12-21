@@ -4,13 +4,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import type { DatabaseClient } from "../../db/client";
 import { migrateDatabase } from "../../db/migrations";
 import * as schema from "../../db/schema";
-import { transactionMatch } from "../services/reconciliation-service";
-import {
-  recordTransfer,
-  suggestTransfers,
-  transferCandidates,
-  unmatchWithTransferPair,
-} from "./transfers";
+import { transactionMatch, unmatchBankTransaction } from "../services/reconciliation-service";
+import { recordTransfer, suggestTransfers, transferCandidates } from "./transfers";
 
 let sqlite: Database.Database;
 let db: DatabaseClient;
@@ -116,7 +111,7 @@ describe("transfer suggestions (#287)", () => {
     });
     expect(suggestTransfers(db)).toEqual([]);
 
-    const res = unmatchWithTransferPair(db, "in-1");
+    const res = unmatchBankTransaction(db, "in-1");
     expect(res.counterpartSourceId).toBe("out-1");
     expect(match("out-1")).toBeNull();
     expect(match("in-1")).toBeNull();

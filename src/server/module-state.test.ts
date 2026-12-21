@@ -30,14 +30,20 @@ const ALLOWED: Record<string, string> = {
   "services/banking-service.ts:envVars": "Plaid env vars",
   "ai/decider.ts:aiBinding": "AI binding",
   "ai/decider.ts:workersAiLocalOnly": "whether the AI binding runs locally only",
-  "services/pdf-font.ts:fontSource": "ASSETS binding for the CJK fonts",
+  "services/pdf-font.ts:fontSource": "ASSETS binding for the fallback fonts",
+  "services/pdf-shaper.ts:shaperSource": "the import of harfbuzz.wasm",
   "runtime/env.ts:cache": "WeakMap keyed by the env object",
   // Static data, loaded once: the same bytes for everyone.
   "services/pdf-font.ts:regular": "embedded Noto Sans",
   "services/pdf-font.ts:bold": "embedded Noto Sans Bold",
   "services/pdf-font.ts:standardFonts": "embedded WinAnsi fonts",
-  "services/pdf-font.ts:cjkFonts": "CJK fallback fonts",
-  "services/pdf-font.ts:cjkFailedAt": "when a CJK font asset last failed to load",
+  "services/pdf-font.ts:cjkFonts": "fallback fonts",
+  "services/pdf-font.ts:cjkFailedAt": "when a fallback font asset last failed to load",
+  "services/pdf-shaper.ts:harfbuzz":
+    "the HarfBuzz instance, which holds only those fonts between calls",
+  "services/pdf-shaper.ts:hbFonts": "WeakMap keyed by the font",
+  "services/pdf-shaper.ts:bidiInstance": "bidi-js, which keeps no text",
+  "services/pdf-shaper.ts:thaiWords": "a Thai word segmenter",
   "services/auth-store.ts:dummyHashValue": "a password hash of a constant, for timing",
   // Public data from outside, the same for every business.
   "ops/system.ts:releaseCache": "the latest Freshbos release on GitHub",
@@ -52,12 +58,14 @@ const ALLOWED: Record<string, string> = {
   "repositories/resources.ts:transactionDepth": "WeakMap keyed by the database handle",
   "backups/restore-points.ts:ensured": "WeakSet keyed by the database handle",
   "services/banking-service.ts:modelCache": "WeakMap keyed by the database handle",
+  "agreements/agreements.ts:finishingByDb": "WeakMap keyed by the database handle",
   // Scratch state of synchronous work, reset at its start (nothing else runs in the middle).
   "repositories/request-cache.ts:scope": "one synchronous report run, checked against its db",
   "repositories/reports.ts:reportScale": "set and put back around one synchronous report",
   "services/pdf-service.ts:R": "the render in progress: fresh at the start of every render",
   "services/pdf-service.ts:NEXT_CJK_FONTS": "set and cleared around one synchronous render",
   "services/pdf-font.ts:documentCjkFonts": "set and cleared around one synchronous render",
+  "services/pdf-font.ts:documentShapedFonts": "set and cleared around one synchronous render",
 };
 
 function sourceFiles(dir: string): string[] {

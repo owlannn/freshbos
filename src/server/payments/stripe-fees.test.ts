@@ -8,6 +8,7 @@ import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { stripeConvertedFeeNote } from "../../shared/gateway-amounts";
 import { runReport } from "../repositories/reports";
 import {
+  allocate,
   applyStripeBalanceTransaction,
   repairConvertedStripeFees,
   repairFractionalFeeSplits,
@@ -172,6 +173,13 @@ describe("Stripe processing fees (#447)", () => {
     expect(s.order("stripe-ugx").netAmount).toBe("9640.00");
   });
 
+  it("rounds each part of a split as by hand (#834)", () => {
+    expect(allocate(1163, [4512, 5488])).toEqual([525, 638]);
+    expect(allocate(478, [3000, 4000])).toEqual([205, 273]);
+    expect(allocate(10, [1, 1, 1])).toEqual([4, 3, 3]);
+    expect(allocate(0, [1, 2])).toEqual([0, 0]);
+  });
+
   it("splits one charge's fee across the invoices it paid", async () => {
     const s = await setup();
     s.addOrder({ sourceId: "stripe-cs_p-0", chargeId: "pi_p", amount: "100.00" });
@@ -324,7 +332,8 @@ describe("Stripe processing fees (#447)", () => {
       repairFractionalFeeSplits(s.t.db, (id, amount, was) => corrected.push([id, amount, was])),
     ).toBe(2);
     const fees = ["stripe-old-0", "stripe-old-1"].map((id) => Number(s.order(id).feeAmount));
-    expect(fees).toEqual([680, 29]);
+    // Rounded as by hand: 679.13 and 29.87 (#834).
+    expect(fees).toEqual([679, 30]);
     expect(corrected.map(([id, , was]) => [id, was])).toEqual([
       ["exp-0", "679.13"],
       ["exp-1", "29.87"],

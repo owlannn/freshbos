@@ -24,7 +24,7 @@
  * Signer emails carry the signing link, so they go straight through the transport; the copy kept
  * in the client's email history has the link left out.
  */
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import type { SqliteDatabase } from "../../db/d1-adapter";
 import {
@@ -75,6 +75,8 @@ import { isRecord } from "../app-helpers";
 import type { FileStorage } from "../file-storage";
 import { addDays, resumeTemplateSchedule, zonedTime } from "../recurring/recurring";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
+import { syncInlineImageLinks } from "../repositories/files";
+import { assertTransactionUnlocked } from "../repositories/lock-date";
 import {
   executeResourceAction,
   inTransaction,
@@ -93,6 +95,7 @@ import {
   sendEmail,
 } from "../services/email-service";
 import { decodePngRgb, pdfImageFrom } from "../services/pdf-image";
+import { perDatabase } from "../runtime/per-database";
 import { generateAgreementPdfBuffer, pdfWithFonts } from "../services/pdf-service";
 import {
   agreementImageDigests,
@@ -156,11 +159,19 @@ const EMAIL_RE = /^[^\s@<>(),;:"]+@[^\s@<>(),;:"]+\.[^\s@<>(),;:"]+$/;
 // Reading
 // ---------------------------------------------------------------------------
 
-export function loadAgreement(db: DatabaseClient, sourceId: string): AgreementRow | undefined {
+export function loadAgreement(
+  db: DatabaseClient,
+  sourceId: string,
+  opts: { includeDeleted?: boolean } = {},
+): AgreementRow | undefined {
   return db
     .select()
     .from(agreements)
-    .where(and(eq(agreements.sourceId, sourceId), isNull(agreements.deletedAt)))
+    .where(
+      opts.includeDeleted
+        ? eq(agreements.sourceId, sourceId)
+        : and(eq(agreements.sourceId, sourceId), isNull(agreements.deletedAt)),
+    )
     .get();
 }
 
@@ -416,20 +427,21 @@ export async function contentIntact(
 
 export type TemplateInput = { name?: unknown; title?: unknown; bodyHtml?: unknown };
 
-function cleanTitle(value: unknown, fallback: string): string {
-  const t = String(value ?? "")
+function cleanTitle(value: unknown): string {
+  return String(value ?? "")
     .replaceAll(/[\u0000-\u001f]/g, " ")
     .trim()
     .slice(0, MAX_TITLE);
-  return t || fallback;
 }
 
-export function listTemplates(db: DatabaseClient) {
+export function listTemplates(db: DatabaseClient, opts: { deleted?: boolean } = {}) {
   return db
     .select()
     .from(agreementTemplates)
-    .where(isNull(agreementTemplates.deletedAt))
-    .orderBy(asc(agreementTemplates.name))
+    .where(
+      opts.deleted ? isNotNull(agreementTemplates.deletedAt) : isNull(agreementTemplates.deletedAt),
+    )
+    .orderBy(opts.deleted ? desc(agreementTemplates.deletedAt) : asc(agreementTemplates.name))
     .all();
 }
 
@@ -440,8 +452,9 @@ export function saveTemplate(
   actor: Actor,
 ) {
   const now = nowIso();
-  const name = cleanTitle(input.name, "Untitled template");
-  const title = cleanTitle(input.title, name);
+  const name = cleanTitle(input.name);
+  if (!name) throw new AgreementError(400, "Enter a template name.");
+  const title = cleanTitle(input.title) || name;
   const bodyHtml = sanitizeRichText(input.bodyHtml ?? "", {
     allowFileId: (id) => storedFileExists(db, id),
   });
@@ -456,6 +469,7 @@ export function saveTemplate(
       .set({ name, title, bodyHtml, updatedAt: now })
       .where(eq(agreementTemplates.sourceId, sourceId))
       .run();
+    syncInlineImageLinks(db, "agreement_template", sourceId, bodyHtml);
     return { ...existing, name, title, bodyHtml, updatedAt: now };
   }
   const row = {
@@ -469,6 +483,7 @@ export function saveTemplate(
     deletedAt: null,
   };
   db.insert(agreementTemplates).values(row).run();
+  syncInlineImageLinks(db, "agreement_template", row.sourceId, bodyHtml);
   return row;
 }
 
@@ -479,6 +494,22 @@ export function deleteTemplate(db: DatabaseClient, sourceId: string) {
     .where(and(eq(agreementTemplates.sourceId, sourceId), isNull(agreementTemplates.deletedAt)))
     .run() as { changes?: number; rowsAffected?: number };
   return res;
+}
+
+export function restoreTemplate(db: DatabaseClient, sourceId: string) {
+  const existing = db
+    .select()
+    .from(agreementTemplates)
+    .where(eq(agreementTemplates.sourceId, sourceId))
+    .get();
+  if (!existing) throw new AgreementError(404, "Template not found");
+  if (existing.deletedAt === null) return existing;
+  const now = nowIso();
+  db.update(agreementTemplates)
+    .set({ deletedAt: null, updatedAt: now })
+    .where(eq(agreementTemplates.sourceId, sourceId))
+    .run();
+  return { ...existing, deletedAt: null, updatedAt: now };
 }
 
 // ---------------------------------------------------------------------------
@@ -601,7 +632,11 @@ function nextAgreementNumber(db: DatabaseClient): string {
 /** The fields of a draft from the request, checked. Only the keys given change. */
 function draftValues(db: DatabaseClient, input: AgreementInput): Partial<AgreementRow> {
   const out: Partial<AgreementRow> = {};
-  if ("title" in input) out.title = cleanTitle(input.title, "Agreement");
+  if ("title" in input) {
+    const title = cleanTitle(input.title);
+    if (!title) throw new AgreementError(400, "Enter an agreement title.");
+    out.title = title;
+  }
   if ("bodyHtml" in input)
     out.bodyHtml = sanitizeRichText(input.bodyHtml ?? "", {
       allowFileId: (id) => storedFileExists(db, id),
@@ -732,9 +767,11 @@ export function createAgreement(db: DatabaseClient, input: AgreementInput, actor
     throw new AgreementError(400, "Template not found");
   const values = draftValues(db, {
     ...input,
-    title: input.title ?? template?.title,
+    title: input.title !== undefined ? input.title : template?.title,
     bodyHtml: input.bodyHtml ?? template?.bodyHtml ?? "",
   });
+  if (!values.title) throw new AgreementError(400, "Enter an agreement title.");
+  const title = values.title;
   assertLinksMatchClient(db, {
     clientSourceId: values.clientSourceId ?? null,
     projectSourceId: values.projectSourceId ?? null,
@@ -751,7 +788,7 @@ export function createAgreement(db: DatabaseClient, input: AgreementInput, actor
         ...values,
         sourceId,
         agreementNumber: nextAgreementNumber(db),
-        title: values.title ?? "Agreement",
+        title,
         bodyHtml: values.bodyHtml ?? "",
         status: "draft",
         createdBy: actor.userSourceId ?? null,
@@ -760,6 +797,7 @@ export function createAgreement(db: DatabaseClient, input: AgreementInput, actor
       })
       .run();
     if (input.signers) replaceSigners(db, sourceId, input.signers);
+    syncInlineImageLinks(db, "agreement", sourceId, values.bodyHtml);
     addEvent(db, { agreementSourceId: sourceId, action: "created", actor: actor.name });
     return requireAgreement(db, sourceId);
   });
@@ -781,7 +819,9 @@ export function updateAgreement(
   return inTransaction(db, () => {
     setAgreement(db, sourceId, values);
     if (input.signers) replaceSigners(db, sourceId, input.signers);
-    return requireAgreement(db, sourceId);
+    const saved = requireAgreement(db, sourceId);
+    syncInlineImageLinks(db, "agreement", sourceId, saved.bodyHtml);
+    return saved;
   });
 }
 
@@ -801,6 +841,18 @@ export function deleteAgreement(
   setAgreement(db, sourceId, { deletedAt: nowIso() });
   for (const s of loadSigners(db, sourceId))
     revokePublicToken(sqlite, "agreement_signer", s.sourceId);
+}
+
+/**
+ * Restores a soft-deleted agreement. Deleting only allows draft, voided, declined or expired
+ * agreements and revokes their signers' public tokens; restoring clears `deletedAt` without
+ * re-enabling revoked links (a restored draft generates fresh signing links when sent).
+ */
+export function restoreAgreement(db: DatabaseClient, sourceId: string): AgreementRow {
+  const row = loadAgreement(db, sourceId, { includeDeleted: true });
+  if (!row) throw new AgreementError(404, "Agreement not found");
+  if (row.deletedAt !== null) setAgreement(db, sourceId, { deletedAt: null });
+  return requireAgreement(db, sourceId);
 }
 
 /** A new draft with the same text, links and signers (for one that was voided, declined or expired). */
@@ -866,9 +918,119 @@ export function signerLink(deps: AgreementDeps, signer: SignerRow): string {
 
 type SignerEmailKind = "invite" | "reminder" | "completed" | "voided";
 
+const INTERRUPTED_COMPLETION_DETAIL =
+  "Error: interrupted while sending; not resent in case it went out";
+
+/** Deterministic sent_emails source_id for the automatic at-most-once completion email (#928). */
+export function completionEmailSourceId(agreementSourceId: string, signerSourceId: string) {
+  return `email-agreement-completed-${agreementSourceId}-${signerSourceId}`;
+}
+
+export type CompletionEmailInfo = {
+  status: "sent" | "failed" | "sending";
+  sentAt: string | null;
+  detail: string | null;
+};
+
+/** Manual completion-email resends in flight, per database handle (`${agreement}:${signer}`). */
+const resendingCompletion = perDatabase(() => new Set<string>());
+
+function isCompletionInFlight(
+  db: DatabaseClient,
+  agreementSourceId: string,
+  signerSourceId: string,
+): boolean {
+  return (
+    finishingByDb.get(db)?.has(agreementSourceId) === true ||
+    resendingCompletion(db).has(`${agreementSourceId}:${signerSourceId}`)
+  );
+}
+
+function loadCompletionEmailRows(db: DatabaseClient, agreementSourceId: string) {
+  return db
+    .select({
+      id: sentEmails.id,
+      sourceId: sentEmails.sourceId,
+      toEmail: sentEmails.toEmail,
+      status: sentEmails.status,
+      sentAt: sentEmails.sentAt,
+      rawJson: sentEmails.rawJson,
+    })
+    .from(sentEmails)
+    .where(
+      and(eq(sentEmails.entityType, "agreement"), eq(sentEmails.entitySourceId, agreementSourceId)),
+    )
+    .orderBy(asc(sentEmails.id))
+    .all()
+    .filter((r) => isRecord(r.rawJson) && r.rawJson.kind === "completed");
+}
+
+function matchesCompletionRow(
+  row: { sourceId: string | null; toEmail: string | null; rawJson: unknown },
+  agreementSourceId: string,
+  signer: Pick<SignerRow, "sourceId" | "email">,
+): boolean {
+  if (row.sourceId === completionEmailSourceId(agreementSourceId, signer.sourceId)) return true;
+  const raw = isRecord(row.rawJson) ? row.rawJson : null;
+  if (raw && typeof raw.signer_source_id === "string")
+    return raw.signer_source_id === signer.sourceId;
+  return (row.toEmail ?? "").toLowerCase() === signer.email.toLowerCase();
+}
+
+/**
+ * Latest completion-email status per signer for an agreement (#934). A row left in "sending" when
+ * no send is in flight was cut off mid-send and is reported as failed so staff can choose to resend.
+ */
+export function completionEmailStatuses(
+  db: DatabaseClient,
+  agreementSourceId: string,
+  signers: Array<Pick<SignerRow, "sourceId" | "email">>,
+): Map<string, CompletionEmailInfo> {
+  const rows = loadCompletionEmailRows(db, agreementSourceId);
+  const out = new Map<string, CompletionEmailInfo>();
+  if (rows.length === 0) return out;
+  for (const signer of signers) {
+    let latest: (typeof rows)[number] | undefined;
+    for (const r of rows) {
+      if (matchesCompletionRow(r, agreementSourceId, signer)) latest = r;
+    }
+    if (!latest) continue;
+    const rawDetail =
+      isRecord(latest.rawJson) && typeof latest.rawJson.delivery_detail === "string"
+        ? latest.rawJson.delivery_detail
+        : null;
+    if (latest.status === "sending") {
+      out.set(
+        signer.sourceId,
+        isCompletionInFlight(db, agreementSourceId, signer.sourceId)
+          ? { status: "sending", sentAt: latest.sentAt ?? null, detail: rawDetail }
+          : {
+              status: "failed",
+              sentAt: latest.sentAt ?? null,
+              detail: INTERRUPTED_COMPLETION_DETAIL,
+            },
+      );
+    } else if (latest.status === "sent") {
+      out.set(signer.sourceId, {
+        status: "sent",
+        sentAt: latest.sentAt ?? null,
+        detail: rawDetail,
+      });
+    } else {
+      out.set(signer.sourceId, {
+        status: "failed",
+        sentAt: latest.sentAt ?? null,
+        detail: rawDetail,
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Emails one signer. Invites and reminders carry their signing link, so they go straight through
- * the transport and the stored copy leaves the link out. Returns whether it was delivered.
+ * the transport and the stored copy leaves the link out. Returns whether it was delivered and any
+ * delivery error message.
  */
 async function emailSigner(
   deps: AgreementDeps,
@@ -876,10 +1038,11 @@ async function emailSigner(
   signer: SignerRow,
   kind: SignerEmailKind,
   attachment?: { filename: string; bytes: Uint8Array },
-): Promise<boolean> {
+  opts: { manualResend?: boolean } = {},
+): Promise<{ delivered: boolean; error: string | null }> {
   const config = resolveEmailTransportConfig(deps.db);
   const transport = createEmailTransport(config);
-  if (!transport || !config.from) return false;
+  if (!transport || !config.from) return { delivered: false, error: "Email is not configured" };
   const language = agreementLanguage(deps.db, row);
   const t = agreementTranslator(language);
   const locale = localeFor(deps.db, row);
@@ -911,6 +1074,67 @@ async function emailSigner(
       business,
     ].join("\n\n");
   const subject = t(subjectKey[kind], { title, business }).replaceAll(/\s+/g, " ").slice(0, 300);
+  // The automatic completion email goes out at most once per signer (#910, #928): finishing a
+  // signed agreement is retried from the alarm, so its copy in the email history is written, as
+  // "sending", before the send, under a deterministic key for this agreement and signer. A retry
+  // that finds it sends nothing; one left "sending" was cut off mid-send and may have gone out, so
+  // it is marked failed, not resent. A staff-initiated manual resend (#934) writes its own new
+  // history row and leaves the automatic idempotency row intact.
+  const autoOnce = kind === "completed" && !opts.manualResend;
+  const preRecord = kind === "completed";
+  const emailSourceId = autoOnce
+    ? completionEmailSourceId(row.sourceId, signer.sourceId)
+    : `email-${crypto.randomUUID()}`;
+  const record = (status: "sending" | "sent" | "failed", detail: string) => {
+    const sentAt = nowIso();
+    return {
+      status,
+      sentAt,
+      rawJson: {
+        id: emailSourceId,
+        entity_type: "agreement",
+        kind,
+        ...(kind === "completed" ? { signer_source_id: signer.sourceId } : {}),
+        ...(opts.manualResend ? { manual_resend: true } : {}),
+        status,
+        sent_at: sentAt,
+        provider: transport.provider,
+        delivery_detail: detail,
+      },
+    };
+  };
+  const values = {
+    sourceId: emailSourceId,
+    clientSourceId: row.clientSourceId,
+    entityType: "agreement",
+    entitySourceId: row.sourceId,
+    toEmail: signer.email,
+    ccEmail: null,
+    subject,
+    body: compose("[private signing link, not stored]"),
+  };
+  if (autoOnce) {
+    const earlier = deps.db
+      .select({ status: sentEmails.status })
+      .from(sentEmails)
+      .where(eq(sentEmails.sourceId, emailSourceId))
+      .get();
+    if (earlier) {
+      if (earlier.status === "sending")
+        deps.db
+          .update(sentEmails)
+          .set(record("failed", INTERRUPTED_COMPLETION_DETAIL))
+          .where(eq(sentEmails.sourceId, emailSourceId))
+          .run();
+      return { delivered: earlier.status === "sent", error: null };
+    }
+  }
+  if (preRecord) {
+    deps.db
+      .insert(sentEmails)
+      .values({ ...values, ...record("sending", `Sending via ${transport.label}`) })
+      .run();
+  }
   let status: "sent" | "failed" = "sent";
   let errorMessage: string | null = null;
   try {
@@ -938,41 +1162,25 @@ async function emailSigner(
     status = "failed";
     errorMessage = err instanceof Error ? err.message : String(err);
   }
-  const emailSourceId = `email-${crypto.randomUUID()}`;
-  const sentAt = nowIso();
-  deps.db
-    .insert(sentEmails)
-    .values({
-      sourceId: emailSourceId,
-      clientSourceId: row.clientSourceId,
-      entityType: "agreement",
-      entitySourceId: row.sourceId,
-      toEmail: signer.email,
-      ccEmail: null,
-      subject,
-      body: compose("[private signing link, not stored]"),
-      status,
-      sentAt,
-      rawJson: {
-        id: emailSourceId,
-        entity_type: "agreement",
-        kind,
-        status,
-        sent_at: sentAt,
-        provider: transport.provider,
-        delivery_detail:
-          status === "sent" ? `Delivered via ${transport.label}` : `Error: ${errorMessage}`,
-      },
-    })
-    .run();
-  return status === "sent";
+  const result = record(
+    status,
+    status === "sent" ? `Delivered via ${transport.label}` : `Error: ${errorMessage}`,
+  );
+  if (preRecord)
+    deps.db.update(sentEmails).set(result).where(eq(sentEmails.sourceId, emailSourceId)).run();
+  else
+    deps.db
+      .insert(sentEmails)
+      .values({ ...values, ...result })
+      .run();
+  return { delivered: status === "sent", error: errorMessage };
 }
 
 /** Emails a signer their link and marks them sent (also used for the next signer in order). */
 async function inviteSigner(deps: AgreementDeps, row: AgreementRow, signer: SignerRow) {
   const at = nowIso();
   setSigner(deps.db, signer.sourceId, { status: "sent", sentAt: at });
-  const delivered = await emailSigner(deps, row, { ...signer, status: "sent" }, "invite");
+  const { delivered } = await emailSigner(deps, row, { ...signer, status: "sent" }, "invite");
   addEvent(deps.db, {
     agreementSourceId: row.sourceId,
     signerSourceId: signer.sourceId,
@@ -992,6 +1200,7 @@ export async function sendAgreement(deps: AgreementDeps, sourceId: string, actor
   const { db } = deps;
   const row = requireAgreement(db, sourceId);
   if (row.status !== "draft") throw new AgreementError(409, "This agreement was already sent.");
+  if (!cleanTitle(row.title)) throw new AgreementError(400, "Enter an agreement title.");
   const signers = loadSigners(db, sourceId);
   if (signers.length === 0) throw new AgreementError(400, "Add at least one signer first.");
   const today = businessToday(loadReportBusinessInfo(db));
@@ -1096,7 +1305,7 @@ export async function remindSigners(
     );
   let reminded = 0;
   for (const s of toRemind) {
-    const ok = await emailSigner(deps, row, s, "reminder");
+    const { delivered: ok } = await emailSigner(deps, row, s, "reminder");
     setSigner(deps.db, s.sourceId, {
       remindedAt: now.toISOString(),
       // Only automatic reminders count towards MAX_AUTO_REMINDERS.
@@ -1358,27 +1567,40 @@ export async function signAsSigner(
   const checked = await checkSignatureWithInk(input.signature);
   await assertSignable(deps, row, input.contentHash);
 
+  // The checks above wait (decoding the drawing, hashing the images), so another submission may
+  // have signed meanwhile. Checked again and written with no wait in between, in one transaction:
+  // two submissions at once record one signature.
   const signedAt = nowIso();
-  setSigner(deps.db, signer.sourceId, {
-    status: "signed",
-    signatureJson: checked.signature,
-    signedAt,
-    ip: req.ip,
-    userAgent: req.userAgent ? req.userAgent.slice(0, 300) : null,
-    viewedAt: signer.viewedAt ?? signedAt,
-  });
-  addEvent(deps.db, {
-    agreementSourceId: row.sourceId,
-    signerSourceId: signer.sourceId,
-    action: "signed",
-    actor: checked.signature.text,
-    email: signer.email,
-    ip: req.ip,
-    userAgent: req.userAgent,
-    // "typed" or "drawn", then "portal" when signed in the client portal.
-    detail:
-      req.via === "portal" ? `${checked.signature.type} ${VIA_PORTAL}` : checked.signature.type,
-    contentHash: row.contentHash,
+  inTransaction(deps.db, () => {
+    const current = requireAgreement(deps.db, row.sourceId);
+    const latest = loadSigners(deps.db, row.sourceId);
+    const me = latest.find((s) => s.sourceId === signer.sourceId);
+    if (current.status !== "sent" || !me)
+      throw new AgreementError(409, "This agreement can no longer be signed.", current.status);
+    if (me.status === "signed") throw new AgreementError(409, "You already signed it.", "signed");
+    if (!isTurn(current, latest, me))
+      throw new AgreementError(409, "Another signer signs first.", "not_your_turn");
+    setSigner(deps.db, signer.sourceId, {
+      status: "signed",
+      signatureJson: checked.signature,
+      signedAt,
+      ip: req.ip,
+      userAgent: req.userAgent ? req.userAgent.slice(0, 300) : null,
+      viewedAt: me.viewedAt ?? signedAt,
+    });
+    addEvent(deps.db, {
+      agreementSourceId: row.sourceId,
+      signerSourceId: signer.sourceId,
+      action: "signed",
+      actor: checked.signature.text,
+      email: signer.email,
+      ip: req.ip,
+      userAgent: req.userAgent,
+      // "typed" or "drawn", then "portal" when signed in the client portal.
+      detail:
+        req.via === "portal" ? `${checked.signature.type} ${VIA_PORTAL}` : checked.signature.type,
+      contentHash: row.contentHash,
+    });
   });
   deps.recordEvent("agreements.signed", "public-portal", {
     sourceId: row.sourceId,
@@ -1485,6 +1707,10 @@ export async function countersign(
     throw new AgreementError(400, "Agree to sign electronically first.", "consent_required");
   const checked = await checkSignatureWithInk(input.signature);
   await assertSignable(deps, row, input.contentHash);
+  // Checked again after the waits above, with no wait before the write: one countersignature.
+  const current = requireAgreement(deps.db, sourceId);
+  if (current.status !== "awaiting_countersign")
+    throw new AgreementError(409, "This agreement isn't waiting for a countersignature.");
   const signedAt = nowIso();
   setAgreement(deps.db, sourceId, {
     countersignJson: {
@@ -1650,7 +1876,7 @@ export async function renderAgreementPdf(
         )
       : null,
     events: auditTrail(db, row),
-    images: await loadAgreementPdfImages(db, deps.storage, rendered.html),
+    images: await loadAgreementPdfImages(db, deps.storage, rendered.html, row.sourceId),
   };
   const logo = await loadDocumentLogo(db, deps.storage).catch(() => null);
   const bytes = await pdfWithFonts(() => generateAgreementPdfBuffer(db, input, { logo }));
@@ -1676,8 +1902,11 @@ export function pdfFilename(row: AgreementRow, signed: boolean) {
 }
 
 /**
- * Everyone signed: renders and stores the signed PDF with its SHA-256, emails it to every signer,
- * and runs the "when signed" action.
+ * Everyone signed: marks the agreement completed, then finishes it (finishAgreement): renders and
+ * stores the signed PDF with its SHA-256, emails it to every signer, and runs the "when signed"
+ * action. The signatures are already saved, so a failure while finishing (a storage error, the
+ * Worker stopping mid-render) never loses them or fails the signer's request: the agreement stays
+ * completed with that work pending, and the DO alarm (runAgreementsStep) tries again (#897).
  */
 export async function completeAgreement(
   deps: AgreementDeps,
@@ -1688,29 +1917,85 @@ export async function completeAgreement(
   const completedAt = nowIso();
   setAgreement(db, sourceId, { status: "completed", completedAt });
   addEvent(db, { agreementSourceId: sourceId, action: "completed", actor: "System" });
-  const row = requireAgreement(db, sourceId);
-  const bytes = await renderAgreementPdf(deps, row);
-  const key = signedPdfKey(sourceId);
-  await deps.storage.put(key, bytes, "application/pdf");
-  const pdfHash = await sha256Hex(bytes);
-  setAgreement(db, sourceId, { signedPdfKey: key, signedPdfHash: pdfHash });
-  const done = requireAgreement(db, sourceId);
-  for (const s of loadSigners(db, sourceId))
-    await emailSigner(deps, done, s, "completed", {
-      filename: pdfFilename(done, true),
-      bytes,
+  try {
+    await finishAgreement(deps, sourceId, opts);
+  } catch (err) {
+    console.error(`[${APP_NAME}] Finishing a signed agreement failed; it will be retried`, err);
+  }
+}
+
+/**
+ * A completed agreement whose signed PDF, emails or "when signed" action haven't all happened:
+ * no stored PDF yet, or no result recorded for the action (set last, once everything ran).
+ */
+export function finishPending(
+  row: Pick<AgreementRow, "status" | "signedPdfKey" | "signedPdfHash" | "onSignedResult">,
+) {
+  return (
+    row.status === "completed" &&
+    (!row.signedPdfKey || !row.signedPdfHash || row.onSignedResult === null)
+  );
+}
+
+/**
+ * Agreements being finished right now, by database handle (one business's), so the alarm and a
+ * request don't overlap.
+ */
+const finishingByDb = new WeakMap<DatabaseClient, Set<string>>();
+
+/**
+ * Runs what's left of completing an agreement, each part once: the signed PDF (skipped when it's
+ * already stored), then the completion emails and the "when signed" action, whose result is
+ * recorded last. Throws when the PDF can't be made or stored, leaving the agreement pending.
+ * Returns false when there was nothing to do (or another call is already doing it).
+ */
+export async function finishAgreement(
+  deps: AgreementDeps,
+  sourceId: string,
+  opts: { countersignerEmail?: string | null } = {},
+): Promise<boolean> {
+  const { db } = deps;
+  let finishing = finishingByDb.get(db);
+  if (!finishing) finishingByDb.set(db, (finishing = new Set()));
+  if (finishing.has(sourceId)) return false;
+  const row = loadAgreement(db, sourceId);
+  if (!row || row.deletedAt || !finishPending(row)) return false;
+  finishing.add(sourceId);
+  try {
+    let bytes: Uint8Array;
+    let pdfHash: string;
+    if (row.signedPdfKey && row.signedPdfHash) {
+      bytes = await signedPdf(deps, row);
+      pdfHash = row.signedPdfHash;
+    } else {
+      bytes = await renderAgreementPdf(deps, row);
+      const key = signedPdfKey(sourceId);
+      await deps.storage.put(key, bytes, "application/pdf");
+      pdfHash = await sha256Hex(bytes);
+      setAgreement(db, sourceId, { signedPdfKey: key, signedPdfHash: pdfHash });
+    }
+    const done = requireAgreement(db, sourceId);
+    if (done.onSignedResult !== null) return true;
+    for (const s of loadSigners(db, sourceId))
+      await emailSigner(deps, done, s, "completed", {
+        filename: pdfFilename(done, true),
+        bytes,
+      });
+    const result = await runOnSignedActions(deps, done);
+    setAgreement(db, sourceId, { onSignedResult: result });
+    deps.recordEvent("agreements.completed", "agreements", {
+      sourceId,
+      agreementNumber: done.agreementNumber,
+      clientSourceId: done.clientSourceId,
+      signedPdfHash: pdfHash,
+      onSigned: result,
+      // The owner who countersigned, last, knows: they aren't emailed that it's signed.
+      countersignerEmail: opts.countersignerEmail ?? null,
     });
-  const result = await runOnSignedActions(deps, done);
-  setAgreement(db, sourceId, { onSignedResult: result });
-  deps.recordEvent("agreements.completed", "agreements", {
-    sourceId,
-    agreementNumber: done.agreementNumber,
-    clientSourceId: done.clientSourceId,
-    signedPdfHash: pdfHash,
-    onSigned: result,
-    // The owner who countersigned, last, knows: they aren't emailed that it's signed.
-    countersignerEmail: opts.countersignerEmail ?? null,
-  });
+    return true;
+  } finally {
+    finishing.delete(sourceId);
+  }
 }
 
 /** "When signed": send the linked invoice, or activate the linked recurring template. */
@@ -1733,6 +2018,7 @@ async function runOnSignedActions(deps: AgreementDeps, row: AgreementRow) {
     else if (!draft) out.invoice = { ok: false, error: "The invoice was already sent." };
     else {
       try {
+        assertTransactionUnlocked(deps.db, "invoices", inv.sourceId);
         await sendEmail(deps.db, {
           entityType: "invoice",
           entitySourceId: inv.sourceId,
@@ -1788,6 +2074,19 @@ async function runOnSignedActions(deps: AgreementDeps, row: AgreementRow) {
  * that changed is refused. A missing one is made again (the same signatures and trail).
  */
 export async function signedPdf(deps: AgreementDeps, row: AgreementRow): Promise<Uint8Array> {
+  if (row.status === "completed" && (!row.signedPdfKey || !row.signedPdfHash)) {
+    // Signed by everyone, but the PDF wasn't stored (#897): finish the agreement now.
+    await finishAgreement(deps, row.sourceId).catch((err) =>
+      console.error(`[${APP_NAME}] Finishing a signed agreement failed`, err),
+    );
+    row = requireAgreement(deps.db, row.sourceId);
+    if (!row.signedPdfKey || !row.signedPdfHash)
+      throw new AgreementError(
+        503,
+        "The signed PDF is still being made. Try again in a few minutes.",
+        "pdf_pending",
+      );
+  }
   if (row.status !== "completed" || !row.signedPdfKey || !row.signedPdfHash)
     throw new AgreementError(404, "This agreement hasn't been signed by everyone yet.");
   const stored = await deps.storage.get(row.signedPdfKey);
@@ -1808,6 +2107,130 @@ export async function signedPdf(deps: AgreementDeps, row: AgreementRow): Promise
       "pdf_changed",
     );
   return bytes;
+}
+
+/**
+ * Resends the signed-agreement email to one signer whose completion email failed or was
+ * interrupted (#934). Staff trigger this by hand; the automatic alarm never retries a failed
+ * completion email (#928).
+ */
+export async function resendCompletionEmail(
+  deps: AgreementDeps,
+  sourceId: string,
+  signerSourceId: string,
+  actor: Actor,
+) {
+  const { db } = deps;
+  const row = requireAgreement(db, sourceId);
+  if (row.status !== "completed")
+    throw new AgreementError(
+      409,
+      "Only a completed agreement's signed copy can be resent.",
+      "not_completed",
+    );
+  const signer = loadSigners(db, sourceId).find((s) => s.sourceId === signerSourceId);
+  if (!signer) throw new AgreementError(404, "Signer not found on this agreement.");
+  if (isCompletionInFlight(db, sourceId, signer.sourceId))
+    throw new AgreementError(
+      409,
+      "A signed copy is already being sent to this signer.",
+      "completion_sending",
+    );
+  const matching = loadCompletionEmailRows(db, sourceId).filter((r) =>
+    matchesCompletionRow(r, sourceId, signer),
+  );
+  const latest = matching[matching.length - 1];
+  if (!latest)
+    throw new AgreementError(
+      409,
+      "The signed copy email hasn't been sent for this signer yet.",
+      "completion_not_attempted",
+    );
+  if (latest.status === "sent")
+    throw new AgreementError(
+      409,
+      "This signer already received the signed copy email.",
+      "completion_already_sent",
+    );
+  if (!isEmailConfigured(db))
+    throw new AgreementError(
+      400,
+      "Set up email first (Settings → Email) before resending the signed copy.",
+    );
+
+  const key = `${sourceId}:${signer.sourceId}`;
+  const inflight = resendingCompletion(db);
+  if (inflight.has(key))
+    throw new AgreementError(
+      409,
+      "A signed copy is already being sent to this signer.",
+      "completion_sending",
+    );
+  inflight.add(key);
+  try {
+    const bytes = await signedPdf(deps, row);
+    const current = requireAgreement(db, sourceId);
+    // An attempt left in "sending" was interrupted before the alarm ran: mark it failed now so the
+    // history stays chronological and the alarm won't overwrite it later.
+    if (latest.status === "sending" && latest.sourceId) {
+      const existingRaw = isRecord(latest.rawJson) ? latest.rawJson : {};
+      const failedAt = nowIso();
+      db.update(sentEmails)
+        .set({
+          status: "failed",
+          sentAt: failedAt,
+          rawJson: {
+            ...existingRaw,
+            status: "failed",
+            sent_at: failedAt,
+            delivery_detail: INTERRUPTED_COMPLETION_DETAIL,
+          },
+        })
+        .where(eq(sentEmails.sourceId, latest.sourceId))
+        .run();
+    }
+    const result = await emailSigner(
+      deps,
+      current,
+      signer,
+      "completed",
+      { filename: pdfFilename(current, true), bytes },
+      { manualResend: true },
+    );
+    addEvent(db, {
+      agreementSourceId: sourceId,
+      signerSourceId: signer.sourceId,
+      action: result.delivered ? "completion_resent" : "completion_resend_failed",
+      actor: actor.name,
+      email: signer.email,
+      detail: result.error,
+    });
+    deps.recordEvent(
+      result.delivered ? "agreements.completion_resent" : "agreements.completion_resend_failed",
+      "agreements",
+      {
+        userSourceId: actor.userSourceId ?? null,
+        sourceId,
+        agreementNumber: current.agreementNumber,
+        clientSourceId: current.clientSourceId,
+        signerSourceId: signer.sourceId,
+        signer: signer.name,
+        email: signer.email,
+        delivered: result.delivered,
+      },
+    );
+    if (!result.delivered)
+      throw new AgreementError(
+        502,
+        result.error
+          ? `Signed copy email failed: ${result.error}`
+          : "Signed copy email could not be sent.",
+        "email_delivery_failed",
+      );
+    return { agreement: current, signer, delivered: true as const };
+  } finally {
+    inflight.delete(key);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1845,6 +2268,8 @@ export function agreementsPendingAt(
   now: number = Date.now(),
   retryMs = 0,
 ): number | null {
+  // A completed agreement still missing its signed PDF, emails or action is due now (#897).
+  if (unfinishedAgreements(db).length > 0) return now + retryMs;
   const timeZone = loadReportBusinessInfo(db).timezone;
   const open = db
     .select()
@@ -1880,11 +2305,41 @@ export function agreementsPendingAt(
   return next > now ? next : now + retryMs;
 }
 
-/** Expires agreements past their sign-by date and emails due reminders. Never throws. */
+/** Completed agreements whose finishing (signed PDF, emails, "when signed" action) is pending. */
+function unfinishedAgreements(db: DatabaseClient): AgreementRow[] {
+  return db
+    .select()
+    .from(agreements)
+    .where(
+      and(
+        eq(agreements.status, "completed"),
+        isNull(agreements.deletedAt),
+        or(
+          isNull(agreements.signedPdfKey),
+          isNull(agreements.signedPdfHash),
+          isNull(agreements.onSignedResult),
+        ),
+      ),
+    )
+    .all();
+}
+
+/**
+ * Finishes completed agreements whose signed PDF, emails or action failed (#897), expires
+ * agreements past their sign-by date and emails due reminders. Never throws.
+ */
 export async function runAgreementsStep(
   deps: AgreementDeps,
   now: Date = new Date(),
 ): Promise<number | null> {
+  try {
+    for (const row of unfinishedAgreements(deps.db))
+      await finishAgreement(deps, row.sourceId).catch((err) =>
+        console.warn(`[${APP_NAME}] Finishing a signed agreement failed; will retry`, err),
+      );
+  } catch (err) {
+    console.error(`[${APP_NAME}] Finishing signed agreements failed`, err);
+  }
   try {
     const open = deps.db
       .select()

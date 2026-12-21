@@ -14,6 +14,7 @@ export type InlineExpenseFields = {
   amount: number;
   currency: string;
   billable: boolean;
+  isPersonal?: boolean;
   tax: { name: string; percent: number | null } | null;
   /** The tax amount typed in (0 when blank). */
   taxAmount: number;
@@ -41,6 +42,7 @@ export function inlineExpenseBody(f: InlineExpenseFields): Record<string, unknow
     currency_code: f.currency,
     currencyCode: f.currency,
     billable: f.billable ? 1 : 0,
+    ...(f.isPersonal ? { isPersonal: true } : {}),
     ...(f.tax
       ? {
           taxName1: f.tax.name,

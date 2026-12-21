@@ -73,6 +73,150 @@ const memberDto = (m: MemberRow) => ({
   access: m.access === "documents" ? ("documents" as const) : ("full" as const),
 });
 
+/** Common TLDs detected as bare web addresses when a personal message omits a scheme or path. */
+const BARE_LINK_TLDS = new Set([
+  "com",
+  "net",
+  "org",
+  "io",
+  "co",
+  "ai",
+  "app",
+  "dev",
+  "me",
+  "info",
+  "biz",
+  "xyz",
+  "site",
+  "online",
+  "store",
+  "shop",
+  "cloud",
+  "tech",
+  "link",
+  "click",
+  "page",
+  "pro",
+  "top",
+  "live",
+  "pay",
+  "bank",
+  "club",
+  "vip",
+  "icu",
+  "space",
+  "support",
+  "cfd",
+  "sbs",
+  "cyou",
+  "pw",
+  "ws",
+  "edu",
+  "gov",
+  "mil",
+  "int",
+  "example",
+  "invalid",
+  "test",
+  "us",
+  "uk",
+  "ca",
+  "au",
+  "de",
+  "fr",
+  "es",
+  "it",
+  "nl",
+  "eu",
+  "ch",
+  "se",
+  "no",
+  "dk",
+  "fi",
+  "jp",
+  "cn",
+  "in",
+  "br",
+  "ru",
+  "pl",
+  "be",
+  "at",
+  "nz",
+  "sg",
+  "hk",
+  "kr",
+  "mx",
+  "za",
+  "ly",
+  "to",
+  "cc",
+  "tv",
+  "gg",
+  "tk",
+  "ml",
+  "ga",
+  "cf",
+  "gq",
+  "sh",
+  "is",
+  "rs",
+  "ua",
+  "cz",
+  "ie",
+  "pt",
+  "gr",
+  "ro",
+  "hr",
+  "ee",
+  "il",
+  "tr",
+  "id",
+  "vn",
+  "th",
+  "ph",
+  "my",
+  "tw",
+  "ar",
+  "cl",
+  "pe",
+]);
+
+/**
+ * True when a client-authored invite note contains a URL or link-like web address (scheme,
+ * protocol-relative link, `www.`, domain or IP address with path, or bare domain). Leaves ordinary
+ * prose, abbreviations (`e.g.`), decimals (`$10.50`, `v2.0`), file names (`invoices.zip`) and email
+ * addresses alone.
+ */
+export function inviteMessageHasLink(value: string | null | undefined): boolean {
+  if (!value) return false;
+  if (/\b[a-z][a-z0-9+.-]{1,15}:\/\//i.test(value)) return true;
+  if (/\b(?:mailto|tel|sms|javascript|data|vbscript|file):/i.test(value)) return true;
+  if (/(?:^|[\s(<[{"'])\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+/i.test(value)) return true;
+  if (/(?:^|[\s(<[{"'])www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+/i.test(value)) return true;
+  // An @ in front (`@example.com/pay`) is still a link; after a name (`ap@example.com`) it's an email.
+  if (/(?<![\w.-]|[\w.%+-]@)\b(?:[a-z0-9-]+\.)+[a-z]{2,24}\/[^\s]*/i.test(value)) return true;
+  if (/(?<![\w.-])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\/[^\s]*/.test(value)) return true;
+  const bareDomain = /(?<![@\w.-])\b((?:[a-z0-9-]+\.)+(xn--[a-z0-9-]+|[a-z]{2,24}))\b/gi;
+  for (const match of value.matchAll(bareDomain)) {
+    const full = match[1];
+    const tld = match[2];
+    const lowerTld = tld.toLowerCase();
+    if (!lowerTld.startsWith("xn--") && !BARE_LINK_TLDS.has(lowerTld)) continue;
+    // Avoid flagging a missing space after a period like "Done.To confirm" on a 2-letter TLD.
+    const labels = full.split(".");
+    if (
+      labels.length === 2 &&
+      tld.length === 2 &&
+      tld !== lowerTld &&
+      full !== full.toUpperCase()
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
  * The personal message as plain text: control characters (bar new lines) removed, blank-line runs
  * and trailing spaces trimmed, at most MAX_INVITE_MESSAGE_LINES lines. Null when empty.
@@ -187,6 +331,10 @@ export const portalTeamInvite = defineOp({
       ).slice(0, 120) || null;
     const access = input.access === "documents" ? "documents" : "full";
     const personalMessage = cleanInviteMessage(input.message);
+    if (personalMessage && inviteMessageHasLink(personalMessage))
+      throw new OpError(400, "Personal messages cannot include links or web addresses.", {
+        code: "message_has_link",
+      });
     if (activeClientFor(ctx, client.sourceId, email))
       throw new OpError(409, "That address already has access to this account.", {
         code: "already_member",
@@ -242,7 +390,12 @@ export const portalTeamInvite = defineOp({
           business: businessName,
         }),
         ...(personalMessage
-          ? [`${t("portalTeamInviteMessage", { inviter: session.email })}\n${personalMessage}`]
+          ? [
+              `${t("portalTeamInviteMessage", { inviter: session.email, business: businessName })}\n${personalMessage
+                .split("\n")
+                .map((line) => (line ? `> ${line}` : ">"))
+                .join("\n")}`,
+            ]
           : []),
         `${t("portalInviteLink")}\n${link}`,
         `${t("portalInviteLater")}\n${base}${portalPath(ctx.sqlite)}`,

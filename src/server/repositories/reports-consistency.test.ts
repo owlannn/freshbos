@@ -274,10 +274,47 @@ describe("discounts", () => {
       lines: [{ name: "Consulting", qty: 1, unitCost: 1000, taxName1: "GST", taxPercent1: 8.5 }],
     });
     const items = runReport(db, "item-sales", YEAR);
-    expect(items.rows.find((r) => r.label === "Consulting")?.cells[3]).toBe(900);
+    expect(items.rows.find((r) => r.label === "Consulting")?.cells[4]).toBe(900);
     expect(card(items, "Total Revenue")).toBe(
       card(runReport(db, "profit-loss", YEAR), "Total Income"),
     );
+  });
+});
+
+describe("item sales", () => {
+  // Was a bug: the totals added up only the 200 items shown, while Distinct Items counted them all.
+  it("totals every item, not only the 200 shown, and says the list is cut short", () => {
+    const { db } = setup();
+    const lines = Array.from({ length: 205 }, (_, i) => ({
+      name: `Item ${i}`,
+      qty: 1,
+      unitCost: 10,
+    }));
+    createTypedResource(db, "invoices", { status: "sent", createDate: "2024-04-01", lines });
+    const items = runReport(db, "item-sales", YEAR);
+    // The setup invoice's 100.00 "Work" line plus 205 lines of 10.00.
+    expect(card(items, "Distinct Items")).toBe(206);
+    expect(card(items, "Total Units Sold")).toBe(206);
+    expect(card(items, "Total Revenue")).toBe(2150);
+    expect(items.rows.at(-1)?.cells).toEqual([206, "", 0, 0, 2150]);
+    expect(items.rows.some((r) => r.label === "Showing the top 200 of 206 items")).toBe(true);
+  });
+
+  // Was a bug: `l.quantity || 1` counted a line of quantity 0 as one unit sold, and the average
+  // price of a quantity-0 item was the sum of its unit costs.
+  it("keeps a quantity of 0 at 0", () => {
+    const { db } = setup();
+    createTypedResource(db, "invoices", {
+      status: "sent",
+      createDate: "2024-04-01",
+      lines: [
+        { name: "Zero Qty Line", qty: 0, unitCost: 50 },
+        { name: "Zero Qty Line", qty: 0, unitCost: 30 },
+      ],
+    });
+    const items = runReport(db, "item-sales", YEAR);
+    expect(items.rows.find((r) => r.label === "Zero Qty Line")?.cells.slice(0, 2)).toEqual([0, 40]);
+    expect(card(items, "Total Units Sold")).toBe(1);
   });
 });
 
@@ -506,5 +543,45 @@ describe("cost of goods sold on the P&L", () => {
     const pl = runReport(db, "profit-loss", YEAR);
     expect(card(pl, "Cost of Goods Sold")).toBe(0);
     expect(card(pl, "Total Expenses")).toBe(10);
+  });
+});
+
+describe("retainer summary", () => {
+  // Was a bug: frequencies saved as words ("Monthly") showed as saved, "Every 2 weeks" counted as
+  // monthly, and Total Annualized counted a deleted client's retainer and a stopped one.
+  it("labels saved frequencies and annualizes only the retainers that still bill", () => {
+    const { db, client } = setup();
+    db.insert(schema.clients)
+      .values({ sourceId: "c-gone", organization: "Example Co.", visibilityState: 1, rawJson: {} })
+      .run();
+    const retainer = (title: string, frequency: string, amount: string, v = {}) =>
+      db
+        .insert(schema.retainers)
+        .values({
+          sourceId: title,
+          clientSourceId: client.sourceId,
+          title,
+          status: "active",
+          frequency,
+          startDate: "2024-01-01",
+          amount,
+          currencyCode: "USD",
+          rawJson: {},
+          ...v,
+        })
+        .run();
+    retainer("Monthly", "Monthly", "1000.00");
+    retainer("Fortnightly", "Every 2 weeks", "100.00");
+    retainer("Deleted client", "quarterly", "500.00", { clientSourceId: "c-gone" });
+    retainer("Stopped", "m", "200.00", { status: "stopped" });
+    const r = runReport(db, "retainer-summary", YEAR);
+    const row = (label: string) => r.rows.find((x) => x.label === label)?.cells;
+    expect(row("Monthly")?.[1]).toBe("Every month");
+    expect(row("Fortnightly")?.[1]).toBe("Every 2 weeks");
+    expect(row("Deleted client")?.[1]).toBe("Every 3 months");
+    expect(row("Fortnightly")?.[5]).toBe(2600);
+    expect(row("Deleted client")?.[5]).toBe(0);
+    expect(row("Stopped")?.[5]).toBe(0);
+    expect(r.rows.find((x) => x.kind === "total")?.cells[5]).toBe(14600);
   });
 });

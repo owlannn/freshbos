@@ -121,6 +121,27 @@ describe("/api/files record scope", () => {
     // Nor can they attach files to that client.
     expect((await upload(employeeCookie, "client", clientId)).status).toBe(404);
   });
+
+  it("an expense's receipt must be a file the member can open", async () => {
+    const ownerUpload = (await upload(ownerCookie, "expense")).json.data.sourceId as string;
+    const employeeUpload = (await upload(employeeCookie, "expense")).json.data.sourceId as string;
+    t.setCookie(employeeCookie);
+    const expense = { vendor: "Coffee", amount: "5.00", date: "2026-12-01" };
+    for (const path of ["/api/expenses", "/api/resources/expenses"]) {
+      const res = await t.request("POST", path, { ...expense, receiptFileSourceId: ownerUpload });
+      expect(res.status, path).toBe(404);
+    }
+    const own = await t.request("POST", "/api/expenses", {
+      ...expense,
+      receiptFileSourceId: employeeUpload,
+    });
+    expect(own.status).toBe(201);
+    const id = own.json.data.sourceId as string;
+    const swap = { receiptFileSourceId: ownerUpload };
+    expect((await t.request("PUT", `/api/expenses/${id}`, swap)).status).toBe(404);
+    expect((await t.request("PUT", `/api/resources/expenses/${id}`, swap)).status).toBe(404);
+    expect(await content(employeeCookie, ownerUpload)).toBe(404);
+  });
 });
 
 const pasteImage = async (cookie: string) => {
@@ -210,6 +231,49 @@ describe("images pasted into rich text (#379)", () => {
     // Receipts waiting in Uploads are never touched.
     expect(exists(receipt)).toBe(true);
     expect(next).toBeGreaterThan(Date.now());
+  });
+
+  it("in an agreement or its template are kept, and follow the agreement's permission", async () => {
+    const inAgreement = await pasteImage(ownerCookie);
+    const inTemplate = await pasteImage(ownerCookie);
+    t.setCookie(ownerCookie);
+    const agreement = await t.request("POST", "/api/agreements", {
+      title: "Website agreement",
+      bodyHtml: `<img data-file-id="${inAgreement}" alt="Site map">`,
+    });
+    expect(agreement.status, JSON.stringify(agreement.json)).toBe(201);
+    const template = await t.request("POST", "/api/agreements/templates", {
+      name: "Standard",
+      bodyHtml: `<img data-file-id="${inTemplate}" alt="Site map">`,
+    });
+    expect(template.status, JSON.stringify(template.json)).toBe(201);
+    const old = new Date(Date.now() - ORPHAN_IMAGE_GRACE_MS - 60_000).toISOString();
+    for (const id of [inAgreement, inTemplate])
+      t.sqlite
+        .prepare(
+          "UPDATE files SET raw_json = json_set(raw_json, '$.uploadedAt', ?) WHERE source_id = ?",
+        )
+        .run(old, id);
+    await purgeOrphanInlineImages({ db: t.db, sqlite: t.sqlite, storage: t.storage });
+    expect(await content(ownerCookie, inAgreement)).toBe(200);
+    expect(await content(ownerCookie, inTemplate)).toBe(200);
+    // Employees have no Agreements (Estimates) permission.
+    expect(await content(employeeCookie, inAgreement)).toBe(404);
+
+    // Migration 59 links the images of agreements and templates saved before.
+    t.sqlite.prepare("DELETE FROM file_links WHERE relation = 'inline-image'").run();
+    MIGRATIONS.find((m) => m.id === 59)!.up(t.sqlite as never);
+    expect(inlineLinks(inAgreement)).toHaveLength(1);
+    expect(inlineLinks(inTemplate)).toHaveLength(1);
+
+    // Once sent, the agreement's images are part of what's signed: Uploads can't delete them.
+    t.sqlite
+      .prepare("UPDATE agreements SET status = 'sent' WHERE title = 'Website agreement'")
+      .run();
+    const path = `/api/files/${encodeURIComponent(inAgreement)}`;
+    const del = await call(ownerCookie, "DELETE", path, "files.delete", { sourceId: inAgreement });
+    expect(del.status).toBe(409);
+    expect(await content(ownerCookie, inAgreement)).toBe(200);
   });
 });
 

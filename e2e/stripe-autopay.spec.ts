@@ -188,7 +188,7 @@ test("Charge Card with a new card: the PaymentIntent confirmed in the browser is
   expect((await onlyPayment(page, invoice.sourceId)).amount).toBe("45.00");
 });
 
-test("a Checkout paid while the webhook was down is recorded when the client tries to pay again", async ({
+test("a Checkout paid while the webhook was down is recorded when the client comes back to the invoice", async ({
   page,
   browser,
 }) => {
@@ -203,14 +203,13 @@ test("a Checkout paid while the webhook was down is recorded when the client tri
   await page.waitForTimeout(500);
   expect((await invoiceRow(page, invoice.sourceId)).outstanding).toBe("75.00");
 
-  // Pay again: Freshbos reads the session from Stripe, finds it paid and records it, once,
-  // instead of starting a second Checkout.
+  // Back on the invoice (Checkout's success page, or opening it again): Freshbos reads the session
+  // from Stripe, finds it paid and records it, once (#830), so there's nothing left to pay.
   await checkout.page.goto(checkout.shareUrl);
-  await checkout.page.getByRole("button", { name: "Pay $75.00" }).click();
   await expect
     .poll(async () => (await invoiceRow(page, invoice.sourceId)).paymentStatus)
     .toBe("paid");
-  await expect(checkout.page).not.toHaveURL(new RegExp(MOCK_STRIPE!));
+  await expect(checkout.page.getByRole("button", { name: "Pay $75.00" })).toHaveCount(0);
   expect((await onlyPayment(page, invoice.sourceId)).amount).toBe("75.00");
   const sessions = (await mockState(page)).checkoutSessions.filter(
     (s) => s.metadata.invoice_source_id === invoice.sourceId,

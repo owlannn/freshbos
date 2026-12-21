@@ -137,6 +137,7 @@ describe("email templates", () => {
 
     // With Stripe ready, the line says "Pay now".
     await t.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripe: true,
       stripeSecretKey: "sk_test_abcdef123456",
       stripeWebhookSecret: "whsec_abcdef123456",
@@ -161,6 +162,7 @@ describe("email templates", () => {
 
     // PayPal only: "Pay now" for a currency it takes, but not for KWD, which nothing can charge.
     await t.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripe: false,
       paypal: true,
       paypalClientId: "client-id",
@@ -179,6 +181,29 @@ describe("email templates", () => {
     t.db.update(invoices).set({ currencyCode: "KWD" }).run();
     await send();
     expect(sent.at(-1)!.text).toMatch(/^Hi\n\nView invoice 0042 online at/);
+
+    // Being charged by AutoPay (a recurring invoice): no "Pay now", the client is told (#842).
+    t.db
+      .update(invoices)
+      .set({
+        currencyCode: "USD",
+        rawJson: { autobill: { status: "pending", card: "Visa ending 4242" } },
+      })
+      .run();
+    await send();
+    expect(sent.at(-1)!.text).toMatch(
+      /^Hi\n\nYour saved card \(Visa ending 4242\) is being charged automatically, so there's nothing to pay\.\n\nView invoice 0042 online at/,
+    );
+  });
+
+  it("puts the Amount Due line in the built-in invoice email, as a recurring invoice sends it (#842)", async () => {
+    const { t, sent } = await setupWithEmail();
+    await t.request("POST", "/api/emails/send", {
+      entityType: "invoice",
+      entitySourceId: "i1",
+      attachPdf: false,
+    });
+    expect(sent.at(-1)!.text).toContain("Amount Due: $10.00");
   });
 
   it("attaches the client statement for the chosen period, and refuses to send without a requested PDF", async () => {

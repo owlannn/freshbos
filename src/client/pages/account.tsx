@@ -3,26 +3,60 @@
  * and two-factor sign-in, your API tokens and connected apps, and your businesses (leave one, or
  * answer an invitation). Everything else under Settings belongs to the business.
  */
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { ProfileSection } from "./settings";
-import { apiSend, errorMessage } from "../lib/api";
+import { apiGet, apiSend, errorMessage } from "../lib/api";
+import { takeOidcError } from "../lib/oidc-error";
 import { useBusinessActions, useMyBusinesses } from "../lib/businesses";
 
 export function AccountPage() {
+  const qc = useQueryClient();
   const businesses = useMyBusinesses();
   const actions = useBusinessActions();
   const [error, setError] = useState<string | null>(null);
   const [verified, setVerified] = useState<string | null>(null);
-  // The link from "Confirm your email address" (needed to join another business).
+  const [unlinking, setUnlinking] = useState(false);
+  const oidcLink = useQuery({
+    queryKey: ["oidc-link"],
+    queryFn: () =>
+      apiGet<{
+        enabled: boolean;
+        providerName: string | null;
+        hasPassword: boolean;
+        link: { issuer: string; subject: string; linkedAt: string } | null;
+      }>("/api/auth/oidc/link"),
+  });
+  // The link from "Confirm your email address" (needed to join another business), and OIDC linking feedback.
   useEffect(() => {
-    const token = new URLSearchParams(window.location.search).get("verify");
+    const params = new URLSearchParams(window.location.search);
+    const oidcFlag = params.get("oidc");
+    const oidcErr = params.has("oidcError") ? takeOidcError() : null;
+    if (oidcFlag === "linked") {
+      setVerified("Your SSO account is now linked.");
+      window.history.replaceState(null, "", "/account");
+      void qc.invalidateQueries({ queryKey: ["oidc-link"] });
+      return;
+    }
+    if (oidcErr) {
+      setError(oidcErr);
+      window.history.replaceState(null, "", "/account");
+      return;
+    }
+    const token = params.get("verify");
     if (!token) return;
     window.history.replaceState(null, "", "/account");
-    apiSend("/api/auth/verify-email", "POST", { token })
-      .then(() => setVerified("Your email address is confirmed. You can accept invitations now."))
+    // The same link confirms a new sign-in email (My Account): the change happens now.
+    apiSend<{ emailChanged?: boolean; email?: string }>("/api/auth/verify-email", "POST", { token })
+      .then((res) => {
+        if (res?.emailChanged) {
+          setVerified(`Your sign-in email is now ${res.email}.`);
+          void qc.invalidateQueries();
+        } else setVerified("Your email address is confirmed. You can accept invitations now.");
+      })
       .catch((err) => setError(errorMessage(err)));
-  }, []);
+  }, [qc]);
   const run = (fn: () => Promise<void>) => () => {
     setError(null);
     fn().catch((err) => setError(errorMessage(err)));
@@ -41,6 +75,65 @@ export function AccountPage() {
         </div>
       ) : null}
       <ProfileSection />
+      {oidcLink.data && (oidcLink.data.enabled || oidcLink.data.link) ? (
+        <section className="card" style={{ padding: 20, display: "grid", gap: 10 }}>
+          <h2 style={{ margin: 0, fontSize: 16 }}>Single Sign-On</h2>
+          {oidcLink.data.link ? (
+            <>
+              <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
+                Linked to <strong>{oidcLink.data.providerName || oidcLink.data.link.issuer}</strong>{" "}
+                ({oidcLink.data.link.issuer}).
+              </p>
+              {!oidcLink.data.hasPassword ? (
+                <p className="muted" style={{ margin: 0, fontSize: 12.5 }}>
+                  Set a password above before unlinking SSO, so you don&apos;t lock yourself out.
+                </p>
+              ) : null}
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ justifySelf: "start" }}
+                disabled={!oidcLink.data.hasPassword || unlinking}
+                onClick={async () => {
+                  if (
+                    !window.confirm(
+                      "Unlink your SSO account? You can still sign in with your password.",
+                    )
+                  )
+                    return;
+                  setUnlinking(true);
+                  setError(null);
+                  try {
+                    await apiSend("/api/auth/oidc/link", "DELETE");
+                    setVerified("Your SSO account was unlinked.");
+                    await qc.invalidateQueries({ queryKey: ["oidc-link"] });
+                  } catch (err) {
+                    setError(errorMessage(err));
+                  } finally {
+                    setUnlinking(false);
+                  }
+                }}
+              >
+                {unlinking ? "Unlinking…" : "Unlink"}
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
+                Link your {oidcLink.data.providerName || "SSO"} identity to sign in without a
+                password.
+              </p>
+              <a
+                href="/api/auth/oidc/start?mode=link"
+                className="btn btn-secondary"
+                style={{ justifySelf: "start" }}
+              >
+                Link {oidcLink.data.providerName || "SSO"}
+              </a>
+            </>
+          )}
+        </section>
+      ) : null}
       <section className="card" style={{ padding: 20, display: "grid", gap: 10 }}>
         <h2 style={{ margin: 0, fontSize: 16 }}>API tokens and connected apps</h2>
         <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { tabUrl } from "./tab-business";
+import { rememberSessionBusiness, tabBusiness, tabUrl } from "./tab-business";
 
 /** A tab showing `business` (sessionStorage), on the app's origin. */
 function tab(business: string | null) {
@@ -36,5 +36,23 @@ describe("links name the tab's business (#747)", () => {
     expect(tabUrl("/invoices/7")).toBe("/invoices/7");
     tab(null);
     expect(tabUrl("/api/invoices/7/pdf")).toBe("/api/invoices/7/pdf");
+  });
+});
+
+describe("a tab with no business of its own keeps its session's (#860)", () => {
+  it("remembers the business the session answered from", () => {
+    tab(null);
+    rememberSessionBusiness({ authenticated: true, businessId: "biz_abcdef0123" });
+    expect(tabBusiness()).toBe("biz_abcdef0123");
+  });
+
+  it("never replaces the tab's own business, and ignores anything that isn't an id", () => {
+    tab("biz_0123456789");
+    rememberSessionBusiness({ businessId: "biz_abcdef0123" });
+    expect(tabBusiness()).toBe("biz_0123456789");
+    tab(null);
+    rememberSessionBusiness({ businessId: "primary" });
+    rememberSessionBusiness(null);
+    expect(tabBusiness()).toBeNull();
   });
 });

@@ -17,7 +17,7 @@ import { and, asc, eq, lte } from "drizzle-orm";
 import type { DatabaseClient, SqliteDatabase } from "../../db/d1-adapter";
 import { notificationPushes, pushSubscriptions, webPushKeys } from "../../db/schema";
 import { APP_NAME } from "../../shared/app-info";
-import { openSecret, sealSecret } from "../security/secret-box";
+import { openSealedSecret, sealSecret } from "../security/secret-box";
 import { getBusinessProfile } from "../settings-store";
 import { generateVapidKeys, sendWebPush } from "./web-push";
 import type { PushSendResult, VapidKeys } from "./web-push";
@@ -44,7 +44,7 @@ export const MAX_SUBSCRIPTIONS_PER_USER = 20;
 export async function getVapidKeys(deps: Deps): Promise<VapidKeys> {
   const row = deps.db.select().from(webPushKeys).where(eq(webPushKeys.id, 1)).get();
   if (row) {
-    const opened = openSecret(row.privateKey);
+    const opened = openSealedSecret(row.privateKey);
     if (opened) {
       try {
         return { publicKey: row.publicKey, privateKeyJwk: JSON.parse(opened) as JsonWebKey };
@@ -154,6 +154,50 @@ export function deleteSubscription(db: DatabaseClient, userSourceId: string, id:
     db.delete(notificationPushes).where(eq(notificationPushes.subscriptionId, id)).run();
   }
   return Boolean(res.changes);
+}
+
+/** Removes one push subscription (and its queued pushes) by browser endpoint, e.g. on sign-out. */
+export function deleteSubscriptionByEndpoint(
+  db: DatabaseClient,
+  userSourceId: string,
+  endpoint: string,
+): boolean {
+  const sub = db
+    .select({ id: pushSubscriptions.id })
+    .from(pushSubscriptions)
+    .where(
+      and(
+        eq(pushSubscriptions.userSourceId, userSourceId),
+        eq(pushSubscriptions.endpoint, endpoint),
+      ),
+    )
+    .get();
+  if (!sub) return false;
+  db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id)).run();
+  db.delete(notificationPushes).where(eq(notificationPushes.subscriptionId, sub.id)).run();
+  return true;
+}
+
+/** Removes every push subscription (and its queued pushes) for a user in this business. */
+export function deleteUserSubscriptions(
+  db: DatabaseClient,
+  userSourceId: string,
+  opts: { exceptEndpoint?: string | null } = {},
+): number {
+  const subs = listUserSubscriptions(db, userSourceId).filter(
+    (s) => !opts.exceptEndpoint || s.endpoint !== opts.exceptEndpoint,
+  );
+  for (const sub of subs) {
+    db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id)).run();
+    db.delete(notificationPushes).where(eq(notificationPushes.subscriptionId, sub.id)).run();
+  }
+  return subs.length;
+}
+
+/** Stops push notifications in this business: one browser's (`endpoint`), or all of the person's. */
+export function stopPush(db: DatabaseClient, userSourceId: string, endpoint: string | null): void {
+  if (endpoint === null) deleteUserSubscriptions(db, userSourceId);
+  else deleteSubscriptionByEndpoint(db, userSourceId, endpoint);
 }
 
 /** Cheap check before building messages: does any device subscribe at all? */

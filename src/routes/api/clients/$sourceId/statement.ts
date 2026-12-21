@@ -7,7 +7,7 @@ import {
 } from "../../../../server/ops/domain-http";
 import { apiHandlers, callOp } from "../../../../server/rpc";
 
-/** GET /api/clients/:sourceId/statement?start=&end=: printable account statement, a PDF (?download=1 / ?format=pdf), or its figures as JSON (?format=json). */
+/** GET /api/clients/:sourceId/statement?start=&end=&currency=: printable account statement, a PDF (?download=1 / ?format=pdf), or its figures as JSON (?format=json). */
 export const Route = createFileRoute("/api/clients/$sourceId/statement")({
   server: {
     handlers: apiHandlers({
@@ -19,6 +19,7 @@ export const Route = createFileRoute("/api/clients/$sourceId/statement")({
             print: queryFlag(request, "print"),
             start: query(request, "start"),
             end: query(request, "end"),
+            currency: query(request, "currency"),
             json: (query(request, "format") ?? "").toLowerCase() === "json",
           }),
         ),

@@ -190,7 +190,7 @@ describe("sub-account mappings", () => {
       categorySourceId: cat,
     });
     const tb = runReport(db, "trial-balance", { asOf: "2024-12-31" });
-    expect(tbRow(tb, "Operating Expenses (6000) — Subscriptions (6150)")?.cells[1]).toBe(25);
+    expect(tbRow(tb, "Operating Expenses (6000) — Subscriptions (6000-6150)")?.cells[1]).toBe(25);
     const balances = runReport(db, "account-balances", { start: "2024-12-31", end: "2024-12-31" });
     const subBalance = balances.rows.find((r) => r.cells[1] === subId);
     expect(subBalance?.cells.at(-1)).toBe(25);
@@ -208,7 +208,7 @@ describe("sub-account mappings", () => {
       lines: [{ name: "Work", qty: 1, unitCost: 100, taxName1: "GST", taxPercent1: 5 }],
     });
     const tb = runReport(db, "trial-balance", { asOf: "2024-12-31" });
-    expect(tbRow(tb, "Sales Taxes Payable (2200) — GST Payable (1)")?.cells[2]).toBe(5);
+    expect(tbRow(tb, "Sales Taxes Payable (2200) — GST Payable (2200-1)")?.cells[2]).toBe(5);
   });
 });
 

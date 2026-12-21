@@ -104,6 +104,15 @@ function addGlobexRecords(t: Awaited<ReturnType<typeof setup>>["t"]) {
     })
     .run();
   t.db
+    .insert(schema.otherIncomes)
+    .values({
+      sourceId: "oi-g1",
+      clientSourceId: "c-globex",
+      amount: "25.00",
+      rawJson: raw({ clientid: "c-globex" }),
+    })
+    .run();
+  t.db
     .insert(schema.clientPortalMembers)
     .values({
       sourceId: "cpm-g1",
@@ -154,6 +163,7 @@ describe("merging clients", () => {
         savedCard: 1,
         portalTeam: 1,
         mileageTrips: 1,
+        otherIncome: 1,
       },
     });
     // pay-g1 and pay-mixed both pointed at an Acme or Globex client; only pay-g1 was Globex's.
@@ -175,6 +185,12 @@ describe("merging clients", () => {
       .where(eq(schema.invoices.sourceId, "inv-g1"))
       .get();
     expect(inv?.rawJson).toEqual({ customerid: "c-acme", note: "kept" });
+    const income = t.db
+      .select()
+      .from(schema.otherIncomes)
+      .where(eq(schema.otherIncomes.sourceId, "oi-g1"))
+      .get();
+    expect(income).toMatchObject({ clientSourceId: "c-acme", rawJson: { clientid: "c-acme" } });
     const te = t.db
       .select()
       .from(schema.timeEntries)
@@ -462,5 +478,159 @@ describe("merging clients", () => {
     expect(allowed("admin")).toBe(true);
     for (const role of ["manager", "accountant", "employee", "contractor"] as const)
       expect(allowed(role), role).toBe(false);
+  });
+});
+
+describe("dismiss possible duplicates", () => {
+  async function inviteAndSignIn(
+    t: Awaited<ReturnType<typeof setup>>["t"],
+    staffCookie: string,
+    opts: { role: RoleName; email: string; clientAccess?: unknown },
+  ) {
+    t.setCookie(staffCookie);
+    const created = await t.request("POST", "/api/team-members", {
+      firstName: "Casey",
+      lastName: opts.role,
+      email: opts.email,
+      role: opts.role,
+      ...(opts.clientAccess ? { clientAccess: opts.clientAccess } : {}),
+    });
+    expect(created.status, JSON.stringify(created.json)).toBe(201);
+    const token = new URL(created.json.inviteUrl).searchParams.get("reset");
+    t.setCookie("");
+    const reset = await t.request("POST", "/api/auth/reset-password", {
+      token,
+      password: `pw-${crypto.randomUUID()}`,
+    });
+    expect(reset.status, JSON.stringify(reset.json)).toBe(200);
+    return t.getCookie();
+  }
+
+  it("clears possible_duplicates while keeping checkout_link_client, and writes to the activity log", async () => {
+    const { t, staffCookie } = await setup();
+    t.db
+      .update(schema.clients)
+      .set({
+        rawJson: {
+          checkout_link_client: true,
+          possible_duplicates: ["c-acme"],
+          note: "keep me",
+        },
+      })
+      .where(eq(schema.clients.sourceId, "c-globex"))
+      .run();
+
+    t.setCookie(staffCookie);
+    const res = await t.request("POST", "/api/clients/c-globex/dismiss-duplicates");
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(res.json).toEqual({
+      ok: true,
+      data: { sourceId: "c-globex", dismissed: ["c-acme"] },
+    });
+
+    const row = t.db
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.sourceId, "c-globex"))
+      .get()!;
+    expect(row.rawJson).toEqual({ checkout_link_client: true, note: "keep me" });
+    expect(row.rawJson).not.toHaveProperty("possible_duplicates");
+
+    const ev = t.sqlite
+      .prepare("SELECT payload_json FROM app_events WHERE type = 'clients.duplicates_dismissed'")
+      .all() as Array<{ payload_json: string }>;
+    expect(ev).toHaveLength(1);
+    expect(JSON.parse(ev[0]!.payload_json)).toMatchObject({
+      clientSourceId: "c-globex",
+      clientName: "Globex",
+      dismissedSourceIds: ["c-acme"],
+    });
+
+    // Idempotent when called again: no duplicate activity event.
+    const again = await t.request("POST", "/api/clients/c-globex/dismiss-duplicates");
+    expect(again.status).toBe(200);
+    expect(again.json).toEqual({
+      ok: true,
+      data: { sourceId: "c-globex", dismissed: [] },
+    });
+    expect(
+      (
+        t.sqlite
+          .prepare(
+            "SELECT count(*) AS n FROM app_events WHERE type = 'clients.duplicates_dismissed'",
+          )
+          .get() as { n: number }
+      ).n,
+    ).toBe(1);
+  });
+
+  it("refuses unknown and deleted clients with 404", async () => {
+    const { t, staffCookie } = await setup();
+    t.setCookie(staffCookie);
+    expect((await t.request("POST", "/api/clients/c-none/dismiss-duplicates")).status).toBe(404);
+    t.db
+      .update(schema.clients)
+      .set({ visibilityState: 1, rawJson: { possible_duplicates: ["c-acme"] } })
+      .where(eq(schema.clients.sourceId, "c-globex"))
+      .run();
+    expect((await t.request("POST", "/api/clients/c-globex/dismiss-duplicates")).status).toBe(404);
+  });
+
+  it("enforces owner/admin role and Client Access scope", async () => {
+    const { t, staffCookie } = await setup({ email: false });
+    t.db
+      .update(schema.clients)
+      .set({ rawJson: { checkout_link_client: true, possible_duplicates: ["c-acme"] } })
+      .where(eq(schema.clients.sourceId, "c-globex"))
+      .run();
+
+    const allowed = (role: RoleName) =>
+      checkApiEndpointPermission("POST", "/api/clients/c-globex/dismiss-duplicates", {
+        ...resolveMemberPermissions(role, undefined),
+        role,
+      }).allowed;
+    expect(allowed("owner")).toBe(true);
+    expect(allowed("admin")).toBe(true);
+    for (const role of ["manager", "accountant", "employee", "contractor"] as const)
+      expect(allowed(role), role).toBe(false);
+
+    // Employee, Accountant and Manager get 403 and cannot clear possible_duplicates.
+    for (const role of ["employee", "accountant", "manager"] as const) {
+      const cookie = await inviteAndSignIn(t, staffCookie, {
+        role,
+        email: `${role}@example.com`,
+      });
+      t.setCookie(cookie);
+      const res = await t.request("POST", "/api/clients/c-globex/dismiss-duplicates");
+      expect(res.status, role).toBe(403);
+    }
+
+    // An admin restricted by Client Access to Acme gets 404 for Globex.
+    const limitedAdminCookie = await inviteAndSignIn(t, staffCookie, {
+      role: "admin",
+      email: "limited-admin@example.com",
+      clientAccess: { mode: "specific", clientIds: ["c-acme"] },
+    });
+    t.setCookie(limitedAdminCookie);
+    expect((await t.request("POST", "/api/clients/c-globex/dismiss-duplicates")).status).toBe(404);
+
+    // Still flagged after all refused attempts.
+    const stillFlagged = t.db
+      .select()
+      .from(schema.clients)
+      .where(eq(schema.clients.sourceId, "c-globex"))
+      .get()!;
+    expect(stillFlagged.rawJson).toMatchObject({ possible_duplicates: ["c-acme"] });
+
+    // An admin whose Client Access includes Globex can dismiss it.
+    const allowedAdminCookie = await inviteAndSignIn(t, staffCookie, {
+      role: "admin",
+      email: "allowed-admin@example.com",
+      clientAccess: { mode: "specific", clientIds: ["c-globex"] },
+    });
+    t.setCookie(allowedAdminCookie);
+    const ok = await t.request("POST", "/api/clients/c-globex/dismiss-duplicates");
+    expect(ok.status, JSON.stringify(ok.json)).toBe(200);
+    expect(ok.json.data.dismissed).toEqual(["c-acme"]);
   });
 });

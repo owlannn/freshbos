@@ -28,7 +28,8 @@ import { todayISO } from "../../shared/business";
 import { currencyMinor, formatCurrencyMinor, fromThousandths } from "../../shared/money";
 import {
   recordGatewayInvoicePayment,
-  recordTip,
+  keptCreditsOf,
+  refundUnappliedPaymentCredit,
   tryRecordCardRounding,
 } from "../payments/unapplied-payment";
 import { stripeChargeStepMinor } from "../../shared/gateway-amounts";
@@ -73,14 +74,24 @@ import {
   listStripeRefunds,
   parseStripeRefund,
   verifyStripeSignature,
+  BUSINESS_METADATA_KEY,
 } from "../stripe";
 import type { SavedCardDetails, StripeConfig, StripeRefund } from "../stripe";
-import { PORTAL_CHECKOUT_KIND, recordPortalInvoicesPayment } from "./client-portal-pay";
-import { currencyNumber, getStripeConfig, sumMinor, taxFor } from "./public-shared";
+import {
+  PORTAL_CHECKOUT_KIND,
+  portalAllocations,
+  recordPortalInvoicesPayment,
+} from "./client-portal-pay";
+import { businessTagOf, currencyNumber, getStripeConfig, sumMinor, taxFor } from "./public-shared";
 import { refreshStripeAccountCurrencies } from "../payments/stripe-currencies";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 import { logWebhook, webhookOutcome } from "./webhook-log";
+
+/** On a client a checkout-link sale made: its details are what an unverified payer typed. */
+export const CHECKOUT_LINK_CLIENT = "checkout_link_client";
+/** Live clients, made by staff or imported, that share its email: for staff to merge or ignore. */
+export const POSSIBLE_DUPLICATES = "possible_duplicates";
 
 /** Largest webhook payload we accept. */
 export const STRIPE_WEBHOOK_MAX_BYTES = 512 * 1024;
@@ -144,6 +155,17 @@ async function handleWebhook(
     throw new OpError(400, "Invalid JSON");
   }
   const type = String(event.type ?? "");
+  // Another business on this install that shares the Stripe account made this object: Stripe sends
+  // every event to every endpoint, and it's theirs to record, never this one's (#826).
+  const object = (event.data?.object ?? {}) as Record<string, any>;
+  const owner = isRecord(object.metadata) ? object.metadata[BUSINESS_METADATA_KEY] : undefined;
+  if (typeof owner === "string" && owner && owner !== businessTagOf(ctx)) {
+    services.recordEvent("stripe.event_for_other_business", "stripe-webhook", {
+      eventId: event.id ?? null,
+      type,
+    });
+    return { ok: true as const, ignored: true, otherBusiness: true };
+  }
   if (type === "account.updated") {
     // The account's country (and so the currencies it can charge) may have changed (#461).
     await refreshStripeAccountCurrencies(db, stripe);
@@ -289,6 +311,84 @@ async function setupIntentEvent(
   return { ok: true as const, setup: result };
 }
 
+/**
+ * Whether a Checkout Session with no business named in its metadata is this business's (#826): an
+ * invoice it pays remembers the session, or (a session replaced by a newer one) the invoice exists in
+ * the session's currency, the client is the one who paid, and the amount isn't more than is owed.
+ * A checkout link must exist here, in the session's currency.
+ */
+function checkoutBelongsHere(
+  db: OpContext["db"],
+  session: CheckoutSession,
+  currency: string,
+  amountMinor: number,
+): boolean {
+  const meta = isRecord(session.metadata) ? session.metadata : {};
+  const sessionId = String(session.id ?? "");
+  const email = String(
+    (isRecord(session.customer_details) ? session.customer_details.email : null) ??
+      session.customer_email ??
+      "",
+  )
+    .trim()
+    .toLowerCase();
+  const tipMinor = meta.tip_amount ? currencyMinor(String(meta.tip_amount), currency) : 0;
+  const remembers = (inv: typeof invoices.$inferSelect) => {
+    const raw = isRecord(inv.rawJson) ? inv.rawJson : {};
+    return isRecord(raw.stripe_checkout) && raw.stripe_checkout.id === sessionId;
+  };
+  const sameCurrency = (inv: typeof invoices.$inferSelect) =>
+    (inv.currencyCode || getBusinessProfile(db).currency).toUpperCase() === currency;
+  const clientEmail = (clientSourceId: string | null) => {
+    if (!clientSourceId) return "";
+    const c = db.select().from(clients).where(eq(clients.sourceId, clientSourceId)).get();
+    return String(c?.email ?? "")
+      .trim()
+      .toLowerCase();
+  };
+  const load = (id: unknown) =>
+    db
+      .select()
+      .from(invoices)
+      .where(eq(invoices.sourceId, String(id ?? "")))
+      .get();
+  const kind = meta.freshbos_kind;
+  if (kind === "invoice") {
+    const inv = load(meta.invoice_source_id);
+    if (!inv) return false;
+    if (remembers(inv)) return true;
+    const owed = currencyMinor(inv.outstanding ?? inv.amount ?? 0, currency);
+    return (
+      sameCurrency(inv) &&
+      amountMinor - tipMinor <= owed + 10 &&
+      Boolean(email) &&
+      email === clientEmail(inv.clientSourceId)
+    );
+  }
+  if (kind === PORTAL_CHECKOUT_KIND) {
+    const allocations = portalAllocations(meta, currency);
+    if (!allocations?.length) return false;
+    return allocations.every((a) => {
+      const inv = load(a.invoiceSourceId);
+      return (
+        Boolean(inv) &&
+        inv!.clientSourceId === meta.client_source_id &&
+        sameCurrency(inv!) &&
+        (remembers(inv!) || a.amountMinor <= currencyMinor(inv!.outstanding ?? 0, currency))
+      );
+    });
+  }
+  if (kind === "checkout_link") {
+    const link = db
+      .select()
+      .from(checkoutLinks)
+      .where(eq(checkoutLinks.sourceId, String(meta.checkout_link_source_id ?? "")))
+      .get();
+    return Boolean(link);
+  }
+  return false;
+}
+
 /** What recording a Checkout payment needs: the database and the event log. */
 export type CheckoutRecorder = Pick<OpContext, "db" | "sqlite"> & {
   services: Pick<OpContext["services"], "recordEvent">;
@@ -357,6 +457,20 @@ export async function recordCheckoutSession(
   const kind = meta.freshbos_kind;
   if (kind !== "invoice" && kind !== "checkout_link" && kind !== PORTAL_CHECKOUT_KIND)
     return { ok: true as const, ignored: true };
+  // A session made before sessions named their business (#826), or by another install sharing
+  // the Stripe account: recorded only when it's provably this business's, never on a record of the
+  // same id that doesn't match.
+  if (!meta[BUSINESS_METADATA_KEY] && !checkoutBelongsHere(db, session, currency, amountMinor)) {
+    services.recordEvent("stripe.checkout_not_ours", "stripe-webhook", {
+      checkoutSessionId: sessionId,
+      kind: String(kind),
+      eventId: event.id,
+    });
+    console.warn(
+      `[Freshbos] Ignored Checkout Session ${sessionId}: it doesn't match this business.`,
+    );
+    return { ok: true as const, ignored: true, notOurs: true };
+  }
   // Read before the transaction (it awaits Stripe); a failed lookup never fails the payment.
   const savedCard =
     (kind === "invoice" || kind === PORTAL_CHECKOUT_KIND) && meta.save_card === "1"
@@ -413,24 +527,16 @@ export async function recordCheckoutSession(
       const audit = trackAutomaticChanges(db);
       audit.watch("invoices", inv.sourceId);
       // A tip (Settings → Payment Options) isn't part of the invoice: it's recorded as Other Income
-      // in the Tips category, and the rest pays the invoice.
-      // Booked as it arrived (a KWD 0.004 tip too, #523); if it can't be, it stays with the payment
-      // (the client's credit) rather than losing the charge.
-      const tipMinor = recordTip(db, services.recordEvent, "stripe-webhook", {
-        inv,
-        tipMinor: Math.min(
-          amountMinor,
-          Math.max(0, currencyMinor(meta.tip_amount as string | undefined, currency)),
-        ),
-        currency,
-        date: today,
-        gateway: "Stripe",
-        transactionId: chargeRef,
-        onCreated: (id) => audit.created("otherIncomes", id),
-      });
+      // in the Tips category, and the rest pays the invoice. Booked as it arrived (a KWD 0.004 tip
+      // too, #523). When the invoice can't take the payment, the tip is the client's credit with it
+      // (#896).
       const recorded = recordGatewayInvoicePayment(db, services.recordEvent, "stripe-webhook", {
         inv,
-        amountMinor: amountMinor - tipMinor,
+        amountMinor,
+        tip: {
+          minor: currencyMinor(meta.tip_amount as string | undefined, currency),
+          onCreated: (id) => audit.created("otherIncomes", id),
+        },
         currency,
         date: today,
         type: "Credit Card",
@@ -479,13 +585,26 @@ export async function recordCheckoutSession(
       const [firstName, ...rest] = fullName.split(/\s+/).filter(Boolean);
       const address = isRecord(customer.address) ? customer.address : {};
 
-      let clientRow = email
+      // Stripe doesn't verify the email the payer typed, so a sale is never filed on a client staff
+      // made or imported because of it: that would put a sent invoice and payment on their account.
+      // It goes on a client an earlier checkout-link sale made for that email (itself unverified), or
+      // a new one, and live clients with the same email are flagged on it as possible duplicates for
+      // staff to merge (Clients → Merge). Deleted clients are never matched.
+      const sameEmail = email
         ? db
             .select()
             .from(clients)
             .all()
-            .find((cl) => (cl.email || "").toLowerCase() === email)
-        : undefined;
+            .filter(
+              (cl) =>
+                (cl.email || "").trim().toLowerCase() === email &&
+                cl.visibilityState !== 1 &&
+                !(isRecord(cl.rawJson) && cl.rawJson.merged_into),
+            )
+        : [];
+      const fromCheckoutLink = (cl: (typeof sameEmail)[number]) =>
+        isRecord(cl.rawJson) && cl.rawJson[CHECKOUT_LINK_CLIENT] === true;
+      let clientRow = sameEmail.find(fromCheckoutLink);
       if (!clientRow) {
         const created = createTypedResource(db, "clients", {
           organization: fullName || email || "",
@@ -504,6 +623,24 @@ export async function recordCheckoutSession(
           .from(clients)
           .where(eq(clients.sourceId, String(created.sourceId)))
           .get();
+      }
+      const possibleDuplicates = sameEmail
+        .filter((cl) => !fromCheckoutLink(cl) && cl.sourceId !== clientRow?.sourceId)
+        .map((cl) => cl.sourceId);
+      if (clientRow) {
+        const raw = isRecord(clientRow.rawJson) ? clientRow.rawJson : {};
+        const known = Array.isArray(raw[POSSIBLE_DUPLICATES])
+          ? (raw[POSSIBLE_DUPLICATES] as unknown[]).map(String)
+          : [];
+        const rawJson = {
+          ...raw,
+          [CHECKOUT_LINK_CLIENT]: true,
+          ...(possibleDuplicates.length > 0 || known.length > 0
+            ? { [POSSIBLE_DUPLICATES]: [...new Set([...known, ...possibleDuplicates])] }
+            : {}),
+        };
+        db.update(clients).set({ rawJson }).where(eq(clients.sourceId, clientRow.sourceId)).run();
+        clientRow = { ...clientRow, rawJson };
       }
       const clientSourceId = clientRow?.sourceId ?? null;
       const baseAmount =
@@ -584,6 +721,21 @@ export async function recordCheckoutSession(
         transactionId: chargeRef,
         note: `Paid online via checkout link (Stripe ${chargeRef})`,
       }) as Record<string, unknown>;
+      // Marked as a checkout link payment, for Payments Collected's Payment For filter (#969).
+      const paymentRaw = db
+        .select({ rawJson: payments.rawJson })
+        .from(payments)
+        .where(eq(payments.sourceId, String(payment.sourceId)))
+        .get();
+      db.update(payments)
+        .set({
+          rawJson: {
+            ...(isRecord(paymentRaw?.rawJson) ? paymentRaw.rawJson : {}),
+            checkout_link_source_id: link.sourceId,
+          },
+        })
+        .where(eq(payments.sourceId, String(payment.sourceId)))
+        .run();
       audit.created("payments", payment.sourceId);
       recordOrder(String(payment.sourceId), invoiceSourceId, clientSourceId);
       audit.record(services.recordEvent, "Stripe", "stripe-webhook");
@@ -608,6 +760,7 @@ export async function recordCheckoutSession(
         amount: amountText,
         currencyCode: currency,
         customerName: clientRow?.organization || fullName,
+        ...(possibleDuplicates.length > 0 ? { possibleDuplicateOf: possibleDuplicates } : {}),
       });
     }
     return { ok: true as const };
@@ -924,7 +1077,12 @@ async function refundEvent(
   const payment = order?.paymentSourceId
     ? db.select().from(payments).where(eq(payments.sourceId, order.paymentSourceId)).get()
     : undefined;
-  if (!order || !payment) return { ok: true as const, ignored: true };
+  if (!order || !payment) {
+    // None of the invoices took their part of one charge: a credit for each (#909).
+    if (keptCreditsOf(db, "Stripe", paymentIntentId).length > 1)
+      return sharedChargeRefundEvent(ctx, stripe, type, paymentIntentId, null);
+    return refundKeptCredit(ctx, stripe, paymentIntentId, fromEvent);
+  }
   if (isSharedCharge(order))
     return sharedChargeRefundEvent(ctx, stripe, type, paymentIntentId, payment);
 
@@ -967,16 +1125,54 @@ async function refundEvent(
 }
 
 /**
+ * A refund of a charge Freshbos kept as the client's credit (its invoice was deleted or couldn't take
+ * it, #896): it comes off that credit. Other charges on the Stripe account aren't ours: ignored.
+ */
+async function refundKeptCredit(
+  ctx: OpContext,
+  stripe: StripeConfig,
+  paymentIntentId: string,
+  fromEvent: StripeRefund[],
+) {
+  const { db, services } = ctx;
+  const apply = (incoming: StripeRefund[], authoritative: boolean) =>
+    inTransaction(db, () =>
+      refundUnappliedPaymentCredit(db, services.recordEvent, "stripe-webhook", {
+        gateway: "Stripe",
+        transactionId: paymentIntentId,
+        incoming,
+        authoritative,
+        timeZone: getBusinessProfile(db).timezone,
+      }),
+    );
+  // Nothing is asked of Stripe for a charge that isn't a kept credit.
+  if (!apply([], false)) return { ok: true as const, ignored: true };
+  let incoming = fromEvent;
+  let authoritative = false;
+  try {
+    incoming = await listStripeRefunds(stripe, paymentIntentId);
+    authoritative = true;
+  } catch (err) {
+    if (fromEvent.length === 0)
+      throw new OpError(502, err instanceof Error ? err.message : "Couldn't read the refunds");
+  }
+  const result = apply(incoming, authoritative);
+  return { ok: true as const, refunded: result?.refunded ?? 0 };
+}
+
+/**
  * A refund of a charge that paid several invoices (#698): Stripe's full list of the charge's refunds
- * is shared out across the invoices' payments (src/server/payments/refunds.ts). Needs the list, so a
- * refund isn't placed twice: when Stripe can't be read the webhook is retried.
+ * is shared out across the credits it was partly kept as (#909) and the invoices' payments
+ * (src/server/payments/refunds.ts). Needs the list, so a refund isn't placed twice: when Stripe can't
+ * be read the webhook is retried.
  */
 async function sharedChargeRefundEvent(
   ctx: OpContext,
   stripe: StripeConfig,
   type: string,
   paymentIntentId: string,
-  payment: typeof payments.$inferSelect,
+  /** One of the charge's payments, to tell the owner about; null when it was all kept as credit. */
+  payment: typeof payments.$inferSelect | null,
 ) {
   const { db, services } = ctx;
   let incoming: StripeRefund[];
@@ -986,25 +1182,30 @@ async function sharedChargeRefundEvent(
     throw new OpError(502, err instanceof Error ? err.message : "Couldn't read the refunds");
   }
   try {
-    const { newlyRefunded, unplacedMinor } = applySharedChargeRefunds(db, services.recordEvent, {
-      orders: sharedChargeOrders(db, paymentIntentId),
-      incoming,
-      authoritative: true,
-      source: "stripe",
-      actor: "stripe-webhook",
-    });
+    const { newlyRefunded, creditsRefunded, unplacedMinor } = applySharedChargeRefunds(
+      db,
+      services.recordEvent,
+      {
+        paymentIntentId,
+        orders: sharedChargeOrders(db, paymentIntentId),
+        incoming,
+        authoritative: true,
+        source: "stripe",
+        actor: "stripe-webhook",
+      },
+    );
     // Told once per refund (charge.refunded; the refund.* events for it say nothing new).
     if (unplacedMinor > 0 && type === "charge.refunded")
       services.recordEvent("payments.refund_not_applied", "stripe-webhook", {
-        paymentSourceId: payment.sourceId,
-        invoiceSourceId: payment.invoiceSourceId,
-        message: `A refund made in Stripe is ${fromThousandths(unplacedMinor)} ${String(payment.currencyCode ?? "").toUpperCase()} more than is left of the invoices' payments it covered. Check the client's credit.`,
+        paymentSourceId: payment?.sourceId ?? null,
+        invoiceSourceId: payment?.invoiceSourceId ?? null,
+        message: `A refund made in Stripe is ${fromThousandths(unplacedMinor)} ${String(payment?.currencyCode ?? incoming[0]?.currency ?? "").toUpperCase()} more than is left of the invoices' payments it covered. Check the client's credit.`,
       });
-    return { ok: true as const, refunded: newlyRefunded.length };
+    return { ok: true as const, refunded: newlyRefunded.length + creditsRefunded };
   } catch (err) {
     services.recordEvent("payments.refund_not_applied", "stripe-webhook", {
-      paymentSourceId: payment.sourceId,
-      invoiceSourceId: payment.invoiceSourceId,
+      paymentSourceId: payment?.sourceId ?? null,
+      invoiceSourceId: payment?.invoiceSourceId ?? null,
       message: (err instanceof Error ? err.message : String(err)).slice(0, 500),
     });
     return { ok: true as const, ignored: true };

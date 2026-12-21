@@ -27,8 +27,10 @@
  * payment (and order) per invoice. A refund of it is shared out by applySharedChargeRefunds: a refund
  * made from a payment in Freshbos goes to that payment (its metadata names it), and one made in the
  * Stripe dashboard fills the invoices' payments in the order the client paid them (the order the
- * charge lists them), each up to what is still refundable of it. A refund's split, once recorded, is
- * kept: later refunds and repeated webhooks never move it.
+ * charge lists them), each up to what is still refundable of it. The part of an invoice that couldn't
+ * take it (deleted meanwhile) is the client's credit, and a dashboard refund comes off that credit
+ * before the payments (#909). A refund's split, once recorded, is kept: later refunds and repeated
+ * webhooks never move it.
  */
 import { trackAutomaticChanges } from "../audit/record-changes";
 import { and, eq } from "drizzle-orm";
@@ -54,7 +56,13 @@ import {
   assertPaymentAmountChangeable,
   isRecordReconciled,
 } from "../repositories/reconciliation-lock";
-import { CARD_ROUNDING_CATEGORY, TIPS_CATEGORY } from "./unapplied-payment";
+import {
+  CARD_ROUNDING_CATEGORY,
+  keptCreditsOf,
+  refundUnappliedPaymentCredit,
+  TIPS_CATEGORY,
+} from "./unapplied-payment";
+import type { RefundSplit } from "./unapplied-payment";
 import type { StripeRefund } from "../stripe";
 
 type RecordEvent = (type: string, source: string, payload: Record<string, unknown>) => void;
@@ -324,6 +332,8 @@ export function applyStripeRefunds(
      * on this payment, and names every invoice of the charge so the owner can move it (#766).
      */
     sharedChargeInvoices?: string[];
+    /** The refunds of `incoming` that are only this payment's part of one, by id (#915). */
+    splits?: Map<string, RefundSplit>;
   },
 ): { newlyRefunded: PaymentRefund[]; state: RefundState } {
   return inTransaction(db, () => {
@@ -507,6 +517,7 @@ export function applyStripeRefunds(
         ...(input.sharedChargeInvoices?.length
           ? { sharedChargeInvoices: input.sharedChargeInvoices }
           : {}),
+        ...(input.splits?.has(r.id) ? { split: input.splits.get(r.id) } : {}),
       });
     }
     // The audit trail: the payment's lower amount and the invoice's balance, through the gateway.
@@ -552,22 +563,32 @@ export function sharedChargeOrders(db: DatabaseClient, paymentIntentId: string):
  * (and with no refunds recorded) takes a dashboard refund first, up to what was taken off it, without
  * lowering it again.
  *
- * Returns the refunds that succeeded in this call, by payment, and what couldn't be placed (a refund
- * larger than what's left of the invoices' payments, e.g. an invoice's part became the client's
- * credit).
+ * Returns the refunds that succeeded in this call, by payment, how many came off a credit, and what
+ * couldn't be placed (a refund larger than what's left of the payments and credits, e.g. the credit
+ * was used on another invoice).
  */
 export function applySharedChargeRefunds(
   db: DatabaseClient,
   recordEvent: RecordEvent,
   input: {
+    paymentIntentId: string;
     orders: OrderRow[];
     incoming: StripeRefund[];
     authoritative: boolean;
     source: "freshbos" | "stripe";
     actor: string;
   },
-): { newlyRefunded: PaymentRefund[]; states: Map<string, RefundState>; unplacedMinor: number } {
+): {
+  newlyRefunded: PaymentRefund[];
+  creditsRefunded: number;
+  states: Map<string, RefundState>;
+  unplacedMinor: number;
+} {
   return inTransaction(db, () => {
+    const credits = keptCreditsOf(db, "Stripe", input.paymentIntentId).map((credit) => ({
+      ...credit,
+      incoming: [] as StripeRefund[],
+    }));
     const slots = input.orders.flatMap((order) => {
       const payment = db
         .select()
@@ -615,8 +636,14 @@ export function applySharedChargeRefunds(
     );
     for (const refund of sorted) {
       const placed = slots.filter((s) => s.parts.has(refund.id));
-      if (placed.length > 0) {
+      const placedCredits = credits.filter((c) => c.parts.has(refund.id));
+      if (placed.length > 0 || placedCredits.length > 0) {
         // Split before: kept as it is, with the refund's new status.
+        for (const c of placedCredits)
+          c.incoming.push({
+            ...refund,
+            amount: Number(fromThousandths(c.parts.get(refund.id)!)),
+          });
         for (const s of placed)
           touched.set(s.payment.sourceId, [
             ...(touched.get(s.payment.sourceId) ?? []),
@@ -637,10 +664,19 @@ export function applySharedChargeRefunds(
         return part;
       };
       // The payment Freshbos refunded, then payments lowered by hand for a refund like this one,
-      // then each invoice in turn.
+      // then the client's credit, then each invoice in turn.
       const own = slots.find((s) => s.payment.sourceId === refund.paymentSourceId);
       if (own) take(own, Infinity);
       for (const s of slots) if (s.manualLeft > 0) s.manualLeft -= take(s, s.manualLeft);
+      for (const c of credits) {
+        if (refund.currency && refund.currency.toUpperCase() !== c.currency) continue;
+        const part = Math.min(c.roomMinor, leftMinor);
+        if (part <= 0) continue;
+        c.roomMinor -= part;
+        leftMinor -= part;
+        c.parts.set(refund.id, part);
+        c.incoming.push({ ...refund, amount: Number(fromThousandths(part)) });
+      }
       for (const s of slots) take(s, Infinity);
       unplacedMinor += leftMinor;
       for (const s of slots) {
@@ -654,17 +690,36 @@ export function applySharedChargeRefunds(
     }
     const newlyRefunded: PaymentRefund[] = [];
     const states = new Map<string, RefundState>();
-    const chargeNumbers = () =>
-      slots.map((s) => {
-        const inv = s.payment.invoiceSourceId
-          ? db
-              .select({ invoiceNumber: invoices.invoiceNumber })
-              .from(invoices)
-              .where(eq(invoices.sourceId, s.payment.invoiceSourceId))
-              .get()
-          : undefined;
-        return String(inv?.invoiceNumber ?? s.payment.invoiceSourceId ?? "");
+    const chargeNumbers = slots.map((s) => {
+      const inv = s.payment.invoiceSourceId
+        ? db
+            .select({ invoiceNumber: invoices.invoiceNumber })
+            .from(invoices)
+            .where(eq(invoices.sourceId, s.payment.invoiceSourceId))
+            .get()
+        : undefined;
+      return String(inv?.invoiceNumber ?? s.payment.invoiceSourceId ?? "");
+    });
+    // What each refund came off, when that isn't all of it on one payment or credit (#915).
+    const splits = new Map<string, RefundSplit>();
+    for (const refund of sorted) {
+      const parts = [
+        ...slots.map((s, i) => ({
+          invoiceNumber: chargeNumbers[i],
+          minor: s.parts.get(refund.id) ?? 0,
+        })),
+        ...credits.map((c) => ({
+          invoiceNumber: c.invoiceNumber,
+          creditNumber: c.creditNumber,
+          minor: c.parts.get(refund.id) ?? 0,
+        })),
+      ].filter((p) => p.minor > 0);
+      if (parts.length === 0 || parts[0].minor === toThousandths(refund.amount)) continue;
+      splits.set(refund.id, {
+        amount: fromThousandths(toThousandths(refund.amount)),
+        parts: parts.map(({ minor, ...p }) => ({ ...p, amount: fromThousandths(minor) })),
       });
+    }
     for (const s of slots) {
       const incoming = touched.get(s.payment.sourceId);
       if (!incoming) {
@@ -695,11 +750,25 @@ export function applySharedChargeRefunds(
         authoritative: input.authoritative,
         source: input.source,
         actor: input.actor,
-        ...(fromDashboard && slots.length > 1 ? { sharedChargeInvoices: chargeNumbers() } : {}),
+        splits,
+        ...(fromDashboard && slots.length > 1 ? { sharedChargeInvoices: chargeNumbers } : {}),
       });
       newlyRefunded.push(...applied.newlyRefunded);
       states.set(s.payment.sourceId, applied.state);
     }
-    return { newlyRefunded, states, unplacedMinor };
+    let creditsRefunded = 0;
+    for (const c of credits)
+      if (c.incoming.length > 0)
+        creditsRefunded +=
+          refundUnappliedPaymentCredit(db, recordEvent, input.actor, {
+            gateway: "Stripe",
+            transactionId: input.paymentIntentId,
+            creditNoteSourceId: c.creditNoteSourceId,
+            incoming: c.incoming,
+            splits,
+            authoritative: input.authoritative,
+            timeZone: loadReportBusinessInfo(db).timezone,
+          })?.refunded ?? 0;
+    return { newlyRefunded, creditsRefunded, states, unplacedMinor };
   });
 }

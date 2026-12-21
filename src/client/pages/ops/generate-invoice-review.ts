@@ -5,6 +5,7 @@
 // and the invoice editor's "Add Unbilled Time & Expenses". The server values everything
 // (unbilled_summary and generate_invoice on timeEntries/all).
 import { apiSend } from "../../lib/api";
+import { formatDuration } from "../../lib/format";
 import type { TimeInvoiceFormat } from "../../../shared/time-entry-times";
 
 /** One project's unbilled time and expenses (projectSourceId null: the client's time with no project). */
@@ -187,13 +188,6 @@ export function rankClientsForInvoicing<C extends { sourceId: string }>(
     );
 }
 
-/** "2h 30m" for a client or project row (h and m, like the rest of Time Tracking). */
-export function hoursLabel(seconds: number): string {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.round((seconds % 3600) / 60);
-  return m === 60 ? `${h + 1}h 00m` : `${h}h ${pad(m)}m`;
-}
-
 /**
  * A client's or project's unbilled time as one label: "2h 30m · $250.00". Time with no rate is said
  * so ("2h 00m has no rate") rather than shown at $0.00, since the invoice refuses it until a rate is
@@ -207,9 +201,9 @@ export function timeFiguresLabel(
   const rated = Math.max(0, v.seconds - v.unratedSeconds);
   const parts: string[] = [];
   if (rated > 0 || v.unratedSeconds === 0)
-    parts.push(`${hoursLabel(rated)} · ${formatMoney(v.amount)}`);
+    parts.push(`${formatDuration(rated)} · ${formatMoney(v.amount)}`);
   // No rated time but an amount: a flat-rate project's price (#684).
   else if (v.amount > 0) parts.push(`${formatMoney(v.amount)} flat rate`);
-  if (v.unratedSeconds > 0) parts.push(`${hoursLabel(v.unratedSeconds)} has no rate`);
+  if (v.unratedSeconds > 0) parts.push(`${formatDuration(v.unratedSeconds)} has no rate`);
   return parts.join(" · ");
 }

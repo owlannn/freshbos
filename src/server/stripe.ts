@@ -17,7 +17,24 @@ export type StripeConfig = {
    * server at a fake Stripe (scripts/mock-stripe.mjs, the end-to-end tests). See stripeApiBase().
    */
   apiBase?: string | null;
+  /**
+   * The business that makes Stripe objects with this config (its Durable Object name). Put in the
+   * metadata of every object Freshbos creates, so a business sharing the Stripe account with another
+   * never records the other's payments (#826).
+   */
+  business?: string | null;
 };
+
+/** Metadata key naming the business a Stripe object belongs to (#826). */
+export const BUSINESS_METADATA_KEY = "freshbos_business";
+
+/** `metadata` with the config's business added, when it has one. */
+function tagMetadata(
+  config: StripeConfig,
+  metadata: Record<string, string>,
+): Record<string, string> {
+  return config.business ? { ...metadata, [BUSINESS_METADATA_KEY]: config.business } : metadata;
+}
 
 /** The real Stripe API. The only base a production Worker ever talks to. */
 export const STRIPE_API_BASE = "https://api.stripe.com";
@@ -171,7 +188,7 @@ export async function createStripeCheckoutSession(
     );
     params.set(`line_items[${i}][quantity]`, "1");
   });
-  for (const [k, v] of Object.entries(input.metadata)) {
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata))) {
     params.set(`metadata[${k}]`, v);
     params.set(`payment_intent_data[metadata][${k}]`, v);
   }
@@ -358,6 +375,13 @@ export type OffSessionChargeResult =
        * never made (#659).
        */
       stripeHasIt?: boolean;
+      /**
+       * The request as sent, only when Stripe answered it (a stored 5xx, or 409 while it was still
+       * making it): asked again with the same key later, Stripe replays what it did, and can't make
+       * a new charge (#659; keys last 24 hours). Never for a request with no answer at all (a
+       * timeout or network error): Stripe may never have got it, and asking again would charge.
+       */
+      replay?: { key: string; body: string };
     };
 
 /**
@@ -391,7 +415,8 @@ export async function chargeSavedCard(
   params.set("off_session", "true");
   params.set("confirm", "true");
   params.set("description", input.description.slice(0, 1000));
-  for (const [k, v] of Object.entries(input.metadata)) params.set(`metadata[${k}]`, v);
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata)))
+    params.set(`metadata[${k}]`, v);
   let res: Awaited<ReturnType<typeof stripeCall>>;
   try {
     res = await stripeCall(config, "POST", "/v1/payment_intents", params, input.idempotencyKey);
@@ -413,7 +438,16 @@ export async function chargeSavedCard(
       paymentIntentId: json.error?.payment_intent?.id ?? null,
       code: "network_error",
       message: stripeError(status, json).message,
-      ...(status === 409 ? { stripeHasIt: true } : {}),
+      ...(status === 409 && json.error?.code === "idempotency_key_in_use"
+        ? { stripeHasIt: true }
+        : {}),
+      // Evidence Stripe acted on the request, so asking again with the key replays its answer and
+      // can't make a new charge: a 500 (Stripe stores a response once the endpoint started running)
+      // or 409 idempotency_key_in_use (it's making it). Not a 502, 503 or 504 (it may never have
+      // started), a 429 (not stored) or any other answer: those are treated as no answer (#659).
+      ...(status === 500 || (status === 409 && json.error?.code === "idempotency_key_in_use")
+        ? { replay: { key: input.idempotencyKey, body: params.toString() } }
+        : {}),
     };
   if (ok && json.id && (json.status === "succeeded" || json.status === "processing")) {
     return { outcome: "started", paymentIntentId: String(json.id), status: String(json.status) };
@@ -465,14 +499,23 @@ export async function chargeSavedCardPatiently(
 ): Promise<OffSessionChargeResult> {
   let result = await chargeSavedCard(config, input);
   let stripeHasIt = result.outcome === "failed" && result.stripeHasIt === true;
+  // Every try is the same request and key: one Stripe answered is evidence it has the key, so the
+  // request may be replayed later; the last try's lost answer doesn't take that away.
+  let replay = result.outcome === "failed" ? result.replay : undefined;
   for (const pause of CHARGE_RETRY_BACKOFF_MS) {
     if (!(result.outcome === "failed" && result.code === "network_error")) break;
     await new Promise((r) => setTimeout(r, pause));
     result = await chargeSavedCard(config, input);
     if (result.outcome === "failed" && result.stripeHasIt) stripeHasIt = true;
+    if (result.outcome === "failed" && result.replay) replay = result.replay;
   }
   // Any try that Stripe said it was still making: Stripe has the charge.
-  return result.outcome === "failed" && stripeHasIt ? { ...result, stripeHasIt } : result;
+  if (result.outcome !== "failed") return result;
+  return {
+    ...result,
+    ...(stripeHasIt ? { stripeHasIt } : {}),
+    ...(replay ? { replay } : { replay: undefined }),
+  };
 }
 
 /**
@@ -519,7 +562,7 @@ export async function createStripeSetupCheckoutSession(
       input.payerType ?? "business",
     );
   }
-  for (const [k, v] of Object.entries(input.metadata)) {
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata))) {
     params.set(`metadata[${k}]`, v);
     params.set(`setup_intent_data[metadata][${k}]`, v);
   }
@@ -733,7 +776,8 @@ export async function createStripeCustomer(
   const params = new URLSearchParams();
   if (input.name) params.set("name", input.name.slice(0, 250));
   if (input.email) params.set("email", input.email.slice(0, 250));
-  for (const [k, v] of Object.entries(input.metadata)) params.set(`metadata[${k}]`, v);
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata)))
+    params.set(`metadata[${k}]`, v);
   const { ok, status, json } = await stripeCall(
     config,
     "POST",
@@ -768,7 +812,8 @@ export async function createCardPaymentIntent(
   if (input.customerId) params.set("customer", input.customerId);
   if (input.saveCard) params.set("setup_future_usage", "off_session");
   params.set("description", input.description.slice(0, 1000));
-  for (const [k, v] of Object.entries(input.metadata)) params.set(`metadata[${k}]`, v);
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata)))
+    params.set(`metadata[${k}]`, v);
   const { ok, status, json } = await stripeCall(
     config,
     "POST",
@@ -917,6 +962,48 @@ export type StripePaymentIntentState = {
   status: string;
 };
 
+export type ReplayAnswer =
+  /** Stripe has (or now made) a PaymentIntent for the key. */
+  | { kind: "intent"; paymentIntentId: string }
+  /** Still working on the key's first request. */
+  | { kind: "in_progress" }
+  /** The key's answer was an error with no PaymentIntent: nothing was charged. */
+  | { kind: "no_charge"; message: string }
+  /** Stripe couldn't be reached now. */
+  | { kind: "unknown" };
+
+/**
+ * Asks Stripe again with a saved-method charge's idempotency key and the same request (#659). Stripe
+ * answers with what it did the first time (its stored answer, a 500 included, for 24 hours), so a
+ * charge whose answer was lost is settled either way.
+ */
+export async function replayStripeCharge(
+  config: StripeConfig,
+  replay: { key: string; body: string },
+): Promise<ReplayAnswer> {
+  let res: Awaited<ReturnType<typeof stripeCall>>;
+  try {
+    res = await stripeCall(
+      config,
+      "POST",
+      "/v1/payment_intents",
+      new URLSearchParams(replay.body),
+      replay.key,
+    );
+  } catch {
+    return { kind: "unknown" };
+  }
+  const { ok, status, json } = res;
+  if (ok && typeof json.id === "string") return { kind: "intent", paymentIntentId: json.id };
+  const pi = json.error?.payment_intent?.id;
+  if (typeof pi === "string" && pi) return { kind: "intent", paymentIntentId: pi };
+  if (status === 409 && json.error?.code === "idempotency_key_in_use")
+    return { kind: "in_progress" };
+  // A 502, 503 or 504 is Stripe not answering now, not the key's stored answer (Stripe stores 500s).
+  if (status === 429 || status > 500) return { kind: "unknown" };
+  return { kind: "no_charge", message: stripeError(status, json).message };
+}
+
 /**
  * The customer's PaymentIntents created in a time window (List PaymentIntents: no Search lag, and
  * available to every Stripe account, India's included; #659). Newest first, up to 500.
@@ -1051,7 +1138,8 @@ export async function createStripeRefund(
   params.set("payment_intent", input.paymentIntentId);
   params.set("amount", String(toStripeAmount(input.amount, input.currency)));
   if (input.reason) params.set("reason", input.reason);
-  for (const [k, v] of Object.entries(input.metadata)) params.set(`metadata[${k}]`, v);
+  for (const [k, v] of Object.entries(tagMetadata(config, input.metadata)))
+    params.set(`metadata[${k}]`, v);
   const { ok, status, json } = await stripeCall(
     config,
     "POST",

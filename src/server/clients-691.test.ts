@@ -81,7 +81,7 @@ describe("deleted clients (#691)", () => {
         end: today,
         currency: "USD",
       });
-      return report.rows.find((r) => r.kind === "total")!.cells[4];
+      return report.rows.find((r) => r.kind === "total")!.cells[1];
     };
     expect(mrr()).toBe(100);
     await t!.request("DELETE", `/api/resources/clients/${clientSourceId}`);

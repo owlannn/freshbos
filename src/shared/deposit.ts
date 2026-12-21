@@ -5,7 +5,14 @@
  * Deposit"). Payments count toward the deposit first: once they cover it the deposit is paid and the rest of
  * the balance is due as usual. All amounts are integer minor units (see money.ts).
  */
-import { formatMinor, moneyScale, parseMinor, percentOfMinor, roundMinorToCurrency } from "./money";
+import {
+  formatMinor,
+  moneyDecimals,
+  moneyScale,
+  parseMinor,
+  percentOfMinor,
+  roundMinorToCurrency,
+} from "./money";
 
 export type DepositStatus = "none" | "due" | "partial" | "paid";
 
@@ -197,5 +204,8 @@ export function chosenAmountError(choices: PaymentChoices, amountMinor: number):
       ? "This invoice can only be paid in full, or by its next installment and any that follow it in order."
       : "This invoice can only be paid in full or by its deposit.";
   const scale = moneyScale(choices.currency);
-  return `Choose an amount between ${formatMinor(minimumMinor, scale)} and ${formatMinor(outstandingMinor, scale)}.`;
+  // In the currency's own decimals: ¥50, not 50.00 (#828).
+  const decimals = moneyDecimals(choices.currency);
+  const show = (minor: number) => Number(formatMinor(minor, scale)).toFixed(decimals);
+  return `Choose an amount between ${show(minimumMinor)} and ${show(outstandingMinor)}.`;
 }

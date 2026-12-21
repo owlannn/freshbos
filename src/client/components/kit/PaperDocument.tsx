@@ -12,12 +12,17 @@ import { addressLines } from "../../../shared/address";
 import { defaultInvoiceDueDate, normalizePaymentTermsDays } from "../../../shared/invoice-terms";
 import {
   DEFAULT_DOCUMENT_BRAND,
+  DOCUMENT_ACCENT_SWATCHES,
+  DOCUMENT_FONT_OPTIONS,
+  DOCUMENT_HEX_COLOR_ERROR,
+  DOCUMENT_TEMPLATE_OPTIONS,
   documentFontStack,
   resolveDocumentStyle,
 } from "../../../shared/document-style";
-import type { DocumentBrand, DocumentFont } from "../../../shared/document-style";
+import type { DocumentBrand, DocumentFont, DocumentTemplate } from "../../../shared/document-style";
 import { taxRegistrationNumbers } from "../../../shared/document-style";
 import { computeDocumentTotals } from "../../pages/documents/totals";
+import { isValidHex } from "../../pages/settings/options";
 import { compoundTaxLookup } from "../../../shared/document-math";
 import { currencyOptions } from "../../pages/documents/locale";
 import { appendLines } from "../../pages/documents/unbilled-lines";
@@ -67,6 +72,7 @@ import {
   MAX_MONEY_MINOR,
   MAX_MONEY_TEXT,
   QTY_DECIMALS,
+  shownQty,
   UNIT_COST_DECIMALS,
 } from "../../../shared/money";
 import { DecimalInput } from "../decimal-input";
@@ -74,8 +80,10 @@ import { splitInvoicePayments } from "../../../shared/overpayment";
 import "../../pages/documents/documents.css";
 import { RichTextEditor, RichTextView } from "./RichText";
 import { DatePicker } from "../date-input";
+import { FreeTextCombobox } from "../inputs";
+import type { Option } from "../inputs";
 import { UnsavedChangesGuard } from "../unsaved-changes";
-import { CreateTaxModal, EditClientModal } from "./paper-editor-modals";
+import { CREATE_TAX, CreateTaxModal, EditClientModal } from "./paper-editor-modals";
 import type { EditedClient, NewTax } from "./paper-editor-modals";
 
 /**
@@ -105,6 +113,8 @@ export interface PaperLineItem {
   modernTimeEntries?: string[];
   /** The project a generated line bills, for the project's billed amount. */
   projectSourceId?: string;
+  /** Display name of the project assigned to this line (e.g. on credit note previews). */
+  projectName?: string;
   /** The billable expense this line rebills. Kept on save; removing the line unbills the expense. */
   expenseSourceId?: string;
   /** The late fee line added to an overdue invoice: not discounted, and left out of a percentage deposit. */
@@ -224,6 +234,8 @@ export interface PaperDocumentData {
   attachments?: Array<{ name: string; size?: string; url?: string }>;
   /** Statements: the ledger computed by src/shared/client-statement.ts (shown instead of lines). */
   statement?: ClientStatement;
+  /** Statements: wraps a row's invoice number in a link to the invoice (#968). */
+  statementInvoiceLink?: (invoiceSourceId: string, children: ReactNode) => ReactNode;
 }
 
 /** One installment of an invoice's payment schedule, with its progress (amounts as decimal strings). */
@@ -580,8 +592,13 @@ export function PaperDocumentSheet({
   const currency = data.currencyCode || defaultCurrency();
   const company = useDocumentCompany(data.company);
   const client = data.client;
-  // The document's own style over Settings → Brand Appearance (the portal sends it already resolved).
-  const brand = useDocumentBrand(!data.styleOverride);
+  // The document's own style over Settings → Brand Appearance (the portal sends all three already resolved).
+  const hasCompleteStyle =
+    data.styleOverride === true &&
+    Boolean(data.accentColor) &&
+    Boolean(data.fontFamily) &&
+    Boolean(data.templateStyle);
+  const brand = useDocumentBrand(!hasCompleteStyle);
   const style = resolveDocumentStyle(data, brand);
   const accentColor = style.accentColor;
   const appT = useAppTranslator(!documentLocale);
@@ -625,7 +642,7 @@ export function PaperDocumentSheet({
 
   const amountPaid = Number(data.amountPaid ?? 0);
   // Paid above the total is the client's credit: show the total as paid, and the rest as overpaid.
-  const paidSplit = splitInvoicePayments(amountPaid, total);
+  const paidSplit = splitInvoicePayments(amountPaid, total, currency);
 
   const amountDue = useMemo(() => {
     if (data.amountDue !== undefined) return Number(data.amountDue);
@@ -726,16 +743,21 @@ export function PaperDocumentSheet({
 
         {/* Proposal Rich-Text Sections (Overview, Scope of Work, Timeline) when type === "proposal" */}
         {type === "proposal" && data.proposalSections && data.proposalSections.length > 0 ? (
-          <div style={{ margin: "0 0 28px", display: "grid", gap: 20 }}>
+          <div
+            className="ui-paper-proposal-sections"
+            style={{ margin: "0 0 28px", display: "grid", gap: 20 }}
+          >
             {data.proposalSections.map((sec) => (
               <div
                 key={sec.id}
+                className="ui-paper-proposal-section"
                 style={{
                   borderTop: `2px solid ${accentColor}`,
                   paddingTop: 14,
                 }}
               >
                 <div
+                  className="ui-paper-proposal-heading"
                   style={{
                     fontSize: 15,
                     fontWeight: 700,
@@ -759,7 +781,13 @@ export function PaperDocumentSheet({
         <hr className="ui-paper-divider" />
 
         {type === "statement" && data.statement ? (
-          <StatementLedger statement={data.statement} t={t} fmtDate={fmtDate} fmtMoney={fmtMoney} />
+          <StatementLedger
+            statement={data.statement}
+            t={t}
+            fmtDate={fmtDate}
+            fmtMoney={fmtMoney}
+            invoiceLink={data.statementInvoiceLink}
+          />
         ) : (
           <>
             {/* Line Items Table: Description | Rate | Qty | Line Total */}
@@ -803,6 +831,11 @@ export function PaperDocumentSheet({
                           {line.description ? (
                             <div className="ui-paper-line-desc">{line.description}</div>
                           ) : null}
+                          {line.projectName ? (
+                            <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 4 }}>
+                              Project: {line.projectName}
+                            </div>
+                          ) : null}
                           {taxBadges.length > 0 ? (
                             <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 4 }}>
                               {t("taxes")}: {taxBadges.join(", ")}
@@ -810,7 +843,7 @@ export function PaperDocumentSheet({
                           ) : null}
                         </td>
                         <td>{unitPrice(line.rate, currency, locale)}</td>
-                        <td>{line.qty}</td>
+                        <td>{shownQty(line.qty)}</td>
                         <td style={{ fontWeight: 500 }}>{fmtMoney(line.lineTotal, currency)}</td>
                       </tr>
                     );
@@ -947,6 +980,7 @@ export function PaperDocumentSheet({
         {/* Estimate / Proposal Electronic Signature & Acceptance Block */}
         {(type === "estimate" || type === "proposal") && (data.acceptedAt || onAcceptEstimate) ? (
           <div
+            className="ui-paper-signature"
             style={{
               marginTop: 32,
               padding: "18px 20px",
@@ -1063,6 +1097,9 @@ export interface CatalogItemOption {
   stock?: number | null;
   taxName1?: string;
   taxPercent1?: number;
+  taxName2?: string;
+  taxPercent2?: number;
+  compoundedTax?: boolean;
 }
 
 export interface TaxOption {
@@ -1111,7 +1148,10 @@ export interface PaperDocumentEditorProps {
    */
   onSearchClients?: (q: string) => Promise<PaperClientInfo[]>;
   catalogItems?: CatalogItemOption[];
+  /** The business's taxes; undefined until they have loaded. */
   availableTaxes?: TaxOption[];
+  /** Shown above the lines: items, services or taxes that couldn't be loaded. */
+  linesNotice?: ReactNode;
   saving?: boolean;
   /** True while clients, items or taxes are still loading: Save and Send stay disabled. */
   loading?: boolean;
@@ -1180,26 +1220,14 @@ export function moveItem<T>(list: T[], from: number, to: number): T[] {
   return next;
 }
 
-/** The tax picker's "+ Create Tax" choice (not a tax). */
-const CREATE_TAX = "__create_tax__";
-
-const ACCENT_SWATCHES = [
-  "#1e293b", // Charcoal
-  "#0075dd", // Blue
-  "#002c6a", // Navy
-  "#5b21b6", // Violet
-  "#36a803", // Green
-  "#0f766e", // Teal
-  "#b91c1c", // Crimson
-];
-
 export function PaperDocumentEditor({
   type = "invoice",
   initialData,
   clients = [],
   onSearchClients,
   catalogItems = [],
-  availableTaxes = [],
+  availableTaxes: loadedTaxes,
+  linesNotice,
   saving = false,
   loading = false,
   onCancel,
@@ -1282,6 +1310,18 @@ export function PaperDocumentEditor({
   const [dueDate, setDueDate] = useState(initialData?.dueDate ?? defaultDueIso);
   const [poNumber, setPoNumber] = useState(initialData?.poNumber ?? "");
   const [currencyCode, setCurrencyCode] = useState(initialData?.currencyCode || defaultCurrency());
+  const catalogOptions: Option[] = useMemo(
+    () =>
+      catalogItems.map((ci) => ({
+        id: ci.id,
+        value: ci.name,
+        label: ci.name,
+        sublabel: ci.description
+          ? `${ci.description} — ${unitPrice(ci.rate, ci.currencyCode || currencyCode)}`
+          : unitPrice(ci.rate, ci.currencyCode || currencyCode),
+      })),
+    [catalogItems, currencyCode],
+  );
   const language = initialData?.language;
 
   const [selectedClient, setSelectedClient] = useState<PaperClientInfo | undefined>(
@@ -1437,22 +1477,29 @@ export function PaperDocumentEditor({
   );
 
   // Settings Panel State
-  // The document's saved style, else Settings → Brand Appearance. Only a style picked here is saved
-  // on the document (styleOverride); otherwise it keeps following the business default.
+  // The document's saved style, else Settings → Brand Appearance. Only fields picked here (or
+  // already saved as explicit overrides) are sent with `styleOverride`, so untouched fields keep
+  // following the business default.
   const brand = useDocumentBrand();
   const initialStyle = resolveDocumentStyle(initialData ?? {}, brand);
   const [accentSel, setAccentColor] = useState<string | null>(null);
+  const [accentInput, setAccentInput] = useState<string | null>(null);
   const [fontSel, setFontFamily] = useState<DocumentFont | null>(null);
+  const [templateSel, setTemplateStyle] = useState<DocumentTemplate | null>(null);
   const accentColor = accentSel ?? initialStyle.accentColor;
+  const rawAccent = accentInput ?? accentColor;
+  const accentValid = isValidHex(rawAccent);
   const fontFamily = fontSel ?? initialStyle.fontFamily;
+  const templateStyle = templateSel ?? initialStyle.templateStyle;
   const styleOverride =
-    Boolean(initialData?.styleOverride) || accentSel !== null || fontSel !== null;
-  // The template (Modern / Classic / Simple) comes from Settings → Brand Appearance and is applied to
-  // the sheet, the portal, the printable HTML and the PDF. Online payments and language per document have no effect anywhere
-  // yet, so the editor doesn't offer them (reminders and late fees are in the settings panel). Saved values
-  // are kept as-is on save. `attachments` is the list of names saved on imported documents; real
-  // attachments come through `attachmentsSlot`.
-  const templateStyle = initialStyle.templateStyle;
+    Boolean(initialData?.styleOverride) ||
+    accentSel !== null ||
+    fontSel !== null ||
+    templateSel !== null;
+  // Online payments and language per document have no effect anywhere yet, so the editor doesn't
+  // offer them (reminders and late fees are in the settings panel). Saved values are kept as-is on
+  // save. `attachments` is the list of names saved on imported documents; real attachments come
+  // through `attachmentsSlot`.
   const paymentRemindersEnabled = initialData?.paymentRemindersEnabled ?? true;
   const lateFeesEnabled = initialData?.lateFeesEnabled ?? false;
   const [openSettingAccordion, setOpenSettingAccordion] = useState<string | null>("style");
@@ -1512,12 +1559,14 @@ export function PaperDocumentEditor({
       .slice(0, 15);
   }, [clients, clientSearch, onSearchClients, remoteClients.data]);
 
+  const availableTaxes = useMemo(() => loadedTaxes ?? [], [loadedTaxes]);
   const taxNumbers = useMemo(() => {
     const out: Record<string, string | undefined> = {};
     for (const t of availableTaxes) if (t.number) out[t.name] = t.number;
     return out;
   }, [availableTaxes]);
-  const isCompound = useMemo(() => compoundTaxLookup(availableTaxes), [availableTaxes]);
+  // Until the taxes are in, a saved line compounds as it was stored.
+  const isCompound = useMemo(() => loadedTaxes && compoundTaxLookup(loadedTaxes), [loadedTaxes]);
 
   // Discount is applied before tax; amounts are computed in minor units (see pages/documents/totals.ts).
   const totals = useMemo(
@@ -1575,7 +1624,8 @@ export function PaperDocumentEditor({
           totals.lineTotals.some((t) => Math.abs(t) * 100 > MAX_MONEY_MINOR)
         ? `This total is too large: amounts can be at most ${MAX_MONEY_TEXT}`
         : null;
-  const saveProblem = scheduleError ?? dueProblem ?? totalProblem;
+  const accentProblem = accentValid ? null : DOCUMENT_HEX_COLOR_ERROR;
+  const saveProblem = accentProblem ?? scheduleError ?? dueProblem ?? totalProblem;
   const lastInstallmentDate = schedule?.installments.at(-1)?.dueDate ?? "";
   function updateInstallment(index: number, patch: Partial<{ dueDate: string; value: string }>) {
     setSchedule((prev) =>
@@ -1647,9 +1697,10 @@ export function PaperDocumentEditor({
       notes,
       terms,
       proposalSections: docType === "proposal" ? proposalSections : undefined,
-      accentColor,
-      fontFamily,
-      templateStyle,
+      accentColor: accentSel ?? (initialData?.styleOverride ? initialData.accentColor : undefined),
+      fontFamily: fontSel ?? (initialData?.styleOverride ? initialData.fontFamily : undefined),
+      templateStyle:
+        templateSel ?? (initialData?.styleOverride ? initialData.templateStyle : undefined),
       styleOverride,
       onlinePaymentsEnabled,
       paymentRemindersEnabled,
@@ -1666,6 +1717,28 @@ export function PaperDocumentEditor({
 
   function updateLine(idx: number, patch: Partial<PaperLineItem>) {
     setLines((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+  }
+
+  function applyCatalogChoice(idx: number, line: PaperLineItem, val: string, optId?: string) {
+    const matched =
+      (optId ? catalogItems.find((c) => c.id === optId) : undefined) ??
+      catalogItems.find((c) => c.name.toLowerCase() === val.toLowerCase());
+    updateLine(
+      idx,
+      matched
+        ? {
+            name: matched.name,
+            description: matched.description ?? line.description,
+            rate: matched.rate,
+            taxName1: matched.taxName1,
+            taxPercent1: matched.taxPercent1,
+            taxName2: matched.taxName2,
+            taxPercent2: matched.taxPercent2,
+            compoundedTax: matched.compoundedTax,
+            itemSourceId: matched.itemSourceId,
+          }
+        : { name: val, itemSourceId: undefined },
+    );
   }
 
   function addLine() {
@@ -1779,6 +1852,7 @@ export function PaperDocumentEditor({
       ) : null}
       {creatingTaxFor && onCreateTax ? (
         <CreateTaxModal
+          description="The tax is added to Settings → Taxes and to this line."
           onClose={() => setCreatingTaxFor(null)}
           onSave={async (tax) => {
             const created = await onCreateTax(tax);
@@ -2323,7 +2397,9 @@ export function PaperDocumentEditor({
             >
               {linesLockedReason}
             </div>
-          ) : null}
+          ) : (
+            linesNotice
+          )}
           <fieldset
             className="ui-paper-lines-fieldset"
             disabled={Boolean(linesLockedReason)}
@@ -2338,15 +2414,6 @@ export function PaperDocumentEditor({
             <span id="ui-paper-line-handle-hint" hidden>
               Press the Up or Down arrow to move the line.
             </span>
-            <datalist id="ui-catalog-items-list">
-              {catalogItems.map((ci) => (
-                <option key={ci.id} value={ci.name}>
-                  {ci.description
-                    ? `${ci.description} — ${unitPrice(ci.rate, ci.currencyCode || currencyCode)}`
-                    : unitPrice(ci.rate, ci.currencyCode || currencyCode)}
-                </option>
-              ))}
-            </datalist>
 
             <div style={{ minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" }}>
               <div
@@ -2459,39 +2526,24 @@ export function PaperDocumentEditor({
                         boxSizing: "border-box",
                       }}
                     >
-                      <input
-                        type="text"
-                        list="ui-catalog-items-list"
-                        className="input"
-                        aria-label="Item name"
+                      <FreeTextCombobox
+                        ariaLabel="Item name"
                         placeholder="Item name"
-                        style={{
-                          fontWeight: 600,
-                          marginBottom: 6,
-                          minWidth: 0,
-                          width: "100%",
-                          maxWidth: "100%",
-                          boxSizing: "border-box",
-                        }}
+                        style={{ marginBottom: 6 }}
+                        inputStyle={{ fontWeight: 600 }}
                         value={line.name}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          const matched = catalogItems.find(
-                            (c) => c.name.toLowerCase() === val.toLowerCase(),
-                          );
-                          if (matched) {
-                            updateLine(idx, {
-                              name: matched.name,
-                              description: matched.description ?? line.description,
-                              rate: matched.rate,
-                              taxName1: matched.taxName1,
-                              taxPercent1: matched.taxPercent1,
-                              itemSourceId: matched.itemSourceId,
-                            });
-                          } else {
-                            updateLine(idx, { name: val, itemSourceId: undefined });
-                          }
-                        }}
+                        options={catalogOptions}
+                        selectedId={
+                          line.itemSourceId
+                            ? `item-${line.itemSourceId}`
+                            : catalogItems.find(
+                                (c) =>
+                                  !c.itemSourceId &&
+                                  c.name.toLowerCase() === line.name.trim().toLowerCase(),
+                              )?.id
+                        }
+                        onPick={(opt) => applyCatalogChoice(idx, line, opt.value, opt.id)}
+                        onChange={(val) => applyCatalogChoice(idx, line, val)}
                       />
                       <input
                         type="text"
@@ -2551,6 +2603,7 @@ export function PaperDocumentEditor({
                         Qty
                       </span>
                       <DecimalInput
+                        quantity
                         maxDecimals={QTY_DECIMALS}
                         aria-label="Qty"
                         className="input"
@@ -2640,7 +2693,7 @@ export function PaperDocumentEditor({
                             >
                               <option value="">
                                 {slot === 1
-                                  ? availableTaxes.length
+                                  ? availableTaxes.length || !loadedTaxes
                                     ? "No Tax"
                                     : "No taxes set up"
                                   : "No 2nd Tax"}
@@ -2906,7 +2959,7 @@ export function PaperDocumentEditor({
                     <span className="ui-paper-totals-val">
                       {formatMoney(
                         docType === "invoice"
-                          ? splitInvoicePayments(amountPaid, total).applied
+                          ? splitInvoicePayments(amountPaid, total, currencyCode).applied
                           : amountPaid,
                         currencyCode,
                       )}
@@ -3268,7 +3321,7 @@ export function PaperDocumentEditor({
           </div>
           {settingsSlot}
 
-          {/* Customize Style (Accent Color, Font) */}
+          {/* Customize Style (Template Style, Accent Color, Font) */}
           <div>
             <div
               className="ui-settings-item"
@@ -3276,7 +3329,7 @@ export function PaperDocumentEditor({
             >
               <div>
                 <div className="ui-settings-item-title">Customize {labels.title} Style</div>
-                <div className="ui-settings-item-sub">Change Color and Font</div>
+                <div className="ui-settings-item-sub">Change Template, Color and Font</div>
               </div>
               <span
                 style={{
@@ -3284,8 +3337,8 @@ export function PaperDocumentEditor({
                   height: 18,
                   borderRadius: "50%",
                   background: accentColor,
-                  border: "2px solid #ffffff",
-                  boxShadow: "0 0 0 1px #cbd5e1",
+                  border: "2px solid var(--surface)",
+                  boxShadow: "0 0 0 1px var(--border-strong)",
                 }}
               />
             </div>
@@ -3293,59 +3346,187 @@ export function PaperDocumentEditor({
               <div
                 style={{
                   padding: "12px 18px 16px",
-                  background: "#f8fafc",
-                  borderBottom: "1px solid #f1f5f9",
+                  background: "var(--surface-subtle)",
+                  borderBottom: "1px solid var(--border)",
                   display: "grid",
                   gap: 12,
                 }}
               >
                 <div>
                   <div
-                    style={{ fontSize: 11.5, fontWeight: 600, color: "#475569", marginBottom: 6 }}
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      color: "var(--text-secondary)",
+                      marginBottom: 6,
+                    }}
+                  >
+                    Template Style
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                    {DOCUMENT_TEMPLATE_OPTIONS.map((tpl) => {
+                      const active = templateStyle === tpl.value;
+                      return (
+                        <button
+                          key={tpl.value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setTemplateStyle(tpl.value)}
+                          style={{
+                            padding: "8px 6px",
+                            borderRadius: 6,
+                            border: active ? "2px solid var(--text)" : "1px solid var(--border)",
+                            background: active ? "var(--surface-subtle)" : "var(--surface)",
+                            cursor: "pointer",
+                            fontWeight: active ? 700 : 500,
+                            fontSize: 12,
+                            color: "var(--text)",
+                            display: "flex",
+                            flexDirection: "column",
+                            alignItems: "center",
+                            gap: 5,
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: "100%",
+                              height: 20,
+                              borderRadius: 3,
+                              background: "var(--surface-muted)",
+                              borderTop:
+                                tpl.value === "modern"
+                                  ? `4px solid ${accentColor}`
+                                  : tpl.value === "classic"
+                                    ? `2px solid ${accentColor}`
+                                    : "1px solid var(--border-strong)",
+                            }}
+                          />
+                          {tpl.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      color: "var(--text-secondary)",
+                      marginBottom: 6,
+                    }}
                   >
                     Accent Color
                   </div>
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    {ACCENT_SWATCHES.map((swatch) => (
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: 5,
+                      alignItems: "center",
+                      flexWrap: "wrap",
+                      marginBottom: 8,
+                    }}
+                  >
+                    {DOCUMENT_ACCENT_SWATCHES.map((swatch) => (
                       <button
                         key={swatch}
                         type="button"
-                        onClick={() => setAccentColor(swatch)}
+                        aria-label={`Use accent color ${swatch}`}
+                        onClick={() => {
+                          setAccentColor(swatch);
+                          setAccentInput(swatch);
+                        }}
                         style={{
                           width: 24,
                           height: 24,
                           borderRadius: "50%",
                           background: swatch,
                           border:
-                            accentColor === swatch ? "2.5px solid #0f172a" : "2px solid #ffffff",
-                          boxShadow: "0 1px 3px rgba(0,0,0,0.2)",
+                            accentColor.toLowerCase() === swatch.toLowerCase()
+                              ? "2.5px solid var(--text)"
+                              : "2px solid var(--surface)",
+                          boxShadow: "0 0 0 1px var(--border-strong)",
                           cursor: "pointer",
                         }}
                         title={swatch}
                       />
                     ))}
                   </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <input
+                      type="color"
+                      aria-label="Custom accent color"
+                      value={accentColor}
+                      onChange={(e) => {
+                        setAccentColor(e.target.value);
+                        setAccentInput(e.target.value);
+                      }}
+                      style={{
+                        width: 40,
+                        height: 32,
+                        border: "1px solid var(--border)",
+                        borderRadius: 6,
+                        padding: 2,
+                        background: "var(--surface)",
+                        cursor: "pointer",
+                      }}
+                    />
+                    <input
+                      type="text"
+                      className="input"
+                      value={rawAccent}
+                      onChange={(e) => {
+                        const v = e.target.value.trim();
+                        setAccentInput(v);
+                        if (isValidHex(v)) setAccentColor(v);
+                      }}
+                      style={{
+                        fontFamily: "monospace",
+                        width: 112,
+                        height: 32,
+                        fontSize: 12.5,
+                        borderColor: accentValid ? undefined : "var(--danger)",
+                      }}
+                      placeholder={DOCUMENT_ACCENT_SWATCHES[0]}
+                      aria-label="Accent color hex value"
+                      aria-invalid={!accentValid}
+                      aria-describedby={accentValid ? undefined : "doc-accent-hex-error"}
+                    />
+                  </div>
+                  {!accentValid ? (
+                    <div
+                      id="doc-accent-hex-error"
+                      role="alert"
+                      style={{ fontSize: 12, color: "var(--danger-text)", marginTop: 6 }}
+                    >
+                      {DOCUMENT_HEX_COLOR_ERROR}
+                    </div>
+                  ) : null}
                 </div>
                 <div>
-                  <div>
-                    <div
-                      style={{ fontSize: 11.5, fontWeight: 600, color: "#475569", marginBottom: 4 }}
-                    >
-                      Font
-                    </div>
-                    <select
-                      className="select"
-                      aria-label="Font"
-                      style={{ height: 32, fontSize: 12.5 }}
-                      value={fontFamily}
-                      onChange={(e) => setFontFamily(e.target.value as DocumentFont)}
-                    >
-                      <option value="sans">Helvetica / Sans</option>
-                      <option value="serif">Georgia / Serif</option>
-                      <option value="classic">Classic</option>
-                      <option value="mono">Monospace</option>
-                    </select>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      color: "var(--text-secondary)",
+                      marginBottom: 4,
+                    }}
+                  >
+                    Font
                   </div>
+                  <select
+                    className="select"
+                    aria-label="Font"
+                    style={{ width: "100%", height: 32, fontSize: 12.5 }}
+                    value={fontFamily}
+                    onChange={(e) => setFontFamily(e.target.value as DocumentFont)}
+                  >
+                    {DOCUMENT_FONT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
             ) : null}
@@ -3583,11 +3764,13 @@ function StatementLedger({
   t,
   fmtDate,
   fmtMoney,
+  invoiceLink,
 }: {
   statement: ClientStatement;
   t: Translate;
   fmtDate: (v: string | null | undefined) => string;
   fmtMoney: (v: number | string | null | undefined, c?: string) => string;
+  invoiceLink?: (invoiceSourceId: string, children: ReactNode) => ReactNode;
 }) {
   // Minor units of the statement's currency: cents, or fils for KWD (#481).
   const money = (minor: number) => fmtMoney(formatCurrencyMinor(minor, st.currency), st.currency);
@@ -3597,9 +3780,10 @@ function StatementLedger({
       <table className="ui-paper-lines-table ui-paper-statement-table">
         <thead>
           <tr>
-            <th style={{ width: "13%" }}>{t("date")}</th>
-            <th style={{ width: "22%" }}>{t("document")}</th>
-            <th style={{ width: "26%" }}>{t("description")}</th>
+            <th style={{ width: "12%" }}>{t("date")}</th>
+            <th style={{ width: "20%" }}>{t("document")}</th>
+            <th style={{ width: "12%" }}>{t("invoiceDue")}</th>
+            <th style={{ width: "17%" }}>{t("description")}</th>
             <th style={{ width: "13%" }}>{t("amount")}</th>
             <th style={{ width: "13%" }}>{t("paymentCredit")}</th>
             <th style={{ width: "13%" }}>{t("balance")}</th>
@@ -3609,7 +3793,7 @@ function StatementLedger({
           {st.start ? (
             <tr>
               <td>{fmtDate(st.start)}</td>
-              <td colSpan={4}>
+              <td colSpan={5}>
                 <div className="ui-paper-line-title">{t("openingBalance")}</div>
               </td>
               <td>{money(st.openingMinor)}</td>
@@ -3617,31 +3801,56 @@ function StatementLedger({
           ) : null}
           {st.rows.length === 0 ? (
             <tr>
-              <td colSpan={6} style={{ color: "var(--text-faint)", padding: "24px 0" }}>
+              <td colSpan={7} style={{ color: "var(--text-faint)", padding: "24px 0" }}>
                 {t("noActivity")}
               </td>
             </tr>
           ) : (
-            st.rows.map((r, i) => (
-              <tr key={i}>
-                <td>{fmtDate(r.date)}</td>
-                <td>
-                  <div className="ui-paper-line-title">{statementRowLabel(r, L)}</div>
-                </td>
-                <td>
-                  <div className="ui-paper-line-desc">{statementRowDescription(r, L)}</div>
-                </td>
-                <td>{r.chargeMinor > 0 ? money(r.chargeMinor) : "—"}</td>
-                <td>
-                  {r.creditMinor > 0
-                    ? money(r.creditMinor)
-                    : r.infoMinor > 0
-                      ? `(${money(r.infoMinor)})`
-                      : "—"}
-                </td>
-                <td style={{ fontWeight: 500 }}>{money(r.balanceMinor)}</td>
-              </tr>
-            ))
+            st.rows.map((r, i) => {
+              const linkPaymentDescription = Boolean(
+                r.kind === "payment" &&
+                !r.description &&
+                r.number &&
+                r.invoiceSourceId &&
+                invoiceLink,
+              );
+              // Payments with a note (e.g. "Marked as paid") keep the note as plain text and link
+              // the Document label to the invoice, matching invoice rows.
+              const linkDocumentLabel = Boolean(
+                r.invoiceSourceId &&
+                invoiceLink &&
+                (r.kind === "invoice" || (r.kind === "payment" && !linkPaymentDescription)),
+              );
+              return (
+                <tr key={i}>
+                  <td>{fmtDate(r.date)}</td>
+                  <td>
+                    <div className="ui-paper-line-title">
+                      {linkDocumentLabel && r.invoiceSourceId && invoiceLink
+                        ? invoiceLink(r.invoiceSourceId, statementRowLabel(r, L))
+                        : statementRowLabel(r, L)}
+                    </div>
+                  </td>
+                  <td>{r.dueDate ? fmtDate(r.dueDate) : ""}</td>
+                  <td>
+                    <div className="ui-paper-line-desc">
+                      {linkPaymentDescription && r.invoiceSourceId && invoiceLink
+                        ? invoiceLink(r.invoiceSourceId, statementRowDescription(r, L))
+                        : statementRowDescription(r, L)}
+                    </div>
+                  </td>
+                  <td>{r.chargeMinor > 0 ? money(r.chargeMinor) : "—"}</td>
+                  <td>
+                    {r.creditMinor > 0
+                      ? money(r.creditMinor)
+                      : r.infoMinor > 0
+                        ? `(${money(r.infoMinor)})`
+                        : "—"}
+                  </td>
+                  <td style={{ fontWeight: 500 }}>{money(r.balanceMinor)}</td>
+                </tr>
+              );
+            })
           )}
         </tbody>
       </table>
@@ -3663,7 +3872,7 @@ function StatementLedger({
           </div>
           {st.creditedMinor !== 0 ? (
             <div className="ui-paper-totals-row">
-              <span className="ui-paper-totals-label">{t("creditNote")}</span>
+              <span className="ui-paper-totals-label">{t("creditsIssued")}</span>
               <span className="ui-paper-totals-val">{money(st.creditedMinor)}</span>
             </div>
           ) : null}
@@ -3673,6 +3882,14 @@ function StatementLedger({
             </span>
             <span className="ui-paper-totals-val">{money(st.closingMinor)}</span>
           </div>
+          {st.creditBalanceMinor !== 0 ? (
+            <div className="ui-paper-totals-row" style={{ marginTop: 4 }}>
+              <span className="ui-paper-totals-label">
+                {t("creditBalance")} ({st.currency})
+              </span>
+              <span className="ui-paper-totals-val">{money(st.creditBalanceMinor)}</span>
+            </div>
+          ) : null}
         </div>
       </div>
     </>

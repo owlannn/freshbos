@@ -52,24 +52,41 @@ export function checkWebhookUrl(input: string): DestinationCheck {
     return { ok: false, error: "The URL can't contain a user name or password." };
   if (url.port && url.port !== "443")
     return { ok: false, error: "The URL must use the standard https port (443)." };
-  const host = url.hostname.toLowerCase().replace(/\.$/, "");
-  if (!host) return { ok: false, error: "The URL needs a host name." };
+  const problem = publicHostProblem(url.hostname);
+  return problem ? { ok: false, error: problem } : { ok: true, url };
+}
 
-  if (host.startsWith("[")) {
-    if (!isPublicIpv6(host.slice(1, -1)))
-      return { ok: false, error: "The URL points at a private or reserved IP address." };
-    return { ok: true, url };
-  }
-  if (isIpv4(host)) {
-    if (!isPublicIpv4(host))
-      return { ok: false, error: "The URL points at a private or reserved IP address." };
-    return { ok: true, url };
-  }
-  if (!host.includes("."))
-    return { ok: false, error: "The URL needs a public host name, like hooks.example.com." };
+/**
+ * Why a URL's host (`url.hostname`) isn't a public one, or null when it is: a private, loopback,
+ * link-local or reserved IP address, or a name that only resolves inside a network. Also used for
+ * off-site backup endpoints (src/server/offsite/s3-client.ts).
+ */
+export function publicHostProblem(hostname: string): string | null {
+  const host = hostname.toLowerCase().replace(/\.$/, "");
+  if (!host) return "The URL needs a host name.";
+  if (host.startsWith("["))
+    return isPublicIpv6(host.slice(1, -1))
+      ? null
+      : "The URL points at a private or reserved IP address.";
+  if (isIpv4(host))
+    return isPublicIpv4(host) ? null : "The URL points at a private or reserved IP address.";
+  if (!host.includes(".")) return "The URL needs a public host name, like hooks.example.com.";
   if (PRIVATE_SUFFIXES.some((s) => host === s || host.endsWith(`.${s}`)))
-    return { ok: false, error: "The URL must be reachable on the public internet." };
-  return { ok: true, url };
+    return "The URL must be reachable on the public internet.";
+  return null;
+}
+
+/** Why `host` (a name) resolves somewhere that isn't public, or null when every address is public. */
+export async function resolvedHostProblem(
+  host: string,
+  resolve: HostResolver,
+): Promise<{ error: string; retry: boolean } | null> {
+  const addresses = await resolve(host);
+  if (!addresses.length) return { error: `${host} doesn't resolve to an address.`, retry: true };
+  const bad = addresses.find((ip) => !(isIpv4(ip) ? isPublicIpv4(ip) : isPublicIpv6(ip)));
+  if (bad)
+    return { error: `${host} resolves to a private or reserved address (${bad}).`, retry: false };
+  return null;
 }
 
 /** True for a dotted-quad IPv4 address (the URL parser already turned 0x7f.1 and 2130706433 into one). */
@@ -200,11 +217,8 @@ export async function checkDestination(
   if (!check.ok) return check;
   const host = check.url.hostname.replace(/\.$/, "");
   if (host.startsWith("[") || isIpv4(host)) return check;
-  const addresses = await resolve(host);
-  if (!addresses.length)
-    return { ok: false, retry: true, error: `${host} doesn't resolve to an address.` };
-  const bad = addresses.find((ip) => !(isIpv4(ip) ? isPublicIpv4(ip) : isPublicIpv6(ip)));
-  if (bad)
-    return { ok: false, error: `${host} resolves to a private or reserved address (${bad}).` };
+  const problem = await resolvedHostProblem(host, resolve);
+  if (problem)
+    return { ok: false, error: problem.error, ...(problem.retry ? { retry: true } : {}) };
   return check;
 }

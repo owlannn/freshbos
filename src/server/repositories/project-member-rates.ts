@@ -17,7 +17,7 @@
  */
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { clients, projectMemberRates, projects, timeEntries } from "../../db/schema";
+import { clients, projectMemberRates, projects, timeEntries, users } from "../../db/schema";
 import { loadReportBusinessInfo } from "./business-info";
 import { checkedHourlyRate } from "../../shared/money";
 import { listTeamMembers } from "../services/auth-service";
@@ -142,6 +142,18 @@ export function memberRateBook(db: DatabaseClient): MemberRateBook {
   }
   for (const m of members) {
     if (m.sourceId && !byId.has(m.sourceId)) byId.set(m.sourceId, m);
+  }
+  // Time stored under a member's identity id (#1011 review): their rates too.
+  try {
+    for (const u of db
+      .select({ sourceId: users.sourceId, identityUuid: users.identityUuid })
+      .from(users)
+      .all()) {
+      const m = byId.get(u.sourceId);
+      if (m && u.identityUuid && !byId.has(u.identityUuid)) byId.set(u.identityUuid, m);
+    }
+  } catch {
+    // No users table yet.
   }
   const rates = loadProjectMemberRates(db);
   let base = "";

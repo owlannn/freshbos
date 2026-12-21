@@ -45,6 +45,13 @@ export function parseDurationInput(value: string): number | null {
   return null;
 }
 
+/** What's wrong with a typed duration that isn't above zero: not a duration at all ("-1:00"), or zero. */
+export function durationInputError(value: string): string {
+  return parseDurationInput(value) === null
+    ? `"${value.trim()}" is not a valid duration. Use h:mm (e.g. 1:30) or hours (e.g. 1.5).`
+    : "Enter a duration greater than zero (e.g. 1:30)";
+}
+
 /** A timer's seconds rounded to the nearest minute (at least one), as FreshBooks' timer logs them. */
 export function timerMinuteSeconds(seconds: number): number {
   return Math.max(60, Math.round(Math.max(0, seconds) / 60) * 60);
@@ -84,12 +91,14 @@ export function clockString(minutes: number): string {
 
 /**
  * The start timestamp and duration for an entry typed as a start and end time on `date`
- * (YYYY-MM-DD). The end must be after the start on the same day.
+ * (YYYY-MM-DD). The end must be after the start on the same day; with `overnight` (editing an entry
+ * that already runs past midnight, whose end shows as the next morning), an earlier end is the next day.
  */
 export function startEndToEntry(
   date: string,
   start: unknown,
   end: unknown,
+  overnight = false,
 ): { startedAt: string; duration: number } | { error: string } {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { error: "Date must be YYYY-MM-DD" };
   if (!isRealIsoDay(date)) return { error: invalidDateMessage(date) };
@@ -97,8 +106,58 @@ export function startEndToEntry(
   const e = parseClockTime(end);
   if (s === null) return { error: "Enter a start time, like 9:00 or 9:00 AM" };
   if (e === null) return { error: "Enter an end time, like 17:30 or 5:30 PM" };
-  if (e <= s) return { error: "The end time must be after the start time" };
-  return { startedAt: `${date}T${clockString(s)}:00`, duration: (e - s) * 60 };
+  if (e === s || (e < s && !overnight))
+    return { error: "The end time must be after the start time" };
+  return { startedAt: `${date}T${clockString(s)}:00`, duration: (e - s + (e < s ? 1440 : 0)) * 60 };
+}
+
+/** A start stored as a UTC or offset instant ("…Z", "…-05:00"), not a local time. */
+export function isInstant(startedAt: string): boolean {
+  return /(Z|[+-]\d{2}:?\d{2})$/.test(startedAt);
+}
+
+/**
+ * An entry's start as local_started_at keeps it: wall-clock YYYY-MM-DDTHH:mm:ss in the business
+ * timezone. An instant is converted (8:30 PM Eastern stays on its day, though UTC is past midnight);
+ * a local time is kept as it is.
+ */
+export function entryLocalStart(startedAt: string, timeZone = "UTC"): string {
+  if (!isInstant(startedAt)) return startedAt;
+  const d = new Date(startedAt);
+  if (Number.isNaN(d.getTime())) return startedAt.replace(/Z$/, "");
+  const format = (tz: string) => {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(d);
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "00";
+    return `${get("year")}-${get("month")}-${get("day")}T${get("hour")}:${get("minute")}:${get("second")}`;
+  };
+  try {
+    return format(timeZone);
+  } catch {
+    return format("UTC");
+  }
+}
+
+/** The moment (ms) an entry started: a local time is read in the business timezone. */
+export function entryStartMs(startedAt: string, timeZone = "UTC"): number {
+  if (isInstant(startedAt)) return Date.parse(startedAt);
+  const wall = Date.parse(`${startedAt}Z`);
+  if (Number.isNaN(wall)) return Date.parse(startedAt);
+  // The zone's offset (whole minutes) at a moment; found again at the first answer, in case a
+  // clock change falls in between.
+  const offsetAt = (t: number) =>
+    Math.round(
+      (Date.parse(`${entryLocalStart(new Date(t).toISOString(), timeZone)}Z`) - t) / 60_000,
+    ) * 60_000;
+  return wall - offsetAt(wall - offsetAt(wall));
 }
 
 /**
@@ -111,7 +170,7 @@ export function entryStartMinutes(
 ): number | null {
   const v = String(startedAt ?? "");
   if (v.length < 16) return null;
-  if (/(Z|[+-]\d{2}:?\d{2})$/.test(v)) {
+  if (isInstant(v)) {
     const t = Date.parse(v);
     if (Number.isNaN(t)) return null;
     try {

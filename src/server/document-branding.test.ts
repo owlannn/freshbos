@@ -211,6 +211,124 @@ describe("Brand Appearance on documents", () => {
     expect(own).toContain("0.051 0.580 0.533 rg"); // #0d9488
   });
 
+  it("lets a template-only override keep following Brand color and font, and persists styles on recurring templates", async () => {
+    await setup();
+    expect(
+      (
+        await t!.request("PUT", "/api/settings/brand", {
+          template: "Modern",
+          accentColor: "#e11d48",
+          font: "Classic",
+        })
+      ).status,
+    ).toBe(200);
+
+    // Start from a legacy invoice carrying the old ignored defaults (#1e293b, sans, modern).
+    t!.db
+      .update(invoices)
+      .set({
+        rawJson: {
+          accentColor: "#1e293b",
+          fontFamily: "sans",
+          templateStyle: "modern",
+          lines: [{ name: "Consulting", qty: 1, unit_cost: "100.00", amount: "100.00" }],
+        },
+      })
+      .run();
+
+    // Update only the template: color and font must still follow the Brand page.
+    expect(
+      (
+        await t!.request("PUT", "/api/resources/invoices/1001", {
+          templateStyle: "simple",
+          styleOverride: true,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await portal()).invoice.style).toMatchObject({
+      accentColor: "#e11d48",
+      fontFamily: "serif",
+      templateStyle: "simple",
+    });
+    expect(await htmlView()).toContain('class="tpl-simple"');
+    expect(await htmlView()).toContain("--accent: #e11d48");
+
+    // Changing Brand color and font later still updates this invoice, while keeping its Simple template.
+    expect(
+      (
+        await t!.request("PUT", "/api/settings/brand", {
+          template: "Modern",
+          accentColor: "#0d9488",
+          font: "Mono",
+        })
+      ).status,
+    ).toBe(200);
+    expect((await portal()).invoice.style).toMatchObject({
+      accentColor: "#0d9488",
+      fontFamily: "mono",
+      templateStyle: "simple",
+    });
+
+    // Recurring templates keep their chosen style and copy it onto generated invoices.
+    const tplRes = await t!.request("POST", "/api/resources/recurringProfiles", {
+      clientSourceId: null,
+      currencyCode: "USD",
+      createDate: "2026-01-15",
+      nextDate: "2027-02-01",
+      frequency: "m",
+      lines: [{ name: "Monthly", qty: 1, unitCost: "50.00" }],
+      templateStyle: "classic",
+      accentColor: "#592888",
+      fontFamily: "serif",
+      styleOverride: true,
+    });
+    expect(tplRes.status).toBe(201);
+    const tplId = tplRes.json.data.sourceId;
+    expect(tplRes.json.data.rawJson).toMatchObject({
+      templateStyle: "classic",
+      accentColor: "#592888",
+      fontFamily: "serif",
+      styleOverride: true,
+    });
+    const gen = await t!.request(
+      "POST",
+      `/api/resources/recurringProfiles/${tplId}/actions/generate_now`,
+      {},
+    );
+    expect(gen.status).toBe(200);
+    const issued = (await t!.request("GET", `/api/resources/invoices/${gen.json.invoiceSourceId}`))
+      .json.data;
+    expect(issued.rawJson).toMatchObject({
+      templateStyle: "classic",
+      accentColor: "#592888",
+      fontFamily: "serif",
+      styleOverride: true,
+    });
+  });
+
+  it("keeps a document's own style on its copies, and ignores a style it doesn't know", async () => {
+    await setup();
+    const style = {
+      templateStyle: "classic",
+      accentColor: "#592888",
+      fontFamily: "serif",
+      styleOverride: true,
+    };
+    for (const resource of ["invoices", "estimates"]) {
+      const made = await t!.request("POST", `/api/resources/${resource}`, {
+        lines: [{ name: "Consulting", qty: 1, unitCost: "50.00" }],
+        ...style,
+      });
+      expect(made.status).toBe(201);
+      const url = `/api/resources/${resource}/${made.json.data.sourceId}`;
+      const bad = { templateStyle: "x", accentColor: "red;}", fontFamily: "Comic" };
+      await t!.request("PUT", url, { ...bad, styleOverride: true });
+      expect((await t!.request("GET", url)).json.data.rawJson).toMatchObject(style);
+      const copy = await t!.request("POST", `${url}/actions/duplicate`, {});
+      expect(copy.json.data.rawJson).toMatchObject(style);
+    }
+  });
+
   it("puts a PNG or JPEG logo in the PDF when Show Logo is on, and leaves it out when off", async () => {
     await setup();
     await uploadLogo(await tinyPng());

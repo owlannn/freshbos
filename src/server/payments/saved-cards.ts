@@ -291,6 +291,8 @@ export type AutoBillState = {
   customerId?: string | null;
   /** Stripe said it was still making the charge (409): never cleared because it isn't found. */
   stripeHasIt?: boolean;
+  /** The charge request as sent, when its answer was lost: asked again with its key later. */
+  replay?: { key: string; body: string } | null;
   at: string;
 };
 
@@ -323,6 +325,8 @@ export type CardChargeState = {
   customerId?: string | null;
   /** Stripe said it was still making the charge (409): never cleared because it isn't found. */
   stripeHasIt?: boolean;
+  /** The charge request as sent, when its answer was lost: asked again with its key later. */
+  replay?: { key: string; body: string } | null;
   at: string;
 };
 
@@ -363,10 +367,26 @@ export function savedChargePending(inv: {
 }
 
 /**
+ * Whether the invoice's pending Charge Card state is this very charge asked again: the same request
+ * for the same amount. Stripe's idempotency key carries the amount, so the same request id with
+ * another amount (staff edited it after "not known yet") would be a second charge (#895): it waits,
+ * like any other charge, until the first is settled or checked with Stripe.
+ */
+export function isSameSavedCharge(
+  inv: { rawJson: unknown },
+  state: Pick<CardChargeState, "requestId" | "amount">,
+): boolean {
+  const mine = cardChargeStateOf(inv);
+  return (
+    mine?.status === "pending" && mine.requestId === state.requestId && mine.amount === state.amount
+  );
+}
+
+/**
  * Claims invoices for one saved-method charge (Charge Card, or the client portal for one invoice or
  * several): each is read fresh and, when none is already being charged (AutoPay, or another request's
  * charge), all are marked pending in one transaction, with no await between the check and the mark.
- * The same request may claim again (a retried request continues its own charge). Returns the first
+ * The same request for the same amount may claim again (a retried request continues its own charge). Returns the first
  * invoice that is already being charged, or null when every one is now claimed.
  */
 export function claimSavedCharge(
@@ -377,19 +397,14 @@ export function claimSavedCharge(
     for (const { invoiceSourceId, state } of claims) {
       const inv = db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get();
       if (!inv) continue;
-      const mine = cardChargeStateOf(inv);
-      const sameRequest = mine?.status === "pending" && mine.requestId === state.requestId;
-      if ((savedChargePending(inv) && !sameRequest) || paypalCaptureUnknown(inv))
+      if ((savedChargePending(inv) && !isSameSavedCharge(inv, state)) || paypalCaptureUnknown(inv))
         return invoiceSourceId;
     }
     for (const { invoiceSourceId, state } of claims) {
       const inv = db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get();
       const mine = inv ? cardChargeStateOf(inv) : null;
       // A retried request keeps the PaymentIntent its first try got.
-      const keep =
-        mine?.status === "pending" && mine.requestId === state.requestId
-          ? mine.paymentIntentId
-          : null;
+      const keep = inv && isSameSavedCharge(inv, state) ? (mine?.paymentIntentId ?? null) : null;
       setCardChargeState(db, invoiceSourceId, {
         ...state,
         paymentIntentId: state.paymentIntentId ?? keep,
@@ -730,6 +745,7 @@ export async function autoBillInvoice(
     message: undefined,
     customerId: card.customerId,
     stripeHasIt: false,
+    replay: null,
   });
   const charge = () =>
     chargeSavedCardPatiently(stripe, {
@@ -758,12 +774,14 @@ export async function autoBillInvoice(
     // Still no answer: the charge may have gone through. Keep the pay link off and let the owner check
     // Stripe; payment_intent.succeeded or payment_failed settles it when it arrives. Never retried
     // automatically, so it can't be charged twice.
-    const message =
-      "Stripe didn't answer, so it's not known yet whether the card was charged. Freshbos is confirming it with Stripe; the invoice's pay link is off until then.";
-    if (result.stripeHasIt)
-      setAutoBillState(db, invoiceSourceId, { status: "pending", stripeHasIt: true });
+    const message = `Stripe didn't answer, so it's not known yet whether ${method === "bank" ? "the account was debited" : "the card was charged"}. Freshbos is confirming it with Stripe; the invoice's pay link is off until then.`;
+    setAutoBillState(db, invoiceSourceId, {
+      status: "pending",
+      stripeHasIt: result.stripeHasIt === true,
+      replay: result.replay ?? null,
+    });
     // Being confirmed, not declined (#659): the owner's email says so, and the client isn't emailed.
-    notify(`${label}: ${message}`, label, { unknown: true });
+    notify(`${label}: ${message}`, label, { unknown: true, method });
     return { status: "failed", message, card: label };
   }
   if (result.outcome === "started") {

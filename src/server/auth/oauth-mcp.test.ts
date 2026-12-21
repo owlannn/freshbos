@@ -115,7 +115,12 @@ function authorizeQuery(o: AuthorizeOptions): string {
 
 /** The authorization request, in the signed-in member's browser. */
 async function authorize(app: App, o: AuthorizeOptions) {
-  const res = await app.request("GET", `/api/auth/oauth2/authorize?${authorizeQuery(o)}`);
+  const res = await app.request(
+    "GET",
+    `/api/auth/oauth2/authorize?${authorizeQuery(o)}`,
+    undefined,
+    { "cf-connecting-ip": nextIp() },
+  );
   const location = res.headers.get("location");
   return {
     status: res.status,
@@ -126,11 +131,16 @@ async function authorize(app: App, o: AuthorizeOptions) {
 
 /** Consent on /oauth/consent: what the page posts. */
 async function consent(app: App, location: URL, accept: boolean, scope?: string) {
-  return app.request("POST", "/api/auth/oauth2/consent", {
-    accept,
-    ...(scope ? { scope } : {}),
-    oauth_query: location.search.slice(1),
-  });
+  return app.request(
+    "POST",
+    "/api/auth/oauth2/consent",
+    {
+      accept,
+      ...(scope ? { scope } : {}),
+      oauth_query: location.search.slice(1),
+    },
+    { "cf-connecting-ip": nextIp() },
+  );
 }
 
 /** Authorize + consent + code exchange. */
@@ -434,6 +444,96 @@ describe("OAuth authorization code flow", () => {
       redirectHost: "claude.ai",
       readOnly: false,
     });
+  });
+
+  it("allows OIDC scopes (openid, profile, email) for dynamically registered MCP clients like ChatGPT (#1111)", async () => {
+    const app = await setupOwner();
+    // Client registers via DCR without listing scopes, then requests OIDC + MCP scopes at authorize.
+    const registered = await register(app, {
+      client_name: "ChatGPT",
+      redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    });
+    expect(registered.status, JSON.stringify(registered.json)).toBe(201);
+    const clientId = registered.json.client_id as string;
+
+    const { tokens } = await connect(app, clientId, {
+      redirectUri: "https://chatgpt.com/connector_platform_oauth_redirect",
+      scope: "openid email offline_access mcp:read",
+    });
+    expect(tokens).toMatchObject({ token_type: "Bearer" });
+    expect(tokens.scope.split(" ")).toEqual(
+      expect.arrayContaining(["openid", "email", "offline_access", "mcp:read"]),
+    );
+    expect(tokens.refresh_token).toBeTruthy();
+
+    const listed = await mcp(app, tokens.access_token, toolsList);
+    expect(listed.status).toBe(200);
+    expect(toolNames(listed)).not.toContain("create_client");
+
+    // Client explicitly listing OIDC scopes in DCR also succeeds.
+    const registeredWithOidc = await register(app, {
+      client_name: "ChatGPT Full",
+      redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      scope: "openid profile email offline_access mcp:read mcp:write",
+    });
+    expect(registeredWithOidc.status, JSON.stringify(registeredWithOidc.json)).toBe(201);
+    const { tokens: fullTokens } = await connect(app, registeredWithOidc.json.client_id as string, {
+      redirectUri: "https://chatgpt.com/connector_platform_oauth_redirect",
+      scope: "openid profile email offline_access mcp:read mcp:write",
+    });
+    expect(fullTokens.scope.split(" ")).toEqual(
+      expect.arrayContaining([
+        "openid",
+        "profile",
+        "email",
+        "offline_access",
+        "mcp:read",
+        "mcp:write",
+      ]),
+    );
+
+    // Fresh client asking only for OIDC + offline_access (no mcp:* scope): consent keeps the requested
+    // scopes, and /api/mcp refuses the token because it has no MCP scope.
+    const registeredOidcOnly = await register(app, {
+      client_name: "ChatGPT Default",
+      redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+    });
+    expect(registeredOidcOnly.status, JSON.stringify(registeredOidcOnly.json)).toBe(201);
+    const oidcOnlyPkce = pkce();
+    const oidcAz = await authorize(app, {
+      clientId: registeredOidcOnly.json.client_id as string,
+      challenge: oidcOnlyPkce.challenge,
+      redirectUri: "https://chatgpt.com/connector_platform_oauth_redirect",
+      scope: "openid email offline_access",
+    });
+    expect(oidcAz.status, JSON.stringify(oidcAz.json)).toBe(302);
+    expect(oidcAz.location?.pathname, oidcAz.location?.toString()).toBe("/oauth/consent");
+    const oidcApproved = await consent(app, oidcAz.location!, true, "openid email offline_access");
+    expect(oidcApproved.status, JSON.stringify(oidcApproved.json)).toBe(200);
+    const oidcCode = new URL(oidcApproved.json.url).searchParams.get("code")!;
+    const oidcTokens = await tokenRequest(app, {
+      grant_type: "authorization_code",
+      code: oidcCode,
+      code_verifier: oidcOnlyPkce.verifier,
+      client_id: registeredOidcOnly.json.client_id as string,
+      redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+      resource: RESOURCE,
+    });
+    expect(oidcTokens.status, JSON.stringify(oidcTokens.json)).toBe(200);
+    expect(oidcTokens.json.scope.split(" ")).toEqual(
+      expect.arrayContaining(["openid", "email", "offline_access"]),
+    );
+    const oidcMcp = await mcp(app, oidcTokens.json.access_token, toolsList);
+    expect(oidcMcp.status).toBe(401);
   });
 
   it("issues Bearer tokens even when a client offers DPoP, so /api/mcp accepts them (#510)", async () => {
@@ -860,6 +960,110 @@ describe("OAuth access tokens", () => {
       )
       .run("casey@example.com");
     expect((await mcp(app, contractor.tokens.access_token, toolsList)).status).not.toBe(200);
+    // Refreshing the token is also refused while the member is inactive.
+    const refreshed = await tokenRequest(app, {
+      grant_type: "refresh_token",
+      refresh_token: contractor.tokens.refresh_token,
+      client_id: clientId,
+      resource: RESOURCE,
+    });
+    expect(refreshed.status).toBe(400);
+    expect(refreshed.json.error).toBe("invalid_grant");
+  });
+
+  it("revokes connected apps, tokens and consents when archiving or suspending a member", async () => {
+    for (const status of ["Archived", "Suspended"] as const) {
+      const app = await setupOwner();
+      const ownerCookie = app.getCookie();
+      const clientId = await registerClaude(app);
+      await inviteContractor(app);
+      const contractorCookie = app.getCookie();
+      const contractor = await connect(app, clientId);
+      const contractorId = (
+        app.sqlite
+          .prepare("SELECT source_id FROM users WHERE email = ?")
+          .get("casey@example.com") as { source_id: string }
+      ).source_id;
+      expect((await mcp(app, contractor.tokens.access_token, toolsList)).status).toBe(200);
+
+      // Rotate once so a replay cache entry exists before revocation.
+      const rotated = await tokenRequest(app, {
+        grant_type: "refresh_token",
+        refresh_token: contractor.tokens.refresh_token,
+        client_id: clientId,
+        resource: RESOURCE,
+      });
+      expect(rotated.status).toBe(200);
+      expect((await mcp(app, rotated.json.access_token, toolsList)).status).toBe(200);
+
+      // Owner archives or suspends the member.
+      app.setCookie(ownerCookie);
+      const updated = await app.request("PUT", `/api/team-members/${contractorId}`, {
+        status,
+        ...(status === "Archived" ? { visibilityState: 1 } : {}),
+      });
+      expect(updated.status, JSON.stringify(updated.json)).toBe(200);
+
+      // Consent and tokens are revoked in the directory.
+      const consentCount = (
+        app.directory.sqlite
+          .prepare("SELECT COUNT(*) AS n FROM oauth_consent WHERE user_id = ?")
+          .get(contractorId) as { n: number }
+      ).n;
+      expect(consentCount).toBe(0);
+      const activeRefreshCount = (
+        app.directory.sqlite
+          .prepare(
+            "SELECT COUNT(*) AS n FROM oauth_refresh_token WHERE user_id = ? AND revoked IS NULL",
+          )
+          .get(contractorId) as { n: number }
+      ).n;
+      expect(activeRefreshCount).toBe(0);
+
+      // Access token, current refresh token, and prior rotated refresh token all fail.
+      expect((await mcp(app, rotated.json.access_token, toolsList)).status).toBe(401);
+      for (const rt of [rotated.json.refresh_token, contractor.tokens.refresh_token]) {
+        const res = await tokenRequest(app, {
+          grant_type: "refresh_token",
+          refresh_token: rt,
+          client_id: clientId,
+          resource: RESOURCE,
+        });
+        expect(res.status).toBe(400);
+        expect(res.json.error).toBe("invalid_grant");
+      }
+
+      // Restoring the member to Active does not reactivate the revoked app or tokens.
+      const restored = await app.request("PUT", `/api/team-members/${contractorId}`, {
+        status: "Active",
+        visibilityState: 0,
+      });
+      expect(restored.status, JSON.stringify(restored.json)).toBe(200);
+      expect((await mcp(app, rotated.json.access_token, toolsList)).status).toBe(401);
+      const afterRestoreRefresh = await tokenRequest(app, {
+        grant_type: "refresh_token",
+        refresh_token: rotated.json.refresh_token,
+        client_id: clientId,
+        resource: RESOURCE,
+      });
+      expect(afterRestoreRefresh.status).toBe(400);
+      expect(afterRestoreRefresh.json.error).toBe("invalid_grant");
+      // The old session was also revoked; signing back in shows no connected apps.
+      app.setCookie(contractorCookie);
+      expect((await app.request("GET", "/api/auth/session")).json.authenticated).toBe(false);
+      app.setCookie("");
+      expect(
+        (
+          await app.request("POST", "/api/auth/login", {
+            identifier: "casey@example.com",
+            password: "ContractorPassword123!",
+          })
+        ).status,
+      ).toBe(200);
+      expect((await app.request("GET", "/api/auth/connected-apps")).json.data).toEqual([]);
+      app.close();
+      t = undefined;
+    }
   });
 
   it("personal access tokens can't approve apps or manage connected apps", async () => {

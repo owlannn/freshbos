@@ -7,9 +7,10 @@ import {
   formatCurrencyMinor,
   fromThousandths,
   moneyDecimals,
+  settleAmountText,
   toThousandths,
 } from "../../shared/money";
-import { stripeCardCharge, stripeChargeStepMinor } from "../../shared/gateway-amounts";
+import { cardAmountProblem, stripeCardCharge } from "../../shared/gateway-amounts";
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { todayISO } from "../../shared/business";
@@ -36,8 +37,13 @@ import {
   PROJECT_FILE_ACCEPT,
   uploadProjectFile,
 } from "../../shared/project-files";
-import { clientPayError, withPageBusiness } from "./documents/portal-data";
-import { payWithSavedMethod, savedMethodName, useSavedMethod } from "./documents/saved-method-pay";
+import { clientPayError, clientPortalHref, withPageBusiness } from "./documents/portal-data";
+import {
+  payWithSavedMethod,
+  savedMethodName,
+  usePaymentAction,
+  useSavedMethod,
+} from "./documents/saved-method-pay";
 import { DecimalInput } from "../components/decimal-input";
 
 type Money = { currencyCode: string; amount: string };
@@ -161,11 +167,13 @@ function clearLinkToken() {
   window.history.replaceState(
     null,
     "",
-    params.get("card") === "add"
-      ? "/portal?card=add"
-      : project
-        ? `/portal?project=${encodeURIComponent(project)}`
-        : "/portal",
+    withPageBusiness(
+      params.get("card") === "add"
+        ? "/portal?card=add"
+        : project
+          ? `/portal?project=${encodeURIComponent(project)}`
+          : "/portal",
+    ),
   );
 }
 
@@ -324,7 +332,11 @@ function RequestLinkForm({ t }: { t: Translate }) {
           {t("signInIntro")}
         </p>
         {error ? (
-          <div className="form-error" role="alert" style={{ color: "#b42318", marginBottom: 12 }}>
+          <div
+            className="form-error"
+            role="alert"
+            style={{ color: "var(--danger-text)", marginBottom: 12 }}
+          >
             {error}
           </div>
         ) : null}
@@ -454,7 +466,7 @@ function Dashboard({
       });
 
   useEffect(() => {
-    if (checkoutResult || linkedProject) window.history.replaceState(null, "", "/portal");
+    if (checkoutResult || linkedProject) window.history.replaceState(null, "", clientPortalHref());
     void loadDocs(true);
     // Agreements sent to the client (#408); the tab shows when there are any.
     if (limited) return;
@@ -468,7 +480,7 @@ function Dashboard({
     // Forget everything this client's session loaded (an agreement page kept in the query cache),
     // and load the sign-in page afresh, so Back on a shared computer can't show their documents.
     queryClient.clear();
-    window.location.replace("/portal");
+    window.location.replace(clientPortalHref());
     await onSignedOut();
   };
 
@@ -528,7 +540,7 @@ function Dashboard({
 
   return (
     <PortalShell company={company} actions={actions}>
-      <h1 style={{ margin: "0 0 4px", fontSize: 22, color: "#0f172a" }}>{docs.client.name}</h1>
+      <h1 style={{ margin: "0 0 4px", fontSize: 22, color: "var(--text)" }}>{docs.client.name}</h1>
       <p className="muted" style={{ margin: "0 0 16px" }}>
         {t("yourDocumentsFrom", { business: company.name || t("theSender") })}
         {limited ? ` ${t("portalLimitedAccessNote")}` : null}
@@ -539,7 +551,7 @@ function Dashboard({
           role="status"
           style={{
             marginBottom: 16,
-            borderColor: checkoutResult === "success" ? "#16a34a" : undefined,
+            borderColor: checkoutResult === "success" ? "var(--success)" : undefined,
           }}
         >
           {checkoutResult === "success" ? t("portalCheckoutSuccess") : t("portalCheckoutCancelled")}
@@ -781,10 +793,11 @@ function InvoiceTable({
   const canPay = payableRows.length > 0;
   // Every invoice can be selected to download; payable ones can also be paid together.
   const canSelect = rows.length > 0;
-  // token -> amount to pay
-  const [selected, setSelected] = useState<Record<string, string>>({});
-  const [paying, setPaying] = useState(false);
-  const [payingSaved, setPayingSaved] = useState(false);
+  const [selected, setSelected] = useState<Record<string, { amount: string; refused?: boolean }>>(
+    {},
+  );
+  const [amountVersion, setAmountVersion] = useState(0);
+  const payment = usePaymentAction();
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [savedVersion, setSavedVersion] = useState(0);
@@ -799,7 +812,7 @@ function InvoiceTable({
       toThousandths(
         formatCurrencyMinor(
           stripeCardCharge(
-            currencyMinor(selected[r.token] || "0", r.currencyCode),
+            currencyMinor(selected[r.token].amount || "0", r.currencyCode),
             0,
             r.currencyCode,
           ).chargeMinor,
@@ -811,46 +824,53 @@ function InvoiceTable({
   const selectedRows = rows.filter((r) => r.token in selected);
   const allSelected = canSelect && selectedRows.length === rows.length;
 
+  const fullAmount = (inv: PortalInvoice) =>
+    inv.payment?.allowPartial
+      ? settleAmountText(inv.outstanding, inv.currencyCode)
+      : inv.outstanding;
   const toggle = (inv: PortalInvoice, on: boolean) => {
     setError(null);
     setNotice(null);
     setSelected((prev) => {
       const next = { ...prev };
-      if (on) next[inv.token] = inv.outstanding;
+      if (on) next[inv.token] = { amount: fullAmount(inv) };
       else delete next[inv.token];
       return next;
     });
   };
+  // An update that lands after the invoice was unchecked doesn't select it again.
   const setAmount = (token: string, amount: string) =>
-    setSelected((prev) => ({ ...prev, [token]: amount }));
-
-  const invalid = (inv: PortalInvoice): boolean => {
-    const amount = toMinor(selected[inv.token] || "0");
-    const outstanding = toMinor(inv.outstanding);
-    if (amount === outstanding && amount > 0) return false;
-    if (inv.payment?.depositDue && amount === toMinor(inv.payment.depositDue)) return false;
-    if (inv.payment?.installmentDue && amount === toMinor(inv.payment.installmentDue)) return false;
-    // A partial card payment is in the steps Stripe charges (KWD 0.010).
-    if (
-      currencyMinor(selected[inv.token] || "0", inv.currencyCode) %
-        stripeChargeStepMinor(inv.currencyCode) !==
-      0
-    )
-      return true;
-    return !(
-      inv.payment?.allowPartial &&
-      amount >= toMinor(inv.payment.minimum) &&
-      amount > 0 &&
-      amount <= outstanding
+    setSelected((prev) =>
+      token in prev ? { ...prev, [token]: { ...prev[token], amount } } : prev,
     );
+
+  const amountProblem = (inv: PortalInvoice) => {
+    const value = selected[inv.token].amount;
+    const amount = toMinor(value);
+    const outstanding = toMinor(inv.outstanding);
+    if (amount === outstanding && amount > 0) return null;
+    if (inv.payment?.depositDue && amount === toMinor(inv.payment.depositDue)) return null;
+    if (inv.payment?.installmentDue && amount === toMinor(inv.payment.installmentDue)) return null;
+    if (!inv.payment?.allowPartial) return t("invalidPayAmount");
+    if (amount <= 0 || amount < toMinor(inv.payment.minimum) || amount > outstanding)
+      return t("enterAmountBetween", {
+        min: money(inv.payment.minimum, inv.currencyCode, locale),
+        max: money(inv.outstanding, inv.currencyCode, locale),
+      });
+    return cardAmountProblem(
+      currencyMinor(value, inv.currencyCode),
+      currencyMinor(inv.outstanding, inv.currencyCode),
+      inv.currencyCode,
+    )?.message;
   };
+  const invalid = chosen.some((inv) => selected[inv.token].refused || amountProblem(inv));
 
   const pay = async () => {
+    if (!payment.begin("checkout")) return;
     setError(null);
-    setPaying(true);
     try {
       const res = await publicPost<{ url?: string }>("/api/portal/checkout", {
-        invoices: chosen.map((r) => ({ token: r.token, amount: selected[r.token] })),
+        invoices: chosen.map((r) => ({ token: r.token, amount: selected[r.token].amount })),
       });
       if (res.ok && res.data.url) {
         window.location.assign(res.data.url);
@@ -860,25 +880,24 @@ function InvoiceTable({
     } catch {
       setError(t("payError"));
     }
-    setPaying(false);
+    payment.finish();
   };
 
   // The account holder's saved card or bank account pays the selection in one charge (#553, #604),
   // when the server says it can pay these (theirs, payable, a currency the method takes; one
   // currency, so asking about the first is enough).
-  const savedTarget = chosen.length > 0 && !mixed && !chosen.some(invalid) ? chosen[0] : null;
+  const savedTarget = chosen.length > 0 && !mixed && !invalid ? chosen[0] : null;
   const savedTakes = useSavedMethod(Boolean(savedTarget), savedTarget?.token, savedVersion);
 
   const payWithSaved = async () => {
-    if (!savedTarget || !savedTakes) return;
+    if (!savedTarget || !savedTakes || !payment.begin("saved")) return;
     setError(null);
     setNotice(null);
-    setPayingSaved(true);
     const outcome = await payWithSavedMethod(t, savedTakes, {
-      invoices: chosen.map((r) => ({ token: r.token, amount: selected[r.token] })),
+      invoices: chosen.map((r) => ({ token: r.token, amount: selected[r.token].amount })),
       formatAmount: (amount) => money(amount, savedTarget.currencyCode, locale),
     });
-    setPayingSaved(false);
+    payment.finish();
     if (outcome.kind === "confirm") {
       // The bank wants the cardholder to confirm: Checkout asks them.
       await pay();
@@ -897,18 +916,38 @@ function InvoiceTable({
 
   const amountControl = (inv: PortalInvoice) => {
     if (!(inv.token in selected) || !inv.payment) return null;
-    const value = selected[inv.token];
+    const { amount: value, refused } = selected[inv.token];
     if (inv.payment.allowPartial) {
+      const problem = refused ? null : amountProblem(inv);
+      const errorId = `amount-error-${inv.token}`;
       return (
-        <DecimalInput
-          currency={inv.currencyCode}
-          className="input"
-          aria-label={`${t("amountToPay")} (${inv.invoiceNumber})`}
-          maxDecimals={moneyDecimals(inv.currencyCode)}
-          value={value}
-          onValueChange={(_, text) => setAmount(inv.token, text)}
-          style={{ width: 120, marginTop: 4, textAlign: "right" }}
-        />
+        <>
+          <DecimalInput
+            key={amountVersion}
+            currency={inv.currencyCode}
+            className="input"
+            aria-label={`${t("amountToPay")} (${inv.invoiceNumber})`}
+            aria-invalid={problem ? true : undefined}
+            aria-describedby={problem ? errorId : undefined}
+            maxDecimals={moneyDecimals(inv.currencyCode)}
+            value={value}
+            onRefusedChange={(message) => {
+              if (!!message !== !!refused)
+                setSelected((prev) =>
+                  inv.token in prev
+                    ? { ...prev, [inv.token]: { ...prev[inv.token], refused: !!message } }
+                    : prev,
+                );
+            }}
+            onValueChange={(_, text) => setAmount(inv.token, text)}
+            style={{ width: 120, marginTop: 4, textAlign: "right" }}
+          />
+          {problem ? (
+            <span className="decimal-refused" id={errorId} role="alert">
+              {problem}
+            </span>
+          ) : null}
+        </>
       );
     }
     const choice = inv.payment.installmentDue
@@ -942,7 +981,7 @@ function InvoiceTable({
       {canSelect ? (
         <div
           className="pad"
-          style={{ padding: "12px 16px", borderBottom: "1px solid var(--border, #e5e7eb)" }}
+          style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}
         >
           {canPay ? <strong>{t("portalPayOutstanding")}</strong> : null}
           <p className="muted" style={{ margin: "4px 0 8px" }}>
@@ -957,23 +996,25 @@ function InvoiceTable({
                   <button
                     type="button"
                     className="btn primary"
-                    disabled={paying || mixed || chosen.some(invalid)}
+                    disabled={!!payment.pending || mixed || invalid}
                     onClick={pay}
                   >
-                    {paying
+                    {payment.pending === "checkout"
                       ? t("openingCheckout")
-                      : t("payAmount", {
-                          amount: mixed ? "" : money(fromMinor(totalMinor), currencies[0], locale),
-                        })}
+                      : invalid || mixed
+                        ? t("payNoAmount")
+                        : t("payAmount", {
+                            amount: money(fromMinor(totalMinor), currencies[0], locale),
+                          })}
                   </button>
                   {savedTarget && savedTakes ? (
                     <button
                       type="button"
                       className="btn"
-                      disabled={paying || payingSaved}
+                      disabled={!!payment.pending}
                       onClick={payWithSaved}
                     >
-                      {payingSaved
+                      {payment.pending === "saved"
                         ? t("payingWithSaved", { method: savedMethodName(t, savedTakes) })
                         : t("payWithSaved", { method: savedMethodName(t, savedTakes) })}
                     </button>
@@ -984,17 +1025,17 @@ function InvoiceTable({
             </div>
           ) : null}
           {mixed ? (
-            <div role="alert" style={{ color: "#b42318", marginTop: 8 }}>
+            <div role="alert" style={{ color: "var(--danger-text)", marginTop: 8 }}>
               {t("portalOneCurrency")}
             </div>
           ) : null}
           {error ? (
-            <div role="alert" style={{ color: "#b42318", marginTop: 8 }}>
+            <div role="alert" style={{ color: "var(--danger-text)", marginTop: 8 }}>
               {error}
             </div>
           ) : null}
           {notice ? (
-            <div role="status" style={{ color: "#067647", marginTop: 8 }}>
+            <div role="status" style={{ color: "var(--green)", marginTop: 8 }}>
               {notice}
             </div>
           ) : null}
@@ -1011,9 +1052,11 @@ function InvoiceTable({
                   checked={allSelected}
                   onChange={(e) => {
                     setError(null);
+                    // Reset retained text too, even when 75.550 and 75.55 compare equal.
+                    if (e.target.checked) setAmountVersion((v) => v + 1);
                     setSelected(
                       e.target.checked
-                        ? Object.fromEntries(rows.map((r) => [r.token, r.outstanding]))
+                        ? Object.fromEntries(rows.map((r) => [r.token, { amount: fullAmount(r) }]))
                         : {},
                     );
                   }}
@@ -1150,7 +1193,7 @@ function SavedCardSection({
       .catch(() => setCard(null));
 
   useEffect(() => {
-    if (param) window.history.replaceState(null, "", "/portal");
+    if (param) window.history.replaceState(null, "", clientPortalHref());
     if (param === "saved") {
       // Back from Stripe: recorded now if its webhook hasn't arrived yet.
       publicGet<CardSetupStatus>("/api/portal/card-setup")
@@ -1263,7 +1306,7 @@ function SavedCardSection({
       className="card pad"
       style={{
         marginTop: 16,
-        ...(param === "add" && card.canAdd ? { borderColor: "#2563eb" } : {}),
+        ...(param === "add" && card.canAdd ? { borderColor: "var(--accent)" } : {}),
       }}
     >
       <div className="label" style={{ fontWeight: 600, marginBottom: 4 }}>
@@ -1309,7 +1352,7 @@ function SavedCardSection({
           : t("addPaymentMethodIntro")}
       </p>
       {error ? (
-        <div role="alert" style={{ color: "#b42318", marginTop: 8 }}>
+        <div role="alert" style={{ color: "var(--danger-text)", marginTop: 8 }}>
           {error}
         </div>
       ) : null}
@@ -1354,7 +1397,7 @@ function AgreementTable({
         {rows.length === 0 ? <Empty cols={4}>{t("noAgreementsYet")}</Empty> : null}
         {rows.map((a) => {
           const badge = agreementBadge(a, t);
-          const href = `/portal/agreements/${encodeURIComponent(a.id)}`;
+          const href = withPageBusiness(`/portal/agreements/${encodeURIComponent(a.id)}`);
           return (
             <tr key={a.id}>
               <td>
@@ -1415,7 +1458,7 @@ function EstimateTable({
       {canSelect ? (
         <div
           className="pad"
-          style={{ padding: "12px 16px", borderBottom: "1px solid var(--border, #e5e7eb)" }}
+          style={{ padding: "12px 16px", borderBottom: "1px solid var(--border)" }}
         >
           <p className="muted" style={{ margin: "0 0 8px" }}>
             {t("portalSelectToDownload")}
@@ -1554,6 +1597,7 @@ function ProjectPanel({
   const [files, setFiles] = useState(project.files);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   useEffect(() => setFiles(project.files), [project]);
 
   /** Uploads one file to the project; `forPost` when it goes with a discussion post. */
@@ -1670,26 +1714,32 @@ function ProjectPanel({
           </ul>
         )}
         <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 10 }}>
-          <label className="btn" style={{ cursor: busy ? "default" : "pointer" }}>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            hidden
+            disabled={busy}
+            accept={PROJECT_FILE_ACCEPT}
+            onChange={(e) => {
+              void upload(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            className="btn"
+            disabled={busy}
+            onClick={() => fileInputRef.current?.click()}
+          >
             {busy ? t("projectUploading") : t("projectAddFile")}
-            <input
-              type="file"
-              multiple
-              hidden
-              disabled={busy}
-              accept={PROJECT_FILE_ACCEPT}
-              onChange={(e) => {
-                void upload(e.target.files);
-                e.target.value = "";
-              }}
-            />
-          </label>
+          </button>
           <span className="muted" style={{ fontSize: 12.5 }}>
             {t("projectFileHint")}
           </span>
         </div>
         {error ? (
-          <div role="alert" style={{ color: "#b91c1c", fontSize: 13, marginTop: 8 }}>
+          <div role="alert" style={{ color: "var(--danger-text)", fontSize: 13, marginTop: 8 }}>
             {error}
           </div>
         ) : null}
@@ -1836,7 +1886,7 @@ function DownloadButton({
         {state === "working" ? t("preparingDownload") : t("downloadSelected", { count })}
       </button>
       {state === "failed" ? (
-        <span role="alert" style={{ color: "#b42318" }}>
+        <span role="alert" style={{ color: "var(--danger-text)" }}>
           {t("downloadError")}
         </span>
       ) : null}
@@ -1921,9 +1971,11 @@ function TeamSection({
                 ? t("teamFull")
                 : code === "invalid_email"
                   ? t("teamEmailError")
-                  : res.status === 429
-                    ? t("tooManyAttempts")
-                    : t("teamInviteError"),
+                  : code === "message_has_link"
+                    ? t("teamMessageNoLinks")
+                    : res.status === 429
+                      ? t("tooManyAttempts")
+                      : t("teamInviteError"),
         });
       }
     } catch {
@@ -2014,7 +2066,10 @@ function TeamSection({
       {message ? (
         <div
           role={message.tone === "error" ? "alert" : "status"}
-          style={{ color: message.tone === "error" ? "#b42318" : "#15803d", marginTop: 8 }}
+          style={{
+            color: message.tone === "error" ? "var(--danger)" : "var(--success)",
+            marginTop: 8,
+          }}
         >
           {message.text}
         </div>

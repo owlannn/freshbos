@@ -39,8 +39,7 @@ To see which FreshBooks features Freshbos has, and which are still missing, see
   contractor). Send each one an invite from Team Members when they should sign
   in. People who are no longer active in FreshBooks come in archived. You (the
   owner running the import) and anyone already on your team aren't added again.
-  This needs the `user:teams:read` scope. A FreshBooks app without it skips team
-  members and says so.
+  This needs the `user:teams:read` scope, like every Read scope (see below).
 - FreshBooks reports (invoice details, manual journal entries, payments collected, profit and loss,
   tax summary, trial balance), kept for reference
 - Your business details and logo, used only to fill settings that are still
@@ -86,7 +85,12 @@ your own FreshBooks account. Freshbos never sees your FreshBooks password.
    <https://my.freshbooks.com/#/developer>. Create an app. Any name works, for
    example "Freshbos import".
 3. Add the redirect URI from step 1, exactly as shown.
-4. Copy the app's **Client ID** and **Client Secret**.
+4. Under the app's scopes, tick **every Read scope** and leave the Write scopes
+   off. Freshbos asks for all the Read scopes when you connect, and FreshBooks
+   turns down the whole request if any of them is missing from the app: you
+   see "The requested scope is invalid, unknown, or malformed" after signing
+   in. Tick the missing ones and connect again.
+5. Copy the app's **Client ID** and **Client Secret**.
 
 FreshBooks' own documentation on apps and OAuth:
 <https://www.freshbooks.com/api/authentication>.
@@ -151,9 +155,9 @@ schedules the next alarm. So:
 - After eight failed attempts in a row it stops. **Retry from where it
   stopped** resumes it from the same page.
 - **Cancel import** stops it. Records imported so far stay.
-- A resource FreshBooks refuses (for example because the app lacks a scope,
-  or the endpoint doesn't exist for your account) is skipped and listed in the
-  messages; the rest of the import continues.
+- A resource FreshBooks refuses (for example an endpoint that doesn't exist
+  for your account) is skipped and listed in the messages; the rest of the
+  import continues.
 
 ## Re-running the import
 
@@ -164,7 +168,9 @@ every record is matched on its FreshBooks ID.
 - By default, records that were already imported are **left as they are**, so
   edits you made to them in Freshbos are kept. Only new records are added.
 - Tick **Overwrite records imported earlier with FreshBooks' current copy** to
-  replace previously imported records with what is in FreshBooks now.
+  replace previously imported records with what is in FreshBooks now. A recurring
+  template that has already made an invoice in Freshbos is left as it is, also
+  while it's paused, and the import summary says how many were.
 
 In both modes, records you created in Freshbos are never changed or deleted.
 

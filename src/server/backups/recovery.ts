@@ -11,7 +11,7 @@
  *
  * Restoring sets the pre-update bookmark for the next start (`onNextSessionRestoreBookmark`) and
  * restarts the object. The new version would then run the same migrations again, so first it
- * leaves a "hold" in the R2 bucket (`MIGRATION_HOLD_KEY`): while this version and commit still
+ * leaves a "hold" in the R2 bucket, one per business (`migrationHoldKey`): while this version and commit still
  * run, the object doesn't migrate and stays in recovery mode, waiting for the Worker to be rolled
  * back to the matching version (dashboard → Deployments). A different version (the rollback, or a
  * fixed release) ignores the hold. Without an R2 bucket there's no hold: the restore happens at
@@ -32,13 +32,21 @@ import {
   updateRestorePoint,
 } from "./restore-points";
 import type { RestoreCarry, RestorePoint } from "./restore-points";
+import { rateLimitIp } from "../client-ip";
 
 export const RECOVERY_DOCS_URL = `${REPO_URL}/blob/main/docs/updating.md#if-an-update-fails`;
 
 export const RECOVERY_MESSAGE = `${APP_NAME} couldn't start after an update. An owner can restore the database at /recovery.`;
 
-/** Where the hold lives in the R2 bucket. */
+/**
+ * Where business #1's hold lives in the R2 bucket. Another business keeps its own hold under its
+ * prefix (`b/<id>/…`, migrationHoldKey), so restoring one business never holds back, or releases,
+ * another (#290).
+ */
 export const MIGRATION_HOLD_KEY = "_freshbos/migration-hold.json";
+
+/** The business a hold belongs to: business #1's is "primary". */
+export const PRIMARY_HOLD_BUSINESS = "primary";
 
 export type MigrationHold = {
   appVersion: string;
@@ -46,6 +54,12 @@ export type MigrationHold = {
   /** The schema version the database was restored to. */
   schemaVersion: number | null;
   at: string;
+  /**
+   * The business the hold is for: "primary" (business #1) or another business's id. A hold written
+   * before holds were per business has none, and is business #1's: the only business those
+   * versions ran.
+   */
+  businessId?: string;
 };
 
 export type HoldStore = {
@@ -54,26 +68,55 @@ export type HoldStore = {
   delete(): Promise<void>;
 };
 
-/** The hold, kept in the R2 bucket (outside the database, so a restore doesn't remove it). */
-export function r2HoldStore(bucket: R2Bucket | undefined): HoldStore | null {
+/** The business a Durable Object's hold is for: "primary", or the id in `business:<id>`. */
+export function holdBusinessForDoName(doName: string, primaryDoName: string): string {
+  if (doName === primaryDoName) return PRIMARY_HOLD_BUSINESS;
+  return doName.startsWith("business:") ? doName.slice("business:".length) : doName;
+}
+
+/** The R2 key of a business's hold: business #1's is MIGRATION_HOLD_KEY, as it always was. */
+export function migrationHoldKey(businessId: string): string {
+  return businessId === PRIMARY_HOLD_BUSINESS
+    ? MIGRATION_HOLD_KEY
+    : `b/${businessId}/${MIGRATION_HOLD_KEY}`;
+}
+
+/** Whether a stored hold is `businessId`'s (one with no business is business #1's). */
+function holdIsFor(hold: MigrationHold, businessId: string): boolean {
+  return (hold.businessId ?? PRIMARY_HOLD_BUSINESS) === businessId;
+}
+
+/**
+ * The hold of one business (`businessId()`: "primary" or its id), kept in the R2 bucket (outside
+ * the database, so a restore doesn't remove it).
+ */
+export function r2HoldStore(
+  bucket: R2Bucket | undefined,
+  businessId: () => string = () => PRIMARY_HOLD_BUSINESS,
+): HoldStore | null {
   if (!bucket) return null;
   return {
     async get() {
-      const object = await bucket.get(MIGRATION_HOLD_KEY);
+      const business = businessId();
+      const object = await bucket.get(migrationHoldKey(business));
       if (!object) return null;
       try {
-        return (await object.json()) as MigrationHold;
+        const hold = (await object.json()) as MigrationHold;
+        return hold && holdIsFor(hold, business) ? hold : null;
       } catch {
         return null;
       }
     },
     async put(hold) {
-      await bucket.put(MIGRATION_HOLD_KEY, JSON.stringify(hold), {
-        httpMetadata: { contentType: "application/json" },
-      });
+      const business = businessId();
+      await bucket.put(
+        migrationHoldKey(business),
+        JSON.stringify({ ...hold, businessId: business }),
+        { httpMetadata: { contentType: "application/json" } },
+      );
     },
     async delete() {
-      await bucket.delete(MIGRATION_HOLD_KEY);
+      await bucket.delete(migrationHoldKey(businessId()));
     },
   };
 }
@@ -232,7 +275,7 @@ export async function handleRecovery(
       status: 409,
       body: { ok: false, recovery: false, error: `${APP_NAME} is running normally.` },
     };
-  if (!rateLimit(state, `recovery-ip:${deps.clientIp}`, 10, FIFTEEN_MIN))
+  if (!rateLimit(state, `recovery-ip:${rateLimitIp(deps.clientIp)}`, 10, FIFTEEN_MIN))
     return {
       status: 429,
       body: { ok: false, recovery: true, error: "Too many attempts. Try again later." },

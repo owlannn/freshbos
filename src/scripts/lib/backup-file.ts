@@ -181,21 +181,23 @@ export class BackupFormatError extends Error {
   override name = "BackupFormatError";
 }
 
-/**
- * Parses a backup file into tables and rows. Accepts exactly what `buildBackupSql` writes:
- * `--` comments, `DELETE FROM <table>;` and `INSERT [OR REPLACE] INTO <table> (<columns>) VALUES
- * (<literals>);` with NULL, numbers, 'strings' and X'hex' values. Throws BackupFormatError (with
- * the line) on anything else, so a damaged or foreign file is rejected before the restore starts.
- */
-export function parseBackupSql(text: string): ParsedBackup {
+export type BackupStatement =
+  | { kind: "delete"; table: string }
+  | { kind: "insert"; table: string; columns: string[]; row: Row };
+
+/** Cap for a single SQL statement while streaming (largest legit row is a 1 MB hex chunk ≈ 2 MB). */
+const MAX_STREAM_STATEMENT_CHARS = 32 * 1024 * 1024;
+
+function parseStatementsFromText(
+  text: string,
+  lineOffset: number,
+  onStatement: (stmt: BackupStatement) => void,
+): void {
   let pos = 0;
   const len = text.length;
-  const tables = new Map<string, { columns: Set<string>; rows: Row[] }>();
-  const deleted: string[] = [];
-  let rowCount = 0;
 
   const fail = (message: string): never => {
-    const line = text.slice(0, pos).split("\n").length;
+    const line = lineOffset + text.slice(0, pos).split("\n").length;
     throw new BackupFormatError(`Line ${line}: ${message}`);
   };
   const skipSpace = () => {
@@ -297,8 +299,9 @@ export function parseBackupSql(text: string): ParsedBackup {
     if (pos >= len) break;
     if (keyword("DELETE", true)) {
       keyword("FROM");
-      deleted.push(identifier());
+      const table = identifier();
       punct(";");
+      onStatement({ kind: "delete", table });
       continue;
     }
     keyword("INSERT");
@@ -312,16 +315,36 @@ export function parseBackupSql(text: string): ParsedBackup {
     if (columns.length !== values.length)
       fail(`${columns.length} columns but ${values.length} values`);
     if (new Set(columns).size !== columns.length) fail("a column is listed twice");
-    let entry = tables.get(table);
-    if (!entry) tables.set(table, (entry = { columns: new Set(), rows: [] }));
     const row: Row = {};
     columns.forEach((c, i) => {
-      entry!.columns.add(c);
       row[c] = values[i]!;
     });
-    entry.rows.push(row);
-    rowCount++;
+    onStatement({ kind: "insert", table, columns, row });
   }
+}
+
+/**
+ * Parses a backup file into tables and rows. Accepts exactly what `buildBackupSql` writes:
+ * `--` comments, `DELETE FROM <table>;` and `INSERT [OR REPLACE] INTO <table> (<columns>) VALUES
+ * (<literals>);` with NULL, numbers, 'strings' and X'hex' values. Throws BackupFormatError (with
+ * the line) on anything else, so a damaged or foreign file is rejected before the restore starts.
+ */
+export function parseBackupSql(text: string): ParsedBackup {
+  const tables = new Map<string, { columns: Set<string>; rows: Row[] }>();
+  const deleted: string[] = [];
+  let rowCount = 0;
+
+  parseStatementsFromText(text, 0, (stmt) => {
+    if (stmt.kind === "delete") {
+      deleted.push(stmt.table);
+      return;
+    }
+    let entry = tables.get(stmt.table);
+    if (!entry) tables.set(stmt.table, (entry = { columns: new Set(), rows: [] }));
+    for (const c of stmt.columns) entry.columns.add(c);
+    entry.rows.push(stmt.row);
+    rowCount++;
+  });
 
   // The backup's tables: every table it clears (in restore order) and every table it fills.
   const names = [...new Set([...[...deleted].reverse(), ...tables.keys()])];
@@ -336,6 +359,115 @@ export function parseBackupSql(text: string): ParsedBackup {
     ),
     rowCount,
   };
+}
+
+/**
+ * Streams a backup file's UTF-8 chunks statement by statement without buffering the whole file in
+ * memory, accepting the exact same grammar as `parseBackupSql`.
+ */
+export async function parseBackupSqlStream(
+  chunks: AsyncIterable<Uint8Array>,
+  onStatement: (stmt: BackupStatement) => void | Promise<void>,
+): Promise<void> {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  type LexState =
+    | "normal"
+    | "single"
+    | "single_end"
+    | "double"
+    | "double_end"
+    | "minus"
+    | "comment";
+  let state: LexState = "normal";
+  let buf = "";
+  let currentLine = 1;
+  let stmtStartLine = 1;
+
+  const emitBuffer = async (text: string, lineOffset: number) => {
+    const parsed: BackupStatement[] = [];
+    parseStatementsFromText(text, lineOffset, (stmt) => parsed.push(stmt));
+    for (const stmt of parsed) await onStatement(stmt);
+  };
+
+  const feed = async (text: string) => {
+    let sliceStart = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      let reprocess = true;
+      while (reprocess) {
+        reprocess = false;
+        if (state === "normal") {
+          if (ch === "'") state = "single";
+          else if (ch === '"') state = "double";
+          else if (ch === "-") state = "minus";
+          else if (ch === ";") {
+            const piece = text.slice(sliceStart, i + 1);
+            if (buf.length + piece.length > MAX_STREAM_STATEMENT_CHARS)
+              throw new BackupFormatError(`Line ${stmtStartLine}: SQL statement is too large`);
+            const full = buf + piece;
+            buf = "";
+            sliceStart = i + 1;
+            const startLine = stmtStartLine;
+            stmtStartLine = currentLine;
+            await emitBuffer(full, startLine - 1);
+          }
+        } else if (state === "minus") {
+          if (ch === "-") {
+            state = "comment";
+          } else {
+            state = "normal";
+            reprocess = true;
+          }
+        } else if (state === "comment") {
+          if (ch === "\n") state = "normal";
+        } else if (state === "single") {
+          if (ch === "'") state = "single_end";
+        } else if (state === "single_end") {
+          if (ch === "'") {
+            state = "single";
+          } else {
+            state = "normal";
+            reprocess = true;
+          }
+        } else if (state === "double") {
+          if (ch === '"') state = "double_end";
+        } else if (state === "double_end") {
+          if (ch === '"') {
+            state = "double";
+          } else {
+            state = "normal";
+            reprocess = true;
+          }
+        }
+      }
+      if (ch === "\n") currentLine++;
+    }
+    if (sliceStart < text.length) {
+      const rest = text.slice(sliceStart);
+      if (buf.length + rest.length > MAX_STREAM_STATEMENT_CHARS)
+        throw new BackupFormatError(`Line ${stmtStartLine}: SQL statement is too large`);
+      buf += rest;
+    }
+  };
+
+  try {
+    for await (const chunk of chunks) {
+      const decoded = decoder.decode(chunk, { stream: true });
+      if (decoded) await feed(decoded);
+    }
+    const tail = decoder.decode();
+    if (tail) await feed(tail);
+  } catch (err) {
+    if (err instanceof BackupFormatError) throw err;
+    throw new BackupFormatError("This backup file isn't valid UTF-8 text.");
+  }
+
+  const finalState = state as LexState;
+  if (finalState === "single")
+    throw new BackupFormatError(`Line ${stmtStartLine}: unterminated string`);
+  if (finalState === "double")
+    throw new BackupFormatError(`Line ${stmtStartLine}: unterminated identifier`);
+  if (buf) await emitBuffer(buf, stmtStartLine - 1);
 }
 
 /** Rows per /api/admin/restore request: stays well under the 25 MB body limit. */

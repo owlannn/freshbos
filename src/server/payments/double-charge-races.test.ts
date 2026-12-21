@@ -186,8 +186,15 @@ function fakeStripe() {
     paypalHang: 0,
     /** Checkout refuses the amount: below Stripe's minimum once converted (#764). */
     amountTooSmall: false,
+    /** Idempotency keys whose stored answer is a 500 with no PaymentIntent. */
+    storedErrors: new Set<string>(),
+    /** Answers this many charge requests 503 without acting on them (nothing stored). */
+    unavailable: 0,
   };
   const inProgress = new Map<string, number>();
+  const lists: URLSearchParams[] = [];
+  /** Every POST /v1/payment_intents (a charge asked for), held or not. */
+  const chargePosts = { count: 0 };
   const completeSession = (s: Session, bank = false) => {
     const piId = `pi_${s.id}`;
     intents.set(piId, {
@@ -232,6 +239,7 @@ function fakeStripe() {
       const headers = new Headers(init?.headers);
       const params = new URLSearchParams(method === "POST" ? String(init?.body ?? "") : u.search);
       const key = headers.get("Idempotency-Key");
+      if (method === "POST" && path === "/v1/payment_intents") chargePosts.count++;
       if (method === "GET" && path === "/v1/account")
         return Response.json({ id: "acct_x", country: "US", default_currency: "usd" });
       if (method === "GET" && path.startsWith("/v1/country_specs/"))
@@ -239,6 +247,18 @@ function fakeStripe() {
       if (method === "POST" && path === "/v1/customers") return Response.json({ id: "cus_new" });
       if (method === "POST" && path === "/v1/payment_intents") {
         // Stripe still working on this key's first request (Stripe: wait, then retry the same key).
+        if (hooks.unavailable > 0) {
+          hooks.unavailable--;
+          return Response.json(
+            { error: { type: "api_error", message: "Service unavailable" } },
+            { status: 503 },
+          );
+        }
+        if (key && hooks.storedErrors.has(key))
+          return Response.json(
+            { error: { type: "api_error", message: "An unknown error occurred" } },
+            { status: 500 },
+          );
         const busy = key ? inProgress.get(key) : undefined;
         if (key && busy !== undefined) {
           if (busy > 0) {
@@ -285,6 +305,7 @@ function fakeStripe() {
         return Response.json({ ...pi, client_secret: `${id}_secret` });
       }
       if (method === "GET" && path === "/v1/payment_intents") {
+        lists.push(params);
         // List PaymentIntents: by customer and created window, newest first.
         const from = Number(params.get("created[gte]") ?? 0);
         const to = Number(params.get("created[lte]") ?? Infinity);
@@ -394,6 +415,8 @@ function fakeStripe() {
     mode,
     intents,
     sessions,
+    /** Idempotency keys Stripe is still working on, with how many more times it says so. */
+    inProgress,
     /** Stops the next `method path` request until `release()`; `reached` settles when it arrives. */
     hold(method: string, path: RegExp) {
       let release!: () => void;
@@ -418,6 +441,8 @@ function fakeStripe() {
       return s;
     },
     hooks,
+    lists,
+    chargePosts,
     lineAmounts: (id: string): number[] => sessions.get(id)!.lines,
     paypalOrders,
     /** What PayPal captured, in cents. */
@@ -678,6 +703,7 @@ describe("Charge Card with a typed card and the client's own payment (#558)", ()
 describe("Charge Card with a typed card and PayPal (#632)", () => {
   const turnOnPayPal = async (s: Awaited<ReturnType<typeof setup>>) => {
     const saved = await s.t.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripe: true,
       stripePublishableKey: "pk_test_races",
       paypal: true,
@@ -742,6 +768,31 @@ describe("Charge Card with a typed card and PayPal (#632)", () => {
     expect(stripe.paypalTaken()).toBe(0);
     expect(stripe.taken()).toBe(10000);
     expect(s.paymentsOf("a1")).toHaveLength(1);
+  });
+
+  it("expires a Stripe Checkout the client opened after the PayPal order, then captures", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    await turnOnPayPal(s);
+    const order = await startPayPal(s);
+    const sessionId = s.openCheckout(stripe, "a1");
+    stripe.paypalOrders.get(order.json.orderId)!.status = "APPROVED";
+    expect((await capturePayPal(s, order.json.orderId)).status).toBe(200);
+    expect(stripe.payCheckout(sessionId)).toBeNull();
+    expect(stripe.paypalTaken()).toBe(10000);
+  });
+
+  it("doesn't capture the PayPal order while that Checkout's bank debit is clearing", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    await turnOnPayPal(s);
+    const order = await startPayPal(s);
+    stripe.payCheckout(s.openCheckout(stripe, "a1"), { bank: true });
+    stripe.paypalOrders.get(order.json.orderId)!.status = "APPROVED";
+    const captured = await capturePayPal(s, order.json.orderId);
+    expect(captured.status).toBe(409);
+    expect(captured.json.code).toBe("payment_in_progress");
+    expect(stripe.paypalTaken()).toBe(0);
   });
 });
 
@@ -1160,6 +1211,46 @@ describe("A slow or lost answer is never taken for a decline (#659, second round
     expect(stripe.taken()).toBe(10000);
   }, 10000);
 
+  it("a retry from the same form with another amount waits until it's checked with Stripe (#895)", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    GATEWAY_TIMEOUT_MS.stripe = 50;
+    stripe.hooks.slowCharge = true;
+    stripe.hooks.inProgressAnswers = 99;
+    const res = await s.charge("a1", {
+      useSavedMethod: true,
+      requestId: "req-amt00001",
+      amount: "100.00",
+    });
+    expect(res.status).toBe(502);
+    // Staff change the amount and press Charge again in the same dialog: Stripe would get a new
+    // key (it carries the amount), so this would be a second charge.
+    const edited = await s.charge("a1", {
+      useSavedMethod: true,
+      requestId: "req-amt00001",
+      amount: "90.00",
+    });
+    expect(edited.status).toBe(409);
+    expect(JSON.stringify(edited.json)).toMatch(/Check with Stripe/);
+    expect(s.raw("a1").card_charge).toMatchObject({
+      status: "pending",
+      requestId: "req-amt00001",
+      amount: "100.00",
+    });
+    expect(stripe.taken()).toBe(10000);
+    // The same amount again is the same charge: Stripe, done now, answers with the first one.
+    stripe.inProgress.clear();
+    const same = await s.charge("a1", {
+      useSavedMethod: true,
+      requestId: "req-amt00001",
+      amount: "100.00",
+    });
+    expect(same.status, JSON.stringify(same.json)).toBe(200);
+    expect(same.json.data.status).toBe("succeeded");
+    expect(stripe.taken()).toBe(10000);
+    expect(s.paymentsOf("a1")).toHaveLength(1);
+  }, 10000);
+
   it("the portal's charge for several invoices too", async () => {
     const s = await setup();
     const stripe = fakeStripe();
@@ -1307,6 +1398,7 @@ describe("Charges left 'not known yet' are settled with Stripe (#659, second rou
 describe("A PayPal capture whose answer is lost (#659, second round)", () => {
   const turnOnPayPal = async (s: Awaited<ReturnType<typeof setup>>) => {
     const saved = await s.t.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripe: true,
       stripePublishableKey: "pk_test_races",
       paypal: true,
@@ -1474,6 +1566,7 @@ describe("A PayPal hold when PayPal is no longer set up (#659, third round)", ()
     const s = await setup();
     const stripe = fakeStripe();
     const saved = await s.t.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripe: true,
       stripePublishableKey: "pk_test_races",
       paypal: true,
@@ -1503,6 +1596,7 @@ describe("A PayPal hold when PayPal is no longer set up (#659, third round)", ()
     expect(isInvoicePayable(s.inv("a1"))).toBe(false);
     // PayPal is removed from Settings: the reconcile step can't ask it any more.
     await s.t.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripe: true,
       stripePublishableKey: "pk_test_races",
       paypal: false,
@@ -1518,4 +1612,436 @@ describe("A PayPal hold when PayPal is no longer set up (#659, third round)", ()
       false,
     );
   }, 10000);
+});
+
+describe("Settling a charge whose answer was lost (#659, fourth round)", () => {
+  const pending = (
+    s: Awaited<ReturnType<typeof setup>>,
+    extra: Record<string, unknown>,
+    ago = 20 * 60 * 1000,
+  ) =>
+    s.t.db
+      .update(schema.invoices)
+      .set({
+        rawJson: {
+          ...s.raw("a1"),
+          card_charge: {
+            status: "pending",
+            requestId: "req-four0001",
+            card: "Visa ending 4242",
+            method: "card",
+            amount: "100.00",
+            paymentIntentId: null,
+            customerId: "cus_acme",
+            at: new Date(Date.now() - ago).toISOString(),
+            ...extra,
+          },
+        },
+      })
+      .where(eq(schema.invoices.sourceId, "a1"))
+      .run();
+
+  it("doesn't take another invoice's charge with the same request id for this one's", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    stripe.intents.set("pi_other", {
+      id: "pi_other",
+      object: "payment_intent",
+      amount: 25050,
+      currency: "usd",
+      customer: "cus_acme",
+      created: Math.floor(Date.now() / 1000) - 20 * 60,
+      status: "processing",
+      metadata: {
+        freshbos_kind: "virtual_terminal",
+        invoice_source_id: "a2",
+        saved_method: "1",
+        request_id: "req-four0001",
+      },
+    });
+    pending(s, {});
+    const res = await s.t.request("POST", "/api/invoices/a1/charge/pending");
+    expect(res.json.outcome).toBe("cleared");
+  });
+
+  it("lists only around when the charge started, not up to now", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    pending(s, {}, 3 * 60 * 60 * 1000);
+    await s.t.request("POST", "/api/invoices/a1/charge/pending");
+    const started = Math.floor((Date.now() - 3 * 60 * 60 * 1000) / 1000);
+    expect(Number(stripe.lists[0].get("created[lte]"))).toBeLessThanOrEqual(started + 6 * 60);
+  });
+
+  it("asks again with the same key: a stored error with no PaymentIntent clears it", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    stripe.hooks.storedErrors.add("freshbos-vt-saved-a1-req-four0001-10000");
+    pending(s, {
+      stripeHasIt: true,
+      replay: { key: "freshbos-vt-saved-a1-req-four0001-10000", body: "amount=10000&currency=usd" },
+    });
+    const res = await s.t.request("POST", "/api/invoices/a1/charge/pending");
+    expect(res.json.outcome).toBe("cleared");
+    expect(isInvoicePayable(s.inv("a1"))).toBe(true);
+    expect(stripe.taken()).toBe(0);
+  });
+
+  it("asks again with the same key: a 503 is no answer, so it keeps waiting", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    stripe.hooks.unavailable = 1;
+    pending(s, {
+      stripeHasIt: true,
+      replay: { key: "freshbos-vt-saved-a1-req-four0003-10000", body: "amount=10000&currency=usd" },
+    });
+    const res = await s.t.request("POST", "/api/invoices/a1/charge/pending");
+    expect(res.json.outcome).toBe("waiting");
+    expect(isInvoicePayable(s.inv("a1"))).toBe(false);
+  });
+
+  it("asks again with the same key: a charge Stripe made is recorded", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    // Stripe has the charge under the key, but it isn't listed (made outside the window).
+    const body = new URLSearchParams({
+      amount: "10000",
+      currency: "usd",
+      customer: "cus_other",
+      off_session: "true",
+      confirm: "true",
+      "metadata[freshbos_kind]": "virtual_terminal",
+      "metadata[invoice_source_id]": "a1",
+      "metadata[saved_method]": "1",
+      "metadata[request_id]": "req-four0001",
+    }).toString();
+    pending(s, { stripeHasIt: true, replay: { key: "k-four-2", body } });
+    const res = await s.t.request("POST", "/api/invoices/a1/charge/pending");
+    expect(res.json.outcome).toBe("recorded");
+    expect(s.paymentsOf("a1")).toHaveLength(1);
+    expect(stripe.taken()).toBe(10000);
+  });
+});
+
+describe("Being confirmed, then not made: the owner hears both (#659, fourth round)", () => {
+  it("emails 'being confirmed' (debit, for a bank account), then 'wasn't made' when cleared", async () => {
+    const s = await setup();
+    storeSavedCard(s.t.db, "c-acme", {
+      customerId: "cus_acme",
+      paymentMethodId: "pm_bank",
+      methodType: "us_bank_account",
+      brand: null,
+      last4: "6789",
+      expMonth: null,
+      expYear: null,
+      bankName: "Acme Bank",
+      mandateId: "mandate_1",
+    });
+    const stripe = fakeStripe();
+    configureEmailBinding({ send: vi.fn(async () => ({ messageId: "<m@example.com>" })) });
+    writeSettingsSection(s.t.db, "emails", {
+      provider: "cloudflare",
+      smtpFrom: "billing@example.com",
+    });
+    GATEWAY_TIMEOUT_MS.stripe = 50;
+    // Stripe never answers, and keeps a 500 as the key's answer.
+    for (let i = 0; i <= CHARGE_RETRY_BACKOFF_MS.length; i++)
+      stripe.hold("POST", /^\/v1\/payment_intents$/);
+    await autoBillInvoice(s.t.db, { secretKey: "sk_test_races" } as never, "a1", {
+      attempt: 1,
+      recordEvent: s.t.services.recordEvent,
+    });
+    const owner = () =>
+      s.t.db
+        .select()
+        .from(schema.notificationEmails)
+        .all()
+        .filter((m) => m.recipient !== "client");
+    expect(owner()).toHaveLength(1);
+    expect(owner()[0].subject).toMatch(/being confirmed/);
+    expect(owner()[0].body).toMatch(/whether the account was debited/);
+    expect(owner()[0].body).not.toMatch(/card was charged/);
+    // No answer at all, so it's never replayed; two hours on, Stripe lists nothing: not made.
+    expect(s.raw("a1").autobill.replay ?? null).toBeNull();
+    const posted = stripe.chargePosts.count;
+    await runSavedChargeReconcileStep(
+      {
+        db: s.t.db,
+        sqlite: s.t.sqlite,
+        services: s.t.services,
+        stripe: { secretKey: "x" } as never,
+      },
+      { now: Date.now() + 2 * 60 * 60 * 1000 },
+    );
+    expect(stripe.chargePosts.count).toBe(posted);
+    expect(owner()).toHaveLength(2);
+    expect(owner()[1].subject).toMatch(/automatic debit on invoice A1 wasn't made/);
+  }, 10000);
+});
+
+describe("The PayPal hold with PayPal still set up (#659, fourth round)", () => {
+  it("asks PayPal and records a capture that went through, instead of releasing the hold", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const saved = await s.t.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
+      stripe: true,
+      stripePublishableKey: "pk_test_races",
+      paypal: true,
+      paypalClientId: "client-id",
+      paypalClientSecret: "client-secret",
+      paypalWebhookId: "WH-1",
+      paypalSandbox: true,
+    });
+    expect(saved.status).toBe(200);
+    GATEWAY_TIMEOUT_MS.paypal = 50;
+    const order = await s.t.request(
+      "POST",
+      `/api/public/invoices/${s.tokens.a1}/paypal`,
+      {},
+      {
+        "CF-Connecting-IP": nextIp(),
+      },
+    );
+    stripe.paypalOrders.get(order.json.orderId)!.status = "APPROVED";
+    stripe.hooks.paypalHang = 3;
+    await s.t.request(
+      "POST",
+      `/api/public/invoices/${s.tokens.a1}/paypal-capture`,
+      { orderId: order.json.orderId },
+      { "CF-Connecting-IP": nextIp() },
+    );
+    expect(isInvoicePayable(s.inv("a1"))).toBe(false);
+    const res = await s.t.request("POST", "/api/invoices/a1/charge/paypal-hold");
+    expect(res.json).toMatchObject({ released: true, outcome: "recorded" });
+    expect(s.paymentsOf("a1")).toHaveLength(1);
+    // Paid: no second PayPal payment.
+    expect(
+      (
+        await s.t.request(
+          "POST",
+          `/api/public/invoices/${s.tokens.a1}/paypal`,
+          {},
+          {
+            "CF-Connecting-IP": nextIp(),
+          },
+        )
+      ).status,
+    ).toBe(409);
+    expect(stripe.paypalTaken()).toBe(10000);
+  }, 10000);
+});
+
+describe("The PayPal hold bar for managers (#659, fourth round)", () => {
+  it("reads the hold without a 403; only owners and admins act on it", async () => {
+    const s = await setup();
+    fakeStripe();
+    const invite = await s.t.request("POST", "/api/team-members", {
+      firstName: "Casey",
+      email: "casey@example.com",
+      role: "manager",
+    });
+    expect(invite.status).toBe(201);
+    const token = new URL(invite.json.inviteUrl).searchParams.get("reset");
+    s.t.setCookie("");
+    expect(
+      (
+        await s.t.request("POST", "/api/auth/reset-password", {
+          token,
+          password: `pw-${crypto.randomUUID()}`,
+        })
+      ).status,
+    ).toBe(200);
+    const read = await s.t.request("GET", "/api/invoices/a1/charge/paypal-hold");
+    expect(read.status, JSON.stringify(read.json)).toBe(200);
+    expect(read.json.data.held).toBe(false);
+    expect((await s.t.request("POST", "/api/invoices/a1/charge/paypal-hold")).status).toBe(403);
+  });
+});
+
+describe("Check with Stripe never makes a charge (#659, fifth round)", () => {
+  it("a stored 500 from Stripe: the request is replayed with its key and settles it", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    // Stripe answers 500 to the charge and keeps that as the key's answer.
+    stripe.hooks.storedErrors.add("freshbos-vt-saved-a1-req-five0001-10000");
+    const res = await s.charge("a1", { useSavedMethod: true, requestId: "req-five0001" });
+    expect(res.status).toBe(502);
+    expect(s.raw("a1").card_charge.replay).toMatchObject({
+      key: "freshbos-vt-saved-a1-req-five0001-10000",
+    });
+    const check = await s.t.request("POST", "/api/invoices/a1/charge/pending");
+    expect(check.json.outcome).toBe("cleared");
+    expect(isInvoicePayable(s.inv("a1"))).toBe(true);
+    expect(stripe.taken()).toBe(0);
+  });
+
+  it("no answer at all: never replayed; cleared after the window when List finds nothing", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    GATEWAY_TIMEOUT_MS.stripe = 50;
+    // Every try times out: Stripe may never have got the request.
+    for (let i = 0; i <= CHARGE_RETRY_BACKOFF_MS.length; i++)
+      stripe.hold("POST", /^\/v1\/payment_intents$/);
+    const res = await s.charge("a1", { useSavedMethod: true, requestId: "req-five0002" });
+    expect(res.status).toBe(502);
+    expect(s.raw("a1").card_charge.replay ?? null).toBeNull();
+    const posted = stripe.chargePosts.count;
+    // Right away: waiting, and nothing is sent to Stripe that could charge.
+    expect((await s.t.request("POST", "/api/invoices/a1/charge/pending")).json.outcome).toBe(
+      "waiting",
+    );
+    // After the window, with nothing listed: cleared.
+    s.t.db
+      .update(schema.invoices)
+      .set({
+        rawJson: {
+          ...s.raw("a1"),
+          card_charge: {
+            ...s.raw("a1").card_charge,
+            at: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+          },
+        },
+      })
+      .where(eq(schema.invoices.sourceId, "a1"))
+      .run();
+    expect((await s.t.request("POST", "/api/invoices/a1/charge/pending")).json.outcome).toBe(
+      "cleared",
+    );
+    expect(stripe.chargePosts.count).toBe(posted);
+    expect(stripe.taken()).toBe(0);
+    expect(isInvoicePayable(s.inv("a1"))).toBe(true);
+  }, 10000);
+});
+
+describe("QA round 9 payments (#828, #829, #830)", () => {
+  it("learns the smallest JPY charge from Stripe's refusal, and offers it (#828)", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    writeSettingsSection(s.t.db, "payment-options", { allowPartial: true });
+    const token = s.invoice("j9", "10000", "JPY");
+    stripe.hooks.amountTooSmall = true;
+    const res = await s.t.request(
+      "POST",
+      `/api/public/invoices/${token}/checkout`,
+      { amount: "55" },
+      { "CF-Connecting-IP": nextIp() },
+    );
+    expect(res.status).toBe(400);
+    expect(res.json).toMatchObject({ code: "amount_too_small" });
+    // ¥55 converts to about $0.49: at least ¥57 works, and the page now says so.
+    const page = await s.t.request("GET", `/api/public/invoices/${token}`);
+    expect(JSON.stringify(page.json)).toMatch(/"minimum":"57(\.00)?"/);
+    const one = await s.t.request(
+      "POST",
+      `/api/public/invoices/${token}/checkout`,
+      { amount: "1" },
+      { "CF-Connecting-IP": nextIp() },
+    );
+    expect(one.status).toBe(400);
+    expect(JSON.stringify(one.json)).toMatch(/between 57 and 10000\./);
+  });
+
+  it("Charge Card refuses an amount above what's due now, saying what is (#829)", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    s.t.db
+      .update(schema.invoices)
+      .set({ outstanding: "30.00", paidAmount: "70.00" })
+      .where(eq(schema.invoices.sourceId, "a1"))
+      .run();
+    // The dialog opened at $100.00 sends that amount, not "the balance".
+    const res = await s.charge("a1", {
+      amount: "100.00",
+      useSavedMethod: true,
+      requestId: "req-stale001",
+    });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.json)).toMatch(/has 30\.00 [A-Z]{3} due now/);
+    expect(stripe.intents.size).toBe(0);
+  });
+
+  it("records a paid Checkout when the client comes back to the invoice, without its webhook (#830)", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const co = await s.shareCheckout(s.tokens.a1);
+    expect(co.status).toBe(200);
+    const id = [...stripe.sessions.keys()].at(-1)!;
+    stripe.payCheckout(id);
+    // Back from Checkout's success page: no webhook came.
+    await s.t.request("GET", `/api/public/invoices/${s.tokens.a1}`);
+    expect(s.paymentsOf("a1")).toHaveLength(1);
+    // Again: once.
+    await s.t.request("GET", `/api/public/invoices/${s.tokens.a1}`);
+    expect(s.paymentsOf("a1")).toHaveLength(1);
+  });
+});
+
+describe("Only a 500 or a 409 in progress is evidence Stripe got the charge (#659, sixth round)", () => {
+  it("a 503 Stripe never acted on: not replayed; cleared after the window, no new charge", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    stripe.hooks.unavailable = 99;
+    const res = await s.charge("a1", { useSavedMethod: true, requestId: "req-six00001" });
+    expect(res.status).toBe(502);
+    expect(s.raw("a1").card_charge.replay ?? null).toBeNull();
+    stripe.hooks.unavailable = 0;
+    const posted = stripe.chargePosts.count;
+    s.t.db
+      .update(schema.invoices)
+      .set({
+        rawJson: {
+          ...s.raw("a1"),
+          card_charge: {
+            ...s.raw("a1").card_charge,
+            at: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
+          },
+        },
+      })
+      .where(eq(schema.invoices.sourceId, "a1"))
+      .run();
+    expect((await s.t.request("POST", "/api/invoices/a1/charge/pending")).json.outcome).toBe(
+      "cleared",
+    );
+    expect(stripe.chargePosts.count).toBe(posted);
+    expect(stripe.taken()).toBe(0);
+  });
+
+  it("a bank debit's 'being confirmed' says 'debited', and 'wasn't made' names the invoice", async () => {
+    const s = await setup();
+    storeSavedCard(s.t.db, "c-acme", {
+      customerId: "cus_acme",
+      paymentMethodId: "pm_bank",
+      methodType: "us_bank_account",
+      brand: null,
+      last4: "6789",
+      expMonth: null,
+      expYear: null,
+      bankName: "Acme Bank",
+      mandateId: "mandate_1",
+    });
+    const stripe = fakeStripe();
+    stripe.hooks.unavailable = 99;
+    const result = await autoBillInvoice(s.t.db, { secretKey: "sk_test_races" } as never, "a1", {
+      attempt: 1,
+      recordEvent: s.t.services.recordEvent,
+    });
+    expect(JSON.stringify(result)).toMatch(/whether the account was debited/);
+    stripe.hooks.unavailable = 0;
+    await runSavedChargeReconcileStep(
+      {
+        db: s.t.db,
+        sqlite: s.t.sqlite,
+        services: s.t.services,
+        stripe: { secretKey: "x" } as never,
+      },
+      { now: Date.now() + 2 * 60 * 60 * 1000 },
+    );
+    const cleared = s.t.db
+      .select()
+      .from(schema.appEvents)
+      .all()
+      .find((e) => e.type === "invoice.saved_charge_cleared");
+    expect((cleared!.payloadJson as Record<string, unknown>).invoiceNumber).toBe("A1");
+  });
 });

@@ -16,6 +16,9 @@ test("recurring template: create, pause and resume", async ({ page }) => {
   await expect(page.getByRole("main")).toContainText(client.organization);
 
   await page.goto("/recurring-templates");
+  await expect(page.getByRole("main")).toContainText(
+    "active monthly recurring revenue (before tax)",
+  );
   const row = page.getByRole("row").filter({ hasText: client.organization });
   await expect(row).toContainText(/Monthly/);
   await expect(row).toContainText(/\$750\.00 USD\s*Active/);

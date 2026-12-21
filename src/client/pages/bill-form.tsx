@@ -13,6 +13,7 @@ import {
   ApiError,
   apiGet,
   apiSend,
+  invalidateFinancialViews,
   useCreateResource,
   useOpenedVersion,
   useResourceList,
@@ -26,14 +27,21 @@ import { money } from "../lib/format";
 import { fromMinor, toMinor } from "../../shared/business";
 import { RECEIPT_ACCEPT, currencyOptions, useBaseCurrency } from "./ops/shared";
 import {
+  applyVendorTaxesToBillLines,
   billLinesBody,
   billLineAmountMinor,
   billLinesFromRaw,
   billLineTaxesMinor,
   billTotalsMinor,
   blankBillLine,
+  vendorDefaultTaxes,
 } from "./bill-lines";
-import type { BillLineDraft, BillTaxOption } from "./bill-lines";
+import type { BillLineDraft, BillTaxOption, VendorTaxDefaults } from "./bill-lines";
+import {
+  CREATE_TAX,
+  CreateTaxModal,
+  useInlineCreateTax,
+} from "../components/kit/paper-editor-modals";
 import { documentRef, OriginalDocument } from "./document-inbox";
 import type { InboxItem } from "./document-inbox";
 import { DecimalInput } from "../components/decimal-input";
@@ -45,6 +53,8 @@ import {
   UNIT_COST_DECIMALS,
 } from "../../shared/money";
 import { DatePicker } from "../components/date-input";
+import { FreeTextCombobox } from "../components/inputs";
+import type { Option } from "../components/inputs";
 
 type Json = Record<string, unknown>;
 
@@ -206,6 +216,12 @@ export function useBillForm({
   // Saves are refused (409) if the bill changed elsewhere after this form opened.
   const openedVersion = useOpenedVersion("bills", bill?.sourceId);
   const createVendor = useCreateResource("billVendors");
+  const { canCreateTax, createTax } = useInlineCreateTax();
+  const [creatingTaxFor, setCreatingTaxFor] = useState<{
+    lineKey: string;
+    slot: 1 | 2;
+  } | null>(null);
+  const lastVendorTaxesRef = useRef<VendorTaxDefaults>({ taxName: "", taxName2: "" });
 
   const taxes: BillTaxOption[] = useMemo(
     () =>
@@ -230,6 +246,22 @@ export function useBillForm({
         ),
       ).sort((a, b) => a.localeCompare(b)),
     [categoriesQuery.data],
+  );
+  const vendorOptions: Option[] = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Option[] = [];
+    for (const v of (vendorsQuery.data ?? []).filter(visible)) {
+      const name = String(v.title ?? v.sourceId).trim();
+      const key = name.toLowerCase();
+      if (!name || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ id: v.sourceId, value: name, label: name });
+    }
+    return out;
+  }, [vendorsQuery.data]);
+  const categoryOptions: Option[] = useMemo(
+    () => categoryNames.map((c) => ({ value: c, label: c })),
+    [categoryNames],
   );
 
   const editing = Boolean(bill);
@@ -281,12 +313,36 @@ export function useBillForm({
   // In the bill currency's minor units: fils for KWD and the other three-decimal currencies (#601).
   const scale = moneyScale(cur);
   const totals = billTotalsMinor(lines, taxes, cur);
+  // Until the taxes load, a named tax has no known rate: its amount is only known if typed.
+  const unknownTax = (name: string, typed: string) =>
+    !taxesQuery.data && Boolean(name) && !typed.trim();
+  const hasUnknownTax = lines.some(
+    (l) => unknownTax(l.taxName, l.taxAmount) || unknownTax(l.taxName2, l.taxAmount2),
+  );
   const major = (minor: number) => fromMinor(minor, scale);
   const zeroText = formatCurrencyMinor(0, cur);
 
+  const selectedVendor = useMemo(
+    () =>
+      (vendorsQuery.data ?? []).find(
+        (x) =>
+          String(x.title ?? "")
+            .trim()
+            .toLowerCase() === vendorName.trim().toLowerCase(),
+      ),
+    [vendorsQuery.data, vendorName],
+  );
+  const selectedVendorTaxDefaults = useMemo(
+    () =>
+      editing
+        ? { taxName: "", taxName2: "" }
+        : vendorDefaultTaxes(selectedVendor, taxesQuery.data ? taxes : undefined),
+    [editing, selectedVendor, taxes, taxesQuery.data],
+  );
+
   function pickVendor(name: string) {
     setVendorName(name);
-    // A vendor's default currency becomes a new bill's currency.
+    // A vendor's default currency and default sales taxes apply to a new bill (#998).
     if (editing) return;
     const v = (vendorsQuery.data ?? []).find(
       (x) =>
@@ -296,6 +352,15 @@ export function useBillForm({
     );
     const vCur = rawOf(v).currency_code;
     if (typeof vCur === "string" && vCur) setCurrency(vCur);
+    const nextDefaults = vendorDefaultTaxes(v, taxesQuery.data ? taxes : undefined);
+    const prevDefaults = lastVendorTaxesRef.current;
+    if (
+      nextDefaults.taxName !== prevDefaults.taxName ||
+      nextDefaults.taxName2 !== prevDefaults.taxName2
+    ) {
+      setLines(applyVendorTaxesToBillLines(lines, nextDefaults, prevDefaults));
+      lastVendorTaxesRef.current = nextDefaults;
+    }
   }
 
   // Review the already stored upload once. Only Save Bill can attach it or consume a draft.
@@ -486,6 +551,7 @@ export function useBillForm({
         }
       }
       await qc.invalidateQueries({ queryKey: ["resources", "billPayments"] });
+      await invalidateFinancialViews(qc);
       toast(
         bill
           ? `Saved bill${billNumber.trim() ? ` ${billNumber.trim()}` : ""}`
@@ -538,19 +604,13 @@ export function useBillForm({
           <label htmlFor="bill-vendor" className="req">
             Vendor
           </label>
-          <input
+          <FreeTextCombobox
             id="bill-vendor"
-            className="input"
-            list="bill-vendors-list"
             placeholder="Select or type vendor name..."
             value={vendorName}
-            onChange={(e) => pickVendor(e.target.value)}
+            options={vendorOptions}
+            onChange={(v) => pickVendor(v)}
           />
-          <datalist id="bill-vendors-list">
-            {(vendorsQuery.data ?? []).filter(visible).map((v) => (
-              <option key={v.sourceId} value={String(v.title ?? v.sourceId)} />
-            ))}
-          </datalist>
         </div>
         <div className="field">
           <label htmlFor="bill-number">Bill Number</label>
@@ -600,11 +660,6 @@ export function useBillForm({
           <span className="num">Tax amount</span>
           <span />
         </div>
-        <datalist id="bill-categories-list">
-          {categoryNames.map((c) => (
-            <option key={c} value={c} />
-          ))}
-        </datalist>
         {lines.map((l, i) => {
           const n = lines.length > 1 ? ` (line ${i + 1})` : "";
           // What each tax comes to at its rate (shown as the placeholder when none is typed).
@@ -622,13 +677,12 @@ export function useBillForm({
           const showTax2 = Boolean(l.taxName || l.taxName2 || l.taxAmount2);
           return (
             <div className="bill-line" key={l.key}>
-              <input
-                className="input"
-                list="bill-categories-list"
-                aria-label={`Category${n}`}
+              <FreeTextCombobox
+                ariaLabel={`Category${n}`}
                 placeholder="Category"
                 value={l.category}
-                onChange={(e) => updateLine(l.key, { category: e.target.value })}
+                options={categoryOptions}
+                onChange={(v) => updateLine(l.key, { category: v })}
               />
               <input
                 className="input"
@@ -662,7 +716,11 @@ export function useBillForm({
                   className="select"
                   aria-label={`Tax${n}`}
                   value={l.taxName}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    if (e.target.value === CREATE_TAX) {
+                      setCreatingTaxFor({ lineKey: l.key, slot: 1 });
+                      return;
+                    }
                     updateLine(l.key, {
                       taxName: e.target.value,
                       taxAmount: "",
@@ -670,8 +728,8 @@ export function useBillForm({
                       ...(e.target.value && e.target.value === l.taxName2
                         ? { taxName2: "", taxAmount2: "" }
                         : {}),
-                    })
-                  }
+                    });
+                  }}
                 >
                   <option value="">No tax</option>
                   {taxChoices.map((t) => (
@@ -679,15 +737,20 @@ export function useBillForm({
                       {t.percent ? `${t.name} (${t.percent}%)` : t.name}
                     </option>
                   ))}
+                  {canCreateTax ? <option value={CREATE_TAX}>+ Create Tax</option> : null}
                 </select>
                 {showTax2 ? (
                   <select
                     className="select"
                     aria-label={`Second tax${n}`}
                     value={l.taxName2}
-                    onChange={(e) =>
-                      updateLine(l.key, { taxName2: e.target.value, taxAmount2: "" })
-                    }
+                    onChange={(e) => {
+                      if (e.target.value === CREATE_TAX) {
+                        setCreatingTaxFor({ lineKey: l.key, slot: 2 });
+                        return;
+                      }
+                      updateLine(l.key, { taxName2: e.target.value, taxAmount2: "" });
+                    }}
                   >
                     <option value="">No second tax</option>
                     {taxChoices2.map((t) => (
@@ -695,6 +758,7 @@ export function useBillForm({
                         {t.percent ? `${t.name} (${t.percent}%)` : t.name}
                       </option>
                     ))}
+                    {canCreateTax ? <option value={CREATE_TAX}>+ Create Tax</option> : null}
                   </select>
                 ) : null}
               </div>
@@ -703,7 +767,13 @@ export function useBillForm({
                   className="input num"
                   aria-label={`Tax amount${n}`}
                   currency={cur}
-                  placeholder={autoTax[0] ? formatCurrencyMinor(autoTax[0], cur) : zeroText}
+                  placeholder={
+                    unknownTax(l.taxName, l.taxAmount)
+                      ? "—"
+                      : autoTax[0]
+                        ? formatCurrencyMinor(autoTax[0], cur)
+                        : zeroText
+                  }
                   value={l.taxAmount}
                   onValueChange={(_, text) => updateLine(l.key, { taxAmount: text })}
                 />
@@ -712,7 +782,13 @@ export function useBillForm({
                     className="input num"
                     aria-label={`Second tax amount${n}`}
                     currency={cur}
-                    placeholder={autoTax[1] ? formatCurrencyMinor(autoTax[1], cur) : zeroText}
+                    placeholder={
+                      unknownTax(l.taxName2, l.taxAmount2)
+                        ? "—"
+                        : autoTax[1]
+                          ? formatCurrencyMinor(autoTax[1], cur)
+                          : zeroText
+                    }
                     value={l.taxAmount2}
                     onValueChange={(_, text) => updateLine(l.key, { taxAmount2: text })}
                   />
@@ -734,7 +810,7 @@ export function useBillForm({
           <button
             type="button"
             className="btn sm"
-            onClick={() => setLines([...lines, blankBillLine()])}
+            onClick={() => setLines([...lines, blankBillLine("", selectedVendorTaxDefaults)])}
           >
             <Plus size={14} aria-hidden="true" /> Add a Line
           </button>
@@ -743,9 +819,9 @@ export function useBillForm({
           <span>Subtotal</span>
           <strong>{money(major(totals.subtotal), cur)}</strong>
           <span>Tax</span>
-          <strong>{money(major(totals.tax), cur)}</strong>
+          <strong>{hasUnknownTax ? "—" : money(major(totals.tax), cur)}</strong>
           <span>Total</span>
-          <strong className="grand">{money(major(totals.total), cur)}</strong>
+          <strong className="grand">{hasUnknownTax ? "—" : money(major(totals.total), cur)}</strong>
           {paidCents > 0 ? (
             <>
               <span>Paid</span>
@@ -753,6 +829,13 @@ export function useBillForm({
             </>
           ) : null}
         </div>
+        {hasUnknownTax ? (
+          <div className="muted" role="status" style={{ fontSize: 12.5, textAlign: "right" }}>
+            {taxesQuery.isLoading
+              ? "Loading tax rates…"
+              : "Couldn't load the tax rates. Enter the tax amount, or save to calculate it."}
+          </div>
+        ) : null}
         {paidCents > 0 && totals.total < paidCents ? (
           <div className="notice" role="alert">
             The total can't be less than the {money(major(paidCents), cur)} already paid. Delete a
@@ -771,6 +854,23 @@ export function useBillForm({
           onChange={(e) => setNotes(e.target.value)}
         />
       </div>
+      {creatingTaxFor && canCreateTax ? (
+        <CreateTaxModal
+          description="The tax is added to Settings → Taxes and to this line."
+          onClose={() => setCreatingTaxFor(null)}
+          onSave={async (tax) => {
+            const created = await createTax(tax);
+            const { lineKey, slot } = creatingTaxFor;
+            updateLine(
+              lineKey,
+              slot === 1
+                ? { taxName: created.name, taxAmount: "" }
+                : { taxName2: created.name, taxAmount2: "" },
+            );
+            setCreatingTaxFor(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 

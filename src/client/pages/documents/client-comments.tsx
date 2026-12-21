@@ -1,7 +1,7 @@
 // The comment thread a client sees on an invoice or estimate: on its share page (by token) and in
 // the client portal (signed in), and a project's discussion in the client portal. Comments are plain text: React renders them as text, never HTML.
 import { LinkifiedText } from "../../lib/linkify";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Paperclip } from "lucide-react";
 import type { Translate } from "../../../shared/document-i18n";
 import { MAX_POST_FILES, PROJECT_FILE_ACCEPT } from "../../../shared/project-files";
@@ -66,6 +66,7 @@ export function ClientComments({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<ClientPostFile[]>([]);
   const [uploading, setUploading] = useState(false);
+  const attachInputRef = useRef<HTMLInputElement>(null);
   // Project discussions (`attach` set): the post being replied to, and the reply.
   const [replyTo, setReplyTo] = useState<string | null>(null);
   const [replyText, setReplyText] = useState("");
@@ -195,7 +196,7 @@ export function ClientComments({
                   padding: "10px 12px",
                   borderRadius: 8,
                   marginBottom: 8,
-                  background: c.fromClient ? "#f1f5f9" : "#eff6ff",
+                  background: c.fromClient ? "var(--surface-muted)" : "var(--info-bg)",
                 }}
               >
                 {renderComment(c)}
@@ -205,7 +206,7 @@ export function ClientComments({
                       listStyle: "none",
                       padding: "0 0 0 12px",
                       margin: "8px 0 0",
-                      borderLeft: "2px solid #cbd5e1",
+                      borderLeft: "2px solid var(--border-strong)",
                     }}
                   >
                     {replies.map((r) => (
@@ -283,12 +284,12 @@ export function ClientComments({
         style={{ width: "100%", resize: "vertical" }}
       />
       {tooLong ? (
-        <div role="alert" style={{ color: "#b91c1c", fontSize: 13, marginTop: 6 }}>
+        <div role="alert" style={{ color: "var(--danger-text)", fontSize: 13, marginTop: 6 }}>
           {t("commentTooLong", { max: MAX_COMMENT_LENGTH })}
         </div>
       ) : null}
       {error ? (
-        <div role="alert" style={{ color: "#b91c1c", fontSize: 13, marginTop: 6 }}>
+        <div role="alert" style={{ color: "var(--danger-text)", fontSize: 13, marginTop: 6 }}>
           {error}
         </div>
       ) : null}
@@ -325,24 +326,26 @@ export function ClientComments({
         </button>
         {attach ? (
           <>
-            <label
+            <input
+              ref={attachInputRef}
+              type="file"
+              multiple
+              hidden
+              disabled={uploading || pending.length >= MAX_POST_FILES}
+              accept={PROJECT_FILE_ACCEPT}
+              onChange={(e) => {
+                void addFiles(e.target.files);
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
               className="btn"
-              style={{ cursor: uploading ? "default" : "pointer" }}
-              aria-disabled={uploading || pending.length >= MAX_POST_FILES}
+              disabled={uploading || pending.length >= MAX_POST_FILES}
+              onClick={() => attachInputRef.current?.click()}
             >
               {uploading ? t("projectUploading") : t("projectAttachFiles")}
-              <input
-                type="file"
-                multiple
-                hidden
-                disabled={uploading || pending.length >= MAX_POST_FILES}
-                accept={PROJECT_FILE_ACCEPT}
-                onChange={(e) => {
-                  void addFiles(e.target.files);
-                  e.target.value = "";
-                }}
-              />
-            </label>
+            </button>
             <span className="muted" style={{ fontSize: 12.5 }}>
               {t("projectFileHint")}
             </span>

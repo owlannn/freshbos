@@ -120,6 +120,38 @@ test("the lock date blocks a backdated edit", async ({ page }) => {
   await clearLock(page);
 });
 
+test("sending several drafts says which one the lock date holds back, and sends the rest", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  const locked = await createInvoice(page, client.sourceId, 100, {
+    status: "draft",
+    createDate: `${LOCK_YEAR}-03-10`,
+    dueDate: `${LOCK_YEAR}-04-10`,
+  });
+  const open = await createInvoice(page, client.sourceId, 200, { status: "draft" });
+  await api(page, "PUT", "/api/settings/accounting", { financialLockDate: `${LOCK_YEAR}-06-30` });
+
+  await page.goto(`/invoices?client=${client.sourceId}`);
+  await page.getByRole("checkbox", { name: "Select all rows on page" }).check();
+  const inline = page.locator(".ui-bulk-bar").getByRole("button", { name: "Send by Email" });
+  const more = page.getByRole("button", { name: "More Bulk Actions" });
+  await expect(inline.or(more).first()).toBeVisible();
+  if (await inline.isVisible()) await inline.click();
+  else {
+    await more.click();
+    await page.getByRole("menuitem", { name: "Send by Email" }).click();
+  }
+  await expect(page.locator(".toast-wrap")).toContainText(
+    `Sent 1 of 2. Not sent: ${locked.invoiceNumber}: Your books are locked through 06/30/${LOCK_YEAR}`,
+  );
+  const statusOf = async (id: string) =>
+    (await api(page, "GET", `/api/resources/invoices/${id}`)).data.status;
+  expect(await statusOf(locked.sourceId)).toBe("draft");
+  expect(await statusOf(open.sourceId)).toBe("sent");
+  await clearLock(page);
+});
+
 test("a payout is matched to its payments less the fee", async ({ page }) => {
   const bank = await create(page, "bankConnections", {
     institutionName: "Example Bank",
@@ -163,7 +195,7 @@ test("a payout is matched to its payments less the fee", async ({ page }) => {
   await expect(page.getByRole("row", { name: /Example Payout/ })).toContainText("3 records");
 });
 
-test("a bank account gets an account of its own in the chart of accounts", async ({ page }) => {
+test("a new bank account gets an account of its own in the chart of accounts", async ({ page }) => {
   const name = uniq("Own Checking");
   const bank = await create(page, "bankConnections", {
     institutionName: "Example Bank",
@@ -186,8 +218,8 @@ test("a bank account gets an account of its own in the chart of accounts", async
   });
 
   await page.goto("/accounting");
+  // As in FreshBooks, it has one from the start (#832).
   const postsTo = page.getByRole("row", { name: new RegExp(name) }).getByRole("combobox");
-  await postsTo.selectOption({ label: "Add an account for it" });
   await expect(postsTo.locator("option:checked")).toContainText(name);
 
   await page.goto(`/reports/trial-balance?asOf=${today()}`);

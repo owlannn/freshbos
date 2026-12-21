@@ -114,6 +114,15 @@ describe("rich text helpers", () => {
     ).toEqual(["a1", "b2"]);
   });
 
+  it("lists every file the sanitised text keeps, however the id is quoted", () => {
+    const html =
+      "<img data-file-id='a1'><img data-file-id=b2><IMG DATA-FILE-ID = \"c3\">" +
+      '<img alt="x>y" data-file-id=\'d4\'><script><img data-file-id="e5"></script>';
+    const ids = richTextFileIds(html);
+    expect(ids).toEqual(["a1", "b2", "c3", "d4"]);
+    expect(richTextFileIds(sanitizeRichText(html))).toEqual(ids);
+  });
+
   it("splits into blocks for the PDF", () => {
     expect(
       richTextBlocks(

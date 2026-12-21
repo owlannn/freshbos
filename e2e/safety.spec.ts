@@ -40,17 +40,19 @@ test("money fields refuse e-notation", async ({ page }) => {
     .getByRole("dialog", { name: "Add a Payment" })
     .getByLabel("Payment Amount (USD)");
   await amount.fill("");
-  // The "e" is refused, and so is every key after it: never "15" for "1e5" (R5 payments bug 1).
+  // "1e5" stays as typed and is refused: never 1, 15 or 100000 (R5 payments bug 1, #827).
   await amount.pressSequentially("1e5");
-  await expect(amount).toHaveValue("1");
+  await expect(amount).toHaveValue("1e5");
   await expect(amount).toHaveAttribute("aria-invalid", "true");
-  // Deleting takes keys again.
-  await amount.press("Backspace");
-  await amount.pressSequentially("15");
+  // Add Payment stops on it, with the field focused.
+  const dialog = page.getByRole("dialog", { name: "Add a Payment" });
+  await dialog.getByRole("button", { name: "Add Payment" }).click();
+  await expect(amount).toBeFocused();
+  await expect(dialog).toBeVisible();
+  // Corrected, it's fine.
+  await amount.fill("15");
   await expect(amount).toHaveValue("15");
   await expect(amount).not.toHaveAttribute("aria-invalid", "true");
-  await amount.fill("2e3");
-  await expect(amount).not.toHaveValue("2e3");
 
   // The API refuses it too.
   await api(

@@ -92,3 +92,28 @@ describe("built-in client emails", () => {
     }
   });
 });
+
+describe("refund of one charge for several invoices (#834)", () => {
+  it("says invoices, in every language", () => {
+    const one = defaultClientEmail({ language: "en", kind: "refund", refundOf: "invoice" });
+    const many = defaultClientEmail({
+      language: "en",
+      kind: "refund",
+      refundOf: "invoice",
+      manyInvoices: true,
+    });
+    expect(one.body).toContain("for invoice {{invoice_number}}");
+    expect(many.body).toContain("for invoices {{invoice_number}}");
+    for (const language of DOCUMENT_LANGUAGES) {
+      const a = defaultClientEmail({ language, kind: "refund", refundOf: "invoice" }).body;
+      const b = defaultClientEmail({
+        language,
+        kind: "refund",
+        refundOf: "invoice",
+        manyInvoices: true,
+      }).body;
+      expect(b, language).toContain("{{invoice_number}}");
+      expect(b, language).not.toBe(a);
+    }
+  });
+});

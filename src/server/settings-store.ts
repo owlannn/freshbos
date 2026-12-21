@@ -12,6 +12,7 @@ import { moneyFractionDigits } from "../shared/money";
 import { eq } from "drizzle-orm";
 import type { DatabaseClient } from "../db/client";
 import { businessSettings, businesses } from "../db/schema";
+import { nonPrimaryBusinessId } from "./business-context";
 import { EMPTY_BUSINESS_PROFILE } from "../shared/business";
 import type { BusinessProfile } from "../shared/business";
 import { documentBrandFrom } from "../shared/document-style";
@@ -577,9 +578,16 @@ function syncBusinessRow(db: DatabaseClient, businessBody: Record<string, unknow
     .run();
 }
 
-/** URL the client (and public portal) can load the business logo from, or "". */
-export function logoUrlFor(logoFileSourceId: string | null | undefined): string {
-  return logoFileSourceId ? "/api/public/logo" : "";
+/**
+ * URL the client (and public portal) can load the business logo from, or "". A business other than
+ * #1 names itself: an `<img>` sends no business header, and client pages ignore the staff cookie.
+ */
+export function logoUrlFor(db: object, logoFileSourceId: string | null | undefined): string {
+  if (!logoFileSourceId) return "";
+  const business = nonPrimaryBusinessId(db);
+  return business
+    ? `/api/public/logo?business=${encodeURIComponent(business)}`
+    : "/api/public/logo";
 }
 
 /**
@@ -614,7 +622,7 @@ export function getBusinessProfile(db: DatabaseClient): BusinessProfile {
     dateFormat: normalizeDateFormat(b.dateFormat),
     timezone: str(b.timezone) || EMPTY_BUSINESS_PROFILE.timezone,
     taxNumber: str(f.taxNumber),
-    logoUrl: logoUrlFor(str(b.logoFileSourceId)),
+    logoUrl: logoUrlFor(db, str(b.logoFileSourceId)),
     fiscalYearStartMonth: fiscalStart.month,
     fiscalYearStartDay: fiscalStart.day,
     documentBrand: documentBrandFrom(all),

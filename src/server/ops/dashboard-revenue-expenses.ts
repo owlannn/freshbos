@@ -10,6 +10,7 @@ import { bills, invoices } from "../../db/schema";
 import { toThousandths } from "../../shared/money";
 import { isReceivableInvoice, receivableBalance } from "../../shared/receivables";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
+import { mayRead } from "./domain-shared";
 import { filterVisible } from "./record-scope";
 import { defineOp } from "./types";
 
@@ -66,28 +67,35 @@ export const dashboardRevenueExpenses = defineOp({
     const received = new Array<number>(MONTHS).fill(0);
     const owed = new Array<number>(MONTHS).fill(0);
 
+    // Invoices only for members who can open them (Team Members → their modules).
+    const seesInvoices = mayRead(ctx, "/api/resources/invoices");
     const invoiceRows = filterVisible(
       ctx,
       "invoices",
-      db
-        .select({
-          sourceId: invoices.sourceId,
-          clientSourceId: invoices.clientSourceId,
-          visibilityState: invoices.visibilityState,
-          status: invoices.status,
-          v3Status: invoices.v3Status,
-          displayStatus: invoices.displayStatus,
-          paymentStatus: invoices.paymentStatus,
-          outstanding: invoices.outstanding,
-          amount: invoices.amount,
-          currencyCode: invoices.currencyCode,
-          createDate: invoices.createDate,
-        })
-        .from(invoices)
-        .where(
-          and(sql`coalesce(${invoices.visibilityState}, 0) <> 1`, gte(invoices.createDate, from)),
-        )
-        .all(),
+      !seesInvoices
+        ? []
+        : db
+            .select({
+              sourceId: invoices.sourceId,
+              clientSourceId: invoices.clientSourceId,
+              visibilityState: invoices.visibilityState,
+              status: invoices.status,
+              v3Status: invoices.v3Status,
+              displayStatus: invoices.displayStatus,
+              paymentStatus: invoices.paymentStatus,
+              outstanding: invoices.outstanding,
+              amount: invoices.amount,
+              currencyCode: invoices.currencyCode,
+              createDate: invoices.createDate,
+            })
+            .from(invoices)
+            .where(
+              and(
+                sql`coalesce(${invoices.visibilityState}, 0) <> 1`,
+                gte(invoices.createDate, from),
+              ),
+            )
+            .all(),
     );
     for (const inv of invoiceRows) {
       if ((inv.currencyCode || base).toUpperCase() !== currency) continue;

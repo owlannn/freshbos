@@ -3,7 +3,8 @@
 //
 // One Worker serves everything: the web app (TanStack Start) and the API (Start server routes
 // under src/routes/api). The books live in a SQLite-backed Durable Object (FreshbosDatabaseDO), sign-in
-// identity in another (FreshbosDirectoryDO); one deployment = one business for now. Uploaded files (receipts, logos, attachments) go to the R2
+// identity in another (FreshbosDirectoryDO). Each business has its own FreshbosDatabaseDO (business #1's is
+// named "primary"; see docs/multiple-businesses.md). Uploaded files (receipts, logos, attachments) go to the R2
 // bucket below. `cf deploy` creates it when it doesn't exist yet.
 //
 // Plain settings are `bindings.text()` entries in `env`. Secrets never go in this file: set them
@@ -29,6 +30,7 @@
 //   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET   online payments (webhook: /api/webhooks/stripe). Both are
 //                             required, then switch Stripe on in Settings → Payments
 //   PLAID_CLIENT_ID, PLAID_SECRET   Plaid bank feeds (or set them in Settings → Payments)
+//   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   Google Drive off-site backups (docs/offsite-backups.md)
 //   FRESHBOS_ENCRYPTION_KEY   optional, 32+ chars; older separate key for bank credentials. Bank credentials
 //                             use SETTINGS_ENCRYPTION_KEY when it is unset; one of the two is required for
 //                             live bank connections
@@ -101,7 +103,7 @@ export default defineConfig((ctx) => ({
         ctx.mode === "development" || e2eStripe ? "development" : "production",
       ),
       APP_URL: bindings.text("https://books.strixitservicesinc.com"),
-      // Static assets (the client build and public/), read by the PDF writer for its CJK fallback
+      // Static assets (the client build and public/), read by the PDF writer for its fallback
       // fonts (public/pdf-fonts, see src/server/services/pdf-font.ts).
       ASSETS: bindings.assets(),
       FILES: bindings.r2({
@@ -122,6 +124,10 @@ export default defineConfig((ctx) => ({
       // links in emails (client sign-in) work in the production build they run against.
       ...(process.env.FRESHBOS_E2E_APP_URL
         ? { APP_URL: bindings.text(process.env.FRESHBOS_E2E_APP_URL) }
+        : {}),
+      // End-to-end tests only: a test-only BACKUP_TOKEN, for the backup export spec (businesses.spec.ts).
+      ...(process.env.FRESHBOS_E2E_BACKUP_TOKEN
+        ? { BACKUP_TOKEN: bindings.text(process.env.FRESHBOS_E2E_BACKUP_TOKEN) }
         : {}),
       // End-to-end tests only: Stripe goes to scripts/mock-stripe.mjs, with test-only keys.
       ...(e2eStripe

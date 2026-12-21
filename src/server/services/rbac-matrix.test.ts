@@ -7,7 +7,8 @@
  *   owner      everything
  *   admin      every module; can delete; cannot use owner-only admin tooling
  *   manager    clients, invoices, estimates, payments, expenses, bills, vendors, projects, time,
- *              reports, items, dashboard, team (read-only); creates invoices; never deletes
+ *              operational reports (not the financial ones), items, dashboard, team (read-only);
+ *              creates invoices; never deletes
  *   accountant dashboard, invoices (read-only), payments, expenses, bills, vendors, accounting
  *              (posts journal entries), reports, banking (manages connections)
  *   employee   clients, expenses, projects, time tracking
@@ -103,9 +104,12 @@ const MATRIX: Array<[string, string, string]> = [
   ["PUT", "/api/business-profile", "owner admin"],
   ["POST", "/api/businesses", ALL],
 
-  // Reports.
-  ["GET", "/api/reports/profit-loss", "owner admin manager accountant"],
-  ["GET", "/api/reports/balance-sheet", "owner admin manager accountant"],
+  // Reports: the financial ones need View All Financial Reports (managers have the operational ones).
+  ["GET", "/api/reports/profit-loss", "owner admin accountant"],
+  ["GET", "/api/reports/balance-sheet", "owner admin accountant"],
+  ["GET", "/api/reports/audit-log", "owner admin accountant"],
+  ["GET", "/api/reports/accounts-aging", "owner admin manager accountant"],
+  ["GET", "/api/reports/time-entry-details", "owner admin manager accountant"],
 
   // Invoices and invoice-like documents: accountants read, managers and up write, owners/admins delete.
   ["GET", "/api/resources/invoices", "owner admin manager accountant"],
@@ -200,10 +204,12 @@ const MATRIX: Array<[string, string, string]> = [
   ["GET", "/api/files", "owner admin manager accountant employee"],
   ["POST", "/api/files/upload", "owner admin manager accountant employee"],
 
-  // Anything not listed is deny-by-default: owners and admins only.
+  // Webhooks and generic resources no rule names: owners and admins with Settings.
   ["GET", "/api/resources/webhookCallbacks", "owner admin"],
-  ["GET", "/api/some-future-endpoint", "owner admin"],
-  ["POST", "/api/some-future-endpoint", "owner admin"],
+  ["GET", "/api/integrations/webhooks", "owner admin"],
+  // Anything not listed is deny-by-default: the owner alone.
+  ["GET", "/api/some-future-endpoint", "owner"],
+  ["POST", "/api/some-future-endpoint", "owner"],
 ];
 
 describe("checkApiEndpointPermission (role × endpoint × method)", () => {

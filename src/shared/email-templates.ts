@@ -184,6 +184,11 @@ export const EMAIL_TEMPLATE_TYPES: EmailTemplateType[] = [
     fields: [
       ...CLIENT_FIELDS,
       { name: "refund_amount", description: "The amount refunded" },
+      {
+        name: "refund_breakdown",
+        description:
+          "Each invoice and credit the refund came off, when there's more than one (empty otherwise)",
+      },
       { name: "refund_date", description: "The refund date" },
       {
         name: "invoice_number",
@@ -389,6 +394,7 @@ const LINE_FIELDS = new Set([
   "reason",
   "saved_method",
   "payment_breakdown",
+  "refund_breakdown",
 ]);
 
 /**

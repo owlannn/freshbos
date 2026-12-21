@@ -170,7 +170,7 @@ describe("Recurring Revenue by month", () => {
     expect(total.cells.slice(-5)).toEqual([150, 150, 170, 120, 120]);
     // Today's figure is unchanged: only the active template.
     const now = runReport(t.db, "recurring-revenue", { start: today, end: today, currency: "USD" });
-    expect(now.rows.find((r) => r.kind === "total")!.cells[4]).toBe(120);
+    expect(now.rows.find((r) => r.kind === "total")!.cells[1]).toBe(120);
 
     // Deleting stops it counting from today; the months it billed keep it.
     await t.request("DELETE", `/api/resources/recurringProfiles/${a.sourceId}`);
@@ -188,7 +188,7 @@ describe("Recurring Revenue by month", () => {
     await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
     const today = new Date().toISOString().slice(0, 10);
     const report = runReport(t.db, "recurring-revenue", { start: today, end: today });
-    expect(report.columns).toHaveLength(7);
+    expect(report.columns).toHaveLength(4);
     expect(report.mrrByMonth).toHaveLength(1);
   });
 });

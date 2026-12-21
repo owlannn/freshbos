@@ -8,18 +8,20 @@
  *   2. `rows`: the rows, a batch at a time, inserted into the staging tables with bound parameters
  *      (binary values never become SQL text, so no statement comes near the 100 KB limit).
  *   3. `commit`: checks every table got all of its rows, then in ONE transaction clears the live
- *      tables, copies the staged rows in and drops the staging tables. If any of it fails the
- *      transaction rolls back and the live data is untouched.
+ *      tables, copies the staged rows in, runs any migrations the backup predates and drops the
+ *      staging tables. If any of it fails the transaction rolls back and the live data is untouched.
  *
  * Until `commit`, the live data is never touched: a backup that can't be loaded (unknown table or
  * column, bad value, missing rows, an interrupted upload) leaves the target exactly as it was.
  */
 import { z } from "zod";
 import type { SqliteDatabase } from "../../db/d1-adapter";
-import { RESTORE_CLEARED_TABLES } from "../../scripts/lib/backup-file";
+import { migrateDatabase } from "../../db/migrations";
+import { RESTORE_CLEARED_TABLES, sortTablesForRestore } from "../../scripts/lib/backup-file";
+import type { BackupStatement, Row } from "../../scripts/lib/backup-file";
 import type { AppServices } from "../app-context";
 import { clearMerchantModelCache } from "../services/banking-service";
-import { appTables, RESTORE_TABLE_PREFIX } from "./admin";
+import { appTables, BACKUP_EXCLUDED_TABLES, backupRowWhere, RESTORE_TABLE_PREFIX } from "./admin";
 import { defineOp, OpError } from "./types";
 
 /** Durable Object SQLite allows at most 100 bound parameters per statement. */
@@ -129,6 +131,16 @@ function stagedCount(sqlite: SqliteDatabase, table: string): number {
   return Number(row.n);
 }
 
+/**
+ * The backup's tables a restore loads: every table but those a backup leaves out
+ * (BACKUP_EXCLUDED_TABLES: sessions, connected apps, push keys, off-site backup settings, ...),
+ * which belong to this install. A real backup never has them; a hand-made one's are ignored, so
+ * they keep this install's rows (the ones a restore clears, ALWAYS_CLEARED, are still cleared).
+ */
+export function restorablePlan(plan: RestorePlan): RestorePlan {
+  return plan.filter((t) => !BACKUP_EXCLUDED_TABLES.has(t.name));
+}
+
 /** Checks the backup's tables and columns against this database. Throws 400 with every problem. */
 function validatePlan(sqlite: SqliteDatabase, plan: RestorePlan): void {
   const known = new Set(appTables(sqlite));
@@ -137,6 +149,7 @@ function validatePlan(sqlite: SqliteDatabase, plan: RestorePlan): void {
   for (const t of plan) {
     if (seen.has(t.name)) problems.push(`table '${t.name}' is listed twice`);
     seen.add(t.name);
+    if (BACKUP_EXCLUDED_TABLES.has(t.name)) continue;
     if (!known.has(t.name)) {
       problems.push(`table '${t.name}' doesn't exist here`);
       continue;
@@ -186,6 +199,7 @@ export function runRestore(sqlite: SqliteDatabase, input: RestoreInput) {
 
   if (input.step === "start") {
     validatePlan(sqlite, input.tables);
+    const tables = restorablePlan(input.tables);
     const restoreId = crypto.randomUUID();
     sqlite.transaction(() => {
       dropStaging(sqlite);
@@ -194,8 +208,8 @@ export function runRestore(sqlite: SqliteDatabase, input: RestoreInput) {
         .run();
       sqlite
         .prepare(`INSERT INTO ${ident(STATE_TABLE)} (id, plan) VALUES (?, ?)`)
-        .run(restoreId, JSON.stringify(input.tables));
-      for (const t of input.tables) {
+        .run(restoreId, JSON.stringify(tables));
+      for (const t of tables) {
         if (!t.columns.length) continue;
         // Untyped columns: values are kept exactly as sent and converted only when copied in.
         sqlite
@@ -211,6 +225,9 @@ export function runRestore(sqlite: SqliteDatabase, input: RestoreInput) {
   const plan = loadPlan(sqlite, input.restoreId);
 
   if (input.step === "rows") {
+    // A table a backup leaves out: its rows are dropped (see restorablePlan).
+    if (BACKUP_EXCLUDED_TABLES.has(input.table))
+      return { ok: true as const, step: input.step, staged: 0 };
     const table = plan.find((t) => t.name === input.table);
     if (!table) throw new OpError(400, `Table '${input.table}' isn't part of this restore`);
     const allowed = new Set(table.columns);
@@ -258,18 +275,26 @@ export function runRestore(sqlite: SqliteDatabase, input: RestoreInput) {
   const byName = new Map(plan.map((t) => [t.name, t]));
   const inserts = order.flatMap((name) => byName.get(name) ?? []);
   let rows = 0;
+  let migrated: string[] = [];
   try {
     sqlite.transaction(() => {
-      for (const name of [...order].reverse()) sqlite.prepare(`DELETE FROM ${ident(name)}`).run();
+      // Rows a backup leaves out (backupRowWhere) are kept, and never taken from the backup.
+      for (const name of [...order].reverse())
+        sqlite.prepare(`DELETE FROM ${ident(name)} WHERE ${backupRowWhere(name)}`).run();
       for (const t of inserts) {
         if (!t.columns.length || !t.rows) continue;
         const cols = t.columns.map(ident).join(", ");
         rows += sqlite
           .prepare(
-            `INSERT OR REPLACE INTO ${ident(t.name)} (${cols}) SELECT ${cols} FROM ${ident(stagingTable(t.name))} ORDER BY rowid`,
+            `INSERT OR REPLACE INTO ${ident(t.name)} (${cols}) SELECT ${cols} FROM ${ident(stagingTable(t.name))} WHERE ${backupRowWhere(t.name)} ORDER BY rowid`,
           )
           .run().changes;
       }
+      // A backup from an older Freshbos rolls schema_migrations back with its data: migrate it now,
+      // in the same transaction, so no request ever reads or writes the restored rows in an old
+      // shape (a later start-up would otherwise migrate rows saved since, a second time). Migrations
+      // are safe to re-run on the current schema; if one fails, the whole restore rolls back.
+      migrated = migrateDatabase(sqlite, { transaction: false });
       dropStaging(sqlite);
     })();
   } catch (err) {
@@ -279,5 +304,183 @@ export function runRestore(sqlite: SqliteDatabase, input: RestoreInput) {
       `Restore failed and was rolled back (nothing was changed): ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  return { ok: true as const, step: input.step, tables: plan.length, rows };
+  return { ok: true as const, step: input.step, tables: plan.length, rows, migrated };
+}
+
+/** Rows staged per transaction while streaming a backup directly inside the Durable Object. */
+const STREAM_STAGE_BATCH_ROWS = 500;
+const STREAM_STAGE_BATCH_BYTES = 2 * 1024 * 1024;
+
+function streamRowBytes(row: Row): number {
+  let n = 16;
+  for (const [k, v] of Object.entries(row)) {
+    n += k.length + 8;
+    if (typeof v === "string") n += v.length * 2;
+    else if (v && typeof v === "object") n += v.$hex.length;
+    else n += 24;
+  }
+  return n;
+}
+
+/**
+ * Stages a backup directly from a stream of parsed SQL statements into `_restore_t_<table>`
+ * staging tables (never touching live tables), then finalizes `_restore_state` so the caller can
+ * save a restore point and commit through `runRestore(sqlite, { step: "commit", restoreId })`.
+ */
+export function createStreamingRestore(sqlite: SqliteDatabase) {
+  const known = new Set(appTables(sqlite));
+  const tableColumnsCache = new Map<string, Set<string>>();
+  const validColumnsOf = (table: string): Set<string> => {
+    let cols = tableColumnsCache.get(table);
+    if (!cols) {
+      cols = new Set(columnsOf(sqlite, table));
+      tableColumnsCache.set(table, cols);
+    }
+    return cols;
+  };
+
+  type StagedEntry = {
+    name: string;
+    columns: string[];
+    columnSet: Set<string>;
+    rows: number;
+    created: boolean;
+    batch: Row[];
+    batchBytes: number;
+  };
+  const staged = new Map<string, StagedEntry>();
+  const deletedOrder: string[] = [];
+
+  const getOrCreate = (table: string): StagedEntry => {
+    let entry = staged.get(table);
+    if (!entry) {
+      if (!known.has(table)) {
+        throw new OpError(
+          400,
+          `This backup can't be restored here (nothing was changed): table '${table}' doesn't exist here. If it comes from a newer Freshbos, update this one first.`,
+        );
+      }
+      entry = {
+        name: table,
+        columns: [],
+        columnSet: new Set(),
+        rows: 0,
+        created: false,
+        batch: [],
+        batchBytes: 0,
+      };
+      staged.set(table, entry);
+    }
+    return entry;
+  };
+
+  const flushEntry = (entry: StagedEntry) => {
+    if (!entry.batch.length) return;
+    sqlite.transaction(() => {
+      for (const row of entry.batch) {
+        const cols = Object.keys(row);
+        const values = cols.map((c) => {
+          const v = row[c];
+          return v !== null && typeof v === "object" ? hexToBytes(v.$hex) : v;
+        });
+        sqlite
+          .prepare(
+            `INSERT INTO ${ident(stagingTable(entry.name))} (${cols.map(ident).join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+          )
+          .run(...values);
+      }
+    })();
+    entry.batch = [];
+    entry.batchBytes = 0;
+  };
+
+  // Start clean: drop any leftover staging tables from an earlier interrupted restore.
+  dropStaging(sqlite);
+
+  return {
+    apply(stmt: BackupStatement): void {
+      if (BACKUP_EXCLUDED_TABLES.has(stmt.table)) return;
+      if (stmt.kind === "delete") {
+        getOrCreate(stmt.table);
+        deletedOrder.push(stmt.table);
+        return;
+      }
+      const entry = getOrCreate(stmt.table);
+      const validCols = validColumnsOf(stmt.table);
+      for (const c of stmt.columns) {
+        if (!validCols.has(c)) {
+          throw new OpError(
+            400,
+            `This backup can't be restored here (nothing was changed): column '${stmt.table}.${c}' doesn't exist here. If it comes from a newer Freshbos, update this one first.`,
+          );
+        }
+      }
+      if (!entry.created) {
+        if (stmt.columns.length > MAX_COLUMNS) {
+          throw new OpError(400, `Table '${stmt.table}' has more than ${MAX_COLUMNS} columns`);
+        }
+        entry.columns = [...stmt.columns];
+        entry.columnSet = new Set(stmt.columns);
+        sqlite
+          .prepare(
+            `CREATE TABLE ${ident(stagingTable(entry.name))} (${entry.columns.map(ident).join(", ")})`,
+          )
+          .run();
+        entry.created = true;
+      } else {
+        for (const c of stmt.columns) {
+          if (!entry.columnSet.has(c)) {
+            if (entry.columns.length >= MAX_COLUMNS) {
+              throw new OpError(400, `Table '${stmt.table}' has more than ${MAX_COLUMNS} columns`);
+            }
+            entry.columns.push(c);
+            entry.columnSet.add(c);
+            sqlite
+              .prepare(`ALTER TABLE ${ident(stagingTable(entry.name))} ADD COLUMN ${ident(c)}`)
+              .run();
+          }
+        }
+      }
+      const bytes = streamRowBytes(stmt.row);
+      if (
+        entry.batch.length &&
+        (entry.batch.length >= STREAM_STAGE_BATCH_ROWS ||
+          entry.batchBytes + bytes > STREAM_STAGE_BATCH_BYTES)
+      ) {
+        flushEntry(entry);
+      }
+      entry.batch.push(stmt.row);
+      entry.batchBytes += bytes;
+      entry.rows++;
+    },
+
+    /** Flushes remaining rows, writes `_restore_state`, and returns `restoreId` for `runRestore commit`. */
+    finalize(): string {
+      for (const entry of staged.values()) flushEntry(entry);
+      const names = [...new Set([...[...deletedOrder].reverse(), ...staged.keys()])];
+      if (!names.length) {
+        throw new OpError(400, "The backup file has no tables: is it a Freshbos backup?");
+      }
+      const plan: RestorePlan = sortTablesForRestore(
+        names.map((name) => {
+          const entry = staged.get(name)!;
+          return { name, columns: entry.columns, rows: entry.rows };
+        }),
+      );
+      const restoreId = crypto.randomUUID();
+      sqlite.transaction(() => {
+        sqlite
+          .prepare(`CREATE TABLE ${ident(STATE_TABLE)} (id TEXT NOT NULL, plan TEXT NOT NULL)`)
+          .run();
+        sqlite
+          .prepare(`INSERT INTO ${ident(STATE_TABLE)} (id, plan) VALUES (?, ?)`)
+          .run(restoreId, JSON.stringify(plan));
+      })();
+      return restoreId;
+    },
+
+    abort(): void {
+      dropStaging(sqlite);
+    },
+  };
 }

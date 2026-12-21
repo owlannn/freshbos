@@ -5,11 +5,12 @@
 import { z } from "zod";
 import { APP_NAME } from "../../shared/app-info";
 import { runAfterResponse } from "../app-context";
-import { validatePasswordPolicy } from "../security/passwords";
+import { MAX_PASSWORD_LENGTH, validatePasswordPolicy } from "../security/passwords";
 import {
   activateInvitedMember,
   findLoginMember,
   getTeamMemberByUserId,
+  isValidEmail,
   parseSessionTokenFromHeaders,
   TeamMemberError,
   touchLastLogin,
@@ -18,12 +19,20 @@ import {
 import type { TeamMemberRecord } from "../services/auth-service";
 import {
   durableRateLimit,
+  durableRateLimitReached,
   markHasPassword,
   resetDurableRateLimit,
   retryAfterText,
 } from "../services/auth-store";
 import { EmailNotConfiguredError, isEmailConfigured, sendEmail } from "../services/email-service";
+import {
+  accountMailRoute,
+  canSendAccountEmail,
+  confirmationMailRoute,
+  sendAccountEmail,
+} from "../services/account-mail";
 import { getBusinessProfile, isValidTimezone } from "../settings-store";
+import { stopPush } from "../notifications/push";
 import { buildSessionPayload, emailLinkBase, INACTIVE_STATUSES, toSessionUser } from "./session";
 import { accessItems, markAccessReview } from "./access-review";
 import { businessLinkParam, nonPrimaryBusinessId } from "../business-context";
@@ -31,6 +40,7 @@ import { BUSINESS_COOKIE } from "../business-id";
 import type { PersonalProfile } from "../directory/service";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
+import { rateLimitIp } from "../client-ip";
 
 const GENERIC_LOGIN_ERROR = "Invalid email/username or password";
 const INVALID_LINK = "This link is invalid or has expired.";
@@ -86,6 +96,7 @@ export const LoginInput = z.object({
   identifier: looseText,
   email: looseText,
   username: looseText,
+  inviteToken: looseText,
   password: z
     .unknown()
     .optional()
@@ -98,6 +109,9 @@ export const LoginInput = z.object({
  * two-factor authentication, answers `twoFactorRequired` instead of starting a session. The second
  * step is Better Auth's /api/auth/two-factor/verify-totp (or verify-backup-code).
  */
+const LOGIN_FAILURES_PER_IP = 30;
+const LOGIN_FAILURES_PER_ACCOUNT = 10;
+
 export const login = defineOp({
   access: "public",
   input: LoginInput,
@@ -108,11 +122,41 @@ export const login = defineOp({
     if (!identifier || !password)
       throw new OpError(400, "Email/username and password are required");
 
-    // Kept in the database, so a restart of the Durable Object doesn't hand out fresh tries.
-    const byIp = durableRateLimit(sqlite, `login-ip:${ctx.request.clientIp}`, 30, FIFTEEN_MIN);
-    const byAccount = byIp.allowed
-      ? durableRateLimit(sqlite, `login-id:${identifier.toLowerCase()}`, 10, FIFTEEN_MIN)
-      : byIp;
+    // Kept in the database, so a restart of the Durable Object doesn't hand out fresh tries. Only
+    // failed sign-ins count (#833): an office behind one IP signing in each morning, or a script,
+    // never locks anyone out. 30 failures per IP and 10 per account in 15 minutes. An email is
+    // one login across the install, so its count is kept in the directory: trying it through
+    // several businesses doesn't give more tries. A username belongs to this business.
+    const ipKey = `login-ip:${rateLimitIp(ctx.request.clientIp)}`;
+    const accountKey = `login-id:${identifier.toLowerCase()}`;
+    const installWide = identifier.includes("@");
+    const accountLimit = {
+      reached: () =>
+        installWide
+          ? ctx.services.identity.rateLimitReached(accountKey, LOGIN_FAILURES_PER_ACCOUNT)
+          : durableRateLimitReached(sqlite, accountKey, LOGIN_FAILURES_PER_ACCOUNT),
+      count: async () => {
+        if (installWide)
+          await ctx.services.identity.rateLimit(
+            accountKey,
+            LOGIN_FAILURES_PER_ACCOUNT,
+            FIFTEEN_MIN,
+          );
+        else durableRateLimit(sqlite, accountKey, LOGIN_FAILURES_PER_ACCOUNT, FIFTEEN_MIN);
+      },
+      reset: async () => {
+        if (installWide) await ctx.services.identity.resetRateLimit(accountKey);
+        else resetDurableRateLimit(sqlite, accountKey);
+      },
+    };
+    const byIp = durableRateLimitReached(sqlite, ipKey, LOGIN_FAILURES_PER_IP);
+    const byAccount = byIp.allowed ? await accountLimit.reached() : byIp;
+    /** A wrong email or password: counts against the IP and the account. */
+    const failed = async () => {
+      durableRateLimit(sqlite, ipKey, LOGIN_FAILURES_PER_IP, FIFTEEN_MIN);
+      await accountLimit.count();
+      return new OpError(401, GENERIC_LOGIN_ERROR);
+    };
     if (!byIp.allowed || !byAccount.allowed) {
       const lockedAccount = byIp.allowed ? findLoginMember(db, identifier) : null;
       if (lockedAccount)
@@ -128,14 +172,18 @@ export const login = defineOp({
       );
     }
 
+    // Reject oversized passwords before the account lookup so existing and unknown addresses take
+    // the exact same path without hashing.
+    if (password.length > MAX_PASSWORD_LENGTH) throw await failed();
+
     const identity = ctx.services.identity;
     /** Signed in, for a business other than this one: the browser opens that one. */
-    const openElsewhere = (elsewhere: {
+    const openElsewhere = async (elsewhere: {
       cookies: string[];
       businessId: string | null;
       twoFactorRequired: boolean;
     }) => {
-      resetDurableRateLimit(sqlite, `login-id:${identifier.toLowerCase()}`);
+      await accountLimit.reset();
       for (const cookie of elsewhere.cookies) ctx.appendHeader("Set-Cookie", cookie);
       ctx.appendHeader(
         "Set-Cookie",
@@ -149,7 +197,14 @@ export const login = defineOp({
         switchBusiness: elsewhere.businessId!,
       };
     };
-    const member = findLoginMember(db, identifier);
+    let member = findLoginMember(db, identifier);
+    if (member && identifier.includes("@")) {
+      // A sign-in email changed (and confirmed) since this business last saw them: take it first,
+      // so the old address stops working here too.
+      const profile = await identity.profileOf(member.userSourceId);
+      if (profile && applyPersonalProfile(ctx, member, profile))
+        member = findLoginMember(db, identifier);
+    }
     if (!member) {
       // Someone of another business on this install (#290): one login, so sign them in and open the
       // business they used last. Otherwise the slow hash runs anyway, so a missing account takes as
@@ -158,12 +213,24 @@ export const login = defineOp({
         ? await identity.signInAnywhere(identifier, password, requestInfo(ctx))
         : (await identity.verifyPassword("__none__", password), null);
       if (elsewhere?.retryAfterSeconds) throw tooManySignIns(elsewhere.retryAfterSeconds);
-      if (!elsewhere?.ok || !elsewhere.businessId) throw new OpError(401, GENERIC_LOGIN_ERROR);
+      if (!elsewhere?.ok || !elsewhere.businessId) throw await failed();
       return openElsewhere(elsewhere);
     }
-    if (INACTIVE_STATUSES.has(member.status)) {
-      if (!(await identity.verifyPassword(member.userSourceId, password)))
-        throw new OpError(401, GENERIC_LOGIN_ERROR);
+    // Invited with a login whose email isn't confirmed: signing in here doesn't join, as Accept
+    // doesn't (#809). Opening an emailed invite link from this business (or the install) and
+    // proving the password confirms the address for that sender (#954); a copied link never does.
+    let unconfirmedInvite =
+      member.status === "Invited" && !(await identity.isEmailVerified(member.userSourceId));
+    let passwordChecked = false;
+    if (unconfirmedInvite && input.inviteToken?.trim()) {
+      if (!(await identity.verifyPassword(member.userSourceId, password))) throw await failed();
+      passwordChecked = true;
+      if (await identity.confirmEmailedInvite(member.userSourceId, input.inviteToken.trim()))
+        unconfirmedInvite = false;
+    }
+    if (INACTIVE_STATUSES.has(member.status) || unconfirmedInvite) {
+      if (!passwordChecked && !(await identity.verifyPassword(member.userSourceId, password)))
+        throw await failed();
       // Left (or removed from) this business but still in another (#748): open that one.
       const loginEmail = await identity.loginEmailOf(member.userSourceId);
       const elsewhere = loginEmail
@@ -175,17 +242,41 @@ export const login = defineOp({
           )
         : null;
       if (elsewhere?.ok && elsewhere.businessId) return openElsewhere(elsewhere);
-      throw new OpError(403, "This account is disabled. Ask an owner to reactivate it.");
+      throw new OpError(
+        403,
+        unconfirmedInvite
+          ? "First confirm your email address, then accept the invitation."
+          : "This account is disabled. Ask an owner to reactivate it.",
+      );
     }
 
     // Better Auth's email/password sign-in in the directory (two-factor included); its cookies are
     // passed on. No password on file fails like a wrong one.
     const result = await identity.signIn(member.userSourceId, password, requestInfo(ctx));
     if (result.retryAfterSeconds) throw tooManySignIns(result.retryAfterSeconds);
-    if (!result.ok) throw new OpError(401, GENERIC_LOGIN_ERROR);
+    if (!result.ok) throw await failed();
     for (const cookie of result.cookies) ctx.appendHeader("Set-Cookie", cookie);
-    resetDurableRateLimit(sqlite, `login-id:${identifier.toLowerCase()}`);
-    if (member.status === "Invited") activateInvitedMember(db, member.userSourceId);
+    await accountLimit.reset();
+    if (member.status === "Invited") {
+      activateInvitedMember(db, member.userSourceId);
+      markHasPassword(sqlite, member.userSourceId);
+      // Until now the member kept the name typed in the invite; once accepted, take their own (#753).
+      const profile = await identity.profileOf(member.userSourceId);
+      if (profile) applyPersonalProfile(ctx, member, profile);
+      else {
+        const own = await identity.nameOf(member.userSourceId);
+        if (own) {
+          try {
+            updateTeamMemberRecord(db, member.userSourceId, own);
+          } catch (err) {
+            console.warn("Couldn't take the member's own name:", err);
+          }
+        }
+      }
+      ctx.services.recordEvent("auth.invite_accepted", "auth-api", {
+        userSourceId: member.userSourceId,
+      });
+    }
     if (result.twoFactorRequired) {
       return {
         ok: true as const,
@@ -255,8 +346,10 @@ export function applyPersonalProfile(
 
 /**
  * This business takes the signed-in person's profile from the directory (after a My Account save,
- * src/routes/api/auth/profile.ts). Also where they're only invited, or their member record isn't
- * active (#753): it is their own record, so the copy here never drifts.
+ * src/routes/api/auth/profile.ts). Also where their member record isn't active (#753): it is their
+ * own record, so the copy here never drifts. Not where they're only invited: until they accept,
+ * the business keeps the name it typed, and learns nothing about the login (they take their own
+ * on accepting).
  */
 export const syncProfile = defineOp({
   access: "public",
@@ -269,7 +362,7 @@ export const syncProfile = defineOp({
     });
     if (!who) throw new OpError(401, "unauthorized");
     const member = getTeamMemberByUserId(ctx.db, who.userId);
-    if (!member) return { ok: true as const, changed: false };
+    if (!member || member.status === "Invited") return { ok: true as const, changed: false };
     const profile = await ctx.services.identity.profileOf(who.userId);
     const changed = profile ? applyPersonalProfile(ctx, member, profile) : false;
     return { ok: true as const, changed };
@@ -288,17 +381,80 @@ export function requestInfo(ctx: OpContext) {
   };
 }
 
-/** POST /api/auth/logout: revokes the session server-side and clears the cookie. */
+const STOP_PUSH_TIMEOUT_MS = 3_000;
+
+/**
+ * Stops push notifications in every business the person belongs to, as their sign-in is shared by
+ * them: one browser's (`endpoint`, on sign-out), or all of theirs (their password changed). A
+ * business that can't be reached or hangs never fails the sign-out or the password change.
+ */
+async function stopPushEverywhere(
+  ctx: OpContext,
+  userSourceId: string,
+  endpoint: string | null = null,
+): Promise<void> {
+  stopPush(ctx.db, userSourceId, endpoint);
+  const { identity } = ctx.services;
+  try {
+    const others = await identity.otherBusinessesOf(userSourceId);
+    if (!others.length) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`Timed out after ${STOP_PUSH_TIMEOUT_MS}ms`)),
+        STOP_PUSH_TIMEOUT_MS,
+      );
+    });
+    const stopped = await Promise.race([
+      Promise.allSettled(
+        others.map(async (businessId) => {
+          const business = await identity.directory.resolveBusiness(businessId);
+          if (business) await ctx.services.stopPushIn?.(business.doName, userSourceId, endpoint);
+        }),
+      ),
+      deadline,
+    ]).finally(() => clearTimeout(timer));
+    for (const result of stopped) if (result.status === "rejected") throw result.reason;
+  } catch (err) {
+    console.warn(
+      `[${APP_NAME}] Couldn't stop push notifications in another business:`,
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+export const LogoutInput = z.object({
+  pushEndpoint: z.string().trim().max(2048).nullable().optional(),
+});
+
+/** POST /api/auth/logout: revokes the session server-side, clears this browser's push subscription, and clears the cookie. */
 export const logout = defineOp({
   access: "public",
-  run: async (ctx) => {
-    // Revoke whatever token was sent, even when its member has since been disabled.
+  input: LogoutInput,
+  run: async (ctx, input) => {
+    const pushEndpoint = input.pushEndpoint?.trim() || null;
+    const userId = pushEndpoint
+      ? (ctx.session?.userSourceId ??
+        ctx.principalUserId ??
+        (
+          await ctx.services.identity.whoIs({
+            url: ctx.request.url,
+            forwardedProto: ctx.request.forwardedProto,
+            authorization: ctx.request.authorization,
+            cookie: ctx.request.cookie,
+          })
+        )?.userId ??
+        null)
+      : null;
+    // Revoke whatever token was sent, even when its member has since been disabled, before waiting
+    // on other businesses to drop push notifications.
     const raw = parseSessionTokenFromHeaders({
       authorization: ctx.request.authorization ?? undefined,
       cookie: ctx.request.cookie ?? undefined,
     });
     if (raw) await ctx.services.identity.logout(raw);
     ctx.clearSessionCookie();
+    if (userId && pushEndpoint) await stopPushEverywhere(ctx, userId, pushEndpoint);
     return { ok: true as const, authenticated: false };
   },
 });
@@ -313,21 +469,30 @@ export const ForgotPasswordInput = z.object({
   username: looseText,
 });
 
-/** POST /api/auth/forgot-password (and its alias /api/auth/magic-link). Never reveals whether an account exists. */
+export const FORGOT_PASSWORD_ANSWER =
+  "If an account exists for that address, a reset link has been emailed.";
+
+/**
+ * POST /api/auth/forgot-password (and its alias /api/auth/magic-link). Never reveals whether an
+ * account exists. The link goes out only through mail allowed to carry it
+ * (src/server/services/account-mail.ts). `relayTo` (never sent to the browser): ask that business,
+ * which the person owns, to send it (src/routes/api/auth/forgot-password.ts).
+ */
 export const forgotPassword = defineOp({
   access: "public",
   input: ForgotPasswordInput,
-  run: async (ctx, input) => {
+  run: async (
+    ctx,
+    input,
+  ): Promise<{ ok: true; message: string; relayTo?: { businessId: string; email: string } }> => {
     const { db, sqlite } = ctx;
     const identifier = firstIdentifier(input.email, input.identifier, input.username);
-    const generic = {
-      ok: true as const,
-      message: "If an account exists for that address, a reset link has been emailed.",
-    };
+    const generic = { ok: true as const, message: FORGOT_PASSWORD_ANSWER };
     if (!identifier) throw new OpError(400, "Email is required");
 
     if (
-      !durableRateLimit(sqlite, `forgot-ip:${ctx.request.clientIp}`, 5, FIFTEEN_MIN).allowed ||
+      !durableRateLimit(sqlite, `forgot-ip:${rateLimitIp(ctx.request.clientIp)}`, 5, FIFTEEN_MIN)
+        .allowed ||
       !durableRateLimit(sqlite, `forgot-id:${identifier.toLowerCase()}`, 3, 60 * 60 * 1000).allowed
     ) {
       return generic;
@@ -335,7 +500,7 @@ export const forgotPassword = defineOp({
 
     // Install-wide configuration problems are reported the same way for every address, so they
     // reveal nothing about which accounts exist.
-    if (!isEmailConfigured(db)) throw new EmailNotConfiguredError(db);
+    if (!canSendAccountEmail(ctx)) throw new EmailNotConfiguredError(db);
     const base = emailLinkBase(ctx.env, ctx.request, false);
     if (!base) {
       console.warn(
@@ -350,7 +515,32 @@ export const forgotPassword = defineOp({
     const member = findLoginMember(db, identifier);
     if (!member || INACTIVE_STATUSES.has(member.status) || !member.email) return generic;
 
-    const { token } = await ctx.services.identity.createUserToken(member.userSourceId, "reset");
+    // Always to the address the person signs in with, never one a business set for them.
+    const loginEmail = await ctx.services.identity.loginEmailOf(member.userSourceId);
+    if (loginEmail?.endsWith("@users.invalid")) return generic;
+    const toEmail = loginEmail ?? member.email;
+    // A login shared with other businesses: only mail this business can't read carries the link.
+    const route = await accountMailRoute(ctx, member.userSourceId);
+    if (route.via === "none") return generic;
+    if (route.via === "relay")
+      return loginEmail
+        ? { ...generic, relayTo: { businessId: route.businessId, email: loginEmail } }
+        : generic;
+    // Per address, install-wide: whatever business or identifier (email, username, any case) asks,
+    // one inbox gets at most 3 reset emails an hour.
+    if (
+      !(await ctx.services.identity.rateLimit(
+        `forgot-address:${toEmail.toLowerCase()}`,
+        3,
+        60 * 60 * 1000,
+      ))
+    )
+      return generic;
+    const { token } = await ctx.services.identity.createUserToken(
+      member.userSourceId,
+      "reset",
+      route.sentBy,
+    );
     const url = `${base}/login?reset=${encodeURIComponent(token)}${businessLinkParam(sqlite)}`;
     const businessName = getBusinessProfile(db).name;
     // Sent after the response, so a request for a real account answers as fast as one for an
@@ -358,12 +548,8 @@ export const forgotPassword = defineOp({
     const body = `Hi ${member.firstName || "there"},\n\nSomeone asked to reset the password for your ${APP_NAME} account${
       businessName ? ` at ${businessName}` : ""
     }. Use this link to choose a new password:\n\n${url}\n\nThe link works once and expires in 30 minutes. If you didn't ask for this, you can ignore this email.\n\n${APP_NAME}`;
-    // Always to the address the person signs in with, never one a business set for them.
-    const loginEmail = await ctx.services.identity.loginEmailOf(member.userSourceId);
-    if (loginEmail?.endsWith("@users.invalid")) return generic;
-    const toEmail = loginEmail ?? member.email;
     runAfterResponse(ctx.services, "Password reset email", () =>
-      sendEmail(db, {
+      sendAccountEmail(ctx, route, {
         entityType: "auth_password_reset",
         entitySourceId: member.userSourceId,
         toEmail,
@@ -381,14 +567,24 @@ export const forgotPassword = defineOp({
 
 export const CheckResetTokenInput = z.object({ token: z.string().max(512).default("") });
 
-/** GET /api/auth/reset-password?token=: is this reset/invite link still valid, and for whom? */
+/**
+ * GET /api/auth/reset-password?token=: is this reset/invite link still valid, and for whom?
+ * For invite tokens, returns the same neutral shape (`purpose: "invite"`) whether or not the
+ * address already has a Freshbos login (#954), and never reveals membership in another business.
+ */
 export const checkResetToken = defineOp({
   access: "public",
   input: CheckResetTokenInput,
   run: async (ctx, { token }) => {
     const found = await ctx.services.identity.peekUserToken(token);
     if (!found) throw new OpError(400, INVALID_LINK, { valid: false });
-    const member = getTeamMemberByUserId(ctx.db, found.userSourceId);
+    const wrongBusiness =
+      found.purpose === "invite" &&
+      Boolean(found.businessId) &&
+      found.businessId !== (await ctx.services.identity.businessId());
+    const member = wrongBusiness ? null : getTeamMemberByUserId(ctx.db, found.userSourceId);
+    if (found.purpose === "invite" && member && member.status !== "Invited")
+      throw new OpError(400, INVALID_LINK, { valid: false });
     return {
       ok: true as const,
       valid: true,
@@ -417,7 +613,12 @@ export const resetPassword = defineOp({
   run: async (ctx, input) => {
     const { db, sqlite } = ctx;
     const identity = ctx.services.identity;
-    const limit = durableRateLimit(sqlite, `reset-ip:${ctx.request.clientIp}`, 20, FIFTEEN_MIN);
+    const limit = durableRateLimit(
+      sqlite,
+      `reset-ip:${rateLimitIp(ctx.request.clientIp)}`,
+      20,
+      FIFTEEN_MIN,
+    );
     if (!limit.allowed)
       throw new OpError(429, `Too many attempts. ${retryAfterText(limit.retryAfterMs)}`);
     const policy = validatePasswordPolicy(input.password ?? input.newPassword);
@@ -425,31 +626,55 @@ export const resetPassword = defineOp({
     if (!policy.ok) throw new OpError(400, policy.error);
     const peeked = await identity.peekUserToken(input.token);
     if (!peeked) throw new OpError(400, INVALID_LINK);
-    // An invite link never sets the password of a login that already has one of its own.
-    if (peeked.purpose === "invite" && (await identity.hasCredential(peeked.userSourceId)))
-      throw new OpError(400, INVALID_LINK);
     // Checked before the link is used up (#749): a request that reached a business the person
-    // isn't in (a link without its `&business=`) leaves the link working.
-    const found = getTeamMemberByUserId(db, peeked.userSourceId);
+    // isn't in (a link without its `&business=`) leaves the link working. Checked before the
+    // existing-login refusal so cross-business requests answer the same for new and existing logins.
+    const wrongBusiness =
+      peeked.purpose === "invite" &&
+      Boolean(peeked.businessId) &&
+      peeked.businessId !== (await identity.businessId());
+    const found = wrongBusiness ? null : getTeamMemberByUserId(db, peeked.userSourceId);
     if (!found)
       throw new OpError(
         404,
         "This link is for another business. Open it again from the email, without changing it.",
       );
+    // An invite link never sets or overwrites the password of a login that already has one (#954).
+    if (
+      peeked.purpose === "invite" &&
+      ((await identity.hasCredential(peeked.userSourceId)) ||
+        (await identity.hasEstablishedLogin(peeked.userSourceId)))
+    )
+      throw new OpError(400, INVALID_LINK);
     if (INACTIVE_STATUSES.has(found.status)) throw new OpError(403, "This account is disabled.");
     const consumed = await identity.consumeUserToken(input.token);
     if (!consumed || consumed.userSourceId !== found.userSourceId)
       throw new OpError(400, INVALID_LINK);
     const member = found;
-    await identity.setPassword(member.userSourceId, policy.password, { revokeSessions: true });
+    // Only an invite link (for a new login) joins the business. A reset link opened where the
+    // person is only invited sets the password and nothing else: they accept the invitation
+    // themselves, signed in.
+    const viaInvite = consumed.purpose === "invite";
+    // A reset link for a new login this business alone knows (invited here, nowhere else) works
+    // as the invite link would: the business already controls that login.
+    const invitedHere = !viaInvite && member.status === "Invited";
+    const joining =
+      viaInvite || (invitedHere && (await identity.accountMailFacts(member.userSourceId)).onlyHere);
+    await identity.setPassword(member.userSourceId, policy.password, {
+      revokeSessions: true,
+      join: joining,
+    });
     markHasPassword(sqlite, member.userSourceId);
-    if (consumed.purpose === "invite") activateInvitedMember(db, member.userSourceId);
-    else await afterPasswordReset(ctx, member);
+    await stopPushEverywhere(ctx, member.userSourceId);
+    if (viaInvite) activateInvitedMember(db, member.userSourceId);
+    else await afterPasswordChange(ctx, member, "reset");
     // With two-factor authentication on, a reset link alone doesn't sign in: the member signs in
-    // with the new password and their second factor.
-    const payload = (await identity.hasTwoFactor(member.userSourceId))
-      ? { ...(await buildSessionPayload(ctx.services, null)), ok: true as const }
-      : await signedInPayload(ctx, member);
+    // with the new password and their second factor. Nor does one for a business they're only
+    // invited to.
+    const payload =
+      (await identity.hasTwoFactor(member.userSourceId)) || (invitedHere && !joining)
+        ? { ...(await buildSessionPayload(ctx.services, null)), ok: true as const }
+        : await signedInPayload(ctx, member);
     ctx.services.recordEvent(
       consumed.purpose === "invite" ? "auth.invite_accepted" : "auth.password_reset",
       "auth-api",
@@ -462,29 +687,53 @@ export const resetPassword = defineOp({
 });
 
 /**
- * A reset signs out every session, but API tokens and connected apps keep working. When the member
- * has any, the app asks them once whether to revoke them all (src/server/ops/access-review.ts),
- * and the "password changed" email lists them, in case the reset wasn't theirs.
+ * A reset or change signs out every other session, but API tokens and connected apps keep working,
+ * in every business the person belongs to. When they have any, the app asks them once whether to
+ * revoke them all (src/server/ops/access-review.ts), and the "password changed" email lists them,
+ * in case the change wasn't theirs.
  */
-async function afterPasswordReset(ctx: OpContext, member: TeamMemberRecord): Promise<void> {
+async function afterPasswordChange(
+  ctx: OpContext,
+  member: TeamMemberRecord,
+  how: "reset" | "changed" | "admin",
+): Promise<void> {
   const { tokens, apps } = await accessItems(ctx, member.userSourceId);
-  if (tokens.length || apps.length) markAccessReview(ctx.sqlite, member.userSourceId);
-  if (!member.email || !isEmailConfigured(ctx.db)) return;
+  if (tokens.length || apps.length) await markAccessReview(ctx, member.userSourceId);
+  const loginEmail = await ctx.services.identity.loginEmailOf(member.userSourceId);
+  const toEmail = loginEmail ?? member.email;
+  if (!toEmail || toEmail.endsWith("@users.invalid")) return;
+  const route = await accountMailRoute(ctx, member.userSourceId);
+  if (route.via !== "business" && route.via !== "install") return;
   const base = emailLinkBase(ctx.env, ctx.request, false);
+  const where = (name: string) => (name ? ` in ${name}` : "");
   const access = [
-    ...tokens.map((t) => `- API token "${t.name}" (${t.tokenPrefix}…)`),
+    ...tokens.map(
+      (t) => `- API token "${t.name}" (${t.tokenPrefix}…)${where(t.businessName ?? "")}`,
+    ),
     ...apps.map(
-      (a) => `- Connected app "${a.clientName}"${a.redirectHost ? ` (${a.redirectHost})` : ""}`,
+      (a) =>
+        `- Connected app "${a.clientName}"${a.redirectHost ? ` (${a.redirectHost})` : ""}${where(a.businessNames.join(", "))}`,
     ),
   ];
-  const body = `Hi ${member.firstName || "there"},\n\nThe password for your ${APP_NAME} account was just reset, and every signed-in browser was signed out.\n\n${
+  const what =
+    how === "reset"
+      ? "was just reset, and every signed-in browser was signed out"
+      : how === "admin"
+        ? "was just reset by an administrator, and every signed-in browser was signed out"
+        : "was just changed, and every other signed-in browser was signed out";
+  const ifNotYou =
+    how === "reset"
+      ? "If you didn't reset your password"
+      : how === "admin"
+        ? "If you didn't ask for this"
+        : "If you didn't change your password";
+  const body = `Hi ${member.firstName || "there"},\n\nThe password for your ${APP_NAME} account ${what}.\n\n${
     access.length
-      ? `These still have access to your account:\n\n${access.join("\n")}\n\nIf you didn't reset your password, or you don't recognise one of them, revoke them under AI Assistants${base ? ` (${base}/settings/mcp)` : ""}.`
+      ? `These still have access to your account:\n\n${access.join("\n")}\n\n${ifNotYou}, or you don't recognise one of them, revoke them under AI Assistants${base ? ` (${base}/settings/mcp)` : ""}.`
       : "No API tokens or connected apps have access to your account."
-  }\n\nIf you didn't reset your password, reset it again now and tell the account owner.\n\n${APP_NAME}`;
-  const toEmail = member.email;
+  }\n\n${ifNotYou}, reset it again now and tell the account owner.\n\n${APP_NAME}`;
   runAfterResponse(ctx.services, "Password changed email", () =>
-    sendEmail(ctx.db, {
+    sendAccountEmail(ctx, route, {
       entityType: "auth_password_changed",
       entitySourceId: member.userSourceId,
       toEmail,
@@ -518,19 +767,22 @@ export async function sendSignInEmailConfirmation(
   userId: string,
   firstName: string,
 ): Promise<{ sentTo: string }> {
-  if (!isEmailConfigured(ctx.db))
+  const route = confirmationMailRoute(ctx, await ctx.services.identity.businessId());
+  if (!route || (route.via !== "business" && route.via !== "install"))
     throw new OpError(503, CANT_CONFIRM_EMAIL, { code: "email_not_configured" });
   if (!durableRateLimit(ctx.sqlite, `verify-email:${userId}`, 5, 60 * 60 * 1000).allowed)
     throw new OpError(429, "Too many verification emails. Try again later.");
   const base = emailLinkBase(ctx.env, ctx.request, true);
-  const started = await ctx.services.identity.startEmailVerification(userId);
+  // The link confirms the address for whoever's mail carries it (this business, or the install).
+  const started = await ctx.services.identity.startEmailVerification(userId, route.sentBy);
   if (!base || !started) throw new OpError(400, "There's no sign-in email to confirm.");
-  await sendEmail(ctx.db, {
+  await sendAccountEmail(ctx, route, {
     entityType: "auth_email_verification",
     entitySourceId: userId,
     toEmail: started.email,
     subject: `Confirm your ${APP_NAME} email address`,
-    body: `Hi ${firstName || "there"},\n\nConfirm that you sign in to ${APP_NAME} with this address:\n\n${base}/account?verify=${encodeURIComponent(started.token)}\n\nThe link works once and expires in an hour. If you didn't ask for this, you can ignore this email.\n\n${APP_NAME}`,
+    // Their own name (My Account): an inviting business may have typed another.
+    body: `Hi ${(await ctx.services.identity.nameOf(userId))?.firstName || firstName || "there"},\n\nConfirm that you sign in to ${APP_NAME} with this address:\n\n${base}/account?verify=${encodeURIComponent(started.token)}\n\nThe link works once and expires in an hour. If you didn't ask for this, you can ignore this email.\n\n${APP_NAME}`,
     attachPdf: false,
   });
   return { sentTo: maskEmail(started.email) };
@@ -559,9 +811,28 @@ export const confirmEmailVerification = defineOp({
   input: ConfirmEmailInput,
   run: async (ctx, { token }) => {
     const done = await ctx.services.identity.confirmEmailVerification(token);
-    if (!done) throw new OpError(400, INVALID_LINK);
-    ctx.services.recordEvent("auth.email_verified", "auth-api", { userSourceId: done.userId });
-    return { ok: true as const, verified: true };
+    if (done) {
+      ctx.services.recordEvent("auth.email_verified", "auth-api", { userSourceId: done.userId });
+      return { ok: true as const, verified: true, emailChanged: false };
+    }
+    // A new sign-in email's link (My Account): the change happens now.
+    const changed = await ctx.services.identity.confirmEmailChange(token);
+    if (!changed) throw new OpError(400, INVALID_LINK);
+    const member = getTeamMemberByUserId(ctx.db, changed.userId);
+    const profile = member ? await ctx.services.identity.profileOf(changed.userId) : null;
+    if (member && profile) applyPersonalProfile(ctx, member, profile);
+    notifyEmailChanged(
+      ctx,
+      {
+        userSourceId: changed.userId,
+        firstName: member?.firstName ?? "",
+        oldEmail: changed.oldEmail,
+      },
+      changed.newEmail,
+      "changed",
+    );
+    ctx.services.recordEvent("auth.email_changed", "auth-api", { userSourceId: changed.userId });
+    return { ok: true as const, verified: true, emailChanged: true, email: changed.newEmail };
   },
 });
 
@@ -595,6 +866,8 @@ export const changePassword = defineOp({
       keepToken: auth.token,
     });
     markHasPassword(sqlite, auth.userSourceId);
+    await stopPushEverywhere(ctx, auth.userSourceId);
+    await afterPasswordChange(ctx, auth.member, "changed");
     ctx.services.recordEvent("auth.change_password", "auth-api", {
       userSourceId: auth.userSourceId,
     });
@@ -610,20 +883,95 @@ export function maskEmail(email: string): string {
 }
 
 /** Emails the previous sign-in address when it changes, so a takeover doesn't go unnoticed. */
-function notifyEmailChanged(ctx: OpContext, before: TeamMemberRecord, newEmail: string): void {
-  const toEmail = before.email;
-  if (!toEmail || !isEmailConfigured(ctx.db)) return;
-  const body = `Hi ${before.firstName || "there"},\n\nThe sign-in email for your ${APP_NAME} account was changed to ${maskEmail(newEmail)}. You'll no longer get account emails at this address.\n\nIf you didn't make this change, tell the account owner right away: they can change it back and reset your password.\n\n${APP_NAME}`;
+/**
+ * Tells the previous sign-in address about a change: when it's asked for (`requested`, the new
+ * address must still open its link) and when it's done.
+ */
+function notifyEmailChanged(
+  ctx: OpContext,
+  who: { userSourceId: string; firstName: string; oldEmail: string },
+  newEmail: string,
+  stage: "requested" | "changed",
+): void {
+  const toEmail = who.oldEmail;
+  if (!toEmail || toEmail.endsWith("@users.invalid") || !isEmailConfigured(ctx.db)) return;
+  const masked = maskEmail(newEmail);
+  const what =
+    stage === "requested"
+      ? `Someone signed in to your ${APP_NAME} account asked to change its sign-in email to ${masked}. It changes only when the link sent to that address is opened; until then you keep signing in with this one.`
+      : `The sign-in email for your ${APP_NAME} account was changed to ${masked}. You'll no longer get account emails at this address.`;
+  const body = `Hi ${who.firstName || "there"},\n\n${what}\n\nIf you didn't make this change, change your password right away and tell the account owner.\n\n${APP_NAME}`;
   runAfterResponse(ctx.services, "Email changed notice", () =>
     sendEmail(ctx.db, {
       entityType: "auth_email_changed",
-      entitySourceId: before.userSourceId,
+      entitySourceId: who.userSourceId,
       toEmail,
-      subject: `Your ${APP_NAME} sign-in email was changed`,
+      subject:
+        stage === "requested"
+          ? `Change of your ${APP_NAME} sign-in email requested`
+          : `Your ${APP_NAME} sign-in email was changed`,
       body,
       attachPdf: false,
     }),
   );
+}
+
+/**
+ * Starts a sign-in email change (My Account): emails a link to the new address, and tells the old
+ * one. Nothing changes until the link is opened (confirmEmailVerification).
+ */
+async function startEmailChange(ctx: OpContext, me: TeamMemberRecord, newEmail: string) {
+  if (!isValidEmail(newEmail)) throw new OpError(400, "A valid email address is required");
+  if (!canSendAccountEmail(ctx))
+    throw new OpError(
+      503,
+      "This install can't send email yet, so a new sign-in email can't be confirmed. Ask the owner to set up email.",
+      { code: "email_not_configured" },
+    );
+  if (!durableRateLimit(ctx.sqlite, `email-change:${me.userSourceId}`, 5, 60 * 60 * 1000).allowed)
+    throw new OpError(429, "Too many email changes. Try again later.");
+  // The link changes the sign-in for every business: it goes only through mail allowed to carry it.
+  const route = await accountMailRoute(ctx, me.userSourceId);
+  if (route.via === "relay") {
+    const owned = (await ctx.services.identity.listBusinessesOf(me.userSourceId)).find(
+      (b) => b.businessId === route.businessId,
+    );
+    throw new OpError(
+      409,
+      `Change your sign-in email from ${owned?.name || "a business you own"}: it's the one whose email sends the confirmation.`,
+      { code: "change_email_elsewhere", businessId: route.businessId },
+    );
+  }
+  if (route.via === "none")
+    throw new OpError(
+      409,
+      "Your sign-in email is used by several businesses, so it can only be changed once this install has its own email set up. Ask whoever runs it.",
+      { code: "install_email_needed" },
+    );
+  const base = emailLinkBase(ctx.env, ctx.request, true);
+  const started = await ctx.services.identity.startEmailChange(
+    me.userSourceId,
+    newEmail,
+    route.sentBy,
+  );
+  if (!started)
+    throw new OpError(400, "That email is already used by another account on this site.");
+  if (!base) throw new OpError(503, "APP_URL is not set, so no confirmation link can be emailed.");
+  await sendAccountEmail(ctx, route, {
+    entityType: "auth_email_change",
+    entitySourceId: me.userSourceId,
+    toEmail: started.newEmail,
+    subject: `Confirm your new ${APP_NAME} sign-in email`,
+    body: `Hi ${me.firstName || "there"},\n\nTo sign in to ${APP_NAME} with this address from now on, open this link:\n\n${base}/account?verify=${encodeURIComponent(started.token)}\n\nThe link works once and expires in an hour. Until then you keep signing in with your current email. If you didn't ask for this, you can ignore this email.\n\n${APP_NAME}`,
+    attachPdf: false,
+  });
+  notifyEmailChanged(
+    ctx,
+    { userSourceId: me.userSourceId, firstName: me.firstName, oldEmail: started.oldEmail },
+    started.newEmail,
+    "requested",
+  );
+  return started.newEmail;
 }
 
 const optText = (max: number) => z.string().trim().max(max).nullable().optional();
@@ -685,17 +1033,19 @@ export const updateProfile = defineOp({
         throw new OpError(400, "Enter your current password to change your email or password");
       }
     }
-    if (wantsEmailChange) updates.email = body.email!.trim().toLowerCase();
     // Check the new password before saving anything, so a rejected password doesn't half-apply the update.
     const policy = wantsPasswordChange ? validatePasswordPolicy(newPassword) : null;
     if (policy && !policy.ok) throw new OpError(400, policy.error);
 
     // The email is the sign-in for every business on the install: nobody else may have it.
-    if (wantsEmailChange) {
-      const holder = await ctx.services.identity.findUserByEmail(updates.email as string);
+    const newEmail = wantsEmailChange ? body.email!.trim().toLowerCase() : null;
+    if (newEmail) {
+      const holder = await ctx.services.identity.findUserByEmail(newEmail);
       if (holder && holder.userId !== auth.userSourceId)
         throw new OpError(400, "That email is already used by another account on this site.");
     }
+    // The new address takes effect only once its emailed link is opened.
+    const pendingEmail = newEmail ? await startEmailChange(ctx, me, newEmail) : null;
 
     let updated: TeamMemberRecord;
     try {
@@ -711,8 +1061,9 @@ export const updateProfile = defineOp({
         keepToken: auth.token,
       });
       markHasPassword(sqlite, auth.userSourceId);
+      await stopPushEverywhere(ctx, auth.userSourceId);
+      await afterPasswordChange(ctx, updated, "changed");
     }
-    if (wantsEmailChange && updated.email !== me.email) notifyEmailChanged(ctx, me, updated.email);
     // One profile across the person's businesses (#729): kept in the directory, and the route
     // brings it to their other businesses (syncProfile).
     const saved = await ctx.services.identity.updateProfile(auth.userSourceId, {
@@ -734,6 +1085,8 @@ export const updateProfile = defineOp({
       ok: true as const,
       user,
       data: user,
+      /** A new sign-in email waiting for its emailed link (until then the old one stays). */
+      pendingEmail,
       otherBusinesses: await ctx.services.identity.otherBusinessesOf(auth.userSourceId),
     };
   },
@@ -761,11 +1114,18 @@ export const adminSetPassword = defineOp({
     if (!member) throw new OpError(404, `No user found for "${input.identifier}".`);
     const policy = validatePasswordPolicy(input.password);
     if (!policy.ok) throw new OpError(400, policy.error);
+    const hadPassword = await ctx.services.identity.hasCredential(member.userSourceId);
+    // The install's operator (ADMIN_SEED_TOKEN) may also make an invited member a member.
     await ctx.services.identity.setPassword(member.userSourceId, policy.password, {
       revokeSessions: true,
+      join: member.status === "Invited",
     });
     markHasPassword(ctx.sqlite, member.userSourceId);
+    await stopPushEverywhere(ctx, member.userSourceId);
     if (member.status === "Invited") activateInvitedMember(ctx.db, member.userSourceId);
+    if (hadPassword || member.status !== "Invited") {
+      await afterPasswordChange(ctx, member, "admin");
+    }
     ctx.services.recordEvent("auth.admin_set_password", "admin-api", {
       userSourceId: member.userSourceId,
     });

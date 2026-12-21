@@ -46,14 +46,14 @@ beforeEach(() => {
 
 afterEach(() => sqlite.close());
 
-function addAccount(sourceId: string, accountType = "checking") {
+function addAccount(sourceId: string, accountType = "checking", currencyCode = "USD") {
   db.insert(schema.bankConnections)
     .values({
       sourceId,
       institutionName: "Example Bank",
       accountName: "Operating",
       accountType,
-      currencyCode: "USD",
+      currencyCode,
       status: "manual",
       rawJson: {},
     })
@@ -61,7 +61,13 @@ function addAccount(sourceId: string, accountType = "checking") {
 }
 
 /** Positive amount = money out, negative = money in. */
-function addTx(sourceId: string, date: string, amount: string, account = "acct-1") {
+function addTx(
+  sourceId: string,
+  date: string,
+  amount: string,
+  account = "acct-1",
+  currencyCode = "USD",
+) {
   db.insert(schema.bankTransactions)
     .values({
       sourceId,
@@ -70,7 +76,7 @@ function addTx(sourceId: string, date: string, amount: string, account = "acct-1
       merchant: `Merchant ${sourceId}`,
       description: "",
       amount,
-      currencyCode: "USD",
+      currencyCode,
       status: "unmatched",
       rawJson: {},
     })
@@ -641,4 +647,44 @@ describe("reconciling a statement period", () => {
     expect(ticked.account.creditAccount).toBe(true);
     expect(ticked.summary).toMatchObject({ clearedBalance: "45.00", balanced: true });
   });
+
+  // Intl reports no decimals for HUF and IQD; invoices keep 2 and 3 (src/shared/currencies.ts).
+  it.each([
+    ["HUF", ["1000.40", "1000.10"], "5000.00", "2999.50", "2000.50"],
+    ["IQD", ["1000.400", "1000.100"], "5000.000", "2999.500", "2000.500"],
+  ])(
+    "keeps the decimals invoices keep in %s, through the next statement",
+    (code, out, open, end, cleared) => {
+      const acct = `acct-${code}`;
+      addAccount(acct, "checking", code);
+      out.forEach((amount, i) => {
+        addTx(`${code}-${i}`, `2026-03-0${i + 2}`, amount, acct, code);
+        matchBankTransaction(db, `${code}-${i}`, { type: "transfer" });
+      });
+      const id = startReconciliation(
+        db,
+        {
+          bankConnectionSourceId: acct,
+          statementEndDate: "2026-03-31",
+          openingBalance: open,
+          endingBalance: end,
+        },
+        actor,
+      ).reconciliation.sourceId;
+      const ticked = setCleared(db, id, [`${code}-0`, `${code}-1`], true);
+      expect(ticked.transactions.map((t) => t.amount)).toEqual(out);
+      expect(ticked.summary).toMatchObject({ clearedWithdrawals: cleared, balanced: true });
+      completeReconciliation(db, id, actor);
+      expect(getReconciliation(db, id).summary).toMatchObject({
+        endingBalance: end,
+        balanced: true,
+      });
+      const next = startReconciliation(
+        db,
+        { bankConnectionSourceId: acct, statementEndDate: "2026-04-30", endingBalance: end },
+        actor,
+      );
+      expect(next.summary).toMatchObject({ openingBalance: end, balanced: true });
+    },
+  );
 });

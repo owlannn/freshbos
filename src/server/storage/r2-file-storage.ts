@@ -32,7 +32,7 @@ export function createR2FileStorage(bucket: R2Bucket | undefined): FileStorage {
     async head(key) {
       if (!bucket || !key) return null;
       const obj = await bucket.head(key);
-      return obj ? { size: obj.size } : null;
+      return obj ? { size: obj.size, etag: obj.etag } : null;
     },
   };
 }

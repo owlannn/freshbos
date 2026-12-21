@@ -55,7 +55,8 @@ import type { EmailTemplateId } from "../../shared/email-templates";
 import { portalUrlFor } from "../services/document-assets";
 import { portalPath } from "../business-context";
 import { clientDocumentLocale } from "../document-locale";
-import { APP_NAME } from "../../shared/app-info";
+import { APP_NAME, REPO_URL } from "../../shared/app-info";
+import { APP_VERSION, compareVersions } from "../../shared/version";
 import { localDateTimeISO } from "../../shared/business";
 
 import { listTeamMembers } from "../services/auth-service";
@@ -235,6 +236,7 @@ const NOTIFYING_EVENTS = new Set([
   "payments.create",
   "payments.recorded_as_credit",
   "invoice.autobill_failed",
+  "invoice.saved_charge_cleared",
   "invoice.autobill_retrying",
   "invoice.card_charge_failed",
   "client_portal.saved_method_charge_failed",
@@ -252,6 +254,9 @@ const NOTIFYING_EVENTS = new Set([
   "creditNotes.refund_credit",
   "payments.refunded",
   "banking.connection_broken",
+  "backups.offsite_failed",
+  "security.advisory_published",
+  "security.release_announced",
   "project.client_file_added",
   "project.member_added",
   "invoice.not_viewed",
@@ -321,6 +326,8 @@ type Recipient = {
   firstName: string;
   /** An active owner or admin: gets the owner notifications. */
   admin: boolean;
+  /** The account owner (or the business address): off-site backup failures (#911). */
+  owner?: boolean;
   assignedProjectIds: string[];
   settings: NotificationSettings;
   /** What they may see: Client Access and their projects (src/server/services/record-scope.ts). */
@@ -398,6 +405,7 @@ function contextFor(deps: Deps, pushes: OwnerPush[], event: Context["event"] = n
       email: parseAddress(m.email) ?? "",
       firstName: m.firstName,
       admin: m.role === "owner" || m.role === "admin",
+      owner: m.role === "owner",
       assignedProjectIds: m.assignedProjectIds,
       settings: userNotificationSettings(settings, own.get(m.userSourceId) ?? {}),
     }))
@@ -410,6 +418,7 @@ function contextFor(deps: Deps, pushes: OwnerPush[], event: Context["event"] = n
       email: businessEmail,
       firstName: "",
       admin: true,
+      owner: true,
       assignedProjectIds: [],
       settings,
       scope: UNSCOPED,
@@ -649,6 +658,7 @@ function buildMessages(
   if (type === "invoice.autobill_failed" || type === "invoice.autobill_retrying") {
     return autoBillFailureMessages(ctx, type, p);
   }
+  if (type === "invoice.saved_charge_cleared") return savedChargeClearedMessages(ctx, p);
 
   if (type === "invoice.card_charge_failed") {
     // Declines staff saw in the Charge Card modal email no one; a bank debit that fails days later does.
@@ -783,6 +793,9 @@ function buildMessages(
   if (type === "payments.refunded" || type === "creditNotes.refund_credit")
     return refundMessages(ctx, type, p);
   if (type === "banking.connection_broken") return bankConnectionMessages(ctx, p);
+  if (type === "backups.offsite_failed") return offsiteBackupFailedMessages(ctx, p);
+  if (type === "security.advisory_published") return securityAdvisoryMessages(ctx, p);
+  if (type === "security.release_announced") return securityReleaseMessages(ctx, p);
   if (type === "project.client_file_added") return clientFileMessages(ctx, p);
   if (type === "project.member_added") return memberAddedMessages(ctx, p);
   if (type === "invoice.not_viewed" || type === "estimate.not_viewed")
@@ -975,6 +988,53 @@ export function plainPaymentReason(message: string): string {
   if (/requires authentication|authentication_required|off session/i.test(message))
     return "The client's bank wants them to confirm this payment themselves, so it wasn't charged.";
   return message;
+}
+
+/**
+ * A saved-method charge that was "being confirmed" (Stripe's answer was lost) turned out not to
+ * have been made, or not to have taken money (#659): the owner hears, as they heard it was being
+ * confirmed, and the invoice can be paid or charged again.
+ */
+function savedChargeClearedMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[] {
+  const { db } = ctx.deps;
+  const inv = loadInvoice(db, p.invoiceSourceId);
+  if (!inv) return [];
+  const client = loadClient(db, inv.clientSourceId);
+  const who = clientName(client, inv.organization);
+  const number = inv.invoiceNumber || inv.sourceId;
+  const bank = p.method === "bank";
+  const what = bank ? "debit" : "charge";
+  const path = `/invoices/${inv.sourceId}`;
+  const link = ctx.appLink(path);
+  const autoPay = p.kind === "autobill";
+  return toOwners(
+    ctx,
+    "paymentFailed",
+    `saved_charge_cleared:${inv.sourceId}:${text(p.at) || text(p.message)}`,
+    { path, summary: `The ${what} being confirmed for invoice ${number} wasn't made.` },
+    (owner) => ({
+      kind: "payment_failed",
+      entityType: "notification",
+      entitySourceId: inv.sourceId,
+      clientSourceId: inv.clientSourceId,
+      subject: `The ${autoPay ? "automatic " : ""}${what} on invoice ${number} wasn't made`,
+      body: ownerBody(
+        ctx,
+        owner,
+        [
+          `The ${autoPay ? "automatic " : ""}${what} for invoice ${number} (${who}) that was being confirmed with Stripe didn't take any money.`,
+          "",
+          plainPaymentReason(text(p.message)) || "Nothing was charged.",
+          "",
+          autoPay
+            ? "The invoice is still unpaid and its pay link is on again. You can use Retry payment on the invoice, or the client can pay it with the invoice's link."
+            : "The invoice is still unpaid and its pay link is on again. You can charge it again with Charge Card, or the client can pay it with the invoice's link.",
+          ...(link ? ["", `View the invoice: ${link}`] : []),
+        ],
+        PAYMENT_FAILED_SETTING,
+      ),
+    }),
+  );
 }
 
 function declinedMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[] {
@@ -1351,17 +1411,44 @@ function refundMessages(ctx: Context, type: string, p: Record<string, unknown>):
           (r) => r.id === p.refundId,
         )
       : undefined;
+    // A refund shared out across payments and credits records an event for each: whichever comes first
+    // sends the one email (the dedupe key), with the whole refund (#915).
+    const split = isRecord(p.split) ? p.split : null;
+    const parts = (Array.isArray(split?.parts) ? split.parts : []).filter(isRecord);
+    const numbers = [
+      ...new Set([
+        ...(Array.isArray(p.sharedChargeInvoices) ? p.sharedChargeInvoices.map(String) : []),
+        ...parts.map((x) => text(x.invoiceNumber)).filter(Boolean),
+      ]),
+    ];
+    const shared = numbers.length > 1 ? numbers : null;
+    const currency = text(p.currencyCode);
+    const t = documentTranslator(language, { quotes });
     const email = composeClientEmail(ctx, "refund", {
       client,
-      builtIn: defaultClientEmail({ language, quotes, kind: "refund", refundOf: "invoice" }),
+      builtIn: defaultClientEmail({
+        language,
+        quotes,
+        kind: "refund",
+        refundOf: "invoice",
+        manyInvoices: shared !== null,
+      }),
       vars: {
-        refund_amount: formatMoney(Number(p.amount) || 0, text(p.currencyCode), locale),
+        refund_amount: formatMoney(Number(split?.amount ?? p.amount) || 0, currency, locale),
+        refund_breakdown:
+          parts.length > 1
+            ? parts
+                .map(
+                  (x) =>
+                    `${x.creditNumber ? t("overpaymentCreditNo", { number: text(x.creditNumber) }) : t("invoiceNo", { number: text(x.invoiceNumber) })}: ${formatMoney(Number(x.amount) || 0, currency, locale)}`,
+                )
+                .join("\n")
+            : "",
         refund_date: clientDate(ctx, text(refund?.date) || new Date().toISOString(), locale),
         // One charge for several invoices refunded in Stripe's dashboard: all of them (#766).
-        invoice_number:
-          Array.isArray(p.sharedChargeInvoices) && p.sharedChargeInvoices.length > 1
-            ? p.sharedChargeInvoices.map(String).join(", ")
-            : text(inv?.invoiceNumber) || text(p.invoiceNumber),
+        invoice_number: shared
+          ? shared.join(", ")
+          : text(inv?.invoiceNumber) || text(p.invoiceNumber),
         credit_number: "",
       },
     });
@@ -1419,6 +1506,185 @@ function refundMessages(ctx: Context, type: string, p: Record<string, unknown>):
  * A live bank connection (Plaid, SimpleFIN) stopped working and needs reconnecting: the owners are
  * emailed and pushed once for each break (src/server/banking/bank-refresh.ts records it).
  */
+/**
+ * An off-site backup failed (#911): the owner only (backups are theirs), once per run of failures.
+ * Not a switch in Settings → Notifications: only the master switch turns it off.
+ */
+function offsiteBackupFailedMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[] {
+  const failedAt = text(p.failedAt);
+  const link = ctx.appLink("/settings/backups");
+  const reason = text(p.message);
+  const isGoogleDrive = p.provider === "google_drive";
+  const reconnectRequired = p.reconnectRequired === true;
+  const targetDetail = isGoogleDrive
+    ? ` (Google Drive${text(p.folderName) ? `, folder ${text(p.folderName)}` : ""})`
+    : text(p.bucket)
+      ? ` (bucket ${text(p.bucket)})`
+      : "";
+  const guidance = isGoogleDrive
+    ? reconnectRequired
+      ? "Google Drive access expired or was revoked. Open Settings → Backups and reconnect Google Drive."
+      : "It will be tried again automatically. If you disconnected or removed the folder in Google Drive, reconnect it in Settings → Backups."
+    : "It will be tried again automatically. If the storage keys or bucket changed, update them and use Test connection.";
+  return toRecipients(
+    ctx,
+    ctx.members.filter((m) => m.owner),
+    "enabled",
+    `offsite_backup_failed:${failedAt}`,
+    {
+      path: "/settings/backups",
+      summary: reconnectRequired
+        ? "Google Drive access expired or was revoked. Reconnect it in Settings → Backups."
+        : "The off-site copy of your books couldn't be made. It will be tried again.",
+    },
+    (owner) => ({
+      kind: "offsite_backup_failed",
+      entityType: "notification",
+      entitySourceId: failedAt || "offsite-backup",
+      clientSourceId: null,
+      subject: `Your off-site backup failed`,
+      body: ownerBody(
+        ctx,
+        owner,
+        [
+          `${APP_NAME} couldn't copy your books to your off-site backup${targetDetail}.`,
+          ...(reason ? ["", `What went wrong: ${reason}`] : []),
+          "",
+          guidance,
+          ...(link ? ["", `Check it in Settings → Backups: ${link}`] : []),
+        ],
+        "Email notifications",
+      ),
+    }),
+  );
+}
+
+/**
+ * How to update, in a security email: the two steps of the banner's Update panel (run the workflow,
+ * since its pull request may be missing or older, then merge), and the docs.
+ */
+function updateLines(p: Record<string, unknown>): string[] {
+  const links = isRecord(p.updateLinks) ? p.updateLinks : {};
+  return [
+    ...(text(links.runWorkflow)
+      ? [
+          `1. Get the update ready: ${text(links.runWorkflow)} (click Run workflow, then Run workflow again; it takes about a minute)`,
+        ]
+      : []),
+    ...(text(links.pullRequest)
+      ? [
+          `2. Install it: ${text(links.pullRequest)} (open the ${APP_NAME} update and click Merge pull request)`,
+        ]
+      : []),
+    `How to update: ${REPO_URL}/blob/main/docs/updating.md`,
+  ];
+}
+
+const severityLabel = (s: unknown) =>
+  text(s) ? `${text(s)[0].toUpperCase()}${text(s).slice(1)} severity` : "Severity not given";
+
+/** "Tuesday, December 22, 2026 at 10:00 AM EST", in the business's time zone (else UTC). */
+function dateTimeIn(iso: string, timeZone: string): string {
+  const format = (zone: string) =>
+    new Intl.DateTimeFormat("en-US", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      timeZoneName: "short",
+      timeZone: zone,
+    }).format(new Date(iso));
+  let out: string;
+  try {
+    out = format(timeZone || "UTC");
+  } catch {
+    out = format("UTC");
+  }
+  // Some ICU versions put a narrow no-break space before AM/PM.
+  return out.replaceAll("\u202f", " ");
+}
+
+/**
+ * Security emails (src/server/notifications/security-alerts.ts) go to the owners and admins, who can
+ * update, as the update banner. Not a switch in Settings → Notifications: only the master switch
+ * turns them off (and UPDATE_CHECK=off stops the check). The advisory's own words stay on GitHub.
+ */
+function securityAdvisoryMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[] {
+  const fixes = (Array.isArray(p.advisories) ? p.advisories : []).filter(isRecord);
+  if (!fixes.length) return [];
+  const ids = fixes.map((f) => text(f.ghsaId));
+  const latest = fixes
+    .map((f) => text(f.fixedVersion))
+    .sort(compareVersions)
+    .at(-1)!;
+  return toRecipients(
+    ctx,
+    ctx.members.filter((m) => m.admin),
+    "enabled",
+    `security_advisory:${ids.join(",")}`,
+    { path: "/", summary: `A security fix is out. Update to ${latest}.` },
+    (owner) => ({
+      kind: "security_advisory",
+      entityType: "notification",
+      entitySourceId: ids[0],
+      clientSourceId: null,
+      subject: `Security update for ${APP_NAME}: update to ${latest}`,
+      body: ownerBody(
+        ctx,
+        owner,
+        [
+          `A security fix for ${APP_NAME} is out. This site runs ${APP_VERSION}: update it to ${latest} or newer.`,
+          "",
+          ...fixes.map(
+            (f) =>
+              `- ${severityLabel(f.severity)}, fixed in ${text(f.fixedVersion)}: ${REPO_URL}/security/advisories/${text(f.ghsaId)}`,
+          ),
+          "",
+          ...updateLines(p),
+        ],
+        "Email notifications",
+      ),
+    }),
+  );
+}
+
+/** A security release announced ahead (SECURITY.md), with its date and time. */
+function securityReleaseMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[] {
+  const version = text(p.version);
+  const releaseAt = text(p.releaseAt);
+  if (!version || !releaseAt) return [];
+  const when = dateTimeIn(releaseAt, ctx.timeZone);
+  const severity = text(p.severity) ? `, ${text(p.severity)} severity` : "";
+  return toRecipients(
+    ctx,
+    ctx.members.filter((m) => m.admin),
+    "enabled",
+    `security_release:${version}:${releaseAt}`,
+    { path: "/", summary: `A security release is planned for ${when}.` },
+    (owner) => ({
+      kind: "security_release_announced",
+      entityType: "notification",
+      entitySourceId: version,
+      clientSourceId: null,
+      subject: `${APP_NAME} security release planned for ${when}`,
+      body: ownerBody(
+        ctx,
+        owner,
+        [
+          `A security release of ${APP_NAME} (${version}${severity}) is planned for ${when}. This site runs ${APP_VERSION}.`,
+          "",
+          "Plan to update soon after it's released. You'll get another email then.",
+          "",
+          ...updateLines(p),
+        ],
+        "Email notifications",
+      ),
+    }),
+  );
+}
+
 function bankConnectionMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[] {
   const id = text(p.connectionSourceId);
   if (!id) return [];
@@ -1725,9 +1991,9 @@ function autoBillFailureMessages(
   const draft = p.invoiceDraft === true;
   const out: QueuedEmail[] = [];
 
-  // The owner hears when the charge is declined; for a draft, also when it will be retried, as
-  // the client isn't told then.
-  if (!retrying || draft) {
+  // The owner hears when the charge is declined, the first time too, when it will be retried
+  // (#834): not only after the retry.
+  {
     const link = ctx.appLink(`/invoices/${inv.sourceId}`);
     // Stripe didn't answer: the charge is being confirmed, and may well have gone through (#659).
     const unknown = p.unknown === true;
@@ -1741,7 +2007,8 @@ function autoBillFailureMessages(
       ...toOwners(
         ctx,
         "paymentFailed",
-        `autobill_${retrying ? "retrying" : "failed"}:${inv.sourceId}${attempt > 1 ? `:${attempt}` : ""}`,
+        // "Being confirmed" has its own key: the decline that may follow it is emailed too (#659).
+        `autobill_${unknown ? "unknown" : retrying ? "retrying" : "failed"}:${inv.sourceId}${attempt > 1 ? `:${attempt}` : ""}`,
         push,
         (owner) => ({
           kind: "payment_failed",

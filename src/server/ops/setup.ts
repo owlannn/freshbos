@@ -22,6 +22,18 @@ import { buildSessionPayload, computeNeedsSetup, hasAnyUser, toSessionUser } fro
 import { perDatabase } from "../runtime/per-database";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
+import { rateLimitIp } from "../client-ip";
+import {
+  collectFilesToRestore,
+  listOffsiteBackups,
+  restoreOffsiteDatabase,
+} from "../offsite/restore";
+import { isLocalEndpoint } from "../offsite/run";
+import { createS3Client, S3Error } from "../offsite/s3-client";
+import { normalizePrefix, startOffsiteFileRestore } from "../offsite/store";
+import { dohResolver } from "../webhooks/destination";
+import { forgetRestoredCaches } from "./admin-restore";
+import { checkEndpoint, DestinationFields } from "./offsite-backups";
 
 const FIFTEEN_MIN = 15 * 60 * 1000;
 
@@ -157,29 +169,34 @@ export const completeSetup = defineOp({
   },
 });
 
+async function requireSetupAccess(ctx: OpContext, setupCode: string | undefined): Promise<void> {
+  const { sqlite, services } = ctx;
+  if (!(await computeNeedsSetup(services)))
+    throw new OpError(409, "Setup has already been completed.");
+  await prepareSetupCode(services);
+  if (
+    !durableRateLimit(sqlite, `setup-ip:${rateLimitIp(ctx.request.clientIp)}`, 20, FIFTEEN_MIN)
+      .allowed
+  ) {
+    throw new OpError(429, "Too many attempts. Try again later.");
+  }
+  const gate = setupGate(services, ctx.request.url);
+  if (gate?.kind === "token" && !safeEqual(String(setupCode ?? "").trim(), gate.secret)) {
+    throw new OpError(403, "Enter the SETUP_TOKEN secret you set on the server.");
+  }
+  const code = setupCodeOf(sqlite).code;
+  if (gate?.kind === "code" && (!code || !safeEqual(String(setupCode ?? "").trim(), code))) {
+    throw new OpError(
+      403,
+      "Enter the setup code printed in the server log (pnpm exec cf observability tail --worker <worker name>).",
+    );
+  }
+}
+
 async function completeSetupRun(ctx: OpContext, input: z.infer<typeof SetupInput>) {
   {
     const { db, sqlite, services } = ctx;
-    if (!(await computeNeedsSetup(services)))
-      throw new OpError(409, "Setup has already been completed.");
-    await prepareSetupCode(services);
-    if (!durableRateLimit(sqlite, `setup-ip:${ctx.request.clientIp}`, 20, FIFTEEN_MIN).allowed) {
-      throw new OpError(429, "Too many attempts. Try again later.");
-    }
-    const gate = setupGate(services, ctx.request.url);
-    if (gate?.kind === "token" && !safeEqual(String(input.setupCode ?? "").trim(), gate.secret)) {
-      throw new OpError(403, "Enter the SETUP_TOKEN secret you set on the server.");
-    }
-    const code = setupCodeOf(sqlite).code;
-    if (
-      gate?.kind === "code" &&
-      (!code || !safeEqual(String(input.setupCode ?? "").trim(), code))
-    ) {
-      throw new OpError(
-        403,
-        "Enter the setup code printed in the server log (pnpm exec cf observability tail --worker <worker name>).",
-      );
-    }
+    await requireSetupAccess(ctx, input.setupCode);
     const policy = validatePasswordPolicy(input.owner.password);
     if (!policy.ok) throw new OpError(400, policy.error);
 
@@ -191,6 +208,7 @@ async function completeSetupRun(ctx: OpContext, input: z.infer<typeof SetupInput
     setupCodeOf(sqlite).code = null;
     const fresh = getTeamMemberByUserId(db, owner.userSourceId)!;
     await ctx.startSession(fresh);
+    await services.identity.setBusinessName(input.business.name);
     services.recordEvent("setup.completed", "auth-api", { userSourceId: owner.userSourceId });
     return {
       ...(await buildSessionPayload(services, fresh)),
@@ -200,11 +218,133 @@ async function completeSetupRun(ctx: OpContext, input: z.infer<typeof SetupInput
   }
 }
 
+export const SetupOffsiteListInput = z.object({
+  ...DestinationFields,
+  secretAccessKey: z.string().min(1, "Enter the secret access key").max(500),
+  setupCode: z.string().max(200).optional(),
+});
+
+export const SetupOffsiteRestoreInput = SetupOffsiteListInput.extend({
+  folder: z.string().trim().min(1, "Choose a backup to restore").max(200),
+  passphrase: z.string().min(1, "Enter the backup passphrase").max(500),
+});
+
+function setupS3Client(ctx: OpContext, input: z.infer<typeof SetupOffsiteListInput>) {
+  const endpoint = checkEndpoint(ctx, input.endpoint);
+  const fetchImpl = ctx.services.fetch ?? ((u, init) => fetch(u, init));
+  const client = createS3Client(
+    {
+      endpoint,
+      region: input.region || "auto",
+      bucket: input.bucket,
+      accessKeyId: input.accessKeyId,
+      secretAccessKey: input.secretAccessKey,
+    },
+    fetchImpl,
+    { resolve: dohResolver(fetchImpl), allowLocal: isLocalEndpoint(endpoint) },
+  );
+  return { endpoint, pathPrefix: normalizePrefix(input.pathPrefix), client };
+}
+
+/**
+ * POST /api/setup/offsite/list: lists available backups in an S3-compatible bucket during first-run
+ * setup (#941). Protected by the same SETUP_TOKEN / one-time code gate as `POST /api/setup`.
+ */
+export const offsiteList = defineOp({
+  access: "public",
+  input: SetupOffsiteListInput,
+  run: async (ctx, input) => {
+    await requireSetupAccess(ctx, input.setupCode);
+    const { pathPrefix, client } = setupS3Client(ctx, input);
+    try {
+      const backups = await listOffsiteBackups(client, pathPrefix);
+      return { ok: true as const, backups };
+    } catch (err) {
+      if (err instanceof S3Error) {
+        throw new OpError(502, `Couldn't list backups in storage: ${err.message}`);
+      }
+      throw err;
+    }
+  },
+});
+
+/**
+ * POST /api/setup/offsite/restore: restores a fresh deployment directly from an off-site backup
+ * during first-run setup (#941), then queues uploaded files to restore in the background.
+ */
+export const offsiteRestore = defineOp({
+  access: "public",
+  input: SetupOffsiteRestoreInput,
+  run: async (ctx, input) => {
+    const running = setupRunningOf(ctx.sqlite);
+    if (running.on) throw new OpError(409, "Setup is already running.");
+    running.on = true;
+    try {
+      await requireSetupAccess(ctx, input.setupCode);
+      const { endpoint, pathPrefix, client } = setupS3Client(ctx, input);
+      const result = await restoreOffsiteDatabase({
+        sqlite: ctx.sqlite,
+        client,
+        pathPrefix,
+        folder: input.folder,
+        passphrase: input.passphrase,
+      });
+      await forgetRestoredCaches(ctx.services);
+      const biz = getPrimaryBusiness(ctx.db);
+      if (biz?.name) await ctx.services.identity.setBusinessName(biz.name);
+      setupCodeOf(ctx.sqlite).code = null;
+
+      const files = collectFilesToRestore(ctx.sqlite, result.manifestFileKeys);
+      const restoreStatus = startOffsiteFileRestore(ctx.sqlite, {
+        folder: input.folder.trim().replaceAll(/^\/+|\/+$/g, ""),
+        endpoint,
+        region: input.region || "auto",
+        bucket: input.bucket,
+        pathPrefix,
+        accessKeyId: input.accessKeyId,
+        secretAccessKey: input.secretAccessKey,
+        passphrase: input.passphrase,
+        files,
+      });
+      if (files.length > 0) await ctx.services.scheduleAlarm?.(Date.now());
+
+      ctx.services.recordEvent("setup.restored_from_offsite", "backups", {
+        folder: restoreStatus.folder,
+        tables: result.tables,
+        rows: result.rows,
+        queuedFiles: files.length,
+      });
+      return {
+        ok: true as const,
+        tables: result.tables,
+        rows: result.rows,
+        queuedFiles: files.length,
+        businessName: biz?.name ?? null,
+      };
+    } finally {
+      running.on = false;
+    }
+  },
+});
+
 /**
  * The business and its owner, from first-run setup's answers: an imported business row and a user
  * with the owner's email are reused. `userSourceId`: the owner already has a login (a business
  * created by someone signed in to another one, #290), so their member record takes that id.
  */
+/** The usual number and date format for a country (`GB` → `en-GB`), or "" when unknown. */
+export function localeForCountry(country: string | undefined): string {
+  if (!country || !/^[A-Za-z]{2}$/.test(country)) return "";
+  try {
+    const likely = new Intl.Locale(`und-${country.toUpperCase()}`).maximize();
+    return likely.language && likely.region === country.toUpperCase()
+      ? `${likely.language}-${likely.region}`
+      : "";
+  } catch {
+    return "";
+  }
+}
+
 export function establishBusiness(
   db: OpContext["db"],
   input: {
@@ -250,7 +390,8 @@ export function establishBusiness(
     province: input.business.province ?? "",
     postalCode: input.business.postalCode ?? "",
     timezone: input.business.timezone,
-    locale: input.business.locale ?? "",
+    // Without one chosen (Create a business), dates and numbers follow the country (#831).
+    locale: input.business.locale || localeForCountry(input.business.country),
   });
   writeSettingsSection(db, "finance", {
     defaultCurrency: input.business.currency,

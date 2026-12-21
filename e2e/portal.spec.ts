@@ -1,4 +1,96 @@
-import { api, create, createClient, expect, simulatedEmailsSince, test } from "./helpers";
+import { api, create, createClient, createInvoice, expect, test, signInToPortal } from "./helpers";
+import { clientFromOwnAddress } from "./client-helpers";
+import { enableStripe, MOCK_STRIPE, NO_MOCK_STRIPE } from "./stripe-helpers";
+
+test("paying several invoices checks each amount and resets on Select all and Back", async ({
+  page,
+  browser,
+}) => {
+  test.skip(!MOCK_STRIPE, NO_MOCK_STRIPE);
+  await enableStripe(page);
+  const client = await createClient(page);
+  const partial = { allowPartialPayments: true };
+  const one = await createInvoice(page, client.sourceId, 75.55, partial);
+  const two = await createInvoice(page, client.sourceId, 30, partial);
+  const { page: portal, context } = await clientFromOwnAddress(browser);
+  await portal.route("**/api/portal/pay-saved?*", (route) =>
+    route.fulfill({ json: { data: { kind: "card", brand: "visa", last4: "4242" } } }),
+  );
+  await signInToPortal(portal, client.email);
+  await portal.getByLabel(`Select invoice ${one.invoiceNumber}`).check();
+  const amount = portal.getByLabel(`Amount to pay (${one.invoiceNumber})`);
+  const pay = portal.getByRole("button", { name: /^Pay( |$)/ }).and(portal.locator(".primary"));
+  const saved = portal.getByRole("button", { name: "Pay with Visa ending 4242" });
+  await expect(saved).toBeVisible();
+  await amount.fill("65.555");
+  await expect(amount).toHaveAccessibleDescription("Up to 2 decimals.");
+  await expect(pay).toBeDisabled();
+  await expect(saved).toHaveCount(0);
+
+  // A refused value equal to the balance as a number still needs its text reset.
+  await amount.fill("75.550");
+  await portal.getByLabel("Select all", { exact: true }).check();
+  await expect(amount).toHaveValue("$75.55");
+  await expect(saved).toBeVisible();
+  const other = portal.getByLabel(`Amount to pay (${two.invoiceNumber})`);
+  await amount.fill("0.01");
+  await other.fill("31");
+  await expect(amount).toHaveAccessibleDescription("Enter an amount between $0.50 and $75.55.");
+  await expect(other).toHaveAccessibleDescription("Enter an amount between $0.50 and $30.00.");
+  await amount.fill("10");
+  await expect(pay).toBeDisabled();
+  await other.fill("20");
+  await expect(saved).toBeVisible();
+  await expect(pay).toHaveText("Pay $30.00");
+
+  await portal.route("**/api/portal/checkout", (route) =>
+    route.fulfill({ json: { url: "#checkout-held" } }),
+  );
+  await pay.click();
+  await expect(portal).toHaveURL(/#checkout-held$/);
+  await expect(saved).toBeDisabled();
+  await portal.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })),
+  );
+  await expect(pay).toBeEnabled();
+  await expect(saved).toBeEnabled();
+  await context.close();
+});
+
+test("portal partial payments explain the currency step", async ({ page, browser }) => {
+  test.skip(!MOCK_STRIPE, NO_MOCK_STRIPE);
+  await enableStripe(page);
+  const client = await createClient(page);
+  const kwd = await createInvoice(page, client.sourceId, 80, { allowPartialPayments: true });
+  const yen = await createInvoice(page, client.sourceId, 800, {
+    allowPartialPayments: true,
+    currencyCode: "JPY",
+  });
+  const { page: portal, context } = await clientFromOwnAddress(browser);
+  // The mock US account doesn't take KWD. Show one payable invoice as KWD.
+  await portal.route("**/api/portal/documents", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    for (const invoice of body.data.invoices) {
+      if (invoice.invoiceNumber === kwd.invoiceNumber) invoice.currencyCode = "KWD";
+    }
+    await route.fulfill({ response, json: body });
+  });
+  await signInToPortal(portal, client.email);
+  const selectYen = portal.getByLabel(`Select invoice ${yen.invoiceNumber}`);
+  await selectYen.check();
+  const amount = portal.getByLabel(/Amount to pay/);
+  await expect(amount).toHaveValue("¥800");
+  await expect(portal.getByRole("button", { name: "Pay ¥800" })).toBeEnabled();
+  await selectYen.uncheck();
+  await portal.getByLabel(`Select invoice ${kwd.invoiceNumber}`).check();
+  await amount.fill("10.005");
+  await expect(amount).toHaveAccessibleDescription(/KWD.*steps of 0\.010/);
+  await expect(portal.getByRole("button", { name: /^Pay( |$)/ })).toBeDisabled();
+  await amount.fill("10.010");
+  await expect(portal.getByRole("button", { name: /^Pay( |$)/ })).toBeEnabled();
+  await context.close();
+});
 
 test("client accepts an estimate with an e-signature, then sees it in the client portal", async ({
   page,
@@ -14,7 +106,12 @@ test("client accepts an estimate with an e-signature, then sees it in the client
   // The owner sends it; the email (logged) links to the client's view of the estimate.
   await page.goto(`/estimates/${estimate.sourceId}`);
   await page.getByRole("button", { name: "Send..." }).click();
-  await page.getByRole("button", { name: /^Send Estimate/ }).click();
+  const sendDialog = page.getByRole("dialog", { name: /^Send Estimate/ });
+  // Wait for the client query to populate To before submitting: clicking Send Estimate while the
+  // required To input is still empty is blocked by browser form validation (#1019).
+  await expect(sendDialog.getByPlaceholder("client@example.com")).toHaveValue(client.email);
+  await sendDialog.getByRole("button", { name: /^Send Estimate/ }).click();
+  await expect(sendDialog).toBeHidden();
   await expect
     .poll(async () => {
       const { data } = await api(
@@ -34,8 +131,7 @@ test("client accepts an estimate with an e-signature, then sees it in the client
   expect(link, "the estimate email links to the estimate").toBeTruthy();
 
   // The client, signed out, opens the link and accepts with a typed signature.
-  const clientContext = await browser.newContext({ storageState: { cookies: [], origins: [] } });
-  const clientPage = await clientContext.newPage();
+  const { context: clientContext, page: clientPage } = await clientFromOwnAddress(browser);
   await clientPage.goto(link!);
   await expect(clientPage.getByRole("main")).toContainText("$1,500.00");
   const accept = clientPage.getByRole("button", { name: "Accept and sign" });
@@ -58,30 +154,13 @@ test("client accepts an estimate with an e-signature, then sees it in the client
     )
     .toBe("accepted");
   await page.reload();
-  await expect(page.getByRole("main")).toContainText(/accepted/i);
-  await expect(page.getByRole("main")).toContainText("Jane Client");
+  await expect(page.getByRole("main")).toContainText("Accepted and signed by Jane Client");
 
   // Client portal: sign in with the emailed one-time link and find the estimate there.
-  const since = Date.now() - 1000;
-  await clientPage.goto("/portal");
-  await clientPage.getByLabel("Email").fill(client.email);
-  await clientPage.getByRole("button", { name: "Email me a sign-in link" }).click();
-  await expect(clientPage.getByRole("main")).toContainText(/emailed a sign-in link/);
-  let signIn: string | undefined;
-  await expect
-    .poll(() => {
-      signIn = simulatedEmailsSince(since)
-        .map((text) => /https?:\/\/\S+\/portal#token=\S+/.exec(text)?.[0])
-        .find(Boolean);
-      return signIn;
-    })
-    .toBeTruthy();
-  await clientPage.goto(signIn!);
-  // The link asks for a click first, so an email scanner opening it doesn't use it up.
-  await clientPage.getByRole("button", { name: "Continue" }).click();
+  await signInToPortal(clientPage, client.email);
   const portal = clientPage.getByRole("main");
   await expect(portal).toContainText(client.organization);
-  await portal.getByText("Estimates (1)").click();
+  await portal.getByRole("tab", { name: "Estimates (1)" }).click();
   await expect(portal).toContainText(estimate.estimateNumber);
   await expect(portal).toContainText(/accepted/i);
   await clientContext.close();

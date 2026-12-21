@@ -266,7 +266,13 @@ export const portalAgreementImage = defineOp({
     publicRateLimit(ctx, "attachment", 120);
     const auth = requireFullPortalAccess(ctx);
     const row = clientAgreement(ctx, auth, sourceId);
-    const found = await readAgreementImage(ctx.db, ctx.storage, row.contentHtml, fileSourceId);
+    const found = await readAgreementImage(
+      ctx.db,
+      ctx.storage,
+      row.contentHtml,
+      fileSourceId,
+      row.sourceId,
+    );
     if (!found) throw new OpError(404, "Image not found");
     return found;
   },

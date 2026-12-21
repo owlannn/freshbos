@@ -79,10 +79,10 @@ const STATUS_LABEL: Record<DeliveryStatus, string> = {
 };
 
 const STATUS_COLOR: Record<DeliveryStatus, string> = {
-  pending: "#8a6100",
-  sending: "#8a6100",
-  succeeded: "#1f7a1f",
-  failed: "#b91c1c",
+  pending: "var(--amber)",
+  sending: "var(--amber)",
+  succeeded: "var(--success)",
+  failed: "var(--danger)",
 };
 
 function formatWhen(iso: string | null): string {
@@ -110,8 +110,8 @@ function SecretBox({ secret, onDone }: { secret: string; onDone: () => void }) {
             flex: 1,
             minWidth: 0,
             padding: "8px 10px",
-            background: "var(--surface-subtle, #f6f8fa)",
-            border: "1px solid var(--border, #d8dee4)",
+            background: "var(--surface-subtle)",
+            border: "1px solid var(--border)",
             borderRadius: 6,
             fontSize: 13,
             wordBreak: "break-all",
@@ -429,7 +429,9 @@ function DeliveryLog({ webhook }: { webhook: Webhook }) {
                             {d.durationMs !== null ? ` · ${d.durationMs} ms` : ""}
                           </div>
                           {d.error ? (
-                            <div style={{ color: "#b91c1c", fontSize: 12.5 }}>{d.error}</div>
+                            <div style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
+                              {d.error}
+                            </div>
                           ) : null}
                           {d.responseBody ? (
                             <pre style={{ margin: 0, fontSize: 12, whiteSpace: "pre-wrap" }}>
@@ -443,7 +445,7 @@ function DeliveryLog({ webhook }: { webhook: Webhook }) {
                               fontSize: 12,
                               maxHeight: 320,
                               overflow: "auto",
-                              background: "var(--surface-subtle, #f6f8fa)",
+                              background: "var(--surface-subtle)",
                               borderRadius: 6,
                             }}
                           >
@@ -486,7 +488,7 @@ function WebhookCard({ webhook, onSecret }: { webhook: Webhook; onSecret: (s: st
   return (
     <div
       style={{
-        border: "1px solid var(--border, #d8dee4)",
+        border: "1px solid var(--border)",
         borderRadius: 8,
         padding: 14,
         display: "grid",
@@ -511,7 +513,7 @@ function WebhookCard({ webhook, onSecret }: { webhook: Webhook; onSecret: (s: st
             {webhook.failedLast24h ? ` · ${webhook.failedLast24h} failed today` : ""}
           </div>
           {!webhook.actingFor.active ? (
-            <div style={{ color: "#b91c1c", fontSize: 12.5 }}>
+            <div style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
               {webhook.actingFor.name} is no longer an active owner or admin, so nothing is sent.
               Save the webhook to make it act for you.
             </div>
@@ -688,7 +690,7 @@ export function WebhooksSettingsPage() {
           </p>
         ) : null}
         {secret ? <SecretBox secret={secret} onDone={() => setSecret(null)} /> : null}
-        {hooks.length === 0 && !adding ? (
+        {data && hooks.length === 0 && !adding ? (
           <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
             No webhooks yet.
           </p>
@@ -697,7 +699,7 @@ export function WebhooksSettingsPage() {
           <WebhookCard key={h.id} webhook={h} onSecret={setSecret} />
         ))}
         {adding ? (
-          <div style={{ border: "1px solid var(--border, #d8dee4)", borderRadius: 8, padding: 14 }}>
+          <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 14 }}>
             <WebhookForm
               submitLabel="Add webhook"
               onCancel={() => setAdding(false)}

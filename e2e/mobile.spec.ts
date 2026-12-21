@@ -5,10 +5,10 @@ import {
   createClient,
   createInvoice,
   expect,
-  simulatedEmailsSince,
   test,
   today,
   uniq,
+  signInToPortal,
 } from "./helpers";
 
 test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
@@ -103,6 +103,43 @@ test("the client's invoice page works at 390px wide", async ({ page, browser }) 
   ).toBeVisible();
   await expectNoSideScroll(clientPage);
   await context.close();
+});
+
+test("an open expense fits a phone: its details, then the receipt, with Save in reach", async ({
+  page,
+}) => {
+  const vendor = uniq("Corner Cafe");
+  await create(page, "expenses", { vendor, amount: 18.4, date: today() });
+  await page.goto("/expenses");
+  await page.getByText(vendor).first().tap();
+  const dialog = page.getByRole("dialog");
+  const merchant = dialog.getByLabel("Merchant / Vendor");
+  await expect(merchant).toHaveValue(vendor);
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "receipt.png",
+    mimeType: "image/png",
+    buffer: await page.screenshot(),
+  });
+  await expect(page.getByText("Attached receipt.png")).toBeVisible();
+  const receipt = dialog.getByRole("img", { name: "receipt.png" });
+  await expect(receipt).toHaveJSProperty("complete", true);
+
+  // Every field and button is within the screen's width.
+  for (const control of await dialog.locator("button, a, input, select, textarea").all())
+    if (await control.isVisible()) await expectOnScreen(page, control);
+
+  // Scrolling to the receipt moves the details away (one page, not two halves), and the buttons at
+  // the top stay.
+  await receipt.scrollIntoViewIfNeeded();
+  await expect(receipt).toBeInViewport({ ratio: 0.5 });
+  await expectOnScreen(page, receipt);
+  await expect(merchant).not.toBeInViewport();
+  const save = dialog.getByRole("button", { name: "Save Changes" });
+  await expect(save).toBeInViewport({ ratio: 1 });
+  await save.tap();
+  await expect(page.getByText("Expense updated")).toBeVisible();
+  await dialog.getByRole("button", { name: "Close" }).tap();
+  await expect(dialog).toBeHidden();
 });
 
 test.describe("at 320px wide (#523)", () => {
@@ -212,22 +249,7 @@ test.describe("phones, part 2 (#686)", () => {
         hasTouch: true,
       });
       const clientPage = await context.newPage();
-      const since = Date.now() - 1000;
-      await clientPage.goto("/portal");
-      await clientPage.getByLabel("Email").fill(client.email);
-      await clientPage.getByRole("button", { name: "Email me a sign-in link" }).click();
-      await expect(clientPage.getByRole("main")).toContainText(/emailed a sign-in link/);
-      let signIn: string | undefined;
-      await expect
-        .poll(() => {
-          signIn = simulatedEmailsSince(since)
-            .map((text) => /https?:\/\/\S+\/portal#token=\S+/.exec(text)?.[0])
-            .find(Boolean);
-          return signIn;
-        })
-        .toBeTruthy();
-      await clientPage.goto(signIn!);
-      await clientPage.getByRole("button", { name: "Continue" }).click();
+      await signInToPortal(clientPage, client.email);
       await expect(clientPage.getByRole("main")).toContainText(client.organization);
       await expect(clientPage.getByRole("main")).toContainText("$1,234.50");
       await expectNoSideScroll(clientPage);

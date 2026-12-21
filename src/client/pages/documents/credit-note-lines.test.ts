@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  clearInvalidCreditLineProjects,
   creditDraftProblem,
+  creditDraftsFromInvoice,
   creditDraftToApiLines,
   creditDraftTotals,
+  creditLineProjectId,
   creditNotePreviewLines,
+  creditNoteProjectChoices,
   creditNoteToDrafts,
   emptyCreditLine,
 } from "./credit-note-lines";
@@ -127,5 +131,137 @@ describe("editing a saved credit note", () => {
   it("makes one line for a credit without line detail", () => {
     const drafts = creditNoteToDrafts({ amount: "40.00", description: "Imported credit" });
     expect(drafts.map((d) => [d.rate, d.taxName1])).toEqual([["40", ""]]);
+  });
+
+  it("keeps each line's assigned project across API payload, preview, and edit drafts", () => {
+    const [api] = creditDraftToApiLines([line({ projectSourceId: "p-1" })], "USD");
+    expect(api).toMatchObject({ projectSourceId: "p-1", project_id: "p-1" });
+
+    const [noProj] = creditDraftToApiLines([line({ projectSourceId: "" })], "USD");
+    expect(noProj).not.toHaveProperty("project_id");
+    expect(noProj).not.toHaveProperty("projectSourceId");
+
+    const { lines } = creditNotePreviewLines(
+      {
+        amount: "224.00",
+        linesJson: [
+          {
+            name: "Design refund",
+            qty: 1,
+            unitCost: 200,
+            taxName1: "GST",
+            taxRate1: 5,
+            taxName2: "PST",
+            taxRate2: 7,
+            project_id: "p-1",
+          },
+        ],
+      },
+      { name: "Credit", description: "" },
+    );
+    expect(lines[0]?.projectSourceId).toBe("p-1");
+
+    const drafts = creditNoteToDrafts({
+      amount: "100.00",
+      lines: [
+        {
+          name: "Refund",
+          rawJson: { name: "Refund", qty: 1, unitCost: 100, project_id: "p-2" },
+        },
+      ],
+    });
+    expect(drafts[0]?.projectSourceId).toBe("p-2");
+    expect(creditLineProjectId({ rawJson: { project_id: "p-3" } })).toBe("p-3");
+  });
+});
+
+describe("credit note line project picker (#1006)", () => {
+  const projects = [
+    { sourceId: "p-acme-1", clientSourceId: "c-acme", title: "Website", visibilityState: 0 },
+    { sourceId: "p-acme-arch", clientSourceId: "c-acme", title: "Legacy", visibilityState: 2 },
+    { sourceId: "p-acme-del", clientSourceId: "c-acme", title: "Removed", visibilityState: 1 },
+    { sourceId: "p-internal", clientSourceId: null, title: "Internal", internal: true },
+    { sourceId: "p-other", clientSourceId: "c-other", title: "Other Site", visibilityState: 0 },
+  ];
+
+  it("offers only the selected client's non-deleted projects matching the credit note currency", () => {
+    const usd = creditNoteProjectChoices(projects, {
+      clientSourceId: "c-acme",
+      creditCurrency: "USD",
+      clientCurrency: "USD",
+      businessCurrency: "USD",
+    });
+    expect(usd.map((p) => p.sourceId)).toEqual(["p-acme-1", "p-acme-arch"]);
+
+    // Credit note in EUR for a USD client: none of the client's USD projects are offered.
+    const eur = creditNoteProjectChoices(projects, {
+      clientSourceId: "c-acme",
+      creditCurrency: "EUR",
+      clientCurrency: "USD",
+      businessCurrency: "USD",
+    });
+    expect(eur).toEqual([]);
+
+    // Editing a credit note keeps an already-assigned project offered.
+    const kept = creditNoteProjectChoices(projects, {
+      clientSourceId: "c-acme",
+      creditCurrency: "EUR",
+      clientCurrency: "USD",
+      businessCurrency: "USD",
+      keepIds: new Set(["p-acme-1"]),
+    });
+    expect(kept.map((p) => p.sourceId)).toEqual(["p-acme-1"]);
+  });
+
+  it("clears invalid project selections when client or currency changes", () => {
+    const initial = [line({ id: "l1", projectSourceId: "p-acme-1" }), line({ id: "l2" })];
+    const unchanged = clearInvalidCreditLineProjects(initial, new Set(["p-acme-1"]));
+    expect(unchanged).toBe(initial);
+
+    const cleared = clearInvalidCreditLineProjects(initial, new Set(["p-other"]));
+    expect(cleared.map((l) => l.projectSourceId)).toEqual(["", ""]);
+  });
+
+  it("defaults each credit note line's project when copying from an invoice", () => {
+    const drafts = creditDraftsFromInvoice(
+      {
+        projectSourceId: "p-fallback",
+        lines: [
+          {
+            name: "Design",
+            description: "Sprint 1",
+            quantity: "2",
+            unitCostAmount: "150",
+            taxName1: "GST",
+            taxRate1: "5",
+            rawJson: { project_id: "p-1" },
+          },
+          {
+            name: "Support",
+            quantity: "1",
+            unitCostAmount: "50",
+            rawJson: {},
+          },
+        ],
+      },
+      new Set(["p-1", "p-fallback"]),
+    );
+    expect(
+      drafts.map((d) => [d.name, d.qty, d.rate, d.taxName1, d.taxPercent1, d.projectSourceId]),
+    ).toEqual([
+      ["Design", "2", "150", "GST", 5, "p-1"],
+      ["Support", "1", "50", "", null, "p-fallback"],
+    ]);
+
+    // Drops projects that aren't valid for the credit note's currency.
+    const filtered = creditDraftsFromInvoice(
+      {
+        lines: [
+          { name: "Design", quantity: "1", unitCostAmount: "100", rawJson: { project_id: "p-1" } },
+        ],
+      },
+      new Set(),
+    );
+    expect(filtered[0]?.projectSourceId).toBe("");
   });
 });

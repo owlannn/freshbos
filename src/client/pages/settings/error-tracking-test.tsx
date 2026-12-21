@@ -24,7 +24,7 @@ export function ErrorTrackingTest() {
   };
 
   return (
-    <p style={{ marginTop: 12, fontSize: 12.5, color: "#556b82" }}>
+    <p style={{ marginTop: 12, fontSize: 12.5, color: "var(--text-muted)" }}>
       Error tracking (Sentry) is on.{" "}
       <button
         type="button"

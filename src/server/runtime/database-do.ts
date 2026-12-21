@@ -20,7 +20,7 @@ import { booksChanged, enableBooksCache } from "../repositories/request-cache";
 import { baselineAllInventory } from "../repositories/inventory";
 import { refreshAfterFreshBooksDeletions } from "../freshbooks/deleted-records";
 import { connect } from "cloudflare:sockets";
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, exports } from "cloudflare:workers";
 import { createWorkerSqliteDatabase, ensureWorkerSchema } from "../../db/d1-adapter";
 import type { DatabaseClient, SqliteDatabase } from "../../db/d1-adapter";
 import { schemaStatus } from "../../db/migrations";
@@ -33,10 +33,14 @@ import {
   deliverNotificationEmails,
   notificationsPendingAt,
 } from "../notifications/notification-emails";
-import { deliverPushNotifications, pushesPendingAt } from "../notifications/push";
+import { deliverPushNotifications, pushesPendingAt, stopPush } from "../notifications/push";
 import { documentAlertsPendingAt, runDocumentAlertsStep } from "../notifications/document-alerts";
 import { recurringPendingAt, runRecurringStep } from "../recurring/recurring";
+import { dohResolver } from "../webhooks/destination";
 import { deliverWebhooks, webhooksPendingAt } from "../webhooks/webhooks";
+import { offsiteBackupPendingAt, runOffsiteBackupStep } from "../offsite/run";
+import { offsiteRestorePendingAt, runOffsiteRestoreStep } from "../offsite/restore";
+import { runSecurityAlertsStep, securityAlertsPendingAt } from "../notifications/security-alerts";
 import { retainersPendingAt, runRetainersStep } from "../recurring/retainers";
 import { recordLockedSkips } from "../recurring/locked-skips";
 import type { LockedSkip } from "../recurring/locked-skips";
@@ -69,6 +73,7 @@ import {
   enterRecovery,
   handleRecovery,
   holdApplies,
+  holdBusinessForDoName,
   r2HoldStore,
   RECOVERY_MESSAGE,
   recoveryOpResult,
@@ -112,8 +117,11 @@ import { createFileStorage } from "../storage/sqlite-file-storage";
 import { scrubUrl } from "../../shared/error-scrub";
 import { tagErrors } from "../observability/sentry";
 import { configurePdfFontAssets } from "../services/pdf-font";
+import { configurePdfShaper } from "../services/pdf-shaper";
 import { loadRuntimeConfig } from "./env";
 import type { RuntimeConfig, WorkerEnv } from "./env";
+import { streamListResult } from "../streamed-result";
+import type { StreamedOpResult } from "../streamed-result";
 
 /** Key in the object's own storage (not its SQL tables, so a backup never carries it). */
 const STORED_DO_NAME_KEY = "freshbos:doName";
@@ -139,9 +147,14 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     configureSmtpConnector(connect as unknown as SmtpConnector);
     configureEmailBinding((env as { EMAIL?: unknown }).EMAIL as EmailBinding | undefined);
     configureAiBinding((env as { AI?: unknown }).AI as WorkersAiBinding | undefined);
-    // The PDF writer's CJK fallback fonts are static assets (public/pdf-fonts).
+    // The PDF writer's fallback fonts are static assets (public/pdf-fonts). The shaper for Arabic,
+    // Hebrew, Devanagari and Thai has to be in the bundle: Workers can't compile WASM at runtime.
     configurePdfFontAssets((env as { ASSETS?: Fetcher }).ASSETS);
-    this.hold = r2HoldStore((env as { FILES?: R2Bucket }).FILES);
+    configurePdfShaper(async () => (await import("harfbuzzjs/dist/harfbuzz.wasm")).default);
+    // Each business has its own hold, so restoring one never holds back another (#290).
+    this.hold = r2HoldStore((env as { FILES?: R2Bucket }).FILES, () =>
+      holdBusinessForDoName(this.doName, PRIMARY_DO_NAME),
+    );
 
     // No request is delivered until start-up has finished (it awaits the restore point bookmark).
     void ctx.blockConcurrencyWhile(() => this.start());
@@ -231,6 +244,10 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       defer: (task) => this.ctx.waitUntil(task),
       directory: this.directory(),
       businessDoName: this.doName,
+      stopPushIn: async (doName, userSourceId, endpoint) => {
+        const businesses = exports.FreshbosDatabaseDO;
+        await businesses.get(businesses.idFromName(doName)).stopPush(userSourceId, endpoint);
+      },
     });
 
     // Resume background work after a restart or deploy: re-arm the alarm if a job is still active.
@@ -243,6 +260,12 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     pending = earliest(earliest(pending, this.agreementsAt()), this.stripeFeesAt());
     pending = earliest(pending, this.stripeCurrenciesAt());
     pending = earliest(pending, documentAlertsPendingAt({ db: this.db, sqlite }));
+    pending = earliest(pending, this.offsiteRestoreAt());
+    pending = earliest(pending, this.offsiteBackupAt());
+    pending = earliest(
+      pending,
+      securityAlertsPendingAt({ db: this.db, sqlite }, this.config.runtimeEnv.vars),
+    );
     if (pending !== null) this.ctx.waitUntil(this.scheduleAlarm(pending));
   }
 
@@ -433,6 +456,24 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     }
   }
 
+  /** When the next off-site file restore batch is due (#941), or null. Never throws. */
+  private offsiteRestoreAt(): number | null {
+    try {
+      return offsiteRestorePendingAt(this.sqlite!);
+    } catch {
+      return null;
+    }
+  }
+
+  /** When the next off-site backup (or the rest of one) is due (#911), or null. Never throws. */
+  private offsiteBackupAt(): number | null {
+    try {
+      return offsiteBackupPendingAt(this.sqlite!);
+    } catch {
+      return null;
+    }
+  }
+
   /** When the next outbound webhook delivery is due, or null. Never throws. */
   private webhooksAt(): number | null {
     try {
@@ -612,6 +653,51 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       sqlite: this.sqlite!,
       recordEvent: this.services.recordEvent,
     });
+    // Off-site restore (#941): copy backed-up files back into R2 in batches before any new backup runs.
+    let offsiteRestoreAt: number | null = null;
+    try {
+      offsiteRestoreAt = await runOffsiteRestoreStep({
+        sqlite: this.sqlite!,
+        storage: this.services.storage,
+        fetch: this.services.fetch,
+        resolve: dohResolver(this.services.fetch ?? ((input, init) => fetch(input, init))),
+        env: this.config.runtimeEnv,
+        recordEvent: this.services.recordEvent,
+      });
+    } catch (err) {
+      console.error(`[${APP_NAME}] Off-site restore step failed`, err);
+    }
+    // Off-site backups (#911): a due backup, or the rest of one under way. Never throws; a failure
+    // queues the owner's email, sent just below.
+    let offsiteAt: number | null = null;
+    try {
+      offsiteAt = await runOffsiteBackupStep({
+        sqlite: this.sqlite!,
+        storage: this.services.storage,
+        fetch: this.services.fetch,
+        resolve: dohResolver(this.services.fetch ?? ((input, init) => fetch(input, init))),
+        env: this.config.runtimeEnv,
+        recordEvent: this.services.recordEvent,
+        mirrorForBackup: () => this.services.identity.mirrorForBackup(),
+        source: this.config.runtimeEnv.appUrl ?? "Freshbos",
+        appVersion: APP_VERSION,
+      });
+    } catch (err) {
+      console.error(`[${APP_NAME}] Off-site backup step failed`, err);
+    }
+    // Once a day: a security fix or an announced security release newer than this version queues
+    // the owners' and admins' email, sent just below. Never throws.
+    const securityAt = await runSecurityAlertsStep({
+      db: this.db,
+      sqlite: this.sqlite!,
+      fetch: this.services.fetch,
+      recordEvent: this.services.recordEvent,
+      vars: this.config.runtimeEnv.vars,
+      sharedCache: {
+        get: () => this.services.directory.getSecurityAlertsCache(),
+        set: (value) => this.services.directory.setSecurityAlertsCache(value),
+      },
+    });
     // Last, so emails queued by the steps above (a recurring invoice sent) go out in this run.
     const emailsAt = await deliverNotificationEmails({ db: this.db, sqlite: this.sqlite! });
     const pushesAt = await deliverPushNotifications({
@@ -639,8 +725,11 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
         ),
       ),
     );
-    const nextWithFees = earliest(earliest(next, earliest(stripeFeesAt, feeExpensesAt)), alertsAt);
-    if (nextWithFees !== null) await this.ctx.storage.setAlarm(nextWithFees);
+    const nextWithFees = earliest(
+      earliest(earliest(next, earliest(stripeFeesAt, feeExpensesAt)), alertsAt),
+      earliest(earliest(offsiteRestoreAt, offsiteAt), securityAt),
+    );
+    if (nextWithFees !== null) await this.scheduleAlarm(nextWithFees);
   }
 
   /** Workers RPC: run one registered op. Never throws; errors come back as `{ ok: false, status }`. */
@@ -684,6 +773,15 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     return result;
   }
 
+  /**
+   * Workers RPC: run one list op and send its `{ rows, ... }` answer as a JSON byte stream (`body`)
+   * instead of `data`, so "Select all" and exports can pass the 32 MiB an RPC result may hold
+   * (#898, src/server/streamed-result.ts). Any other answer comes back as `call` gives it.
+   */
+  async callStreamed(op: string, input: unknown, meta: RequestMeta): Promise<StreamedOpResult> {
+    return streamListResult(await this.call(op, input, meta));
+  }
+
   /** Better Auth (/api/auth/*, OAuth discovery): runs against this object's database. */
   async auth(request: SerializedRequest, route?: { doName: string }): Promise<SerializedResponse> {
     const misrouted = await this.checkRoute(route?.doName);
@@ -709,6 +807,15 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
   async receiveReceiptEmail(email: InboundReceiptEmail): Promise<IngestResult> {
     if (this.recovery) return { ok: false, reason: RECOVERY_MESSAGE };
     return ingestReceiptEmail(this.services, email);
+  }
+
+  /**
+   * Workers RPC from another business's object: the person signed out there (`endpoint` is that
+   * browser's push subscription) or their password changed (null: all of theirs).
+   */
+  async stopPush(userSourceId: string, endpoint: string | null): Promise<void> {
+    if (this.recovery) return;
+    stopPush(this.db, userSourceId, endpoint);
   }
 
   /** Workers RPC for /api/recovery (src/routes/api/recovery.ts): GET with no input, POST with input. */

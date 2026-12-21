@@ -29,6 +29,7 @@ import {
   sentEmailModuleAllows,
 } from "../../shared/account-emails";
 import { listTeamMembers } from "../services/auth-service";
+import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { sessionOf } from "./domain-shared";
 import { OpError } from "./types";
 import type { OpContext } from "./types";
@@ -175,6 +176,18 @@ export function canSeeSentEmail(ctx: OpContext, row: unknown): boolean {
   if (!isRecord(row)) return false;
   const type = String(row.entityType ?? row.entity_type ?? "") || null;
   if (isAccountEmailType(type)) return false;
+  // An emailed report (More Actions → Send…, #962): only for members who may view that report,
+  // and never for members whose Client Access is limited (a report isn't one client's).
+  if (type?.toLowerCase() === "report") {
+    if (scopeOf(ctx).clientAccess) return false;
+    const reportType = String(row.entitySourceId ?? row.entity_source_id ?? "");
+    if (!/^[\w:-]+$/.test(reportType)) return false;
+    return checkApiEndpointPermission(
+      "GET",
+      `/api/reports/${reportType}`,
+      ctx.session.member.permissions,
+    ).allowed;
+  }
   // Every other email needs the module of the document it belongs to (sentEmailModuleAllows):
   // invoice emails need Invoices, whichever page lists them (Clients → Sent Emails included).
   return sentEmailModuleAllows(type, ctx.session.member.permissions.modules);
@@ -272,7 +285,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function bodyValue(body: Record<string, unknown>, ...keys: string[]): string | null | undefined {
   for (const k of keys) {
-    if (body[k] !== undefined) return body[k] === null || body[k] === "" ? null : String(body[k]);
+    // Trimmed, as the writes read ids: an id with spaces around it is checked as the record it names.
+    if (body[k] !== undefined) return body[k] === null ? null : String(body[k]).trim() || null;
   }
   return undefined;
 }
@@ -283,7 +297,8 @@ function bodyValue(body: Record<string, unknown>, ...keys: string[]): string | n
  *   someone else: the entry is always theirs.
  * - members who see only their assigned projects can only log time on those (an entry already on a
  *   project they've since been taken off may keep it), and can't add projects or change their
- *   settings unless they manage the project (#681).
+ *   settings unless they manage the project (#681). A manager who sees only the clients they work
+ *   with can move the project only to one of those.
  * - child rows of an expense (taxes, attachments) need the expense to be in scope.
  * `existing` is the record being changed (omitted for a create). Returns the body to use.
  */
@@ -339,6 +354,20 @@ export function scopeWriteBody(
     );
   }
 
+  // A project manager who sees only the clients they work with picks the project's client from
+  // those, as in FreshBooks, where Edit Project offers only the clients the member can see. Every
+  // key the repository reads is checked: a project's client makes that client theirs to read.
+  if (resource === "projects" && scope.clients === "related") {
+    const current = isRecord(existing)
+      ? bodyValue(existing, "clientSourceId", "client_source_id")
+      : undefined;
+    const related = clientRelatedLookup(ctx, scope);
+    for (const key of PROJECT_CLIENT_KEYS) {
+      const next = bodyValue(out, key);
+      if (next && next !== current && !related(next)) throw new OpError(404, "Client not found");
+    }
+  }
+
   if (READ_ONLY_CLIENT_RESOURCES.has(resource) && scope.clients === "related") {
     throw new OpError(403, "Your role can view the clients you work with but not change them");
   }
@@ -367,6 +396,17 @@ export function scopeWriteBody(
     const expenseId = bodyValue(out, "expenseSourceId", "expense_source_id");
     if (expenseId && !expenseOwnedLookup(ctx, scope)(expenseId))
       throw new OpError(404, "Expense not found");
+  }
+
+  if (resource === "creditNotes" && scope.projects === "assigned" && Array.isArray(out.lines)) {
+    const kept = new Set(
+      isRecord(existing) ? lineProjectIds(existing.lines ?? existing.linesJson) : [],
+    );
+    for (const pid of lineProjectIds(out.lines)) {
+      if (!kept.has(pid) && !canSeeProject(scope, pid)) {
+        throw new OpError(404, "Project not found");
+      }
+    }
   }
 
   if (CLIENT_LINKED_RESOURCES.has(resource))
@@ -419,9 +459,12 @@ export function assertTimeEntryMember(
 }
 
 /**
- * Client Access: a record can't be put on (or moved to) a client the member can't see, nor added
- * under or linked to a record (an invoice, a project, an expense, ...) of such a client. 404s, so
- * ids of hidden clients' records leak nothing.
+ * A record can't be put on (or moved to) a client the member can't see, nor added under or linked
+ * to a record (an invoice, a project, an expense, ...) of such a client. That covers Client Access,
+ * and members who see only the clients they work with (employees, contractors): a client they name
+ * on their own expense or time would otherwise become one they work with, and so readable. As in
+ * FreshBooks, where the client pickers offer only the clients the member can see. 404s, so ids of
+ * hidden clients' records leak nothing. Every key a write reads is checked, not only the first.
  */
 export function assertClientRefsVisible(
   ctx: OpContext,
@@ -430,19 +473,65 @@ export function assertClientRefsVisible(
 ): void {
   if (!ctx.session) return;
   const scope = opts.scope ?? scopeOf(ctx);
-  if (!scope.clientAccess) return;
+  const related = scope.clients === "related" ? clientRelatedLookup(ctx, scope) : null;
+  if (!scope.clientAccess && !related) return;
+  const sees = (clientSourceId: string | null) =>
+    !clientSourceId ||
+    (clientAllowed(scope, clientSourceId) && (!related || related(clientSourceId)));
   if (!opts.skipClient) {
-    const clientId = bodyValue(body, ...CLIENT_KEYS);
-    if (clientId && !clientAllowed(scope, clientId)) throw new OpError(404, "Client not found");
+    for (const key of CLIENT_KEYS) {
+      const clientId = bodyValue(body, key);
+      if (clientId && !sees(clientId)) throw new OpError(404, "Client not found");
+    }
   }
   const parentClient = parentClientLookup(ctx);
   for (const [table, keys] of PARENT_KEYS) {
-    const id = bodyValue(body, ...keys);
-    if (id && !clientAllowed(scope, parentClient(table, id))) throw new OpError(404, "Not found");
+    for (const key of keys) {
+      const id = bodyValue(body, key);
+      if (id && !sees(parentClient(table, id)))
+        throw new OpError(404, `${PARENT_LABELS[table]} not found`);
+    }
+  }
+  if (Array.isArray(body.lines)) {
+    for (const pid of lineProjectIds(body.lines)) {
+      if (!sees(parentClient("projects", pid))) throw new OpError(404, "Project not found");
+    }
   }
 }
 
+function lineProjectIds(lines: unknown): string[] {
+  if (!Array.isArray(lines)) return [];
+  const out: string[] = [];
+  for (const line of lines) {
+    if (!isRecord(line)) continue;
+    for (const key of LINE_PROJECT_KEYS) {
+      const id = bodyValue(line, key);
+      if (id) out.push(id);
+    }
+    if (isRecord(line.rawJson)) {
+      for (const key of LINE_PROJECT_KEYS) {
+        const id = bodyValue(line.rawJson, key);
+        if (id) out.push(id);
+      }
+    }
+  }
+  return out;
+}
+
+const LINE_PROJECT_KEYS = ["projectSourceId", "project_source_id", "projectid", "project_id"];
+
+const PARENT_LABELS: Record<ClientParentTable, string> = {
+  invoices: "Invoice",
+  estimates: "Estimate",
+  credit_notes: "Credit note",
+  projects: "Project",
+  expenses: "Expense",
+};
+
 const CLIENT_KEYS = ["clientSourceId", "client_source_id", "customerid", "clientid", "client_id"];
+
+/** The body keys a project create or update takes its client from. */
+export const PROJECT_CLIENT_KEYS = ["clientSourceId", "client_id", "clientid"] as const;
 
 /** Body keys that point at a record carrying a client, and that record's table. */
 const PARENT_KEYS: Array<[ClientParentTable, string[]]> = [

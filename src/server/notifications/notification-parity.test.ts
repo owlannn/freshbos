@@ -586,3 +586,25 @@ describe("module permissions on notification emails (#624 review)", () => {
     });
   });
 });
+
+describe("off-site backup failures (#911)", () => {
+  it("email the owner only, and only the owner sees them in the bell", async () => {
+    const { t, ownerCookie, member, bell, emailsTo } = await setup();
+    const admin = member("admin");
+    t.services.recordEvent("backups.offsite_failed", "backups", {
+      message: "PUT / failed: 403 InvalidAccessKeyId",
+      failedAt: "2026-12-20T02:00:00.000Z",
+      bucket: "books-backup",
+    });
+    const sent = emailsTo(TEST_OWNER.email);
+    expect(sent.map((e) => e.kind)).toEqual(["offsite_backup_failed"]);
+    expect(sent[0].subject).toBe("Your off-site backup failed");
+    expect(sent[0].body).toContain("403 InvalidAccessKeyId");
+    expect(sent[0].body).toContain("/settings/backups");
+    expect(emailsTo("admin@example.com")).toHaveLength(0);
+    const item = (await bell(ownerCookie)).data.find((i) => i.type === "backups.offsite_failed")!;
+    expect(item.title).toBe("Off-site backup failed");
+    expect(item.linkUrl).toBe("/settings/backups");
+    expect((await bell(admin.cookie)).data.some((i) => i.type.startsWith("backups."))).toBe(false);
+  });
+});

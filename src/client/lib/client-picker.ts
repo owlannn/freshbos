@@ -17,13 +17,14 @@ const PICK_URL = "/api/clients/pick";
 /** Up to `limit` active clients (archived too with `includeArchived`) matching `q`, by name. */
 export function useClientSearch(
   q: string,
-  opts?: { enabled?: boolean; limit?: number; includeArchived?: boolean },
+  opts?: { enabled?: boolean; limit?: number; includeArchived?: boolean; includeDeleted?: boolean },
 ) {
   const canRead = useCanRead();
   const qs = new URLSearchParams();
   if (q.trim()) qs.set("q", q.trim());
   qs.set("limit", String(opts?.limit ?? 20));
   if (opts?.includeArchived) qs.set("includeArchived", "1");
+  if (opts?.includeDeleted) qs.set("includeDeleted", "1");
   return useQuery({
     // Under ["resources", "clients"], so adding or editing a client refreshes the pickers.
     queryKey: ["resources", "clients", "pick", qs.toString()],

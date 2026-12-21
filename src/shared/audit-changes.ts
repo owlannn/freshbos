@@ -111,6 +111,7 @@ const FIELD_LABELS: Record<string, string> = {
   accepted: "Accepted",
   invoiced: "Invoiced",
   isCogs: "Cost of goods sold",
+  isPersonal: "Personal expense",
   name: "Name",
   description: "Description",
   quantity: "Quantity",

@@ -160,6 +160,7 @@ const SPECS: Record<string, Spec> = {
       "billable",
       "markupPercent",
       "isCogs",
+      "isPersonal",
       "status",
       "visibilityState",
       "notes",

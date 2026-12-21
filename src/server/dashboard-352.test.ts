@@ -110,8 +110,8 @@ describe("#352 dashboard numbers", () => {
       const row = r.rows.find((x) => x.kind === "total")!;
       return { hours: row.cells[6], value: row.cells[7], footnotes: r.footnotes ?? [] };
     };
-    expect(total("CAD")).toMatchObject({ hours: "2.00h", value: 200 });
+    expect(total("CAD")).toMatchObject({ hours: 2, value: 200 });
     expect(total("CAD").footnotes.join(" ")).toContain("USD");
-    expect(total("USD")).toMatchObject({ hours: "1.00h", value: 100 });
+    expect(total("USD")).toMatchObject({ hours: 1, value: 100 });
   });
 });

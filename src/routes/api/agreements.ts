@@ -12,6 +12,7 @@ export const Route = createFileRoute("/api/agreements")({
         return callDb(request, "agreements.list", {
           status: q.get("status") || undefined,
           clientSourceId: q.get("clientSourceId") || undefined,
+          deleted: q.get("deleted") === "1" || q.get("deleted") === "true" || undefined,
           estimateSourceId: q.get("estimateSourceId") || undefined,
           invoiceSourceId: q.get("invoiceSourceId") || undefined,
           recurringProfileSourceId: q.get("recurringProfileSourceId") || undefined,

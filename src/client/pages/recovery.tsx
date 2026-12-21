@@ -187,7 +187,7 @@ export function RecoveryPage() {
               whiteSpace: "pre-wrap",
               wordBreak: "break-word",
               fontSize: 12.5,
-              background: "#f6f8fa",
+              background: "var(--surface-subtle)",
               padding: 12,
               borderRadius: 6,
               margin: 0,

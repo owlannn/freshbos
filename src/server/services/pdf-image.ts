@@ -85,8 +85,30 @@ async function pipe(
   return new Uint8Array(await out.arrayBuffer());
 }
 
-const inflate = (b: Uint8Array) =>
-  pipe(b, new DecompressionStream("deflate") as unknown as TransformStream<Uint8Array, Uint8Array>);
+/** The first `size` bytes `b` inflates to, or null when it has fewer. Never inflates much more. */
+async function inflatePrefix(b: Uint8Array, size: number): Promise<Uint8Array | null> {
+  const reader = new Blob([b as BlobPart])
+    .stream()
+    .pipeThrough(
+      new DecompressionStream("deflate") as unknown as TransformStream<Uint8Array, Uint8Array>,
+    )
+    .getReader();
+  const out = new Uint8Array(size);
+  let off = 0;
+  try {
+    while (off < size) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const part = value.subarray(0, size - off);
+      out.set(part, off);
+      off += part.length;
+    }
+  } catch {
+    return null;
+  }
+  await reader.cancel().catch(() => undefined);
+  return off === size ? out : null;
+}
 const deflate = (b: Uint8Array) =>
   pipe(b, new CompressionStream("deflate") as unknown as TransformStream<Uint8Array, Uint8Array>);
 
@@ -100,6 +122,8 @@ function paeth(a: number, b: number, c: number): number {
 
 /** Largest PNG we decode (pixels): bigger logos are skipped rather than slowing every PDF down. */
 const MAX_PNG_PIXELS = 4_000_000;
+/** Largest scanline data we decode (bytes): 4 million 8-bit RGBA pixels, so a 16-bit one can't exhaust memory. */
+const MAX_PNG_RAW_BYTES = 16 * 1024 * 1024;
 
 /** Decodes a non-interlaced PNG to 8-bit RGB flattened on white, or null when unsupported. */
 export async function parsePng(bytes: Uint8Array): Promise<PdfImage | null> {
@@ -153,6 +177,10 @@ export async function decodePngRgb(
   const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colorType as 0 | 2 | 3 | 4 | 6];
   if (!channels || ![1, 2, 4, 8, 16].includes(depth)) return null;
   if (colorType === 3 && !palette) return null;
+  const bitsPerPixel = channels * depth;
+  const bpp = Math.max(1, bitsPerPixel >> 3); // bytes per complete pixel, for filtering
+  const stride = Math.ceil((width * bitsPerPixel) / 8);
+  if (height * (stride + 1) > MAX_PNG_RAW_BYTES) return null;
 
   const total = idat.reduce((n, c) => n + c.length, 0);
   const compressed = new Uint8Array(total);
@@ -161,17 +189,9 @@ export async function decodePngRgb(
     compressed.set(c, off);
     off += c.length;
   }
-  let raw: Uint8Array;
-  try {
-    raw = await inflate(compressed);
-  } catch {
-    return null;
-  }
-
-  const bitsPerPixel = channels * depth;
-  const bpp = Math.max(1, bitsPerPixel >> 3); // bytes per complete pixel, for filtering
-  const stride = Math.ceil((width * bitsPerPixel) / 8);
-  if (raw.length < height * (stride + 1)) return null;
+  // Only what the scanlines need: a small PNG can inflate to gigabytes.
+  const raw = await inflatePrefix(compressed, height * (stride + 1));
+  if (!raw) return null;
 
   // Undo the per-scanline filters.
   const pixels = new Uint8Array(height * stride);

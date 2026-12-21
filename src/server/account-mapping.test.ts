@@ -197,11 +197,19 @@ it("uses the matching expense and GST accounts in a custom chart (as reported)",
   }).toEqual({ rent: 100, vehicle: 0, gst: 5, provincial: 0 });
 });
 
-it("maps a new tax to the liability account with exactly its name, and only then", async () => {
+it("maps a new tax to a same-name liability account, else creates a sub-account under the sales tax account", async () => {
   seedCustomChart();
   const hst = await api("POST", "resources/taxes", { name: "gst/hst payable", amount: "13" });
   const pst = await api("POST", "resources/taxes", { name: "PST", amount: "7" });
-  expect([hst.accountSourceId, pst.accountSourceId]).toEqual(["acc-2100", null]);
+  expect(hst.accountSourceId).toBe("acc-2100");
+  expect(pst.accountSourceId).toMatch(/^sub:/);
+  const subs = (await api("GET", "resources/journalEntrySubAccounts")) as Array<{
+    sourceId: string;
+    parentAccountSourceId: string;
+    name: string;
+  }>;
+  const pstSub = subs.find((s) => `sub:${s.sourceId}` === pst.accountSourceId);
+  expect(pstSub).toMatchObject({ parentAccountSourceId: "acc-2200", name: "PST" });
 });
 
 it("never moves an existing category when a same-name account is added later", async () => {

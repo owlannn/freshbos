@@ -9,10 +9,11 @@ import { configureAiBinding, setWorkersAiLocalOnly } from "./decider";
 import type { WorkersAiBinding } from "./decider";
 
 /** A fake Workers AI decision model: Globex Air is Travel (93%), Meals 15%; anything else "none". */
-function fakeBinding() {
+function fakeBinding(onLookup?: () => void) {
   const calls: string[] = [];
   const binding: WorkersAiBinding = {
     async run(model, inputs) {
+      onLookup?.();
       const criteria = (inputs as any).questions.category.criteria as Record<string, string>;
       const merchant = (inputs as any).state.transaction.merchant as string;
       calls.push(merchant);
@@ -128,9 +129,13 @@ describe("AI category for a bank row (#288)", () => {
     });
   });
 
-  it("is served at GET /api/banking/transactions/:id/ai-category", async () => {
-    fakeBinding();
+  it("keeps bank edits made during GET /api/banking/transactions/:id/ai-category", async () => {
     const t = setup();
+    const calls = fakeBinding(() => {
+      t.sqlite
+        .prepare("UPDATE bank_transactions SET raw_json = ? WHERE source_id = ?")
+        .run(JSON.stringify({ note: "Updated during lookup" }), "tx-6");
+    });
     expect(
       (await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER }))
         .status,
@@ -139,5 +144,11 @@ describe("AI category for a bank row (#288)", () => {
     const res = await t.request("GET", "/api/banking/transactions/tx-6/ai-category");
     expect(res.status).toBe(200);
     expect(res.json).toMatchObject({ data: { categoryName: "Travel", confident: true } });
+    const again = await t.request("GET", "/api/banking/transactions/tx-6/ai-category");
+    expect(again.json.data).toMatchObject({ categoryName: "Travel", cached: true });
+    expect(calls).toEqual(["Globex Air"]);
+    expect(t.db.select().from(bankTransactions).get()?.rawJson).toMatchObject({
+      note: "Updated during lookup",
+    });
   });
 });

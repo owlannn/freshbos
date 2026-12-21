@@ -337,7 +337,12 @@ describe("saving a card at Checkout", () => {
           currency: "usd",
           payment_intent: "pi_checkout_2",
           customer: "cus_1",
-          metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceId, save_card: "1" },
+          metadata: {
+            freshbos_kind: "invoice",
+            freshbos_business: "primary",
+            invoice_source_id: invoiceId,
+            save_card: "1",
+          },
         },
       },
     };
@@ -362,7 +367,11 @@ describe("saving a card at Checkout", () => {
           id: "pi_checkout_2",
           amount_received: 8000,
           currency: "usd",
-          metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceId },
+          metadata: {
+            freshbos_kind: "invoice",
+            freshbos_business: "primary",
+            invoice_source_id: invoiceId,
+          },
         },
       },
     };
@@ -411,7 +420,12 @@ describe("saving a card at Checkout", () => {
           currency: "usd",
           payment_intent: "pi_checkout_replace",
           customer: "cus_1",
-          metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceId, save_card: "1" },
+          metadata: {
+            freshbos_kind: "invoice",
+            freshbos_business: "primary",
+            invoice_source_id: invoiceId,
+            save_card: "1",
+          },
         },
       },
     };

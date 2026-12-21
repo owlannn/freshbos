@@ -73,6 +73,7 @@ export type QuickExpenseDraft = {
   clientSourceId: string;
   projectSourceId: string;
   billable: boolean;
+  isPersonal?: boolean;
   receipt: { fileSourceId: string; url: string; filename: string; mediaType: string } | null;
 };
 
@@ -200,6 +201,7 @@ export function duplicateExpenseBody(expense: Row, taxes: Row[], date: string): 
     clientSourceId: text(expense.client_source_id),
     projectSourceId: text(expense.project_source_id),
     billable: Boolean(Number(expense.billable ?? 0)),
+    isPersonal: Boolean(Number(expense.is_personal ?? expense.isPersonal ?? 0)),
     markupPercent: Number(expense.markup_percent ?? 0) || 0,
   };
   ordered.forEach((t, i) => {

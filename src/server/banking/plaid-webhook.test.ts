@@ -197,6 +197,9 @@ describe("Plaid webhook events", () => {
       ["connected", null, true],
       ["connected", null, true],
     ]);
+    // The Audit Log records each repaired account once (#976).
+    const restored = events.filter((e) => e.type === "banking.connection_restored");
+    expect(restored.map((e) => e.payload.connectionSourceId)).toEqual(["plaid-acc1", "plaid-acc2"]);
   });
 
   it("PENDING_EXPIRATION warns once and keeps syncing", () => {

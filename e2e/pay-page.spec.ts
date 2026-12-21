@@ -4,6 +4,141 @@ import { clientBrowser, enableStripe, MOCK_STRIPE, NO_MOCK_STRIPE } from "./stri
 /** The client's pay page: amounts it won't charge as typed, and coming back from Checkout (#701). */
 test.skip(!MOCK_STRIPE, NO_MOCK_STRIPE);
 
+test("estimate deposit and full payment share one Checkout until Back", async ({ browser }) => {
+  const { page, context } = await clientBrowser(browser);
+  await page.route("**/api/public/estimates/design", (route) =>
+    route.fulfill({
+      json: {
+        data: {
+          estimate: { status: "accepted", amount: "80.00", currencyCode: "USD" },
+          deposit: { due: "20.00", amount: "20.00", status: "due", payable: true },
+        },
+      },
+    }),
+  );
+  await page.route("**/api/public/estimates/design/viewed", (route) => route.fulfill({ json: {} }));
+  const payments: string[] = [];
+  await page.route("**/api/public/estimates/design/checkout", (route) => {
+    payments.push(route.request().postDataJSON().pay);
+    return route.fulfill({ json: { url: "#checkout-held" } });
+  });
+  await page.goto("/view/estimate/design");
+  const pay = page.getByRole("button", { name: /^Pay (deposit|in full)/ });
+  await expect(pay).toHaveCount(3);
+  await pay.evaluateAll((buttons) => {
+    for (const button of buttons) (button as HTMLButtonElement).click();
+  });
+  await expect(page).toHaveURL(/#checkout-held$/);
+  const full = page.getByRole("button", { name: /Pay in full/ });
+  await expect(full).toBeDisabled();
+  expect(payments).toEqual(["deposit"]);
+  await page.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })),
+  );
+  await full.click();
+  await expect.poll(() => payments).toEqual(["deposit", "full"]);
+  await context.close();
+});
+
+test("submitting a checkout link twice starts one request and allows a retry", async ({
+  browser,
+}) => {
+  const { page, context } = await clientBrowser(browser);
+  await page.route("**/api/public/checkout-links/design", (route) =>
+    route.fulfill({ json: { data: { name: "Design", amount: "80.00", currencyCode: "USD" } } }),
+  );
+  let checkouts = 0;
+  await page.route("**/api/public/checkout-links/design/checkout", (route) => {
+    checkouts++;
+    return route.fulfill({ status: 500, json: {} });
+  });
+  await page.goto("/checkout/design");
+  await page.getByLabel("Full name").fill("Jane Client");
+  await page.getByLabel("Email").fill("jane@example.com");
+  await page.locator("form").evaluate((form: HTMLFormElement) => {
+    form.requestSubmit();
+    form.requestSubmit();
+  });
+  await expect(page.getByRole("alert")).toBeVisible();
+  expect(checkouts).toBe(1);
+  await page.getByRole("button", { name: /Continue to payment/ }).click();
+  await expect.poll(() => checkouts).toBe(2);
+  await context.close();
+});
+
+test("a checkout link's tip explains its one error and holds Continue until corrected", async ({
+  browser,
+}) => {
+  const { page, context } = await clientBrowser(browser);
+  await page.route("**/api/public/checkout-links/tips", (route) =>
+    route.fulfill({
+      json: { data: { name: "Design", amount: "100.00", currencyCode: "USD", allowTips: true } },
+    }),
+  );
+  await page.goto("/checkout/tips");
+  const tip = page.getByLabel("Add a tip (optional)");
+  const pay = page.getByRole("button", { name: /Continue to payment/ });
+  const alerts = page.getByRole("alert");
+  await tip.fill("2.555");
+  await expect(alerts).toHaveText("Up to 2 decimals.");
+  await expect(pay).toBeDisabled();
+  await expect(pay).toHaveText("Continue to payment");
+  await tip.fill("1000001");
+  await expect(alerts).toHaveText("Enter a tip up to $1,000,000.00.");
+  await expect(tip).toHaveAccessibleDescription("Enter a tip up to $1,000,000.00.");
+  await expect(tip).toHaveAttribute("aria-invalid", "true");
+  await expect(pay).toBeDisabled();
+  await tip.fill("-5");
+  await expect(alerts).toHaveText("This amount can't be negative.");
+  await expect(pay).toBeDisabled();
+  await tip.fill("2");
+  await expect(alerts).toHaveCount(0);
+  await expect(pay).toHaveText("Continue to payment · $102.00");
+  await expect(pay).toBeEnabled();
+  await context.close();
+});
+
+test("amount and tip explain their own errors until both are corrected", async ({
+  page,
+  browser,
+}) => {
+  await enableStripe(page);
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 200, { allowPartialPayments: true });
+  const { url } = await api(page, "GET", `/api/invoices/${invoice.sourceId}/share-link`);
+  const buyer = await clientBrowser(browser);
+  await buyer.page.route(/\/api\/public\/invoices\/[^/]+$/, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.data.paymentOptions.allowTips = true;
+    await route.fulfill({ response, json: body });
+  });
+  await buyer.page.goto(url);
+  const amount = buyer.page.getByLabel("Amount to pay");
+  const tip = buyer.page.getByLabel("Add a tip");
+  const pay = buyer.page.locator(".btn.primary").first();
+  const alerts = buyer.page.getByRole("alert");
+  await amount.fill("0.01");
+  await expect(amount).toHaveAccessibleDescription("Enter an amount between $0.50 and $200.00.");
+  await expect(tip).toHaveAccessibleDescription("");
+  await expect(pay).toBeDisabled();
+  await tip.fill("1000001");
+  await expect(tip).toHaveAccessibleDescription("Enter a tip up to $1,000,000.00.");
+  await expect(alerts).toHaveCount(2);
+  await amount.fill("25");
+  await expect(amount).toHaveAccessibleDescription("");
+  await expect(alerts).toHaveText("Enter a tip up to $1,000,000.00.");
+  await expect(pay).toBeDisabled();
+  await tip.fill("2.555");
+  await expect(alerts).toHaveText("Up to 2 decimals.");
+  await expect(pay).toBeDisabled();
+  await tip.fill("2");
+  await expect(alerts).toHaveCount(0);
+  await expect(pay).toHaveText("Pay $27.00");
+  await expect(pay).toBeEnabled();
+  await buyer.context.close();
+});
+
 test("a pasted amount with too many decimals stays and turns Pay off; Back from Checkout leaves Pay usable", async ({
   page,
   browser,

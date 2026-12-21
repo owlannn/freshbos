@@ -75,7 +75,12 @@ export function loadReportRefunds(db: DatabaseClient): ReportRefunds {
   const refunded = db
     .select({ sourceId: payments.sourceId, amount: payments.amount, rawJson: payments.rawJson })
     .from(payments)
-    .where(isNotNull(sql`json_extract(${payments.rawJson}, '$.stripe_refunds')`))
+    // A row whose raw JSON is malformed has no refunds (json_extract would throw on it).
+    .where(
+      isNotNull(
+        sql`case when json_valid(${payments.rawJson}) then json_extract(${payments.rawJson}, '$.stripe_refunds') end`,
+      ),
+    )
     .all()
     .map((p) => ({ ...p, refunds: succeededRefunds(p.rawJson) }))
     .filter((p) => p.refunds.length > 0);

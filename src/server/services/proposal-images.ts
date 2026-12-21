@@ -3,16 +3,43 @@
  * (`<img data-file-id="…">`). The share page reads them through a token route that serves only the
  * files the estimate's sections refer to; the binary PDF embeds the PNG and JPEG ones.
  */
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { estimates, files } from "../../db/schema";
+import { estimates, fileLinks, files } from "../../db/schema";
+import { INLINE_IMAGE_RELATION } from "../repositories/files";
 import { proposalSectionFileIds } from "../../shared/rich-text";
 import type { FileStorage } from "../file-storage";
 import { INLINE_SAFE_TYPES } from "../file-storage";
 import { pdfImageFrom } from "./pdf-image";
 import type { PdfImage } from "./pdf-image";
 
-type EstimateLike = { proposalSectionsJson?: unknown; rawJson?: unknown };
+type EstimateLike = { sourceId?: string | null; proposalSectionsJson?: unknown; rawJson?: unknown };
+
+/**
+ * The sections a create or update body sets, under any of the keys the repository reads
+ * (src/server/repositories/resources.ts). Undefined when it doesn't set them.
+ */
+export function proposalSectionsInput(body: Record<string, unknown>): unknown {
+  return body.proposalSections ?? body.proposal_sections ?? body.proposalSectionsJson;
+}
+
+/** Whether the estimate's text may show the file: saving linked it (relation `inline-image`). */
+function linkedToEstimate(db: DatabaseClient, estimateSourceId: string, fileSourceId: string) {
+  return Boolean(
+    db
+      .select({ id: fileLinks.id })
+      .from(fileLinks)
+      .where(
+        and(
+          eq(fileLinks.fileSourceId, fileSourceId),
+          eq(fileLinks.entityType, "estimate"),
+          eq(fileLinks.entitySourceId, estimateSourceId),
+          eq(fileLinks.relation, INLINE_IMAGE_RELATION),
+        ),
+      )
+      .get(),
+  );
+}
 
 /** The stored sections of an estimate (column first, then the raw record). */
 export function storedProposalSections(est: EstimateLike): unknown {
@@ -37,7 +64,8 @@ async function readAll(body: Uint8Array | ReadableStream): Promise<Uint8Array> {
 
 /**
  * The bytes of an image a proposal's sections refer to, or null when the file isn't referenced,
- * isn't an inline-safe image, or is missing. Only keys from the database are read.
+ * isn't linked to the estimate, isn't an inline-safe image, or is missing. Only keys from the
+ * database are read.
  */
 export async function readProposalImage(
   db: DatabaseClient,
@@ -46,6 +74,7 @@ export async function readProposalImage(
   fileSourceId: string,
 ): Promise<{ bytes: Uint8Array; mediaType: string; filename: string } | null> {
   if (!proposalImageIds(est).includes(fileSourceId)) return null;
+  if (!est.sourceId || !linkedToEstimate(db, est.sourceId, fileSourceId)) return null;
   const row = db.select().from(files).where(eq(files.sourceId, fileSourceId)).get();
   const mediaType = row?.mediaType === "image/jpg" ? "image/jpeg" : (row?.mediaType ?? "");
   if (!row?.localPath || !mediaType.startsWith("image/") || !INLINE_SAFE_TYPES.has(mediaType)) {

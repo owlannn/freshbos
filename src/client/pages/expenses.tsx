@@ -35,6 +35,8 @@ import {
   ensureOk,
   apiGet,
   apiSend,
+  invalidateFinancialViews,
+  invalidateResource,
   useCreateResource,
   useDeleteResource,
   useExpenses,
@@ -46,6 +48,8 @@ import {
 import type { ExpenseRow, GenericRow } from "../lib/api";
 import { fetchClientNames, useClientNames } from "../lib/client-picker";
 import { ClientPicker } from "../components/client-picker";
+import { FreeTextCombobox } from "../components/inputs";
+import type { Option } from "../components/inputs";
 import {
   CategoryIcon,
   ListTable as DataTable,
@@ -57,6 +61,8 @@ import {
 import type { ListColumn, ListServerQuery } from "../components/kit";
 import type { ExpenseListRow } from "../../shared/expense-list";
 import { Dropdown, PageHeader, StatusBadge } from "../components/ui";
+import { Field, focusFirstInvalid } from "../components/form-bits";
+import { isValidEmail } from "./settings/options";
 import { FileButton } from "../components/inputs";
 import { CameraCaptureButton } from "../components/camera-capture";
 import { useToast } from "../components/toast";
@@ -65,6 +71,8 @@ import { exportCsv, parseCsv, readFileText } from "../lib/csv";
 import { defaultCurrency, formatDate, money, moneyWithCode } from "../lib/format";
 import { validateExpenseListSearch } from "../lib/expense-search";
 import type { ExpenseListSearch } from "../lib/expense-search";
+import { AGING_RANGES } from "../lib/bill-search";
+import type { BillListSearch, BillStatusFilter } from "../lib/bill-search";
 import { useBusinessProfile, useToday } from "../lib/business";
 import { fromMinor, toMinor } from "../../shared/business";
 import {
@@ -105,6 +113,11 @@ import { SafePdfFrame } from "./ops/FilePreview";
 import { BillDocuments, useBillForm } from "./bill-form";
 import { BillPaymentsToReview } from "./bill-payments-review";
 import { expenseVendorMatches, vendorContactName } from "./bill-vendors";
+import {
+  CREATE_TAX,
+  CreateTaxModal,
+  useInlineCreateTax,
+} from "../components/kit/paper-editor-modals";
 import { ExpensesSubTabs } from "./recurring-expenses";
 import { useAccountMappingOptions } from "./reporting/chart-of-accounts";
 import {
@@ -194,7 +207,7 @@ function useUpdateExpenseItem() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["expenses"] });
       qc.invalidateQueries({ queryKey: ["expense-detail"] });
-      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      void invalidateFinancialViews(qc);
     },
   });
 }
@@ -207,7 +220,7 @@ function useDeleteExpenseItem() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["expenses"] });
       qc.invalidateQueries({ queryKey: ["expense-detail"] });
-      qc.invalidateQueries({ queryKey: ["dashboard"] });
+      void invalidateFinancialViews(qc);
     },
   });
 }
@@ -247,10 +260,12 @@ function LocalModal({
             alignItems: "center",
             justifyContent: "space-between",
             padding: "16px 20px",
-            borderBottom: "1px solid #e2e8f0",
+            borderBottom: "1px solid var(--border)",
           }}
         >
-          <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: "#0f172a" }}>{title}</h3>
+          <h3 style={{ margin: 0, fontSize: 17, fontWeight: 700, color: "var(--text)" }}>
+            {title}
+          </h3>
           <button type="button" className="btn ghost sm" onClick={onClose} aria-label="Close">
             <X size={16} />
           </button>
@@ -264,8 +279,8 @@ function LocalModal({
               justifyContent: "flex-end",
               gap: 8,
               padding: "12px 20px",
-              borderTop: "1px solid #e2e8f0",
-              background: "#f8fafc",
+              borderTop: "1px solid var(--border)",
+              background: "var(--surface-subtle)",
             }}
           >
             {footer}
@@ -443,6 +458,7 @@ type BillCols = {
   vendorSourceId?: string | null;
   outstandingAmount?: string | null;
   paidAmount?: string | null;
+  visibilityState?: number | null;
 };
 
 function billCurrency(b: GenericRow): string {
@@ -549,6 +565,7 @@ type ExpenseListParams = {
   dateTo?: string;
   merchant?: string;
   currency?: string;
+  exact?: string;
 };
 
 /** What GET /api/expenses/page answers (src/server/ops/domain-list-pages.ts). */
@@ -591,7 +608,10 @@ function useExpensesPage(params: ExpenseListParams, table: ListServerQuery | nul
     enabled: table !== null,
     queryFn: () =>
       apiGet<{ data: ExpensesPageData }>(expensesPageUrl(params, table)).then((r) => r.data),
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, previousQuery) => {
+      const prevTable = previousQuery?.queryKey?.[3] as ListServerQuery | null | undefined;
+      return prevTable?.view === table?.view ? previous : undefined;
+    },
   });
 }
 
@@ -607,6 +627,8 @@ function listRowAsExpense(r: ExpenseListRow): ExpenseRow {
     date: r.date,
     client_source_id: r.clientSourceId,
     billable: r.billable,
+    is_personal: r.isPersonal ? 1 : 0,
+    isPersonal: r.isPersonal,
     has_receipt: r.hasReceipt,
     visibility_state: r.visibilityState,
     category_name: r.categoryName,
@@ -712,6 +734,9 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
   const [filterArchived, setFilterArchived] = useState(urlSearch.archived === "include");
   // One currency's expenses (the dashboard's Spending links pass the widget's currency, #636).
   const [filterCurrency, setFilterCurrency] = useState(urlSearch.currency ?? "");
+  // A report row's link (#1010 review): its category and merchant exactly. Changing either filter
+  // goes back to the usual matching.
+  const [filterExact, setFilterExact] = useState(urlSearch.exact === "1");
   const filtersInUrl = JSON.stringify([
     filterCategory,
     filterClient,
@@ -722,6 +747,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
     filterMerchant,
     filterArchived,
     filterCurrency,
+    filterExact,
   ]);
   const lastFiltersInUrl = useRef(filtersInUrl);
   useEffect(() => {
@@ -737,6 +763,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
       merchant: filterMerchant || undefined,
       archived: filterArchived ? "include" : undefined,
       currency: filterCurrency || undefined,
+      exact: filterExact ? "1" : undefined,
     });
     // filtersInUrl covers every filter read here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -773,6 +800,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
   // FreshBooks starts a new expense in the currency of the last one.
   const [newCurrency, setNewCurrency] = useState(() => lastExpenseCurrency(""));
   const [newBillable, setNewBillable] = useState(false);
+  const [newIsPersonal, setNewIsPersonal] = useState(false);
   const [newReceiptFile, setNewReceiptFile] = useState<File | null>(null);
   const inlineFileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -838,6 +866,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
     merchant: filterMerchant || undefined,
     archived: filterArchived ? "include" : undefined,
     currency: filterCurrency || undefined,
+    exact: filterExact ? "1" : undefined,
   };
   const expensesQuery = useExpensesPage(listFilters, expensesTable);
   const pageData = expensesQuery.data;
@@ -926,6 +955,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
       amount: amountNum,
       currency,
       billable: newBillable,
+      isPersonal: newIsPersonal,
       tax: taxObj ? { name: taxObj.name, percent: taxObj.percent } : null,
       taxAmount: taxNum,
       taxInclusive: newTaxInclusive,
@@ -960,6 +990,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
       }
     }
     await qc.invalidateQueries({ queryKey: ["expenses"] });
+    await invalidateFinancialViews(qc);
     if (receiptError) {
       toast(
         `Saved expense for ${newVendor.trim()}, but the receipt upload failed: ${receiptError}`,
@@ -979,6 +1010,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
     setNewClientId("");
     setNewProjectId("");
     setNewBillable(false);
+    setNewIsPersonal(false);
     setNewReceiptFile(null);
     setShowInlineNew(false);
   }
@@ -1019,12 +1051,17 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
       clientSourceId: newClientId,
       projectSourceId: newProjectId,
       billable: newBillable,
+      isPersonal: newIsPersonal,
       receipt,
     });
     navigate({ to: "/expenses/new", search: { draft: true } });
   }
 
   const merchantSuggestions = pageData?.merchants ?? [];
+  const merchantOptions: Option[] = useMemo(
+    () => merchantSuggestions.map((m) => ({ value: m, label: m })),
+    [merchantSuggestions],
+  );
   const quickProjectOptions = useMemo(
     () => expenseProjectsForClient(projectsQuery.data ?? [], newClientId, newProjectId),
     [projectsQuery.data, newClientId, newProjectId],
@@ -1068,6 +1105,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
       }>(`/api/expenses/${encodeURIComponent(expId(e))}`);
       await createExpense.mutateAsync(duplicateExpenseBody(data.expense, data.taxes ?? [], today));
       await qc.invalidateQueries({ queryKey: ["expenses"] });
+      await invalidateFinancialViews(qc);
       toast("Duplicated expense", "success");
     } catch (err) {
       toast(`Could not duplicate expense: ${(err as Error).message}`, "error");
@@ -1085,6 +1123,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
     const failed = results.filter((r) => r.status === "rejected");
     clear();
     await qc.invalidateQueries({ queryKey: ["expenses"] });
+    await invalidateFinancialViews(qc);
     if (failed.length)
       toast(
         `${verb} ${rows.length - failed.length} expense(s); ${failed.length} failed: ${((failed[0] as PromiseRejectedResult).reason as Error)?.message ?? ""}`,
@@ -1113,6 +1152,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
         tax: storedMoney(expTaxAmount(e), expCurrency(e)),
         currency: expCurrency(e),
         billable: e.billable ? "yes" : "no",
+        personal: (e.is_personal ?? e.isPersonal) ? "yes" : "no",
         status: expenseTableVisibility(e) === 0 ? "active" : "archived",
         source: expSourceLabel(e),
         has_receipt: expHasReceipt(e) ? "yes" : "no",
@@ -1168,7 +1208,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
         { ...plan.body, createDate: today },
       );
       clear();
-      await qc.invalidateQueries({ queryKey: ["expenses"] });
+      invalidateResource(qc, "invoices");
       const invoiceId = res.data?.sourceId;
       toast(`Invoice created for ${rows.length} expense(s)`, "success");
       if (invoiceId)
@@ -1183,6 +1223,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
       const n = await bulkUpdateExpenses(rows, { billable });
       clear();
       await qc.invalidateQueries({ queryKey: ["expenses"] });
+      await invalidateFinancialViews(qc);
       toast(`Marked ${n} expense(s) ${billable ? "billable" : "not billable"}`, "success");
     } catch (err) {
       toast((err as Error).message, "error");
@@ -1222,6 +1263,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                   {money(e.amount, expCurrency(e))} {expCurrency(e)}
                 </span>
                 {e.billable ? <StatusBadge status="Billable" /> : null}
+                {(e.is_personal ?? e.isPersonal) ? <StatusBadge status="Personal" /> : null}
               </NarrowRowSummary>
             </div>
           </div>
@@ -1252,7 +1294,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
             <button
               type="button"
               className="link-btn"
-              style={{ fontSize: 12, color: "#b45309", padding: 0 }}
+              style={{ fontSize: 12, color: "var(--amber)", padding: 0 }}
               onClick={(ev) => {
                 ev.stopPropagation();
                 setShowDuplicateModal(true);
@@ -1282,7 +1324,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
               className={clientName ? "ui-cell-sub" : "ui-cell-primary"}
               style={{
                 fontWeight: 400,
-                color: notes ? "#364758" : "var(--text-faint)",
+                color: notes ? "var(--text-secondary)" : "var(--text-faint)",
                 display: "-webkit-box",
                 WebkitLineClamp: 2,
                 WebkitBoxOrient: "vertical",
@@ -1306,6 +1348,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
         const hasRec = expHasReceipt(e);
         const taxLbl = expTaxLabel(e);
         const billable = Boolean(e.billable);
+        const isPersonal = Boolean(e.is_personal ?? e.isPersonal);
         return (
           <div
             style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10 }}
@@ -1323,7 +1366,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                   border: "none",
                   padding: 4,
                   cursor: "pointer",
-                  color: "#61758a",
+                  color: "var(--text-muted)",
                   display: "inline-flex",
                   alignItems: "center",
                 }}
@@ -1336,9 +1379,18 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                 {money(e.amount, expCurrency(e))} {expCurrency(e)}
               </div>
               {taxLbl && <div className="ui-cell-sub">{taxLbl}</div>}
-              {billable && (
-                <div style={{ marginTop: 2 }}>
-                  <StatusBadge status="Billable" />
+              {(billable || isPersonal) && (
+                <div
+                  style={{
+                    marginTop: 2,
+                    display: "inline-flex",
+                    gap: 4,
+                    justifyContent: "flex-end",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  {billable && <StatusBadge status="Billable" />}
+                  {isPersonal && <StatusBadge status="Personal" />}
                 </div>
               )}
             </div>
@@ -1479,7 +1531,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
             padding: 16,
             marginBottom: 16,
             border: "2px solid var(--accent)",
-            background: "#f8fbff",
+            background: "var(--surface-subtle)",
           }}
         >
           <div
@@ -1493,7 +1545,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
             <strong
               style={{
                 fontSize: 14,
-                color: "#0f172a",
+                color: "var(--text)",
                 display: "flex",
                 alignItems: "center",
                 gap: 8,
@@ -1515,21 +1567,14 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
           <div className="inline-expense-fields">
             <div className="field">
               <label htmlFor="inline-expense-merchant">Merchant *</label>
-              <input
+              <FreeTextCombobox
                 id="inline-expense-merchant"
-                className="input"
                 placeholder="e.g. Acme Supplies"
                 value={newVendor}
-                list="quick-expense-merchants"
-                autoComplete="off"
-                onChange={(e) => setNewVendor(e.target.value)}
+                options={merchantOptions}
+                onChange={(v) => setNewVendor(v)}
                 autoFocus
               />
-              <datalist id="quick-expense-merchants">
-                {merchantSuggestions.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
             </div>
 
             <div className="field">
@@ -1681,7 +1726,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
               justifyContent: "space-between",
               marginTop: 12,
               paddingTop: 10,
-              borderTop: "1px solid #e2e8f0",
+              borderTop: "1px solid var(--border)",
               flexWrap: "wrap",
               gap: 10,
             }}
@@ -1742,6 +1787,23 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                   onChange={(e) => setNewBillable(e.target.checked)}
                 />
                 Billable to client
+              </label>
+
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 13,
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={newIsPersonal}
+                  onChange={(e) => setNewIsPersonal(e.target.checked)}
+                />
+                Personal expense
               </label>
 
               <input
@@ -1812,18 +1874,18 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
-                background: "#fffbeb",
-                border: "1px solid #fde68a",
+                background: "var(--warning-bg)",
+                border: "1px solid var(--warning-border)",
                 borderLeft: "4px solid #f59e0b",
                 borderRadius: 6,
                 padding: "10px 14px",
                 marginBottom: 12,
                 fontSize: 13.5,
-                color: "#78350f",
+                color: "var(--warning-text)",
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <Info size={17} style={{ color: "#d97706", flexShrink: 0 }} />
+                <Info size={17} style={{ color: "var(--amber)", flexShrink: 0 }} />
                 <span>
                   You have <strong>{duplicateCount}</strong> potential duplicate{" "}
                   {duplicateCount === 1 ? "expense" : "expenses"}.{" "}
@@ -1853,7 +1915,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                   background: "none",
                   border: "none",
                   cursor: "pointer",
-                  color: "#92400e",
+                  color: "var(--amber)",
                   padding: 2,
                 }}
               >
@@ -1998,7 +2060,10 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                 id="expense-filter-merchant"
                 className="input"
                 value={filterMerchant}
-                onChange={(e) => setFilterMerchant(e.target.value)}
+                onChange={(e) => {
+                  setFilterMerchant(e.target.value);
+                  setFilterExact(false);
+                }}
                 placeholder="Any merchant"
               />
             </div>
@@ -2008,7 +2073,10 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                 id="expense-filter-category"
                 className="select"
                 value={filterCategory}
-                onChange={(e) => setFilterCategory(e.target.value)}
+                onChange={(e) => {
+                  setFilterCategory(e.target.value);
+                  setFilterExact(false);
+                }}
               >
                 <option value="">All Categories ({pickerCategories.items.length + 1})</option>
                 <option value={UNCATEGORIZED_LABEL}>{UNCATEGORIZED_LABEL}</option>
@@ -2124,6 +2192,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
                   setFilterMerchant("");
                   setFilterArchived(false);
                   setFilterCurrency("");
+                  setFilterExact(false);
                 }}
               >
                 Reset Filters
@@ -2197,7 +2266,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
         getVisibilityState={expenseTableVisibility}
         showArchivedToggle
         pageSizeDefault={30}
-        loading={expensesQuery.isLoading}
+        loading={expensesTable === null || expensesQuery.isLoading}
         loadError={expensesQuery.data ? undefined : expensesQuery.error}
         onRetry={() => void expensesQuery.refetch()}
         emptyMessage="No matching expenses found."
@@ -2331,11 +2400,11 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
               style={{
                 padding: 14,
                 marginBottom: 14,
-                border: "1px dashed #cbd5e1",
+                border: "1px dashed var(--border-strong)",
                 borderRadius: 8,
-                background: "#f8fafc",
+                background: "var(--surface-subtle)",
                 fontSize: 13.5,
-                color: "#475569",
+                color: "var(--text-muted)",
               }}
             >
               <p style={{ margin: "0 0 10px" }}>
@@ -2375,6 +2444,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
             usage={categoryUsage}
             onFilter={(name) => {
               setFilterCategory(name);
+              setFilterExact(false);
               setShowCategoriesModal(false);
             }}
           />
@@ -2414,6 +2484,7 @@ export function ExpensesPage({ openExpenseId }: { openExpenseId?: string } = {})
           onClose={() => setShowImportModal(false)}
           onImported={async (count) => {
             await qc.invalidateQueries({ queryKey: ["expenses"] });
+            await invalidateFinancialViews(qc);
             toast(`Imported ${count} expense(s) from CSV`, "success");
             setShowImportModal(false);
           }}
@@ -2496,6 +2567,7 @@ function ExpenseDetailReceiptDrawer({
   );
   const [clientSourceId, setClientSourceId] = useState(String(exp.client_source_id ?? ""));
   const [projectSourceId, setProjectSourceId] = useState(String(exp.project_source_id ?? ""));
+  const [isPersonal, setIsPersonal] = useState(Boolean(exp.is_personal ?? exp.isPersonal));
   const fieldId = useId();
   const idFor = (name: string) => `${fieldId}-${name}`;
   const projectChoices = useMemo(
@@ -2519,6 +2591,7 @@ function ExpenseDetailReceiptDrawer({
       setCategorySourceId(String(e.category_source_id ?? ""));
       setClientSourceId(String(e.client_source_id ?? ""));
       setProjectSourceId(String(e.project_source_id ?? ""));
+      setIsPersonal(Boolean(e.is_personal ?? e.isPersonal));
     }
   }, [detail]);
 
@@ -2627,6 +2700,7 @@ function ExpenseDetailReceiptDrawer({
           categorySourceId: categorySourceId || null,
           clientSourceId: clientSourceId || null,
           projectSourceId: projectSourceId || null,
+          isPersonal,
           ...taxPatch,
         },
       });
@@ -2694,8 +2768,8 @@ function ExpenseDetailReceiptDrawer({
         onClose={onClose}
         style={{
           width: "min(1140px, 95vw)",
-          height: "100vh",
-          background: "#ffffff",
+          height: "100dvh",
+          background: "var(--surface)",
           display: "flex",
           flexDirection: "column",
           boxShadow: "-12px 0 36px rgba(15, 23, 42, 0.22)",
@@ -2707,28 +2781,38 @@ function ExpenseDetailReceiptDrawer({
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
+            flexWrap: "wrap",
+            rowGap: 12,
             padding: "16px 24px",
-            borderBottom: "1px solid #e2e8f0",
-            background: "#f8fafc",
+            borderBottom: "1px solid var(--border)",
+            background: "var(--surface-subtle)",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ flex: "1 1 220px", display: "flex", alignItems: "center", gap: 12 }}>
             <CategoryIcon
               category={String(
                 detail?.category?.title ?? exp.category_name ?? "Uncategorized Expenses",
               )}
             />
             <div>
-              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "#0f172a" }}>
+              <h2
+                style={{
+                  margin: 0,
+                  fontSize: 18,
+                  fontWeight: 700,
+                  color: "var(--text)",
+                  overflowWrap: "anywhere",
+                }}
+              >
                 {vendor || "Expense Details"}
               </h2>
-              <div style={{ fontSize: 12.5, color: "#64748b" }}>
+              <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
                 Expense #{sourceId} · {expSourceLabel(exp)}
               </div>
             </div>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
             <button
               type="button"
               className="btn"
@@ -2795,20 +2879,13 @@ function ExpenseDetailReceiptDrawer({
         </div>
 
         {/* Split Body: Left = Editable Expense Fields, Right = Live Receipt Binary Viewer */}
-        <div
-          style={{
-            flex: 1,
-            display: "grid",
-            gridTemplateColumns: "440px 1fr",
-            overflow: "hidden",
-          }}
-        >
+        <div className="expense-detail-body">
           {/* Left Pane: Editable Expense Metadata */}
           <div
             style={{
               padding: 24,
               overflowY: "auto",
-              borderRight: "1px solid #e2e8f0",
+              borderRight: "1px solid var(--border)",
               display: "flex",
               flexDirection: "column",
               gap: 14,
@@ -2824,7 +2901,7 @@ function ExpenseDetailReceiptDrawer({
               />
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <div className="expense-detail-pair">
               <div className="field">
                 <label htmlFor={idFor("date")}>Date</label>
                 <DatePicker id={idFor("date")} value={date} onChange={(v) => setDate(v)} />
@@ -2879,13 +2956,20 @@ function ExpenseDetailReceiptDrawer({
             {/* Tax Breakdown Card */}
             <div
               style={{
-                background: "#f8fafc",
-                border: "1px solid #e2e8f0",
+                background: "var(--surface-subtle)",
+                border: "1px solid var(--border)",
                 borderRadius: 6,
                 padding: 12,
               }}
             >
-              <div style={{ fontSize: 12, fontWeight: 700, color: "#475569", marginBottom: 6 }}>
+              <div
+                style={{
+                  fontSize: 12,
+                  fontWeight: 700,
+                  color: "var(--text-muted)",
+                  marginBottom: 6,
+                }}
+              >
                 TAX BREAKDOWN
               </div>
               {shownTaxes.length > 0 ? (
@@ -2968,6 +3052,27 @@ function ExpenseDetailReceiptDrawer({
               </select>
             </div>
 
+            <div className="field">
+              <label
+                htmlFor={idFor("is-personal")}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 13,
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  id={idFor("is-personal")}
+                  type="checkbox"
+                  checked={isPersonal}
+                  onChange={(e) => setIsPersonal(e.target.checked)}
+                />
+                Personal expense (excluded from Profit &amp; Loss and Dashboard Spending)
+              </label>
+            </div>
+
             <RecordChangeHistory resource="expenses" sourceId={sourceId} version={detail ?? null} />
 
             {primaryAttachment && (
@@ -2975,11 +3080,11 @@ function ExpenseDetailReceiptDrawer({
                 style={{
                   marginTop: "auto",
                   padding: 12,
-                  background: "#f0fdf4",
-                  border: "1px solid #bbf7d0",
+                  background: "var(--green-soft)",
+                  border: "1px solid var(--green-border)",
                   borderRadius: 6,
                   fontSize: 12,
-                  color: "#166534",
+                  color: "var(--green)",
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700 }}>
@@ -3019,13 +3124,15 @@ function ExpenseDetailReceiptDrawer({
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
+                flexWrap: "wrap",
+                rowGap: 8,
                 padding: "10px 16px",
                 background: "#0f172a",
                 color: "#f8fafc",
                 fontSize: 13,
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                 <Paperclip size={15} style={{ color: "#38bdf8" }} />
                 <span
                   style={{
@@ -3053,7 +3160,7 @@ function ExpenseDetailReceiptDrawer({
                 )}
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                 {!isPdf && previewUrl && (
                   <>
                     <button
@@ -3133,7 +3240,7 @@ function ExpenseDetailReceiptDrawer({
                       width: "100%",
                       height: "100%",
                       border: "none",
-                      background: "#ffffff",
+                      background: "var(--surface)",
                     }}
                   />
                 ) : (
@@ -3152,7 +3259,7 @@ function ExpenseDetailReceiptDrawer({
                         maxHeight: "82vh",
                         borderRadius: 6,
                         boxShadow: "0 12px 32px rgba(0,0,0,0.45)",
-                        background: "#ffffff",
+                        background: "var(--surface)",
                       }}
                     />
                   </div>
@@ -3224,7 +3331,7 @@ function DuplicateExpensesModal({
         </button>
       }
     >
-      <p style={{ margin: "0 0 10px", fontSize: 13.5, color: "#475569" }}>
+      <p style={{ margin: "0 0 10px", fontSize: 13.5, color: "var(--text-muted)" }}>
         These expenses look like the same spending: the same amount and currency close together from
         the same or a similar merchant, or the same receipt file. Archive the copies you don&apos;t
         need, or keep them all.
@@ -3263,7 +3370,7 @@ function DuplicateExpensesModal({
         }}
       >
         {groups.length === 0 ? (
-          <div style={{ padding: 32, textAlign: "center", color: "#64748b" }}>
+          <div style={{ padding: 32, textAlign: "center", color: "var(--text-muted)" }}>
             All potential duplicates have been reviewed.
           </div>
         ) : (
@@ -3271,10 +3378,10 @@ function DuplicateExpensesModal({
             <div
               key={group.signature}
               style={{
-                border: "1px solid #e2e8f0",
+                border: "1px solid var(--border)",
                 borderRadius: 8,
                 padding: 14,
-                background: "#f8fafc",
+                background: "var(--surface-subtle)",
               }}
             >
               <div
@@ -3286,7 +3393,7 @@ function DuplicateExpensesModal({
                 }}
               >
                 <div>
-                  <div style={{ fontSize: 13, fontWeight: 700, color: "#0f172a" }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: "var(--text)" }}>
                     {formatDate(group.date)} · {money(group.amount, group.currency)}{" "}
                     {group.currency} · {group.items.length} expenses
                   </div>
@@ -3304,8 +3411,8 @@ function DuplicateExpensesModal({
                   <div
                     key={expId(item)}
                     style={{
-                      background: "#ffffff",
-                      border: "1px solid #cbd5e1",
+                      background: "var(--surface)",
+                      border: "1px solid var(--border-strong)",
                       borderRadius: 6,
                       padding: 10,
                       fontSize: 12.5,
@@ -3317,11 +3424,11 @@ function DuplicateExpensesModal({
                       <span>{item.vendor || "Unknown Merchant"}</span>
                       <span>{expHasReceipt(item) ? "📎 Has Receipt" : "No Receipt"}</span>
                     </div>
-                    <div style={{ color: "#64748b", marginTop: 2 }}>
+                    <div style={{ color: "var(--text-muted)", marginTop: 2 }}>
                       {expCategoryName(item, categoryMap)} · {expSourceLabel(item)}
                     </div>
                     {item.notes && (
-                      <div style={{ color: "#334155", marginTop: 4, fontSize: 12 }}>
+                      <div style={{ color: "var(--text-secondary)", marginTop: 4, fontSize: 12 }}>
                         {item.notes}
                       </div>
                     )}
@@ -3548,7 +3655,7 @@ function ImportExpensesCsvModal({
   const errorList = errors.length > 0 && (
     <ul
       style={{
-        color: "var(--red, #b91c1c)",
+        color: "var(--danger)",
         fontSize: 12.5,
         margin: "8px 0 0",
         paddingLeft: 18,
@@ -3586,7 +3693,7 @@ function ImportExpensesCsvModal({
       >
         <div style={{ fontSize: 13, marginBottom: 10 }} role="status">
           {preview.checkFailed ? (
-            <span style={{ color: "var(--red, #b91c1c)" }}>
+            <span style={{ color: "var(--danger)" }}>
               Couldn&apos;t check these rows for duplicates. Look them over before importing.
             </span>
           ) : preview.sensitivity === "off" ? (
@@ -3638,7 +3745,10 @@ function ImportExpensesCsvModal({
                 const hit = check?.book[0];
                 const useFile = check?.inFile && (!hit || check.inFile.score > (hit.score ?? 0));
                 return (
-                  <tr key={i} style={check?.score ? { background: "#fff7ed" } : undefined}>
+                  <tr
+                    key={i}
+                    style={check?.score ? { background: "var(--warning-bg)" } : undefined}
+                  >
                     <td>
                       <input
                         type="checkbox"
@@ -3850,8 +3960,10 @@ function ManageCategoryList({
             <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
               <CategoryIcon category={cat.name} />
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 500, color: "#1e293b" }}>{cat.name}</div>
-                <div style={{ fontSize: 12, color: "#64748b" }}>
+                <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--text)" }}>
+                  {cat.name}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
                   {count === 0 ? "No expenses" : `${count} expense${count === 1 ? "" : "s"}`}
                 </div>
               </div>
@@ -3922,7 +4034,12 @@ function ManageCategoryList({
                     );
                     return;
                   }
-                  if (!window.confirm(`Delete the "${cat.name}" category?`)) return;
+                  if (
+                    !window.confirm(
+                      `Delete the "${cat.name}" category? This cannot be undone (hide it instead if you may need it again).`,
+                    )
+                  )
+                    return;
                   try {
                     await remove.mutateAsync(cat.id);
                     toast(`Deleted "${cat.name}"`, "success");
@@ -3946,7 +4063,7 @@ function ManageCategoryList({
       <div className="category-manage-grid">{shown.map(row)}</div>
       {hidden.length > 0 && (
         <>
-          <h4 style={{ margin: "16px 0 8px", fontSize: 13, color: "#475569" }}>
+          <h4 style={{ margin: "16px 0 8px", fontSize: 13, color: "var(--text-muted)" }}>
             Hidden categories ({hidden.length}): not offered for new expenses
           </h4>
           <div className="category-manage-grid">{hidden.map(row)}</div>
@@ -4056,9 +4173,9 @@ const DUPLICATE_BADGE_STYLE = {
   borderRadius: 4,
   fontSize: 11,
   fontWeight: 600,
-  background: "#fef2f2",
-  color: "#b91c1c",
-  border: "1px solid #fecaca",
+  background: "var(--danger-bg)",
+  color: "var(--danger-text)",
+  border: "1px solid var(--danger-border)",
 } as const;
 
 const REVIEW_BADGE_STYLE = {
@@ -4066,9 +4183,9 @@ const REVIEW_BADGE_STYLE = {
   borderRadius: 4,
   fontSize: 11,
   fontWeight: 600,
-  background: "#fff7ed",
-  color: "#c2410c",
-  border: "1px solid #fed7aa",
+  background: "var(--warning-bg)",
+  color: "var(--warning-text)",
+  border: "1px solid var(--warning-border)",
 } as const;
 
 function UploadReceiptToExpenseModal({
@@ -4194,6 +4311,7 @@ function UploadReceiptToExpenseModal({
       });
       toast(`Saved expense for ${vendor}`, "success");
       await qc.invalidateQueries({ queryKey: ["expenses"] });
+      await invalidateFinancialViews(qc);
       onCreated();
     } catch (err) {
       toast(`Could not save expense: ${(err as Error).message}`, "error");
@@ -4329,6 +4447,7 @@ function UploadReceiptToExpenseModal({
       }
       await qc.invalidateQueries({ queryKey: ["expenses"] });
       await qc.invalidateQueries({ queryKey: ["files"] });
+      await invalidateFinancialViews(qc);
       onCreated();
     } finally {
       setBusy(false);
@@ -4519,7 +4638,23 @@ function UploadReceiptToExpenseModal({
 
 // ─── 2. BILLS PAGE (/bills) ───────────────────────────────────
 
-type BillListParams = { view: "active" | "archived" | "deleted"; status?: string };
+type BillListParams = {
+  view: "active" | "archived" | "deleted";
+  status?: string;
+  vendor?: string;
+  aging?: string;
+  from?: string;
+  to?: string;
+  currency?: string;
+};
+
+const BILL_STATUS_LABELS: Record<BillStatusFilter, string> = {
+  unpaid: "Unpaid",
+  overdue: "Overdue",
+  partial: "Partial",
+  paid: "Paid",
+  draft: "Draft",
+};
 
 /** What GET /api/bills/list answers (src/server/ops/domain-list-pages-documents.ts). */
 type BillsPageData = {
@@ -4528,6 +4663,8 @@ type BillsPageData = {
   total: number;
   /** Open bills per currency, in cents (src/shared/bill-list.ts). */
   totals: { outstanding: Record<string, number>; overdue: Record<string, number> };
+  /** Currencies present across all bills (for the Currency filter). */
+  currencies?: string[];
   /** Stored payments that pay no bill (#257), and the open bills to link them to. */
   review: { payments: GenericRow[]; bills: GenericRow[] };
 };
@@ -4602,7 +4739,51 @@ export function BillsPage() {
   // The saved bill open in the Edit Bill form.
   const [editingBill, setEditingBill] = useState<GenericRow | null>(null);
   const [activeBill, setActiveBill] = useState<GenericRow | null>(null);
-  const [statusFilter, setStatusFilter] = useState("");
+
+  // Filters live in the URL (validated by /bills validateSearch), so Accounts Payable Aging can
+  // link directly to a vendor's bills or aging bucket and filters survive a reload (#991).
+  const search = useSearch({ from: "/bills" });
+  const setSearch = (patch: Partial<BillListSearch>) =>
+    navigate({
+      to: "/bills",
+      search: (prev: BillListSearch) => {
+        const next: Record<string, unknown> = { ...prev, ...patch };
+        for (const key of Object.keys(next))
+          if (next[key] === undefined || next[key] === "") delete next[key];
+        return next as BillListSearch;
+      },
+      replace: true,
+    });
+  const tableUrlState = useMemo(
+    () => ({
+      q: search.q,
+      sort: search.sort,
+      dir: search.dir,
+      page: search.page,
+      per: search.per,
+      view: search.view,
+    }),
+    [search.q, search.sort, search.dir, search.page, search.per, search.view],
+  );
+  const vendorFilter = search.vendor ?? "";
+  const statusFilter = search.status ?? "";
+  const agingFilter = search.aging ?? "";
+  const agingLabel = AGING_RANGES.find((r) => r.key === agingFilter)?.label ?? "";
+  const fromFilter = search.from ?? "";
+  const toFilter = search.to ?? "";
+  const currencyFilter = search.currency ?? "";
+  const hasActiveFilters = Boolean(
+    vendorFilter || statusFilter || agingFilter || fromFilter || toFilter || currencyFilter,
+  );
+  const clearAllFilters = () =>
+    setSearch({
+      vendor: undefined,
+      status: undefined,
+      aging: undefined,
+      from: undefined,
+      to: undefined,
+      currency: undefined,
+    });
 
   // Payment recording state
   const [payAmount, setPayAmount] = useState("");
@@ -4614,8 +4795,13 @@ export function BillsPage() {
   // (src/server/ops/domain-list-pages-documents.ts, src/shared/bill-list.ts): never every bill.
   const [tableQuery, setTableQuery] = useState<ListServerQuery | null>(null);
   const listParams: BillListParams = {
-    view: tableQuery?.view ?? "active",
+    view: tableQuery?.view ?? search.view ?? "active",
     status: statusFilter || undefined,
+    vendor: vendorFilter || undefined,
+    aging: agingFilter || undefined,
+    from: fromFilter || undefined,
+    to: toFilter || undefined,
+    currency: currencyFilter || undefined,
   };
   const billsPage = useQuery({
     // Under ["resources", "bills"], so every bill change refreshes it.
@@ -4623,9 +4809,24 @@ export function BillsPage() {
     enabled: tableQuery !== null,
     queryFn: () =>
       apiGet<{ data: BillsPageData }>(billsListUrl(listParams, tableQuery)).then((r) => r.data),
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, previousQuery) => {
+      const prevParams = previousQuery?.queryKey?.[3] as BillListParams | undefined;
+      return prevParams?.view === listParams.view ? previous : undefined;
+    },
   });
   const pageData = billsPage.data;
+  const usedCurrencies = useMemo(() => {
+    const set = new Set<string>([baseCurrency.toUpperCase(), ...(pageData?.currencies ?? [])]);
+    if (currencyFilter) set.add(currencyFilter.toUpperCase());
+    return Array.from(set).sort();
+  }, [baseCurrency, pageData?.currencies, currencyFilter]);
+  const vendorOptions = useMemo(
+    () =>
+      [...(vendorsQuery.data ?? [])]
+        .map((v) => ({ id: v.sourceId, name: String(v.title ?? v.sourceId) }))
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    [vendorsQuery.data],
+  );
   /** Every bill matching the list's filters, as the few fields it filters on. */
   const allMatching = () =>
     apiGet<{ data: { rows: GenericRow[] } }>(
@@ -4683,6 +4884,8 @@ export function BillsPage() {
       return;
     }
     await qc.invalidateQueries({ queryKey: ["resources", "bills"] });
+    await qc.invalidateQueries({ queryKey: ["resources", "billPayments"] });
+    await invalidateFinancialViews(qc);
     toast(
       `Recorded ${money(fromMinor(payMills, 3), billCurrency(bill))} payment on bill`,
       "success",
@@ -4707,6 +4910,13 @@ export function BillsPage() {
             <div className="ui-cell-primary">{billVendorName(b)}</div>
             <div className="ui-cell-sub">
               {String(raw.bill_number ?? b.sourceNumber ?? b.sourceId)}
+              {/* Archived bills still owed show in the unpaid/overdue/aging drill-down (#991). */}
+              {Number((b as unknown as BillCols).visibilityState ?? 0) === 2 &&
+                listParams.view === "active" && (
+                  <span style={{ marginLeft: 6 }}>
+                    <StatusBadge status="Archived" />
+                  </span>
+                )}
             </div>
           </div>
         );
@@ -4845,21 +5055,55 @@ export function BillsPage() {
           Manage your unpaid Bills here ⤵
         </div>
 
-        <div style={{ textAlign: "center" }}>
+        <button
+          type="button"
+          onClick={() =>
+            setSearch({
+              status: statusFilter === "overdue" ? undefined : "overdue",
+              aging: undefined,
+            })
+          }
+          style={{
+            textAlign: "center",
+            background: statusFilter === "overdue" ? "var(--accent-soft)" : "transparent",
+            border: "none",
+            borderRadius: 8,
+            padding: "10px 16px",
+            cursor: "pointer",
+          }}
+        >
           <div style={{ fontSize: 34, fontWeight: 700, color: "var(--accent)" }}>
             {formatCurrencyTotals(kpis.overdue, baseCurrency)}
           </div>
-          <div style={{ fontSize: 13, color: "#64748b", marginTop: 2 }}>overdue</div>
-        </div>
+          <div style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 2 }}>overdue</div>
+        </button>
 
-        <div style={{ width: 1, height: 48, background: "#e2e8f0" }} />
+        <div style={{ width: 1, height: 48, background: "var(--surface-muted)" }} />
 
-        <div style={{ textAlign: "center" }}>
+        <button
+          type="button"
+          onClick={() =>
+            setSearch({
+              status: statusFilter === "unpaid" ? undefined : "unpaid",
+              aging: undefined,
+            })
+          }
+          style={{
+            textAlign: "center",
+            background: statusFilter === "unpaid" ? "var(--accent-soft)" : "transparent",
+            border: "none",
+            borderRadius: 8,
+            padding: "10px 16px",
+            cursor: "pointer",
+          }}
+        >
           <div style={{ fontSize: 34, fontWeight: 700, color: "var(--accent)" }}>
             {formatCurrencyTotals(kpis.outstanding, baseCurrency)}
           </div>
-          <div style={{ fontSize: 13, color: "#64748b", marginTop: 2 }}>total outstanding</div>
-        </div>
+          <div style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 2 }}>
+            total outstanding
+          </div>
+        </button>
       </div>
 
       {/* Onboarding Banner */}
@@ -4895,6 +5139,44 @@ export function BillsPage() {
         }}
       />
 
+      {/* Active URL filter chips (e.g. when opened from Accounts Payable Aging, #991) */}
+      {hasActiveFilters && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 8,
+            marginBottom: 12,
+          }}
+        >
+          {vendorFilter && (
+            <span className="badge blue">
+              Vendor: {vendorNameById.get(vendorFilter) || vendorFilter}
+            </span>
+          )}
+          {agingFilter && <span className="badge blue">{agingLabel} overdue</span>}
+          {statusFilter && (
+            <span className="badge blue">
+              Status: {BILL_STATUS_LABELS[statusFilter] ?? statusFilter}
+            </span>
+          )}
+          {currencyFilter && <span className="badge blue">Currency: {currencyFilter}</span>}
+          {(fromFilter || toFilter) && (
+            <span className="badge blue">
+              {fromFilter && toFilter
+                ? `Issued ${formatDate(fromFilter)} – ${formatDate(toFilter)}`
+                : fromFilter
+                  ? `Issued from ${formatDate(fromFilter)}`
+                  : `Issued up to ${formatDate(toFilter)}`}
+            </span>
+          )}
+          <button type="button" className="btn ghost sm" onClick={clearAllFilters}>
+            Clear filters
+          </button>
+        </div>
+      )}
+
       {/* Bills Table */}
       <DataTable<GenericRow>
         title="All Bills"
@@ -4903,14 +5185,33 @@ export function BillsPage() {
         columns={columns}
         defaultSortKey="dates"
         rowKey={(b) => b.sourceId}
-        loading={billsPage.isLoading}
+        loading={tableQuery === null || billsPage.isLoading}
         loadError={billsPage.data ? undefined : billsPage.error}
         onRetry={() => void billsPage.refetch()}
         server={{
           total: pageData?.total ?? 0,
           onQueryChange: setTableQuery,
           selectAll: allMatching,
-          filters: { status: listParams.status },
+          filters: {
+            status: listParams.status,
+            vendor: listParams.vendor,
+            aging: listParams.aging,
+            from: listParams.from,
+            to: listParams.to,
+            currency: listParams.currency,
+          },
+        }}
+        urlState={{
+          values: tableUrlState,
+          onChange: (next) =>
+            void setSearch({
+              q: next.q,
+              sort: next.sort,
+              dir: next.dir,
+              page: next.page,
+              per: next.per,
+              view: next.view,
+            }),
         }}
         onRowClick={(b) => {
           setActiveBill(b);
@@ -4921,24 +5222,110 @@ export function BillsPage() {
         selectable
         searchPlaceholder="Search bills"
         advancedSearchContent={
-          <div style={{ display: "flex", gap: 12, alignItems: "end" }}>
-            <div className="field" style={{ width: 220 }}>
-              <label htmlFor="expense-adv-bill-status">Bill Status</label>
-              <select
-                id="expense-adv-bill-status"
-                className="select"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-              >
-                <option value="">All Statuses</option>
-                <option value="unpaid">Unpaid</option>
-                <option value="partial">Partial</option>
-                <option value="paid">Paid</option>
-              </select>
+          <div>
+            <div
+              className="adv-grid"
+              style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12 }}
+            >
+              <div className="field">
+                <label htmlFor="expense-adv-bill-vendor">Vendor</label>
+                <select
+                  id="expense-adv-bill-vendor"
+                  className="select"
+                  value={vendorFilter}
+                  onChange={(e) => setSearch({ vendor: e.target.value || undefined })}
+                >
+                  <option value="">All Vendors</option>
+                  {vendorOptions.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="expense-adv-bill-status">Bill Status</label>
+                <select
+                  id="expense-adv-bill-status"
+                  className="select"
+                  value={statusFilter}
+                  onChange={(e) => {
+                    const next = (e.target.value || undefined) as BillStatusFilter | undefined;
+                    setSearch({
+                      status: next,
+                      ...(next === "paid" || next === "draft" ? { aging: undefined } : {}),
+                    });
+                  }}
+                >
+                  <option value="">All Statuses</option>
+                  <option value="unpaid">Unpaid</option>
+                  <option value="overdue">Overdue</option>
+                  <option value="partial">Partial</option>
+                  <option value="paid">Paid</option>
+                  <option value="draft">Draft</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="expense-adv-bill-aging">Aging (Days Overdue)</label>
+                <select
+                  id="expense-adv-bill-aging"
+                  className="select"
+                  value={agingFilter}
+                  onChange={(e) =>
+                    setSearch({
+                      aging: (e.target.value || undefined) as BillListSearch["aging"],
+                      ...(e.target.value && (statusFilter === "paid" || statusFilter === "draft")
+                        ? { status: undefined }
+                        : {}),
+                    })
+                  }
+                >
+                  <option value="">All Ages</option>
+                  {AGING_RANGES.map((r) => (
+                    <option key={r.key} value={r.key}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="expense-adv-bill-currency">Currency</label>
+                <select
+                  id="expense-adv-bill-currency"
+                  className="select"
+                  value={currencyFilter}
+                  onChange={(e) => setSearch({ currency: e.target.value || undefined })}
+                >
+                  <option value="">All Currencies</option>
+                  {usedCurrencies.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>Issued Date From</label>
+                <DatePicker
+                  aria-label="Issued Date From"
+                  value={fromFilter}
+                  onChange={(v) => setSearch({ from: v || undefined })}
+                />
+              </div>
+              <div className="field">
+                <label>Issued Date To</label>
+                <DatePicker
+                  aria-label="Issued Date To"
+                  value={toFilter}
+                  onChange={(v) => setSearch({ to: v || undefined })}
+                />
+              </div>
             </div>
-            <button type="button" className="btn" onClick={() => setStatusFilter("")}>
-              Reset
-            </button>
+            <div className="toolbar" style={{ marginTop: 12, justifyContent: "flex-end" }}>
+              <button type="button" className="btn" onClick={clearAllFilters}>
+                Reset all
+              </button>
+            </div>
           </div>
         }
         onEditRow={(b) => setEditingBill(b)}
@@ -4986,7 +5373,11 @@ export function BillsPage() {
         }
         resourceLabel="Bills"
         showArchivedToggle
-        emptyMessage="No bills found. Click '+ New Bill' to record a vendor bill."
+        emptyMessage={
+          tableQuery?.search || hasActiveFilters || listParams.view !== "active"
+            ? undefined
+            : "No bills found. Click '+ New Bill' to record a vendor bill."
+        }
       />
 
       {/* New Bill and Edit Bill: the same form as /bills/new */}
@@ -5068,7 +5459,14 @@ export function BillsPage() {
 
               {activeBillPayments.length > 0 && (
                 <div style={{ marginTop: 12 }}>
-                  <div style={{ fontSize: 12, fontWeight: 700, color: "#64748b", marginBottom: 6 }}>
+                  <div
+                    style={{
+                      fontSize: 12,
+                      fontWeight: 700,
+                      color: "var(--text-muted)",
+                      marginBottom: 6,
+                    }}
+                  >
                     PAYMENT HISTORY
                   </div>
                   {activeBillPayments.map((p) => (
@@ -5079,7 +5477,7 @@ export function BillsPage() {
                         justifyContent: "space-between",
                         fontSize: 12.5,
                         padding: "4px 0",
-                        borderBottom: "1px solid #f1f5f9",
+                        borderBottom: "1px solid var(--border-subtle)",
                       }}
                     >
                       <span>
@@ -5160,27 +5558,34 @@ function BillSummary({ bill, vendorName }: { bill: GenericRow; vendorName: strin
         justifyContent: "space-between",
         gap: 12,
         padding: "6px 0",
-        borderBottom: "1px solid #f1f5f9",
+        borderBottom: "1px solid var(--border-subtle)",
       }}
     >
-      <span style={{ color: "#64748b" }}>{label}</span>
+      <span style={{ color: "var(--text-muted)" }}>{label}</span>
       <strong style={{ textAlign: "right" }}>{value}</strong>
     </div>
   );
   return (
     <div
       style={{
-        border: "1px solid #e2e8f0",
+        border: "1px solid var(--border)",
         borderRadius: 8,
         padding: 18,
-        background: "#fff",
+        background: "var(--surface)",
         fontSize: 13.5,
       }}
     >
-      <div style={{ fontSize: 12, fontWeight: 700, color: "#64748b", letterSpacing: "0.04em" }}>
+      <div
+        style={{
+          fontSize: 12,
+          fontWeight: 700,
+          color: "var(--text-muted)",
+          letterSpacing: "0.04em",
+        }}
+      >
         BILL FROM
       </div>
-      <div style={{ fontSize: 18, fontWeight: 700, color: "#0f172a", margin: "2px 0 14px" }}>
+      <div style={{ fontSize: 18, fontWeight: 700, color: "var(--text)", margin: "2px 0 14px" }}>
         {vendorName}
       </div>
       {row("Bill number", String(raw.bill_number ?? bill.sourceNumber ?? bill.sourceId))}
@@ -5196,7 +5601,7 @@ function BillSummary({ bill, vendorName }: { bill: GenericRow; vendorName: strin
       {row("Paid", money(paid, cur))}
       {row("Still owed", money(owed, cur))}
       {raw.notes ? (
-        <p style={{ margin: "12px 0 0", color: "#475569", whiteSpace: "pre-wrap" }}>
+        <p style={{ margin: "12px 0 0", color: "var(--text-muted)", whiteSpace: "pre-wrap" }}>
           {String(raw.notes)}
         </p>
       ) : null}
@@ -5228,6 +5633,9 @@ export function VendorsPage() {
   const createVendor = useCreateResource("billVendors");
   const updateVendor = useUpdateResource("billVendors");
   const deleteVendor = useDeleteResource("billVendors");
+  const taxesQuery = useResourceList<GenericRow>("taxes");
+  const { canCreateTax, createTax } = useInlineCreateTax();
+  const [creatingTaxSlot, setCreatingTaxSlot] = useState<1 | 2 | null>(null);
   const canDeleteVendors = useCanRequest()("DELETE", "/api/resources/billVendors/x");
   const baseCurrency = useBaseCurrency();
 
@@ -5241,10 +5649,36 @@ export function VendorsPage() {
   const [contactFirst, setContactFirst] = useState("");
   const [contactLast, setContactLast] = useState("");
   const [email, setEmail] = useState("");
+  const [initialEmail, setInitialEmail] = useState("");
+  const [vendorNameError, setVendorNameError] = useState<string | null>(null);
+  const [vendorEmailError, setVendorEmailError] = useState<string | null>(null);
   const [phone, setPhone] = useState("");
   const [accountNumber, setAccountNumber] = useState("");
   const [website, setWebsite] = useState("");
   const [currency, setCurrency] = useState("");
+  const [defaultTax1, setDefaultTax1] = useState("");
+  const [defaultTax2, setDefaultTax2] = useState("");
+
+  useEffect(() => {
+    if (vendorName.trim()) setVendorNameError(null);
+  }, [vendorName]);
+
+  useEffect(() => {
+    const trimmed = email.trim();
+    if (!trimmed || isValidEmail(trimmed) || (editingVendorId !== null && trimmed === initialEmail))
+      setVendorEmailError(null);
+  }, [email, editingVendorId, initialEmail]);
+
+  const vendorTaxOptions = useMemo(() => {
+    return (taxesQuery.data ?? [])
+      .map((t) => {
+        const raw = parseRaw(t);
+        const name = String(raw.name ?? t.title ?? "").trim();
+        const rate = raw.amount ?? t.amount;
+        return name ? { name, label: rate != null ? `${name} (${rate}%)` : name } : null;
+      })
+      .filter((o): o is { name: string; label: string } => Boolean(o));
+  }, [taxesQuery.data]);
 
   const vendors = vendorsQuery.data ?? [];
   const activeVendors = vendors.filter(
@@ -5306,33 +5740,53 @@ export function VendorsPage() {
     setContactFirst("");
     setContactLast("");
     setEmail("");
+    setInitialEmail("");
+    setVendorNameError(null);
+    setVendorEmailError(null);
     setPhone("");
     setAccountNumber("");
     setWebsite("");
     setCurrency("");
+    setDefaultTax1("");
+    setDefaultTax2("");
     setShowNewVendorModal(true);
   }
 
   /** Opens the vendor form filled in with this vendor's details, to edit them. */
   function openEditVendor(v: GenericRow) {
     const raw = parseRaw(v);
+    const rec = v as Record<string, unknown>;
     const [first = "", ...rest] = vendorContactName(v).split(/\s+/).filter(Boolean);
+    const storedEmail = String(
+      raw.primary_contact_email ?? (v as { email?: string | null }).email ?? "",
+    );
     setEditingVendorId(v.sourceId);
     setVendorName(String(v.title ?? raw.vendor_name ?? ""));
     setContactFirst(first);
     setContactLast(rest.join(" "));
-    setEmail(String(raw.primary_contact_email ?? (v as { email?: string | null }).email ?? ""));
+    setEmail(storedEmail);
+    setInitialEmail(storedEmail.trim());
+    setVendorNameError(null);
+    setVendorEmailError(null);
     setPhone(String(raw.phone ?? ""));
     setAccountNumber(String(raw.account_number ?? ""));
     setWebsite(String(raw.website ?? ""));
     setCurrency(String(raw.currency_code ?? v.currencyCode ?? ""));
+    setDefaultTax1(String(rec.defaultTax1 ?? raw.default_tax1 ?? ""));
+    setDefaultTax2(String(rec.defaultTax2 ?? raw.default_tax2 ?? ""));
     setActiveVendor(null);
     setShowNewVendorModal(true);
   }
 
   async function handleCreateVendor() {
-    if (!vendorName.trim()) {
-      toast("Vendor name is required", "error");
+    const trimmedName = vendorName.trim();
+    const trimmedEmail = email.trim();
+    const emailUnchanged = editingVendorId !== null && trimmedEmail === initialEmail;
+    const emailBad = Boolean(trimmedEmail) && !emailUnchanged && !isValidEmail(trimmedEmail);
+    setVendorNameError(trimmedName ? null : "Enter the vendor name.");
+    setVendorEmailError(emailBad ? "Enter a valid email address, like jane@example.com." : null);
+    if (!trimmedName || emailBad) {
+      focusFirstInvalid();
       return;
     }
     const contactName = [contactFirst.trim(), contactLast.trim()].filter(Boolean).join(" ");
@@ -5341,12 +5795,14 @@ export function VendorsPage() {
         await updateVendor.mutateAsync({
           sourceId: editingVendorId,
           body: {
-            name: vendorName.trim(),
+            name: trimmedName,
             primary_contact_name: contactName,
-            email: email.trim(),
+            email: trimmedEmail,
             phone: phone.trim(),
             account_number: accountNumber.trim(),
             website: website.trim(),
+            defaultTax1: defaultTax1 || null,
+            defaultTax2: defaultTax2 || null,
             ...(currency ? { currencyCode: currency } : {}),
           },
         });
@@ -5354,32 +5810,43 @@ export function VendorsPage() {
         toast(`Could not save the vendor: ${(err as Error).message}`, "error");
         return;
       }
-      toast(`Saved vendor ${vendorName.trim()}`, "success");
+      toast(`Saved vendor ${trimmedName}`, "success");
       setEditingVendorId(null);
       setShowNewVendorModal(false);
       return;
     }
-    await createVendor.mutateAsync({
-      title: vendorName.trim(),
-      vendor_name: vendorName.trim(),
-      primary_contact_name: contactName,
-      primary_contact_first_name: contactFirst.trim(),
-      primary_contact_last_name: contactLast.trim(),
-      primary_contact_email: email.trim(),
-      phone: phone.trim(),
-      account_number: accountNumber.trim(),
-      website: website.trim(),
-      currencyCode: currency || baseCurrency,
-      status: "active",
-    });
-    toast(`Created vendor ${vendorName}`, "success");
+    try {
+      await createVendor.mutateAsync({
+        title: trimmedName,
+        vendor_name: trimmedName,
+        primary_contact_name: contactName,
+        primary_contact_first_name: contactFirst.trim(),
+        primary_contact_last_name: contactLast.trim(),
+        email: trimmedEmail,
+        primary_contact_email: trimmedEmail,
+        phone: phone.trim(),
+        account_number: accountNumber.trim(),
+        website: website.trim(),
+        defaultTax1: defaultTax1 || null,
+        defaultTax2: defaultTax2 || null,
+        currencyCode: currency || baseCurrency,
+        status: "active",
+      });
+    } catch (err) {
+      toast(`Could not save the vendor: ${(err as Error).message}`, "error");
+      return;
+    }
+    toast(`Created vendor ${trimmedName}`, "success");
     setVendorName("");
     setContactFirst("");
     setContactLast("");
     setEmail("");
+    setInitialEmail("");
     setPhone("");
     setAccountNumber("");
     setWebsite("");
+    setDefaultTax1("");
+    setDefaultTax2("");
     setShowNewVendorModal(false);
   }
 
@@ -5524,14 +5991,14 @@ export function VendorsPage() {
           <div style={{ fontSize: 34, fontWeight: 700, color: "var(--accent)" }}>
             {formatCurrencyTotals(vendorTotals.overdue, baseCurrency)}
           </div>
-          <div style={{ fontSize: 13, color: "#64748b" }}>overdue</div>
+          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>overdue</div>
         </div>
-        <div style={{ width: 1, height: 48, background: "#e2e8f0" }} />
+        <div style={{ width: 1, height: 48, background: "var(--surface-muted)" }} />
         <div style={{ textAlign: "center" }}>
           <div style={{ fontSize: 34, fontWeight: 700, color: "var(--accent)" }}>
             {formatCurrencyTotals(vendorTotals.outstanding, baseCurrency)}
           </div>
-          <div style={{ fontSize: 13, color: "#64748b" }}>total outstanding</div>
+          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>total outstanding</div>
         </div>
       </div>
 
@@ -5562,7 +6029,7 @@ export function VendorsPage() {
             : async (v) => {
                 if (
                   !window.confirm(
-                    `Delete vendor ${String(v.title ?? "")}? Existing bills keep their vendor name.`,
+                    `Delete vendor ${String(v.title ?? "")}? Existing bills keep their vendor name. You can restore it from the deleted view.`,
                   )
                 )
                   return;
@@ -5616,14 +6083,15 @@ export function VendorsPage() {
           }
         >
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-            <div className="field" style={{ gridColumn: "1 / -1" }}>
-              <label>Vendor Name *</label>
-              <input
-                className="input"
-                placeholder="e.g. Acme Supplies"
-                value={vendorName}
-                onChange={(e) => setVendorName(e.target.value)}
-              />
+            <div style={{ gridColumn: "1 / -1" }}>
+              <Field label="Vendor Name" required error={vendorNameError}>
+                <input
+                  className="input"
+                  placeholder="e.g. Acme Supplies"
+                  value={vendorName}
+                  onChange={(e) => setVendorName(e.target.value)}
+                />
+              </Field>
             </div>
             <div className="field">
               <label>Contact First Name</label>
@@ -5641,15 +6109,14 @@ export function VendorsPage() {
                 onChange={(e) => setContactLast(e.target.value)}
               />
             </div>
-            <div className="field">
-              <label>Email</label>
+            <Field label="Email" error={vendorEmailError}>
               <input
                 type="email"
                 className="input"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
               />
-            </div>
+            </Field>
             <div className="field">
               <label>Phone Number</label>
               <input className="input" value={phone} onChange={(e) => setPhone(e.target.value)} />
@@ -5671,9 +6138,91 @@ export function VendorsPage() {
                 onChange={(e) => setWebsite(e.target.value)}
               />
             </div>
+            {(vendorTaxOptions.length > 0 || canCreateTax || defaultTax1 || defaultTax2) && (
+              <>
+                <div className="field">
+                  <label htmlFor="vendor-default-tax1">Default Tax 1</label>
+                  <select
+                    id="vendor-default-tax1"
+                    className="select"
+                    value={defaultTax1}
+                    onChange={(e) => {
+                      if (e.target.value === CREATE_TAX) {
+                        setCreatingTaxSlot(1);
+                        return;
+                      }
+                      setDefaultTax1(e.target.value);
+                      if (
+                        e.target.value &&
+                        e.target.value.toLowerCase() === defaultTax2.toLowerCase()
+                      )
+                        setDefaultTax2("");
+                    }}
+                  >
+                    <option value="">No default tax</option>
+                    {defaultTax1 &&
+                    !vendorTaxOptions.some(
+                      (t) => t.name.toLowerCase() === defaultTax1.toLowerCase(),
+                    ) ? (
+                      <option value={defaultTax1}>{defaultTax1}</option>
+                    ) : null}
+                    {vendorTaxOptions
+                      .filter((t) => t.name.toLowerCase() !== defaultTax2.toLowerCase())
+                      .map((t) => (
+                        <option key={t.name} value={t.name}>
+                          {t.label}
+                        </option>
+                      ))}
+                    {canCreateTax ? <option value={CREATE_TAX}>+ Create Tax</option> : null}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="vendor-default-tax2">Default Tax 2</label>
+                  <select
+                    id="vendor-default-tax2"
+                    className="select"
+                    value={defaultTax2}
+                    onChange={(e) => {
+                      if (e.target.value === CREATE_TAX) {
+                        setCreatingTaxSlot(2);
+                        return;
+                      }
+                      setDefaultTax2(e.target.value);
+                    }}
+                  >
+                    <option value="">No second default tax</option>
+                    {defaultTax2 &&
+                    !vendorTaxOptions.some(
+                      (t) => t.name.toLowerCase() === defaultTax2.toLowerCase(),
+                    ) ? (
+                      <option value={defaultTax2}>{defaultTax2}</option>
+                    ) : null}
+                    {vendorTaxOptions
+                      .filter((t) => t.name.toLowerCase() !== defaultTax1.toLowerCase())
+                      .map((t) => (
+                        <option key={t.name} value={t.name}>
+                          {t.label}
+                        </option>
+                      ))}
+                    {canCreateTax ? <option value={CREATE_TAX}>+ Create Tax</option> : null}
+                  </select>
+                </div>
+              </>
+            )}
           </div>
         </LocalModal>
       )}
+      {creatingTaxSlot && canCreateTax ? (
+        <CreateTaxModal
+          onClose={() => setCreatingTaxSlot(null)}
+          onSave={async (tax) => {
+            const created = await createTax(tax);
+            if (creatingTaxSlot === 1) setDefaultTax1(created.name);
+            else setDefaultTax2(created.name);
+            setCreatingTaxSlot(null);
+          }}
+        />
+      ) : null}
 
       {/* Vendor Detail Modal showing Linked Bills & Expenses */}
       {activeVendor && (
@@ -5703,7 +6252,7 @@ export function VendorsPage() {
             // minWidth 0 and wrapping keep a long email inside its own column.
             const info = (label: string, value: string) => (
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 12, color: "#64748b" }}>{label}</div>
+                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{label}</div>
                 <strong style={{ display: "block", overflowWrap: "anywhere" }}>
                   {value || "—"}
                 </strong>
@@ -5714,7 +6263,7 @@ export function VendorsPage() {
               justifyContent: "space-between",
               gap: 12,
               padding: "8px 0",
-              borderBottom: "1px solid #f1f5f9",
+              borderBottom: "1px solid var(--border-subtle)",
               fontSize: 13,
             } as const;
             return (
@@ -5724,7 +6273,7 @@ export function VendorsPage() {
                     display: "grid",
                     gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))",
                     gap: 12,
-                    background: "#f8fafc",
+                    background: "var(--surface-subtle)",
                     padding: 12,
                     borderRadius: 6,
                   }}
@@ -5740,6 +6289,16 @@ export function VendorsPage() {
                   )}
                   {info("Phone", String(vraw.phone ?? ""))}
                   {info("Account #", String(vraw.account_number ?? ""))}
+                  {(() => {
+                    const rec = activeVendor as Record<string, unknown>;
+                    const dt = [
+                      rec.defaultTax1 ?? vraw.default_tax1,
+                      rec.defaultTax2 ?? vraw.default_tax2,
+                    ]
+                      .map((x) => String(x ?? "").trim())
+                      .filter(Boolean);
+                    return dt.length > 0 ? info("Default Taxes", dt.join(", ")) : null;
+                  })()}
                   {info(
                     "Outstanding",
                     formatCurrencyTotals(vendorOutstanding(activeVendor), baseCurrency),
@@ -5866,9 +6425,20 @@ export function UploadsPage() {
     setUploading(true);
     let ok = 0;
     const failures: string[] = [];
+    // The same file uploaded before (FreshBooks warns): uploaded anyway, and said (#842).
+    const known = new Map(
+      allFiles.flatMap((f) =>
+        f.sha256 ? [[f.sha256, f.original_filename || "a file"] as const] : [],
+      ),
+    );
+    const repeats: string[] = [];
     for (const f of Array.from(fileList)) {
       try {
+        const sha = await sha256Hex(f);
+        const before = sha ? known.get(sha) : undefined;
+        if (before) repeats.push(before === f.name ? f.name : `${f.name} (same as ${before})`);
         await uploadFile(f);
+        if (sha) known.set(sha, f.name);
         ok++;
       } catch (err) {
         failures.push(`${f.name}: ${(err as Error).message}`);
@@ -5881,6 +6451,8 @@ export function UploadsPage() {
     } else {
       toast(`Uploaded ${ok} document(s)`, "success");
     }
+    if (repeats.length > 0)
+      toast(`Already uploaded before: ${repeats.join(", ")}. Check it isn't recorded twice.`);
     if (fileInputRef.current) fileInputRef.current.value = "";
   }
 
@@ -5899,8 +6471,8 @@ export function UploadsPage() {
                 width: 32,
                 height: 32,
                 borderRadius: 6,
-                background: isPdf ? "#fee2e2" : "#e0f2fe",
-                color: isPdf ? "#dc2626" : "#0284c7",
+                background: isPdf ? "var(--danger-bg)" : "var(--info-bg)",
+                color: isPdf ? "var(--danger-text)" : "var(--accent)",
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
@@ -5948,9 +6520,9 @@ export function UploadsPage() {
               borderRadius: 4,
               fontSize: 11,
               fontWeight: 700,
-              background: badge === "PDF" ? "#fef2f2" : "#f0f9ff",
-              color: badge === "PDF" ? "#b91c1c" : "#0369a1",
-              border: `1px solid ${badge === "PDF" ? "#fecaca" : "#bae6fd"}`,
+              background: badge === "PDF" ? "var(--danger-bg)" : "var(--info-bg)",
+              color: badge === "PDF" ? "var(--danger-text)" : "var(--blue-text)",
+              border: `1px solid ${badge === "PDF" ? "var(--danger-border)" : "var(--info-border)"}`,
             }}
           >
             {badge}
@@ -5982,7 +6554,7 @@ export function UploadsPage() {
           </div>
           <div
             className="ui-cell-sub"
-            style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "#15803d" }}
+            style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "var(--green)" }}
           >
             <CheckCircle2 size={12} />{" "}
             {f.storage_status === "downloaded" ? "Verified Local" : "Stored"}
@@ -6102,11 +6674,11 @@ export function UploadsPage() {
                   key={f.source_id}
                   onClick={() => setPreviewFile(f)}
                   style={{
-                    border: "1px solid #e2e8f0",
+                    border: "1px solid var(--border)",
                     borderRadius: 8,
                     overflow: "hidden",
                     cursor: "pointer",
-                    background: "#ffffff",
+                    background: "var(--surface)",
                     display: "flex",
                     flexDirection: "column",
                   }}
@@ -6114,7 +6686,7 @@ export function UploadsPage() {
                   <div
                     style={{
                       height: 150,
-                      background: "#f1f5f9",
+                      background: "var(--surface-muted)",
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "center",
@@ -6129,7 +6701,7 @@ export function UploadsPage() {
                         style={{ width: "100%", height: "100%", objectFit: "cover" }}
                       />
                     ) : (
-                      <div style={{ textAlign: "center", color: "#dc2626" }}>
+                      <div style={{ textAlign: "center", color: "var(--danger-text)" }}>
                         <FileText size={38} />
                         <div style={{ fontSize: 11, fontWeight: 700, marginTop: 4 }}>
                           PDF DOCUMENT
@@ -6142,7 +6714,7 @@ export function UploadsPage() {
                       style={{
                         fontSize: 12.5,
                         fontWeight: 600,
-                        color: "#0f172a",
+                        color: "var(--text)",
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -6150,7 +6722,7 @@ export function UploadsPage() {
                     >
                       {f.original_filename || f.source_id}
                     </div>
-                    <div style={{ fontSize: 11.5, color: "#64748b", marginTop: 2 }}>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2 }}>
                       {formatBytes(f.byte_length)} · {f.entity_type || "receipt"}
                     </div>
                   </div>
@@ -6273,7 +6845,7 @@ export function UploadsPage() {
               display: "flex",
               justifyContent: "space-between",
               fontSize: 12.5,
-              color: "#64748b",
+              color: "var(--text-muted)",
             }}
           >
             <span>
@@ -6303,7 +6875,12 @@ export function UploadsPage() {
               <SafePdfFrame
                 src={tabUrl(`/api/files/${encodeURIComponent(previewFile.source_id)}/content`)}
                 title={previewFile.original_filename ?? "PDF Preview"}
-                style={{ width: "100%", height: "100%", border: "none", background: "#fff" }}
+                style={{
+                  width: "100%",
+                  height: "100%",
+                  border: "none",
+                  background: "var(--surface)",
+                }}
               />
             ) : (
               <img
@@ -6346,4 +6923,14 @@ function clearReceiptParam() {
   if (!url.searchParams.has("receipt")) return;
   url.searchParams.delete("receipt");
   window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+}
+
+/** A file's SHA-256 as hex, as the server stores it (files.sha256); null where it can't be read. */
+async function sha256Hex(file: Blob): Promise<string | null> {
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return null;
+  }
 }

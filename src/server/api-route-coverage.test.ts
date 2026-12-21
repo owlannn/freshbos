@@ -14,20 +14,28 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vite-plus/test";
-import { checkApiEndpointPermission, normalizeApiPath } from "../shared/api-permissions";
+import {
+  BLOCKED_GENERIC_RESOURCES,
+  checkApiEndpointPermission,
+  normalizeApiPath,
+} from "../shared/api-permissions";
 import type { EndpointPermissions } from "../shared/api-permissions";
+import { allFreshBooksEndpoints } from "../shared/freshbooks-endpoints";
+import { ALL_RESOURCE_NAMES } from "./repositories/resources";
 import {
   ALL_CAPABILITY_KEYS,
   ALL_MODULE_KEYS,
   resolveMemberPermissions,
 } from "./services/auth-service";
 import { ops } from "./ops/index";
+import { createTestApp } from "./test-utils";
 
 const API_DIR = fileURLToPath(new URL("../routes/api", import.meta.url));
 
 /** Routes that never read a staff session, and why. */
 const PUBLIC_ROUTES: Record<string, string> = {
   "admin/export": "ADMIN_SEED_TOKEN or BACKUP_TOKEN bearer only",
+  "admin/export-file": "ADMIN_SEED_TOKEN or BACKUP_TOKEN bearer only",
   "admin/restore": "ADMIN_SEED_TOKEN bearer only",
   "admin/seed-r2/$": "ADMIN_SEED_TOKEN bearer only",
   "admin/seed-sql": "ADMIN_SEED_TOKEN bearer only",
@@ -41,6 +49,9 @@ const PUBLIC_ROUTES: Record<string, string> = {
   "auth/reset-password": "reset token is the credential",
   "auth/verify-token": "sign-in link token is the credential",
   "auth/verify-email": "the emailed confirmation link's token is the credential",
+  "auth/oidc/status": "public OIDC sign-in button state (enabled and provider name only)",
+  "auth/oidc/start": "initiates OIDC sign-in (or account linking when signed in)",
+  "auth/oidc/callback": "completes OIDC authorization code + PKCE callback",
   health: "liveness probe",
   "portal/agreements": "client portal session (its own auth)",
   "portal/agreements/$sourceId": "client portal session (its own auth)",
@@ -98,6 +109,8 @@ const PUBLIC_ROUTES: Record<string, string> = {
     "your own invitation: the directory says who you are, the business has your invited member record",
   "businesses/$businessId/decline":
     "your own invitation: the directory says who you are, the business has your invited member record",
+  "setup/offsite/list": "first-run setup off-site backup listing; SETUP_TOKEN or one-time code",
+  "setup/offsite/restore": "first-run setup off-site restore; SETUP_TOKEN or one-time code",
   "setup/status": "first-run setup state",
   "webhooks/paypal": "signature-verified webhook",
   "webhooks/plaid": "signature-verified webhook",
@@ -122,12 +135,15 @@ const routes: RouteInfo[] = listRouteFiles(API_DIR).map((file) => {
   const id = relative(API_DIR, file).replace(/\.ts$/, "").split(sep).join("/");
   const path = `/api/${id
     .split("/")
-    .map((segment) => (segment.startsWith("$") ? "x1" : segment))
+    // A resource name has to be a real one: any other name is refused.
+    .map((segment) =>
+      segment === "$resource" ? "invoices" : segment.startsWith("$") ? "x1" : segment,
+    )
     .join("/")}`;
   const methods = [
     ...new Set([...source.matchAll(/\b(GET|POST|PUT|PATCH|DELETE):/g)].map((m) => m[1]!)),
   ];
-  const opNames = [...source.matchAll(/call(?:DbList|Db|Op)\(\s*request,\s*"([^"]+)"/g)].map(
+  const opNames = [...source.matchAll(/call(?:DbList|DbPage|Db|Op)\(\s*request,\s*"([^"]+)"/g)].map(
     (m) => m[1]!,
   );
   return { id, path, methods, ops: opNames, source };
@@ -148,6 +164,54 @@ const nobody: EndpointPermissions = {
   ) as EndpointPermissions["capabilities"],
 };
 const admin = { ...resolveMemberPermissions("admin"), role: "admin" };
+
+describe("browser preflight", () => {
+  const origin = "https://client.example.com";
+  const headers = {
+    Origin: origin,
+    "Access-Control-Request-Method": "POST",
+    "Access-Control-Request-Headers": "content-type, x-freshbos-business",
+  };
+
+  it.for(["/api/expenses", "/api/auth/two-factor/verify-totp"])(
+    "allows business selection only from configured origins on %s",
+    async (path, { onTestFinished }) => {
+      const app = createTestApp({ allowedOrigins: [origin] });
+      onTestFinished(() => app.close());
+      const res = await app.request("OPTIONS", path, undefined, headers);
+      expect(res.status).toBe(204);
+      expect(res.headers.get("Access-Control-Allow-Origin")).toBe(origin);
+      expect(res.headers.get("Access-Control-Allow-Credentials")).toBe("true");
+      expect(res.headers.get("Access-Control-Allow-Headers")).toMatch(/x-freshbos-business/i);
+      expect(res.headers.get("Vary")).toContain("Origin");
+
+      const other = await app.request("OPTIONS", path, undefined, {
+        ...headers,
+        Origin: "https://other.example.com",
+      });
+      expect(other.headers.has("Access-Control-Allow-Origin")).toBe(false);
+    },
+  );
+
+  it("allows OAuth POSTs without cookies or business selection", async ({ onTestFinished }) => {
+    const app = createTestApp({ allowedOrigins: [origin] });
+    onTestFinished(() => app.close());
+    const res = await app.request("OPTIONS", "/api/auth/oauth2/token", undefined, headers);
+    expect(res.status).toBe(204);
+    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+    expect(res.headers.get("Access-Control-Allow-Methods")).toBe("POST");
+    expect(res.headers.get("Access-Control-Allow-Headers")).toBe("Content-Type, Authorization");
+    expect(res.headers.has("Access-Control-Allow-Credentials")).toBe(false);
+  });
+
+  it("returns a JSON error for invalid configuration", async ({ onTestFinished }) => {
+    const app = createTestApp({ appUrl: "invalid" });
+    onTestFinished(() => app.close());
+    const res = await app.request("OPTIONS", "/api/expenses", undefined, headers);
+    expect(res.status).toBe(500);
+    expect(res.json.error).toMatch(/server configuration error/i);
+  });
+});
 
 describe("API route access coverage", () => {
   it("finds the route files", () => {
@@ -179,6 +243,27 @@ describe("API route access coverage", () => {
     expect([...new Set(uncovered)]).toEqual([]);
   });
 
+  it("names every generic resource in api-permissions.ts, and refuses any other name", () => {
+    const names = new Set([
+      ...ALL_RESOURCE_NAMES,
+      "auditLogs",
+      // An import keeps FreshBooks records under these names, with or without a table of their own.
+      ...allFreshBooksEndpoints.map((e) => e.id),
+    ]);
+    for (const name of names) {
+      for (const path of [`/api/resources/${name}`, `/api/resources/${name}/x1`]) {
+        const check = checkApiEndpointPermission("GET", path, admin);
+        expect(check.fallback, path).toBeUndefined();
+        expect(check.allowed, path).toBe(!BLOCKED_GENERIC_RESOURCES.has(name));
+      }
+    }
+    for (const name of ["notAThing", "%2569nvoices", "clients%2Fx"])
+      expect(checkApiEndpointPermission("GET", `/api/resources/${name}`, admin)).toMatchObject({
+        allowed: false,
+        fallback: true,
+      });
+  });
+
   it("lists every route without a staff session in PUBLIC_ROUTES, with a reason", () => {
     const unlisted = routes
       .filter((r) => r.id !== "$" && r.id !== "auth/$" && !signedIn(r) && !PUBLIC_ROUTES[r.id])
@@ -206,6 +291,7 @@ describe("permission paths match the router's matching", () => {
   it.each([
     ["POST", "/api/clients/x/MERGE"],
     ["POST", "/api/clients/x/merge/"],
+    ["POST", "/api/clients/x/Dismiss-Duplicates/"],
     ["POST", "/api/clients/x/Portal-Invite"],
     ["POST", "/api/clients/x/CARD-REQUEST"],
     ["DELETE", "/api/clients/x/PORTAL-TEAM/y"],

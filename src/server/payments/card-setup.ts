@@ -18,6 +18,7 @@
  *   return to their account page, or the alarm (runCardSetupReconcileStep) when a webhook was missed.
  *   The `setup:<SetupIntent id>` marker makes it once-only.
  */
+import { BUSINESS_METADATA_KEY } from "../stripe";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { DatabaseClient, SqliteDatabase } from "../../db/client";
 import { clients, stripeCardSetups } from "../../db/schema";
@@ -276,6 +277,18 @@ export async function recordCardSetupIntent(
     .from(stripeCardSetups)
     .where(eq(stripeCardSetups.setupIntentId, setupIntentId))
     .get();
+  // A setup with no business named (#826): only one this business started (its row, by session or
+  // SetupIntent), never another business's client with the same id.
+  if (!row && !meta[BUSINESS_METADATA_KEY]) {
+    const bySession = opts.sessionId
+      ? db
+          .select({ id: stripeCardSetups.sessionId })
+          .from(stripeCardSetups)
+          .where(eq(stripeCardSetups.sessionId, opts.sessionId))
+          .get()
+      : undefined;
+    if (!bySession) return "ignored";
+  }
   const clientSourceId =
     row?.clientSourceId ?? (typeof meta.client_source_id === "string" ? meta.client_source_id : "");
   if (!clientSourceId) return "ignored";

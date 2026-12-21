@@ -3,6 +3,10 @@
  * a range. Keep in sync with AS_OF_REPORTS in src/server/repositories/reports.ts.
  */
 export const AS_OF_REPORT_IDS = new Set([
+  // Profitability (#971): each project's whole life up to the date, as in FreshBooks.
+  "project-profitability",
+  "profitability-summary",
+  "profitability-details",
   "balance-sheet",
   "trial-balance",
   "account-balances",

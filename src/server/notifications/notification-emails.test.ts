@@ -94,7 +94,11 @@ async function setup(opts: { email?: boolean; failSends?: number } = {}) {
         amount_total: cents,
         currency: "usd",
         payment_intent: `pi_${id}`,
-        metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceId },
+        metadata: {
+          freshbos_kind: "invoice",
+          freshbos_business: "primary",
+          invoice_source_id: invoiceId,
+        },
       },
     },
   });
@@ -526,11 +530,15 @@ describe("failed automatic payments", () => {
     expect((await s.webhook(failed("pi_x", 1))).status).toBe(200);
     expect((await s.webhook(failed("pi_x", 1))).status).toBe(200);
     await s.deliver();
-    expect(s.sends).toHaveLength(1);
-    expect(s.sends[0].subject).toBe("Failed Payment to Acme Inc.");
-    expect(s.sends[0].text).toContain("Your card was declined.");
-    expect(s.sends[0].text).toContain("We'll try Visa ending 4242 again on ");
-    expect(s.sends[0].text).toContain("Reason: Your card was declined.");
+    // The client, and the owner too, from the first failure (#834).
+    expect(s.sends).toHaveLength(2);
+    const first = s.sends.find((m) => m.subject === "Failed Payment to Acme Inc.")!;
+    expect(first.text).toContain("Your card was declined.");
+    expect(first.text).toContain("We'll try Visa ending 4242 again on ");
+    expect(first.text).toContain("Reason: Your card was declined.");
+    expect(s.sends.find((m) => m.subject.startsWith("Globex"))!.text).toContain(
+      "It will be tried again within 24 hours",
+    );
 
     // The retry (attempt 2) fails too: declined, the owner and the client hear about it.
     s.t.db
@@ -542,13 +550,13 @@ describe("failed automatic payments", () => {
       .run();
     expect((await s.webhook(failed("pi_y", 2))).status).toBe(200);
     await s.deliver();
-    expect(s.sends).toHaveLength(3);
-    const subjects = s.sends.slice(1).map((m) => m.subject);
+    expect(s.sends).toHaveLength(4);
+    const subjects = s.sends.slice(2).map((m) => m.subject);
     expect(subjects).toContain(
       `Globex has had an unsuccessful payment on invoice ${s.invoiceNumber(inv)}`,
     );
     expect(subjects).toContain("Failed Payment to Acme Inc.");
-    const owner = s.sends.slice(1).find((m) => m.subject.startsWith("Globex"))!;
+    const owner = s.sends.slice(2).find((m) => m.subject.startsWith("Globex"))!;
     expect(owner.text).toContain("Retry payment");
   });
 
@@ -574,7 +582,10 @@ describe("failed automatic payments", () => {
     });
     expect(res.status).toBe(200);
     await s.deliver();
-    expect(s.sends).toHaveLength(0);
+    // Only the owner hears (#834).
+    expect(s.sends.map((m) => m.subject)).toEqual([
+      `Globex has had an unsuccessful payment on invoice ${s.invoiceNumber(inv)}`,
+    ]);
   });
 });
 

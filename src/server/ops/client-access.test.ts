@@ -9,6 +9,7 @@
  */
 import { beforeAll, describe, expect, it } from "vite-plus/test";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
+import { opCaller } from "./domain-test-helpers";
 
 type App = ReturnType<typeof createTestApp>;
 let t: App;
@@ -271,6 +272,90 @@ describe("REST", () => {
         })
       ).status,
     ).toBe(404);
+    // Moving a visible time entry to a hidden client's project says the project wasn't found,
+    // not plain "Not found" (which the timer treats as the entry itself being deleted).
+    const acmeTime = await as("admin").request("POST", "/api/resources/timeEntries", {
+      clientSourceId: acme,
+      duration: 60,
+    });
+    const hiddenProjectMove = await as("admin").request(
+      "PUT",
+      `/api/resources/timeEntries/${acmeTime.json.data.sourceId}`,
+      { duration: 120, projectSourceId: globexProject },
+    );
+    expect(hiddenProjectMove.status).toBe(404);
+    expect(hiddenProjectMove.json.error).toBe("Project not found");
+    // Invoicing a visible project with a hidden client's time picked by id (an id no project has).
+    const hiddenTime = await as("owner").request("POST", "/api/resources/timeEntries", {
+      clientSourceId: globex,
+      duration: 3600,
+    });
+    t.sqlite
+      .prepare("UPDATE time_entries SET source_id = 'te-globex' WHERE source_id = ?")
+      .run(hiddenTime.json.data.sourceId);
+    const acmeProject = await as("owner").request("POST", "/api/resources/projects", {
+      title: "Acme Site",
+      clientSourceId: acme,
+    });
+    expect(
+      (
+        await as("admin").request(
+          "POST",
+          `/api/resources/projects/${acmeProject.json.data.sourceId}/actions/generate_invoice`,
+          { timeEntryIds: ["te-globex"], rate: 100, preview: true },
+        )
+      ).status,
+    ).toBe(404);
+    // A project with no client yet, invoiced to a hidden one.
+    const open = await as("owner").request("POST", "/api/resources/projects", { title: "Later" });
+    const openTime = await as("owner").request("POST", "/api/resources/timeEntries", {
+      projectSourceId: open.json.data.sourceId,
+      duration: 3600,
+    });
+    expect(
+      (
+        await as("admin").request(
+          "POST",
+          `/api/resources/projects/${open.json.data.sourceId}/actions/generate_invoice`,
+          {
+            clientSourceId: globex,
+            timeEntryIds: [openTime.json.data.sourceId],
+            rate: 100,
+            preview: true,
+          },
+        )
+      ).status,
+    ).toBe(404);
+  });
+
+  it("checks a client id with spaces around it as the client it names", async () => {
+    await as("owner").request("POST", "/api/resources/timeEntries", {
+      clientSourceId: globex,
+      duration: 3600,
+    });
+    // The manager sees every client but Globex: a padded id isn't on that list either.
+    const clientSourceId = ` ${globex} `;
+    expect(
+      (
+        await as("manager").request(
+          "POST",
+          "/api/resources/timeEntries/all/actions/generate_invoice",
+          { clientSourceId, rate: 100, preview: true },
+        )
+      ).status,
+    ).toBe(404);
+    for (const [resource, body] of [
+      ["invoices", { lines: [{ name: "Work", qty: 1, unitCost: 1 }] }],
+      ["expenses", { vendor: "Vendor", amount: 1 }],
+      ["projects", { title: "Project" }],
+      ["estimates", { lines: [{ name: "Work", qty: 1, unitCost: 1 }] }],
+    ] as const) {
+      const res = await as("manager").request("POST", `/api/resources/${resource}`, {
+        ...body,
+        clientSourceId,
+      });
+      expect(res.status, resource).toBe(404);
+    }
   });
 
   it("no credits, refunds or client emails for a hidden client", async () => {
@@ -305,6 +390,28 @@ describe("REST", () => {
       ).status,
     ).toBe(404);
     expect(outbox()).toBe(before);
+    // A blank clientSourceId: the statement's own client is the one checked.
+    expect(
+      (
+        await as("admin").request("POST", "/api/emails/send", {
+          toEmail: "client@example.com",
+          subject: "Statement",
+          entityType: "statement",
+          clientSourceId: "",
+          entitySourceId: globex,
+        })
+      ).status,
+    ).toBe(404);
+    // An id with spaces around it, which sendEmail trims.
+    expect(
+      (
+        await as("admin").request("POST", "/api/emails/send", {
+          toEmail: "client@example.com",
+          entityType: "invoice",
+          entitySourceId: ` ${globexInvoice} `,
+        })
+      ).status,
+    ).toBe(404);
   });
 
   it("hides documents, share links, attachments and statements", async () => {
@@ -313,6 +420,9 @@ describe("REST", () => {
       `/api/estimates/${globexEstimate}/pdf`,
       `/api/invoices/${globexInvoice}/attachments`,
       `/api/clients/${globex}/statement`,
+      // The Currency filter (#968) can't probe a hidden client's currencies: hidden first.
+      `/api/clients/${globex}/statement?format=json&currency=USD`,
+      `/api/clients/${globex}/statement?format=json&currency=JPY`,
       `/api/invoices/${globexInvoice}/share-link`,
       `/api/invoices/${globexInvoice}/charge`,
       `/api/invoices/${globexInvoice}/autopay`,
@@ -320,6 +430,17 @@ describe("REST", () => {
       expect((await as("admin").request("GET", path)).status, path).toBe(404);
     }
     expect((await as("admin").request("GET", `/api/invoices/${acmeInvoice}/pdf`)).status).toBe(200);
+    // A hidden client's project files, opened through /api/files.
+    const file = await opCaller(as("owner"))("POST", "/api/files/upload", "files.upload", {
+      filename: "brief.png",
+      bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2]),
+      entityType: "project",
+      entitySourceId: globexProject,
+      relation: "attachment",
+    });
+    expect(file.status).toBe(201);
+    const fileId = encodeURIComponent(file.json.data.sourceId as string);
+    expect((await as("admin").request("GET", `/api/files/${fileId}/content`)).status).toBe(404);
   });
 
   it("an employee sees the clients picked for them, read-only", async () => {

@@ -16,7 +16,6 @@
  * reports why and the caller carries on without it: nothing here ever blocks adding an expense.
  */
 import { chat } from "@tanstack/ai";
-import type { AnyTextAdapter, ContentPart } from "@tanstack/ai";
 import { z } from "zod";
 import type { DatabaseClient } from "../../db/client";
 import { moneyScale, parseLocalizedAmount, storedMoney, sumMoney } from "../../shared/money";
@@ -357,25 +356,11 @@ async function readWithWorkersAi(
   return parseJsonReply(reply);
 }
 
-async function textAdapter(cfg: ReceiptScanConfig): Promise<AnyTextAdapter> {
-  const key = cfg.apiKey ?? "";
-  switch (cfg.provider) {
-    case "openai": {
-      const { createOpenaiChat } = await import("@tanstack/ai-openai");
-      return createOpenaiChat(cfg.model as never, key) as unknown as AnyTextAdapter;
-    }
-    case "gemini": {
-      const { createGeminiChat } = await import("@tanstack/ai-gemini");
-      return createGeminiChat(cfg.model as never, key) as unknown as AnyTextAdapter;
-    }
-    case "openrouter": {
-      const { createOpenRouterText } = await import("@tanstack/ai-openrouter");
-      return createOpenRouterText(cfg.model as never, key) as unknown as AnyTextAdapter;
-    }
-    default:
-      throw new Error(`${AI_PROVIDERS[cfg.provider].label} can't read images.`);
-  }
-}
+/**
+ * Output cap for OpenAI, Gemini and OpenRouter scans. Their limits include
+ * reasoning tokens, so 400 could run out before any JSON was written.
+ */
+export const SCAN_MAX_TOKENS = 2000;
 
 async function readWithTanstack(
   cfg: ReceiptScanConfig,
@@ -384,13 +369,63 @@ async function readWithTanstack(
 ): Promise<unknown> {
   const { instructions, output } = PROMPTS[kind];
   const source = { type: "data" as const, value: toBase64(file.bytes), mimeType: file.mediaType };
-  const attachment: ContentPart =
-    file.mediaType === "application/pdf" ? { type: "document", source } : { type: "image", source };
-  return chat({
-    adapter: await textAdapter(cfg),
-    messages: [{ role: "user", content: [{ type: "text", text: instructions }, attachment] }],
+  const attachment =
+    file.mediaType === "application/pdf"
+      ? ({ type: "document", source } as const)
+      : ({ type: "image", source } as const);
+  const common = {
+    threadId: crypto.randomUUID(),
+    messages: [
+      {
+        role: "user" as const,
+        content: [{ type: "text" as const, content: instructions }, attachment],
+      },
+    ],
     outputSchema: output,
-  } as never);
+    // The default scan models think before they answer, and their token limit
+    // counts that thinking. Keep it short so the JSON fits under the cap.
+    reasoning: { level: "low" as const, summary: false },
+  };
+  const key = cfg.apiKey ?? "";
+  switch (cfg.provider) {
+    case "openai": {
+      const { createOpenaiChat } = await import("@tanstack/ai-openai");
+      return chat({
+        ...common,
+        adapter: createOpenaiChat(cfg.model as Parameters<typeof createOpenaiChat>[0], key),
+        modelOptions: { max_output_tokens: SCAN_MAX_TOKENS },
+      });
+    }
+    case "gemini": {
+      const { createGeminiChat } = await import("@tanstack/ai-gemini");
+      return chat({
+        ...common,
+        adapter: createGeminiChat(cfg.model as Parameters<typeof createGeminiChat>[0], key),
+        modelOptions: { maxOutputTokens: SCAN_MAX_TOKENS },
+      });
+    }
+    case "openrouter": {
+      const { createOpenRouterText, createOpenRouterResponsesText } =
+        await import("@tanstack/ai-openrouter");
+      // OpenRouter's chat adapter rejects inline PDFs. Responses accepts the file data.
+      if (attachment.type === "document")
+        return chat({
+          ...common,
+          adapter: createOpenRouterResponsesText(
+            cfg.model as Parameters<typeof createOpenRouterResponsesText>[0],
+            key,
+          ),
+          modelOptions: { maxOutputTokens: SCAN_MAX_TOKENS },
+        });
+      return chat({
+        ...common,
+        adapter: createOpenRouterText(cfg.model as Parameters<typeof createOpenRouterText>[0], key),
+        modelOptions: { maxCompletionTokens: SCAN_MAX_TOKENS },
+      });
+    }
+    default:
+      throw new Error(`${AI_PROVIDERS[cfg.provider].label} can't read images.`);
+  }
 }
 
 /** Reads a receipt with the configured provider. Throws on provider errors. */

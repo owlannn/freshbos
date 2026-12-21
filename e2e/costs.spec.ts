@@ -130,7 +130,7 @@ test("a pasted 77.777 stays visible and refused, and the expense total doesn't g
 /** #717 Save stops while an amount is refused: the field gets focus, and nothing is saved. */
 test("Save Expense stops on a refused amount and focuses it", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  const vendor = uniq("Paper Supply Co");
+  const vendor = uniq("Refused Amount Stationery");
   await page.goto("/expenses/new");
   await page.getByRole("combobox", { name: "Merchant / Vendor *" }).fill(vendor);
   const amount = page.getByRole("textbox", { name: /Total \(tax included\)|Subtotal \/ Amount/ });
@@ -147,5 +147,11 @@ test("Save Expense stops on a refused amount and focuses it", async ({ page, con
   await amount.press("End");
   await amount.press("Backspace");
   await page.getByRole("button", { name: "Save Expense" }).click();
+  // A retry's first expense can look like a duplicate: save this one anyway.
+  const duplicate = page.getByRole("dialog", { name: "Possible duplicate expense" });
+  await Promise.race([
+    page.waitForURL((u) => !u.pathname.endsWith("/expenses/new")),
+    duplicate.waitFor().then(() => duplicate.getByRole("button", { name: "Save anyway" }).click()),
+  ]);
   await expect(page).not.toHaveURL(/\/expenses\/new$/);
 });

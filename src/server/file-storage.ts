@@ -13,8 +13,10 @@ export interface FileStorage {
   put(key: string, bytes: Uint8Array, contentType: string): Promise<void>;
   get(key: string): Promise<StoredObject | null>;
   delete?(key: string): Promise<void>;
-  /** The stored size, without reading the bytes (null when the object isn't there). */
-  head?(key: string): Promise<{ size: number } | null>;
+  /**
+   * The stored size (and R2's etag), without reading the bytes (null when the object isn't there).
+   */
+  head?(key: string): Promise<{ size: number; etag?: string } | null>;
 }
 
 /**

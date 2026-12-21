@@ -9,7 +9,8 @@
  */
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -45,6 +46,8 @@ const SKIP = [
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
 function trackedFiles(root: string): string[] {
+  // Only skip for a source archive (no .git entry); git errors in a checkout must fail the test.
+  if (!existsSync(path.join(root, ".git"))) return [];
   return execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf-8" })
     .split("\0")
     .filter((f) => f && !SKIP.some((re) => re.test(f)));
@@ -52,12 +55,7 @@ function trackedFiles(root: string): string[] {
 
 describe("no personal data in tracked files", () => {
   const root = path.resolve(__dirname, "../..");
-  let files: string[] = [];
-  try {
-    files = trackedFiles(root);
-  } catch {
-    files = []; // not a git checkout (e.g. a source tarball): nothing to scan
-  }
+  const files = trackedFiles(root);
 
   it.skipIf(files.length === 0)(
     "contains no denylisted names, businesses or account ids",
@@ -110,5 +108,22 @@ describe("no personal data in tracked files", () => {
       }
     }
     expect(hits, "Use addresses at example.com / example.org.").toEqual([]);
+  });
+
+  it("returns no files for a source archive and throws on git errors inside a checkout", () => {
+    const archive = mkdtempSync(path.join(tmpdir(), "freshbos-archive-"));
+    const corrupt = mkdtempSync(path.join(tmpdir(), "freshbos-corrupt-"));
+    try {
+      expect(trackedFiles(archive)).toEqual([]);
+      execFileSync("git", ["init"], {
+        cwd: corrupt,
+        env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+      });
+      writeFileSync(path.join(corrupt, ".git/index"), "not-a-valid-index");
+      expect(() => trackedFiles(corrupt)).toThrow();
+    } finally {
+      rmSync(archive, { recursive: true, force: true });
+      rmSync(corrupt, { recursive: true, force: true });
+    }
   });
 });

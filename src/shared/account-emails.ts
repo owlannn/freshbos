@@ -11,6 +11,7 @@ export const ACCOUNT_EMAIL_TYPES: ReadonlySet<string> = new Set([
   "team_invite",
   "auth_password_reset",
   "auth_email_verification",
+  "auth_email_change",
   "auth_magic_link",
   "auth_two_factor",
   "client_portal_invite",
@@ -58,8 +59,8 @@ export function storedEmailBody(entityType: string | null | undefined, body: str
 type ModuleFlags = Partial<Record<string, boolean>>;
 
 /**
- * Whether a member with these modules may see a sent email of this type in Sent Emails: the module
- * of the document it belongs to (estimates and agreements: Estimates; payments: Payments or
+ * Whether a member with these modules may see (or send) an email of this type: the module of the
+ * document it belongs to (estimates, proposals and agreements: Estimates; payments: Payments or
  * Invoices; bills: Bills; everything else a client is sent, such as invoices, credit notes,
  * statements and reminders: Invoices). Account emails are for owners only (see canSeeSentEmail).
  */
@@ -68,10 +69,13 @@ export function sentEmailModuleAllows(
   modules: ModuleFlags,
 ): boolean {
   const type = (entityType ?? "").toLowerCase();
-  if (type === "estimate" || type === "agreement") return modules.estimates === true;
+  if (type === "estimate" || type === "proposal" || type === "agreement")
+    return modules.estimates === true;
   if (type === "payment" || type === "refund" || type === "receipt")
     return modules.payments === true || modules.invoices === true;
   if (type === "bill") return modules.bills === true;
+  // An emailed report (#962): its log entry is for members who have Reports.
+  if (type === "report") return modules.reports === true && modules.invoices === true;
   return modules.invoices === true;
 }
 

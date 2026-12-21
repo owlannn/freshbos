@@ -94,6 +94,36 @@ describe("importExpense", () => {
       relation: "receipt",
     });
   });
+
+  it("maps is_personal (or personal) from FreshBooks expense payloads (#1008)", () => {
+    sqlite = new Database(":memory:");
+    migrateDatabase(sqlite);
+    const ctx = makeContext(sqlite);
+    importExpense(ctx, {
+      expenseid: 1,
+      vendor: "Example Grocery",
+      amount: { amount: "45.00", code: "USD" },
+      is_personal: true,
+    });
+    importExpense(ctx, {
+      expenseid: 2,
+      vendor: "Example Cafe",
+      amount: { amount: "12.00", code: "USD" },
+      personal: true,
+    });
+    importExpense(ctx, {
+      expenseid: 3,
+      vendor: "Example Office",
+      amount: { amount: "20.00", code: "USD" },
+    });
+    expect(
+      sqlite.prepare("SELECT source_id, is_personal FROM expenses ORDER BY source_id").all(),
+    ).toEqual([
+      { source_id: "1", is_personal: 1 },
+      { source_id: "2", is_personal: 1 },
+      { source_id: "3", is_personal: null },
+    ]);
+  });
   it("links a downloaded receipt by its storage key when the file exists", () => {
     sqlite = new Database(":memory:");
     migrateDatabase(sqlite);
@@ -209,6 +239,40 @@ describe("importExpense at scale", () => {
 });
 
 describe("importExpense bank transactions", () => {
+  it("links the expense again over a one-way transfer link left from before pairs were released together", () => {
+    sqlite = new Database(":memory:");
+    migrateDatabase(sqlite);
+    const ctx = makeContext(sqlite);
+    const expense = {
+      expenseid: 1,
+      vendor: "Shop",
+      amount: { amount: "5.00" },
+      bank_name: "First Bank",
+      account_name: "Card",
+      transactionid: 501,
+    };
+    importExpense(ctx, expense);
+    sqlite
+      .prepare(
+        "UPDATE bank_transactions SET matched_expense_source_id = NULL, status = 'unmatched' WHERE source_id = '501'",
+      )
+      .run();
+    sqlite
+      .prepare(
+        "INSERT INTO bank_transaction_matches (bank_transaction_source_id, match_type, match_source_id, created_at) VALUES ('501', 'transfer', 'gone', '2026-01-01')",
+      )
+      .run();
+    importExpense(ctx, expense);
+    expect(
+      sqlite
+        .prepare(
+          "SELECT status, matched_expense_source_id FROM bank_transactions WHERE source_id = '501'",
+        )
+        .get(),
+    ).toEqual({ status: "imported", matched_expense_source_id: "1" });
+    expect(sqlite.prepare("SELECT * FROM bank_transaction_matches").all()).toEqual([]);
+  });
+
   it("attaches bank transactions to a connection derived from the expense's own bank account", () => {
     sqlite = new Database(":memory:");
     migrateDatabase(sqlite);

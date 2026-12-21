@@ -144,6 +144,19 @@ describe("a bank connection that stops working", () => {
     s.plaid.mode = "ok";
     await s.sync();
     expect(s.conn().status).toBe("connected");
+    // The Audit Log records that it works again (#976), once: a later sync isn't a restore.
+    await s.sync();
+    const restored = () =>
+      s.t.sqlite
+        .prepare(
+          "SELECT payload_json AS p FROM app_events WHERE type = 'banking.connection_restored'",
+        )
+        .all() as Array<{ p: string }>;
+    expect(restored()).toHaveLength(1);
+    expect(JSON.parse(restored()[0].p)).toMatchObject({
+      connectionSourceId: "plaid-acc1",
+      institutionName: "First Example Bank",
+    });
     s.plaid.mode = "login_required";
     await expect(s.sync()).rejects.toThrow();
     await s.deliver();

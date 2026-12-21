@@ -30,6 +30,7 @@ const SECTION_TITLES: Record<string, string> = {
   reports: "Reports",
   items: "Items and Services",
   "team-members": "Team Members",
+  notifications: "Notifications",
   banking: "Bank Connections",
   apps: "Apps",
   settings: "Settings",

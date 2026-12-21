@@ -7,7 +7,7 @@ import { and, desc, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { z } from "zod";
 import { bankTransactions } from "../../db/schema";
-import { transactionMatch } from "../services/reconciliation-service";
+import { bankTransactionListRow } from "../services/reconciliation-service";
 import { likePattern } from "./domain-pickers";
 import { defineOp } from "./types";
 
@@ -62,17 +62,7 @@ export const bankTransactionsPage = defineOp({
       .limit(input.limit ?? 25)
       .offset(input.offset ?? 0)
       .all()
-      .map((r) => ({
-        ...r,
-        title: r.merchant || r.description,
-        issueDate: r.date,
-        // As GET /api/resources/bankTransactions names a line matched to something other than an
-        // expense ("Transfer to Savings · Example Bank").
-        matchLabel:
-          r.status === "matched" && !r.matchedExpenseSourceId
-            ? (transactionMatch(db, r)?.label ?? null)
-            : null,
-      }));
+      .map((r) => bankTransactionListRow(db, r));
     return { data: { rows, total } };
   },
 });

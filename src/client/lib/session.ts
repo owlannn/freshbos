@@ -4,6 +4,7 @@
 import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiSend, ensureOk } from "./api";
+import { initials } from "./format";
 
 export type SessionPermissions = {
   role?: string;
@@ -48,10 +49,7 @@ export function browserTimezone(): string {
 }
 
 export function computeInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+  return initials(name);
 }
 
 function str(v: unknown): string {
@@ -144,13 +142,54 @@ export async function fetchSession(): Promise<SessionState> {
   };
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(null);
+      },
+    );
+  });
+}
+
+/** Looks up the active browser push subscription without hanging if no service worker is ready. */
+async function browserPushSubscription(timeoutMs = 500): Promise<PushSubscription | null> {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return null;
+  try {
+    const sw = navigator.serviceWorker;
+    const regPromise =
+      typeof sw.getRegistration === "function"
+        ? sw.getRegistration("/").then((r) => r ?? sw.ready)
+        : sw.ready;
+    const reg = await withTimeout(regPromise, timeoutMs);
+    if (!reg?.pushManager) return null;
+    return await withTimeout(reg.pushManager.getSubscription(), timeoutMs);
+  } catch {
+    return null;
+  }
+}
+
 export const SESSION_QUERY_KEY = ["auth-session"] as const;
 
 export function useSession() {
   const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: SESSION_QUERY_KEY,
-    queryFn: fetchSession,
+    queryFn: async () => {
+      const next = await fetchSession();
+      // Signed out without logout (expired, or revoked elsewhere): drop the last person's records
+      // first, as logout does, so whoever signs in next on this tab never sees them.
+      const before = queryClient.getQueryData<SessionState>(SESSION_QUERY_KEY);
+      if (before?.authenticated && !next.authenticated)
+        queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== SESSION_QUERY_KEY[0] });
+      return next;
+    },
     staleTime: 60_000,
     retry: 1,
     // AuthGate renders its own "Can't reach the server" screen; don't also toast.
@@ -171,7 +210,16 @@ export function useSession() {
   };
 
   const logout = async () => {
-    await apiSend("/api/auth/logout", "POST");
+    const pushSub = await browserPushSubscription();
+    const pushEndpoint = pushSub?.endpoint || undefined;
+    await apiSend("/api/auth/logout", "POST", pushEndpoint ? { pushEndpoint } : undefined);
+    if (pushSub) {
+      try {
+        await pushSub.unsubscribe();
+      } catch {
+        // Best-effort browser cleanup; the server already removed the subscription.
+      }
+    }
     // Drop every cached record from the previous user, then mark the session as signed out.
     queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== SESSION_QUERY_KEY[0] });
     queryClient.setQueryData<SessionState>(SESSION_QUERY_KEY, {

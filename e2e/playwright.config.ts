@@ -23,6 +23,9 @@ const baseURL = external ?? `http://localhost:${port}`;
 const stripePort = Number(process.env.E2E_STRIPE_PORT ?? port + 1);
 if (!external) process.env.E2E_MOCK_STRIPE_URL = `http://localhost:${stripePort}`;
 const MOCK_STRIPE_WEBHOOK_SECRET = "whsec_e2e_mock_stripe";
+// A test-only BACKUP_TOKEN built into the test server, for the backup export spec. With
+// E2E_BASE_URL, set E2E_BACKUP_TOKEN to your server's, or that test is skipped.
+if (!external) process.env.E2E_BACKUP_TOKEN = "e2e-backup-token-0123456789abcdef";
 // Each run starts from an empty database, in a throwaway directory (global.teardown.ts removes it).
 // Made once, in the main process, which starts the server (worker processes load this file too).
 if (!process.env.E2E_PERSIST_DIR && !process.env.TEST_WORKER_INDEX) {
@@ -91,6 +94,7 @@ export default defineConfig({
             FRESHBOS_E2E_APP_URL: baseURL,
             FRESHBOS_E2E_STRIPE_API_BASE_URL: `http://localhost:${stripePort}`,
             FRESHBOS_E2E_STRIPE_WEBHOOK_SECRET: MOCK_STRIPE_WEBHOOK_SECRET,
+            FRESHBOS_E2E_BACKUP_TOKEN: process.env.E2E_BACKUP_TOKEN ?? "",
             FRESHBOS_INSPECTOR_PORT: "off",
           },
         },

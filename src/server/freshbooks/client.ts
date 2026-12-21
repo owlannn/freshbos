@@ -11,6 +11,7 @@
  * Also holds the OAuth helpers (authorize URL, code/refresh-token exchange) and users/me parsing.
  */
 import type { EndpointDefinition, FreshBooksBase } from "../../shared/types";
+import { readLimitedBytes } from "../request-body";
 
 export const FRESHBOOKS_API_BASE = "https://api.freshbooks.com";
 export const FRESHBOOKS_AUTHORIZE_URL = "https://auth.freshbooks.com/oauth/authorize";
@@ -281,10 +282,19 @@ export class FreshBooksClient {
     return text ? (JSON.parse(text) as T) : ({} as T);
   }
 
-  /** Downloads a file (receipt, logo). */
-  async download(url: string): Promise<{ bytes: Uint8Array; contentType: string | null }> {
+  /**
+   * Downloads a file (receipt, logo). With `maxBytes`, a bigger file is refused as it's read (it's
+   * never held whole in memory): BodyTooLargeError.
+   */
+  async download(
+    url: string,
+    options: { maxBytes?: number; tooLarge?: string } = {},
+  ): Promise<{ bytes: Uint8Array; contentType: string | null }> {
     const response = await this.request(url);
-    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bytes =
+      options.maxBytes === undefined
+        ? new Uint8Array(await response.arrayBuffer())
+        : await readLimitedBytes(response, options.maxBytes, options.tooLarge);
     return {
       bytes,
       contentType: response.headers.get("content-type")?.split(";")[0]?.trim() || null,

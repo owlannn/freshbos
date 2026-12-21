@@ -60,6 +60,7 @@ export type BankExpenseValues = {
   clientSourceId: string;
   projectSourceId: string;
   billable: boolean;
+  isPersonal: boolean;
   markupPercent: string;
   notes: string;
 };
@@ -75,6 +76,7 @@ export function initialBankExpenseValues(s: BankExpenseSuggestion): BankExpenseV
     clientSourceId: "",
     projectSourceId: "",
     billable: false,
+    isPersonal: false,
     markupPercent: "0",
     notes: s.notes,
   };
@@ -111,6 +113,7 @@ export function bankExpensePayload(v: BankExpenseValues): Record<string, unknown
     clientSourceId: v.clientSourceId || null,
     projectSourceId: v.projectSourceId || null,
     billable: Boolean(v.billable && v.clientSourceId),
+    ...(v.isPersonal ? { isPersonal: true } : {}),
     ...(v.billable && v.clientSourceId ? { markupPercent: v.markupPercent || "0" } : {}),
   };
 }

@@ -197,12 +197,13 @@ describe("auth endpoints", () => {
     ).toBe(400);
     const noPw = await t!.request("POST", "/api/auth/profile", { email: "new@example.com" });
     expect(noPw.status).toBe(400);
+    // A new email needs its emailed link, so it can't change without email set up.
     const withPw = await t!.request("POST", "/api/auth/profile", {
       email: "New@Example.com",
       currentPassword: TEST_OWNER.password,
     });
-    expect(withPw.status).toBe(200);
-    expect(withPw.json.user.email).toBe("new@example.com");
+    expect(withPw.status).toBe(503);
+    expect(withPw.json.code).toBe("email_not_configured");
   });
 });
 

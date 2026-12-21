@@ -39,12 +39,17 @@
  *   GET  /__mock/state                        everything the mock holds, as JSON
  *   POST /__mock/checkout/:id/pay             what the Pay button does, answering JSON
  *                                             ({ "webhook": false }: Stripe's webhook never arrives)
- *   POST /__mock/payment_intents/:id/succeed  a PaymentIntent confirmed in the browser (Stripe.js)
+ *   POST /__mock/payment_intents/:id/succeed  a PaymentIntent confirmed in the browser (Stripe.js),
+ *                                             or a processing one clearing ({ "webhook": false }:
+ *                                             Stripe's webhook never arrives)
  *   POST /__mock/refunds                      a refund made in the Stripe dashboard
  *                                             ({ payment_intent, amount? }), with its webhooks
  *   POST /__mock/webhook                      sends { type, object } as a signed event
  *   POST /__mock/decline                      { payment_method } is declined from now on
  *                                             ({ payment_method, decline: false } accepts it again)
+ *   POST /__mock/processing                   { payment_method }: charges to it stay "processing"
+ *                                             (like a bank debit) until /succeed; ({ payment_method,
+ *                                             processing: false } charges it at once again)
  *
  * A PaymentIntent confirmed off-session (AutoPay) succeeds and sends `payment_intent.succeeded`,
  * unless its payment method is pm_card_chargeDeclined or was declined through /__mock/decline.
@@ -74,6 +79,7 @@ const db = {
 };
 const idempotent = new Map();
 const declined = new Set(["pm_card_chargeDeclined"]);
+const processing = new Set();
 
 const now = () => Math.floor(Date.now() / 1000);
 const newId = (prefix) => `${prefix}_mock${randomBytes(9).toString("hex")}`;
@@ -500,6 +506,10 @@ function api(method, path, params, query) {
           },
         };
       }
+      if (processing.has(pi.payment_method)) {
+        pi.status = "processing";
+        return ok(intentJson(pi));
+      }
       succeed(pi);
       sendWebhookSoon("payment_intent.succeeded", intentJson(pi));
     }
@@ -654,7 +664,10 @@ const server = createServer(async (req, res) => {
         const pi = db.paymentIntents.get(m[1]);
         if (!pi) return send(res, 404, { error: "No such payment_intent" });
         succeed(pi);
-        const webhook = await sendWebhook("payment_intent.succeeded", intentJson(pi));
+        const webhook =
+          body.webhook === false
+            ? null
+            : await sendWebhook("payment_intent.succeeded", intentJson(pi));
         return send(res, 200, { payment_intent: intentJson(pi), webhook });
       }
       if (path === "/__mock/refunds") {
@@ -672,6 +685,11 @@ const server = createServer(async (req, res) => {
       }
       if (path === "/__mock/webhook")
         return send(res, 200, await sendWebhook(String(body.type), body.object ?? {}));
+      if (path === "/__mock/processing") {
+        if (body.processing === false) processing.delete(String(body.payment_method));
+        else processing.add(String(body.payment_method));
+        return send(res, 200, { ok: true });
+      }
       if (path === "/__mock/decline") {
         if (body.decline === false) declined.delete(String(body.payment_method));
         else declined.add(String(body.payment_method));

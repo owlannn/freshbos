@@ -48,7 +48,7 @@ FreshBooks puts [emailed receipts in Uploads](https://support.freshbooks.com/hc/
 
 Only mail from an **active team member** who can add expenses is accepted, matched on the `From:` address (their sign-in email). Everything else is refused with a bounce. Freshbos also refuses:
 
-- mail that fails DMARC (read from the `Authentication-Results` header Cloudflare's mail server adds), so nobody can send receipts as a team member by forging the `From:` address. Send receipts from your own mailbox; most providers (Gmail, Outlook, iCloud and domains with SPF and DKIM set up) pass;
+- mail that fails DMARC for the domain of its `From:` address (read from the `Authentication-Results` header Cloudflare's mail server adds), or that has more than one `From:` address, so nobody can send receipts as a team member by forging the `From:` address. Send receipts from your own mailbox; most providers (Gmail, Outlook, iCloud and domains with SPF and DKIM set up) pass;
 - messages over 20 MB, attachments over 10 MB, and more than 10 attachments per message (the rest are skipped);
 - messages without a PDF or image attachment. Receipts that only exist as the email's text (no attachment) aren't read yet: print them to PDF and attach that;
 - mail to any other address than `RECEIPTS_EMAIL`, when it is set.

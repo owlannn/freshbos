@@ -25,6 +25,8 @@ export type ExpenseListFilters = {
   merchant?: string;
   /** Currency code: only expenses in that currency (the dashboard's Spending links, #636). */
   currency?: string;
+  /** "1": category and merchant match exactly (a report row's link, #1010 review). */
+  exact?: "1";
 };
 
 export type ExpenseListSearch = ListUrlState & ExpenseListFilters;
@@ -58,5 +60,6 @@ export function validateExpenseListSearch(search: Record<string, unknown>): Expe
   if (merchant) out.merchant = merchant;
   const currency = str(search.currency, 3);
   if (currency && /^[A-Za-z]{3}$/.test(currency)) out.currency = currency.toUpperCase();
+  if (search.exact === "1" || search.exact === 1) out.exact = "1";
   return out;
 }

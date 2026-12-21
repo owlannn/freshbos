@@ -10,6 +10,8 @@ import {
 import type { GenericRow } from "../lib/api";
 import { fetchClientsNamed } from "../lib/client-picker";
 import { ClientPicker } from "../components/client-picker";
+import { FreeTextCombobox } from "../components/inputs";
+import type { Option } from "../components/inputs";
 import { DecimalInput } from "../components/decimal-input";
 import { FileButton } from "../components/inputs";
 import { useToast } from "../components/toast";
@@ -35,6 +37,11 @@ import { parseCsv, readFileText } from "../lib/csv";
 import type { OtherIncomeTax } from "./other-income";
 import { DatePicker } from "../components/date-input";
 import { paymentMethodOptions } from "./forms";
+import {
+  CREATE_TAX,
+  CreateTaxModal,
+  useInlineCreateTax,
+} from "../components/kit/paper-editor-modals";
 
 type TaxSlot = { name: string; percent: string | null; amount: string };
 
@@ -76,10 +83,16 @@ export function OtherIncomeForm({
   const create = useCreateResource("otherIncomes", { idempotent: true });
   const update = useUpdateResource("otherIncomes");
   const opened = useOpenedVersion("otherIncomes", row?.sourceId);
+  const { canCreateTax, createTax } = useInlineCreateTax();
+  const [creatingTaxSlot, setCreatingTaxSlot] = useState<number | null>(null);
   const taxesQuery = useResourceList<
     GenericRow & { name?: string | null; amount?: string | null; compound?: unknown }
   >("taxes");
   const pastSources = useMemo(() => pastOtherIncomeSources(past), [past]);
+  const sourceOptions: Option[] = useMemo(
+    () => pastSources.map((p) => ({ value: p.source, label: p.source })),
+    [pastSources],
+  );
 
   const raw = rawOf(row);
   const rowRecord = (row ?? {}) as Record<string, unknown>;
@@ -247,7 +260,7 @@ export function OtherIncomeForm({
     <div
       className="card pad"
       style={{
-        background: "#f8fafc",
+        background: "var(--surface-subtle)",
         border: "2px solid var(--ui-green)",
         borderRadius: 8,
         padding: "14px 16px",
@@ -272,26 +285,18 @@ export function OtherIncomeForm({
       <div className="other-income-fields">
         <div className="field">
           <label htmlFor="oi-source">Source</label>
-          <input
+          <FreeTextCombobox
             id="oi-source"
-            type="text"
-            className="input"
             placeholder="e.g. Example Shop"
-            list="oi-past-sources"
-            autoComplete="off"
             value={source}
-            onChange={(e) => {
-              setSource(e.target.value);
+            options={sourceOptions}
+            onChange={(v) => {
+              setSource(v);
               // A source used before brings the category it was last recorded under.
-              const previous = categoryForSource(pastSources, e.target.value);
+              const previous = categoryForSource(pastSources, v);
               if (previous && !row) setCategory(previous);
             }}
           />
-          <datalist id="oi-past-sources">
-            {pastSources.map((p) => (
-              <option key={p.source} value={p.source} />
-            ))}
-          </datalist>
         </div>
         <div className="field">
           <label htmlFor="oi-category">Category</label>
@@ -386,6 +391,10 @@ export function OtherIncomeForm({
                   className="select"
                   value={slot.name}
                   onChange={(e) => {
+                    if (e.target.value === CREATE_TAX) {
+                      setCreatingTaxSlot(i);
+                      return;
+                    }
                     const t = taxChoices(slot).find((x) => x.name === e.target.value);
                     setSlot(i, {
                       name: e.target.value,
@@ -406,6 +415,7 @@ export function OtherIncomeForm({
                       </option>
                     );
                   })}
+                  {canCreateTax ? <option value={CREATE_TAX}>+ Create Tax</option> : null}
                 </select>
                 {i === 1 && extraTaxes.length > 0 ? (
                   <span className="faint" style={{ fontSize: 12 }}>
@@ -447,6 +457,20 @@ export function OtherIncomeForm({
       <p className="faint" style={{ fontSize: 12, margin: "8px 0 0" }}>
         The amount includes any tax.
       </p>
+      {creatingTaxSlot !== null && canCreateTax ? (
+        <CreateTaxModal
+          onClose={() => setCreatingTaxSlot(null)}
+          onSave={async (tax) => {
+            const created = await createTax(tax);
+            setSlot(creatingTaxSlot, {
+              name: created.name,
+              percent: String(created.percent),
+              amount: "",
+            });
+            setCreatingTaxSlot(null);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
@@ -595,7 +619,7 @@ export function ImportOtherIncomeCsvModal({ onClose }: { onClose: () => void }) 
           style={{
             margin: "8px 0 0",
             paddingLeft: 18,
-            color: "var(--danger, #b91c1c)",
+            color: "var(--danger)",
             fontSize: 12.5,
           }}
         >

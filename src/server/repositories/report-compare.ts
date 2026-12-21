@@ -85,6 +85,10 @@ type Row = {
   kind?: "section" | "subtotal" | "total" | "line";
   indentLevel?: 0 | 1 | 2;
   badgeCells?: boolean;
+  /** Tells apart lines with the same label (two clients both named "Acme Inc."). */
+  key?: string;
+  href?: string;
+  cellHrefs?: Array<string | null>;
   [key: string]: unknown;
 };
 
@@ -111,23 +115,29 @@ function keyed(rows: Row[]): Array<{ key: string; row: Row }> {
   let parent = "";
   return rows.map((row) => {
     const level = row.indentLevel ?? 0;
-    if (level <= 1) parent = row.label;
+    if (level <= 1) parent = row.key ?? row.label;
     const key =
       row.kind === "total"
         ? "total"
         : level === 2
-          ? `${parent}>${row.label}`
-          : `${row.kind ?? "line"}|${row.label}`;
+          ? `${parent}>${row.key ?? row.label}`
+          : `${row.kind ?? "line"}|${row.key ?? row.label}`;
     return { key, row };
   });
 }
 
 /**
- * Merges the current and the comparison period's Profit and Loss rows. Each line has four cells:
- * the current total, the comparison total, the change and the percent change. A line in only one
- * period shows 0 in the other.
+ * Merges the current and the comparison period's Profit and Loss (or Revenue by Client) rows.
+ * Without period buckets (`bucketCount === 0`), each line has four cells: current total, comparison
+ * total, change and percent change. With `bucketCount > 0` (#1003), each period bucket from both
+ * reports is placed side by side (`[cur_0, prev_0, ..., curTotal, prevTotal, change, %change]`).
+ * A line in only one period shows 0 in the other.
  */
-export function mergeComparisonRows<R extends Row>(current: R[], previous: R[]): R[] {
+export function mergeComparisonRows<R extends Row>(
+  current: R[],
+  previous: R[],
+  bucketCount = 0,
+): R[] {
   const cur = keyed(current);
   const prev = keyed(previous);
   const curByKey = new Map(cur.map((x) => [x.key, x.row]));
@@ -139,25 +149,47 @@ export function mergeComparisonRows<R extends Row>(current: R[], previous: R[]):
     before = key;
   }
 
+  const numAt = (r: Row | undefined, i: number): number => {
+    const v = r && i < r.cells.length - 1 ? r.cells[i] : 0;
+    return typeof v === "number" ? v : 0;
+  };
+  const badgeAt = (r: Row | undefined, i: number): string =>
+    r && i < r.cells.length - 1 ? String(r.cells[i] ?? "—") : "—";
+  const linkAt = (r: Row | undefined, i: number): string | null =>
+    r?.cellHrefs ? (r.cellHrefs[i] ?? null) : (r?.href ?? null);
+  const totalLink = (r: Row | undefined): string | null => r?.cellHrefs?.at(-1) ?? r?.href ?? null;
+
   const out: R[] = [];
   for (const key of order) {
     const c = curByKey.get(key);
     const p = prevByKey.get(key);
     const template = (c ?? p)!;
     if (template.kind === "section") {
-      out.push({ ...template, cells: ["", "", "", ""] } as R);
+      out.push({ ...template, cells: new Array(bucketCount * 2 + 4).fill("") } as R);
       continue;
     }
     if (template.badgeCells) {
       const last = (r: Row | undefined) => (r ? String(r.cells[r.cells.length - 1] ?? "") : "—");
-      out.push({ ...template, cells: [last(c), last(p), "", ""] } as R);
+      const bucketBadges: string[] = [];
+      for (let i = 0; i < bucketCount; i++) bucketBadges.push(badgeAt(c, i), badgeAt(p, i));
+      out.push({ ...template, cells: [...bucketBadges, last(c), last(p), "", ""] } as R);
       continue;
     }
+    const bucketVals: number[] = [];
+    for (let i = 0; i < bucketCount; i++) bucketVals.push(numAt(c, i), numAt(p, i));
     const a = total(c);
     const b = total(p);
+    // Each period's figure opens that period's records; the change opens nothing.
+    const hasLinks = Boolean(template.href || template.cellHrefs || c?.cellHrefs || p?.cellHrefs);
+    const links: Array<string | null> | null = hasLinks ? [] : null;
+    if (links) {
+      for (let i = 0; i < bucketCount; i++) links.push(linkAt(c, i), linkAt(p, i));
+      links.push(totalLink(c), totalLink(p), null, null);
+    }
     out.push({
       ...template,
-      cells: [a, b, fromMinor(toMinor(a) - toMinor(b)), percentChange(a, b)],
+      ...(links ? { cellHrefs: links } : {}),
+      cells: [...bucketVals, a, b, fromMinor(toMinor(a) - toMinor(b)), percentChange(a, b)],
     } as R);
   }
 
@@ -172,8 +204,7 @@ export function mergeComparisonRows<R extends Row>(current: R[], previous: R[]):
           i < totalIdx &&
           r.label === "Expenses" &&
           r.kind === "line" &&
-          r.cells[0] === 0 &&
-          r.cells[1] === 0
+          r.cells.every((v) => v === 0 || v === "—")
         ),
     );
   }

@@ -148,7 +148,7 @@ export function RecurringExpensesPage() {
             </div>
             <StatusBadge status={STATUS_LABELS[r.status] ?? r.status} />
             {r.lastError ? (
-              <div className="ui-cell-sub" style={{ color: "#b91c1c", maxWidth: 220 }}>
+              <div className="ui-cell-sub" style={{ color: "var(--danger-text)", maxWidth: 220 }}>
                 {r.lastError}
               </div>
             ) : null}
@@ -165,7 +165,7 @@ export function RecurringExpensesPage() {
       onClick: async (selected, clear) => {
         if (
           !window.confirm(
-            `Delete ${selected.length} recurring expense${selected.length === 1 ? "" : "s"}? Expenses already created stay.`,
+            `Delete ${selected.length} recurring expense${selected.length === 1 ? "" : "s"}? Expenses already created stay. This cannot be undone.`,
           )
         )
           return;
@@ -226,7 +226,11 @@ export function RecurringExpensesPage() {
         showArchivedToggle={false}
         confirmDelete={false}
         onDeleteRow={async (r) => {
-          if (!window.confirm("Delete this recurring expense? Expenses already created stay."))
+          if (
+            !window.confirm(
+              "Delete this recurring expense? Expenses already created stay. This cannot be undone.",
+            )
+          )
             return;
           try {
             await remove.mutateAsync(r.sourceId);

@@ -12,6 +12,7 @@
 import { isRecord, money, numberOrNull, stringOrNull } from "./context";
 import type { ImportContext, JsonRecord } from "./context";
 import { DEFAULT_CHART_OF_ACCOUNTS } from "../server/repositories/chart-of-accounts";
+import { formatMinor, moneyScale, parseMinor } from "../shared/money";
 import { parseRoleName } from "../shared/roles";
 import type { RoleName } from "../shared/roles";
 
@@ -207,9 +208,6 @@ function localSubFor(ctx: ImportContext, parent: LocalAccount, fb: FbAccount): L
   return { sourceId: fb.uuid, name: fb.name, number: fb.number };
 }
 
-const toMinor = (amount: string | null) => Math.round(Number(amount ?? 0) * 100);
-const fmt = (minor: number) => (minor / 100).toFixed(2);
-
 /**
  * Writes one manual journal entry with its ledger lines, replacing the lines of an earlier import.
  * Throws (so the import lists it as not saved) when a line's account isn't in FreshBooks' chart
@@ -226,7 +224,11 @@ export function importManualJournalEntry(ctx: ImportContext, raw: JsonRecord): v
   const description = stringOrNull(raw.description) ?? "";
   const accounts = fbAccounts(ctx);
   const details = (Array.isArray(raw.details) ? raw.details : []).filter(isRecord);
-  let currency: string | null = null;
+  const amounts = details.map((d) => money(d.amount));
+  const currency = amounts.find((a) => a.code)?.code;
+  const code = (currency ?? ctx.identity.baseCurrency ?? "USD").toUpperCase();
+  const scale = moneyScale(code);
+  const fmt = (minor: number) => formatMinor(minor, scale);
   const lines = details.map((d, i) => {
     const uuid = stringOrNull(d.accountId ?? d.account_id ?? d.accountUuid);
     const fb = uuid ? accounts.get(uuid) : undefined;
@@ -237,9 +239,7 @@ export function importManualJournalEntry(ctx: ImportContext, raw: JsonRecord): v
     const top = fb.parent ?? fb;
     const account = localAccountFor(ctx, top);
     const sub = fb.parent ? localSubFor(ctx, account, fb) : null;
-    const amount = money(d.amount);
-    currency ??= amount.code;
-    const minor = Math.abs(toMinor(amount.amount));
+    const minor = Math.abs(parseMinor(amounts[i].amount, scale));
     const credit = String(d.type ?? "")
       .toUpperCase()
       .includes("CREDIT");
@@ -257,12 +257,11 @@ export function importManualJournalEntry(ctx: ImportContext, raw: JsonRecord): v
     throw new Error(
       `The journal entry doesn't balance (debits ${fmt(debit)}, credits ${fmt(creditTotal)})`,
     );
-  const code = (currency ?? ctx.identity.baseCurrency ?? "USD").toUpperCase();
   const linesJson = lines.map((l) => ({
     accountSourceId: l.account.sourceId,
     subAccountSourceId: l.sub?.sourceId ?? null,
-    debit: l.debitMinor / 100,
-    credit: l.creditMinor / 100,
+    debit: Number(fmt(l.debitMinor)),
+    credit: Number(fmt(l.creditMinor)),
     description: l.description,
   }));
 

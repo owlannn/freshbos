@@ -31,8 +31,7 @@ import {
 } from "../backups/restore-points";
 import type { RestoreCarry, RestorePoint } from "../backups/restore-points";
 import { randomToken } from "../security/passwords";
-import { rateLimit } from "../services/auth-store";
-import { requestInfo } from "./auth";
+import { FreshAuthInput, requireFreshOwnerAuth, requireOwnerSession } from "./fresh-auth";
 import { ExportTableInput, exportTablePage, listExportTables } from "./admin";
 import { forgetRestoredCaches, RestoreInput, runRestore } from "./admin-restore";
 import { perDatabase } from "../runtime/per-database";
@@ -40,64 +39,22 @@ import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
 export const BACKUPS_DOCS_URL = `${REPO_URL}/blob/main/docs/deploy-cloudflare.md#backups`;
-const FIFTEEN_MIN = 15 * 60 * 1000;
 /** A grant from a password check is good for this long without use. */
 const GRANT_IDLE_MS = 10 * 60 * 1000;
 
 /** The signed-in owner, with a browser session. Throws 403 otherwise. */
-function requireOwner(ctx: OpContext) {
-  const session = ctx.session;
-  if (!session || session.member.role !== "owner")
-    throw new OpError(403, "Only the account owner can use backups");
-  if (session.apiTokenId || session.oauthGrantId)
-    throw new OpError(403, "Backups need a signed-in browser session, not an API token");
-  return session;
+export function requireOwner(ctx: OpContext) {
+  return requireOwnerSession(ctx, "use backups", "Backups");
 }
 
-export const FreshAuthInput = z.object({
-  password: z.string().max(1024).default(""),
-  /** The two-factor code (authenticator app) or a backup code, when two-factor is on. */
-  code: z.string().trim().max(64).optional(),
-});
+export { FreshAuthInput };
 
-/**
- * The owner's password again (and the two-factor code, when it's on). Rate limited per owner and
- * per address. Answers 403, not 401, to a wrong password: 401 would sign the browser out.
- */
-export async function requireFreshAuth(
+/** The owner's password again (and the two-factor code, when it's on): see ./fresh-auth.ts. */
+export function requireFreshAuth(
   ctx: OpContext,
   input: z.infer<typeof FreshAuthInput>,
 ): Promise<{ userSourceId: string }> {
-  const session = requireOwner(ctx);
-  const identity = ctx.services.identity;
-  if (
-    !rateLimit(ctx.sqlite, `backup-auth:${session.userSourceId}`, 10, FIFTEEN_MIN) ||
-    !rateLimit(ctx.sqlite, `backup-auth-ip:${ctx.request.clientIp}`, 20, FIFTEEN_MIN)
-  )
-    throw new OpError(429, "Too many attempts. Try again in a few minutes.");
-  if (
-    !input.password ||
-    !(await identity.hasCredential(session.userSourceId)) ||
-    !(await identity.verifyPassword(session.userSourceId, input.password))
-  ) {
-    ctx.services.recordEvent("backup.password_check_failed", "backups", {
-      userSourceId: session.userSourceId,
-    });
-    throw new OpError(403, "Your password is incorrect", { reauth: "password" });
-  }
-  if (await identity.hasTwoFactor(session.userSourceId)) {
-    if (!input.code)
-      throw new OpError(403, "Enter the code from your authenticator app, or a backup code", {
-        reauth: "twoFactor",
-        twoFactorRequired: true,
-      });
-    if (!(await identity.verifyTwoFactorCode(requestInfo(ctx), input.code)))
-      throw new OpError(403, "That two-factor code isn't right", {
-        reauth: "twoFactor",
-        twoFactorRequired: true,
-      });
-  }
-  return { userSourceId: session.userSourceId };
+  return requireFreshOwnerAuth(ctx, input, { what: "use backups", feature: "Backups" });
 }
 
 // ---------------------------------------------------------------------------

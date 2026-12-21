@@ -654,24 +654,54 @@ describe("#660 third re-test: billed in full is recorded on the project", () => 
       (await api("GET", "dashboard/unbilled-time?currency=EUR")).unbilledTime.billableAmount,
     ).toBe(0);
 
-    // A new price isn't billed in full: the new price, the USD billing noted, not subtracted.
+    // A new price after the move: billed in full in USD, so still billed in full (#660, safer).
     await api("PUT", `resources/projects/${p.sourceId}`, { fixedPrice: 2000 });
-    const raised = await offered(p.sourceId);
-    expect(raised.preview.total).toBe(2000);
-    expect(JSON.stringify(raised.preview.lines)).toContain(
-      "1000.00 USD billed before in another currency, not subtracted",
-    );
+    const raised = await generate(p.sourceId);
+    expect(raised.json.code).toBe("already_billed");
+    expect(raised.json.error).toContain("already billed 1000.00 USD");
 
-    // Bill it again sets the mark again, in the new currency.
+    // Bill it again bills the new price and sets the mark again, in the new currency.
     const rebill = await generate(p.sourceId, { rebill: true });
-    expect(rebill.json.data.currencyCode).toBe("EUR");
+    expect(rebill.json.data).toMatchObject({ currencyCode: "EUR", amount: "2000.00" });
     expect(projectRaw(p.sourceId).billed_in_full).toMatchObject({
       currency: "EUR",
       price: "2000.00",
     });
-    // Deleting that invoice takes the mark off.
-    await api("DELETE", `resources/invoices/${rebill.json.data.sourceId}`);
+    // A new price in the project's own currency, above what it billed: the rest is offered.
+    await api("PUT", `resources/projects/${p.sourceId}`, { fixedPrice: 2500 });
     expect(projectRaw(p.sourceId).billed_in_full).toBeNull();
+    expect((await offered(p.sourceId)).preview.total).toBe(500);
+    // Back to 2,000: billed in full again.
+    await api("PUT", `resources/projects/${p.sourceId}`, { fixedPrice: 2000 });
+    expect((await generate(p.sourceId)).json.code).toBe("already_billed");
+
+    // Deleting that invoice: the EUR mark no longer counts; the price is offered again, the USD
+    // billing noted.
+    await api("DELETE", `resources/invoices/${rebill.json.data.sourceId}`);
+    const afterDelete = await offered(p.sourceId);
+    expect(afterDelete.preview.total).toBe(2000);
+    expect(JSON.stringify(afterDelete.preview.lines)).toContain(
+      "USD billed before in another currency",
+    );
+  });
+
+  it("a deleted invoice restored after a move puts billed in full back", async () => {
+    const acme = await client("Acme Inc.", "USD");
+    const globex = await client("Globex", "EUR");
+    const p = await api("POST", "resources/projects", {
+      title: "Logo",
+      clientSourceId: acme.sourceId,
+      projectType: "fixed_price",
+      fixedPrice: 1000,
+    });
+    const inv = (await generate(p.sourceId)).json.data;
+    await api("PUT", `resources/projects/${p.sourceId}`, { clientSourceId: globex.sourceId });
+    await api("DELETE", `resources/invoices/${inv.sourceId}`);
+    expect((await offered(p.sourceId)).preview.total).toBe(1000);
+    await api("POST", `resources/invoices/${inv.sourceId}/actions/restore`, {});
+    const again = await generate(p.sourceId);
+    expect(again.json.code).toBe("already_billed");
+    expect(again.json.alreadyBilled[0].currencyCode).toBe("USD");
   });
 
   it("an edited flat-rate line description doesn't matter", async () => {

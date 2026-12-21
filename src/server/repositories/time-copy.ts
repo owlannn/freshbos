@@ -1,19 +1,22 @@
 /**
  * Copy the previous week's timesheet (Time Tracking → Week → Copy Previous Week): the time a team
  * member logged in the 7 days before `weekStart` is logged again, a week later, as new unbilled
- * entries with the same client, project, service, note, billable flag and hours. Then each copied
- * entry can be edited like any other.
+ * entries with the same client, project, service, note, billable flag and hours (in whole minutes, as
+ * new time is saved). Then each copied entry can be edited like any other.
  *
  * The copies are new time: never billed or on an invoice, and they follow the usual rules for new
  * time (the rate rules value them, a client's retainer draws them down). Running timers aren't copied.
  * The week must have no time for that member yet, so copying twice can't double the timesheet.
  */
 import { isRealIsoDay } from "../../shared/iso-date";
-import { and, asc, gte, lte } from "drizzle-orm";
+import { entryLocalStart } from "../../shared/time-entry-times";
+import { and, asc, gte, lte, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { timeEntries } from "../../db/schema";
+import { loadReportBusinessInfo } from "./business-info";
 import { createTypedResource, inTransaction } from "./resources";
 import type { ResourceActor } from "./resources";
+import { isEntryStart } from "./validation";
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -39,9 +42,6 @@ export type CopyWeekResult =
   | { ok: true; copied: number; skipped: number; data: unknown[] }
   | { ok: false; error: string; status: number };
 
-const entryDate = (te: { localStartedAt: string | null; startedAt: string | null }) =>
-  (te.localStartedAt || te.startedAt || "").slice(0, 10);
-
 export function copyPreviousWeek(db: DatabaseClient, opts: CopyWeekOptions): CopyWeekResult {
   const weekStart = String(opts.weekStart ?? "").slice(0, 10);
   if (!ISO_DATE.test(weekStart) || !isRealIsoDay(weekStart))
@@ -50,21 +50,22 @@ export function copyPreviousWeek(db: DatabaseClient, opts: CopyWeekOptions): Cop
   const weekEnd = shiftDate(weekStart, 6);
 
   return inTransaction(db, () => {
+    const timeZone = loadReportBusinessInfo(db).timezone;
+    const localOf = (te: { localStartedAt: string | null; startedAt: string | null }) =>
+      te.localStartedAt || (te.startedAt ? entryLocalStart(te.startedAt, timeZone) : "");
+    const localDate = (te: { localStartedAt: string | null; startedAt: string | null }) =>
+      localOf(te).slice(0, 10);
     // Read a day either side and filter on the local date, which is what the timesheet shows.
+    const dayKey = sql`coalesce(nullif(${timeEntries.localStartedAt}, ''), ${timeEntries.startedAt})`;
     const rows = db
       .select()
       .from(timeEntries)
-      .where(
-        and(
-          gte(timeEntries.startedAt, shiftDate(prevStart, -1)),
-          lte(timeEntries.startedAt, `${shiftDate(weekEnd, 1)}T99`),
-        ),
-      )
+      .where(and(gte(dayKey, shiftDate(prevStart, -1)), lte(dayKey, `${shiftDate(weekEnd, 1)}T99`)))
       .orderBy(asc(timeEntries.startedAt), asc(timeEntries.id))
       .all()
       .filter((te) => te.identitySourceId && opts.ownerIds.has(te.identitySourceId));
 
-    if (rows.some((te) => entryDate(te) >= weekStart && entryDate(te) <= weekEnd))
+    if (rows.some((te) => localDate(te) >= weekStart && localDate(te) <= weekEnd))
       return {
         ok: false as const,
         status: 409,
@@ -73,7 +74,7 @@ export function copyPreviousWeek(db: DatabaseClient, opts: CopyWeekOptions): Cop
       };
 
     const source = rows.filter((te) => {
-      const d = entryDate(te);
+      const d = localDate(te);
       return d >= prevStart && d < weekStart && !te.activeTimer && Number(te.duration ?? 0) > 0;
     });
     if (source.length === 0)
@@ -87,8 +88,9 @@ export function copyPreviousWeek(db: DatabaseClient, opts: CopyWeekOptions): Cop
         continue;
       }
       const raw = (te.rawJson ?? {}) as Record<string, unknown>;
-      // Same time of day, 7 days later.
-      const started = te.startedAt ?? `${entryDate(te)}T12:00:00`;
+      // Same local time of day, 7 days later (a UTC start moved 7 days can land on another day).
+      // An older entry's time of day may be one that can't be saved now: its copy starts at noon.
+      const started = isEntryStart(localOf(te)) ? localOf(te) : `${localDate(te)}T12:00:00`;
       created.push(
         createTypedResource(
           db,

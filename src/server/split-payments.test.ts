@@ -112,7 +112,7 @@ function cashReport(side: string, start: string, end: string) {
   const summary = report("tax-summary", end, start, "cash");
   return {
     net: card(pl, side === "purchase" ? "Total Expenses" : "Total Income"),
-    tax: card(summary, side === "purchase" ? "Taxes Paid (Expenses)" : "Taxes Billed (Sales)"),
+    tax: card(summary, side === "purchase" ? "Taxes Paid (Expenses)" : "Taxes Collected (Sales)"),
   };
 }
 for (const side of ["purchase", "sale"]) {

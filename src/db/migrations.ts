@@ -1,9 +1,10 @@
 import { storedEmailBody } from "../shared/account-emails";
-import { formatMinor, parseScaled } from "../shared/money";
-import { proposalSectionFileIds } from "../shared/rich-text";
+import { formatMinor, moneyDecimals, parseScaled } from "../shared/money";
+import { proposalSectionFileIds, richTextFileIds } from "../shared/rich-text";
 import { simplefinConnectionId, simplefinTransactionId } from "../shared/simplefin-ids";
 import { mergeUncategorizedCategories } from "./merge-uncategorized";
 import { INVOICE_REMINDERS_WHERE_SQL } from "./invoice-reminders-index";
+import { SECURITY_ADVISORY_WHERE_SQL } from "./security-advisory-index";
 import { ACTIVE_RECURRING_SQL } from "./recurring-active";
 import { BASELINE_SCHEMA_SQL } from "./schema-sql";
 
@@ -14,6 +15,23 @@ function scaledQuantity(value: string | null): bigint {
 
 function formatScaledQuantity(value: bigint): string {
   return formatMinor(value, 4).replace(/\.?0+$/, "");
+}
+
+/**
+ * The decimals the runtime's Intl reports for a currency (JPY 0, KWD 3, HUF and IQD 0): how tax
+ * payments and bank reconciliations kept integer amounts before migration 58.
+ */
+export function intlCurrencyDecimals(currencyCode?: string | null): number {
+  if (!currencyCode) return 2;
+  try {
+    const digits = new Intl.NumberFormat("en", {
+      style: "currency",
+      currency: currencyCode,
+    }).resolvedOptions().maximumFractionDigits;
+    return typeof digits === "number" ? digits : 2;
+  } catch {
+    return 2;
+  }
 }
 
 /**
@@ -1923,7 +1941,166 @@ export const MIGRATIONS: Migration[] = [
         db.exec(`ALTER TABLE bank_connections ADD COLUMN account_source_id TEXT`);
     },
   },
+  {
+    id: 57,
+    name: "client_source_id_indexes",
+    // Indexes client_source_id on linked tables that lacked one (also in ./schema.ts). Safe to re-run.
+    up(db) {
+      db.exec(CLIENT_SOURCE_ID_INDEXES_SQL);
+    },
+  },
+  {
+    id: 58,
+    name: "minor_units_from_currency_table",
+    // Tax payments and bank reconciliations kept integer amounts in the decimals the runtime's Intl
+    // reports, which for HUF, IQD, COP, IDR and others (0) aren't the ones invoices keep (2, IQD 3).
+    // They now use the currency table (moneyDecimals), so each stored integer is rescaled from what
+    // this runtime read it as: every amount shows as it did before the upgrade.
+    // Set-based: one UPDATE per table per changed currency, the code its one bound parameter, exact integer
+    // arithmetic (no row is read into memory), and run once like every migration (in a transaction
+    // with its schema_migrations row). Currencies whose decimals don't change are never touched.
+    up(db) {
+      const codes = (
+        db
+          .prepare(
+            `SELECT currency_code AS code FROM tax_payments
+             UNION SELECT currency_code AS code FROM bank_reconciliations`,
+          )
+          .all() as Array<{ code: string | null }>
+      ).map((row) => row.code);
+      for (const code of codes) {
+        if (code == null) continue;
+        const from = intlCurrencyDecimals(code);
+        const to = moneyDecimals(code);
+        if (from === to) continue;
+        const factor = 10 ** Math.abs(to - from);
+        // More decimals: multiply (exact). Fewer (no current currency, but in case a runtime's Intl
+        // ever reports more than the table): divide, rounding half away from zero like parseScaled.
+        // The factor is a power of ten this code computed (10, 100 or 1000), so it's inlined.
+        const scaled = (col: string) =>
+          to > from
+            ? `${col} * ${factor}`
+            : `(${col} + CASE WHEN ${col} < 0 THEN ${-(factor / 2)} ELSE ${factor / 2} END) / ${factor}`;
+        db.prepare(
+          `UPDATE tax_payments SET amount_minor = ${scaled("amount_minor")} WHERE currency_code = ?`,
+        ).run(code);
+        db.prepare(
+          `UPDATE bank_reconciliation_items SET amount_minor = ${scaled("amount_minor")}
+           WHERE reconciliation_source_id IN
+             (SELECT source_id FROM bank_reconciliations WHERE currency_code = ?)`,
+        ).run(code);
+        db.prepare(
+          `UPDATE bank_reconciliations
+           SET opening_balance_minor = ${scaled("opening_balance_minor")},
+               ending_balance_minor = ${scaled("ending_balance_minor")}
+           WHERE currency_code = ?`,
+        ).run(code);
+      }
+    },
+  },
+  {
+    id: 59,
+    name: "link_agreement_images",
+    // Images pasted into agreements and agreement templates were left unlinked, so the unlinked
+    // image purge deleted them a week later and sent agreements no longer matched their
+    // fingerprint. Saving now links them (relation `inline-image`); this links the ones still
+    // stored. Existing links are kept; safe to re-run.
+    up(db) {
+      const rows = db
+        .prepare(
+          `SELECT 'agreement' AS type, source_id, body_html || COALESCE(content_html, '') AS html
+             FROM agreements WHERE deleted_at IS NULL AND body_html || COALESCE(content_html, '') LIKE '%data-file-id%'
+           UNION ALL
+           SELECT 'agreement_template', source_id, body_html
+             FROM agreement_templates WHERE deleted_at IS NULL AND body_html LIKE '%data-file-id%'`,
+        )
+        .all() as Array<{ type: string; source_id: string; html: string }>;
+      const fileExists = db.prepare("SELECT 1 FROM files WHERE source_id = ?");
+      const linked = db.prepare(
+        "SELECT 1 FROM file_links WHERE file_source_id = ? AND entity_type = ? AND entity_source_id = ? AND relation = 'inline-image'",
+      );
+      const link = db.prepare(
+        "INSERT INTO file_links (file_source_id, entity_type, entity_source_id, relation) VALUES (?, ?, ?, 'inline-image')",
+      );
+      for (const row of rows)
+        for (const id of richTextFileIds(row.html)) {
+          if (fileExists.all(id).length === 0) continue;
+          if (linked.all(id, row.type, row.source_id).length > 0) continue;
+          link.run(id, row.type, row.source_id);
+        }
+    },
+  },
+  {
+    id: 60,
+    name: "security_advisory_index",
+    // Partial index for GET /api/system/update's security-advisory lookup (also in ./schema.ts),
+    // so it doesn't scan all of app_events once an advisory has been claimed. Safe to re-run.
+    up(db) {
+      db.exec(SECURITY_ADVISORY_INDEX_SQL);
+    },
+  },
+  {
+    id: 61,
+    name: "tax_payment_due_date",
+    // A tax payment's filing due date (#970), shown in the Tax Payments report. Optional; for
+    // information only, like the period it covers.
+    up(db) {
+      const cols = db.prepare("PRAGMA table_info(tax_payments)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "due_date"))
+        db.exec("ALTER TABLE tax_payments ADD COLUMN due_date TEXT");
+    },
+  },
+  {
+    id: 62,
+    name: "tax_setup_parity",
+    // Vendor default sales taxes (bill_vendors.default_tax1 / default_tax2, pre-filled on new
+    // bills) and soft-archiving deleted taxes (taxes.visibility_state: 0 active, 1 deleted) so
+    // Sales Tax Summary and account mapping keep a deleted tax's registration number and rate (#998).
+    up(db) {
+      const addColumn = (table: string, column: string, definition: string) => {
+        const cols = db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === column))
+          db.exec(`ALTER TABLE "${table}" ADD COLUMN "${column}" ${definition}`);
+      };
+      addColumn("bill_vendors", "default_tax1", "TEXT");
+      addColumn("bill_vendors", "default_tax2", "TEXT");
+      addColumn("taxes", "visibility_state", "INTEGER DEFAULT 0");
+      db.exec("UPDATE taxes SET visibility_state = 0 WHERE visibility_state IS NULL");
+    },
+  },
+  {
+    id: 63,
+    name: "expense_is_personal",
+    // Personal expenses tracked on a mixed card or bank account (#1008): null/0 = business
+    // expense, 1 = personal (excluded from Profit & Loss and Dashboard Spending; optional filter
+    // on Expense Report). Also in ./schema.ts. Safe to re-run.
+    up(db) {
+      const cols = db.prepare(`PRAGMA table_info("expenses")`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "is_personal"))
+        db.exec(`ALTER TABLE expenses ADD COLUMN is_personal INTEGER`);
+    },
+  },
 ];
+
+/** Migration 60's partial index (also in ./schema.ts). */
+export const SECURITY_ADVISORY_INDEX_SQL = `
+  CREATE INDEX IF NOT EXISTS app_events_security_advisory_idx ON app_events (id)
+    WHERE ${SECURITY_ADVISORY_WHERE_SQL};
+`;
+
+/** Migration 57's indexes (also in ./schema.ts). */
+export const CLIENT_SOURCE_ID_INDEXES_SQL = `
+  CREATE INDEX IF NOT EXISTS sent_emails_client_idx ON sent_emails (client_source_id);
+  CREATE INDEX IF NOT EXISTS online_payment_orders_client_idx ON online_payment_orders (client_source_id);
+  CREATE INDEX IF NOT EXISTS other_incomes_client_idx ON other_incomes (client_source_id);
+  CREATE INDEX IF NOT EXISTS projects_client_idx ON projects (client_source_id);
+  CREATE INDEX IF NOT EXISTS journal_entry_details_client_idx ON journal_entry_details (client_source_id);
+  CREATE INDEX IF NOT EXISTS recurring_profiles_client_idx ON recurring_profiles (client_source_id);
+  CREATE INDEX IF NOT EXISTS retainers_client_idx ON retainers (client_source_id);
+  CREATE INDEX IF NOT EXISTS notification_emails_client_idx ON notification_emails (client_source_id);
+  CREATE INDEX IF NOT EXISTS document_comments_client_idx ON document_comments (client_source_id);
+  CREATE INDEX IF NOT EXISTS mileage_trips_client_idx ON mileage_trips (client_source_id);
+`;
 
 /** Migration 51's indexes (also in ./schema.ts). */
 export const NOTIFICATION_ALERT_INDEXES_SQL = `
@@ -2020,7 +2197,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
  * Bring a database up to the latest schema version. Idempotent and safe to call
  * on every startup. Returns the names of migrations applied by this call.
  */
-export function migrateDatabase(db: MigratableDatabase): string[] {
+export function migrateDatabase(
+  db: MigratableDatabase,
+  /**
+   * `transaction: false` when the caller already holds a transaction (a file restore runs the
+   * migrations inside its commit, so the restored data is never served un-migrated): each migration
+   * then runs in the caller's transaction instead of its own.
+   */
+  { transaction = true }: { transaction?: boolean } = {},
+): string[] {
   db.exec(MIGRATIONS_TABLE_SQL);
   const done = new Set(
     (db.prepare("SELECT id FROM schema_migrations").all() as Array<{ id: number }>).map((row) =>
@@ -2030,15 +2215,16 @@ export function migrateDatabase(db: MigratableDatabase): string[] {
   const applied: string[] = [];
   for (const migration of MIGRATIONS) {
     if (done.has(migration.id)) continue;
-    const run = db.transaction(() => {
+    const apply = () => {
       migration.up(db);
       db.prepare("INSERT INTO schema_migrations (id, name, applied_at) VALUES (?, ?, ?)").run(
         migration.id,
         migration.name,
         new Date().toISOString(),
       );
-    });
-    run();
+    };
+    if (transaction) db.transaction(apply)();
+    else apply();
     applied.push(`${migration.id}_${migration.name}`);
   }
   return applied;

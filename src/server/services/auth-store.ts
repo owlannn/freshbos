@@ -575,15 +575,31 @@ export const MAX_EVENT_ROWS = 100_000;
  */
 export const FINANCIAL_AUDIT_RETENTION_DAYS = 7 * 366;
 
-/** SQL true for an event that records a change to a financial record (its payload has `audit`). */
-const IS_FINANCIAL_AUDIT =
-  "(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.audit.action') END) IS NOT NULL";
+/**
+ * SQL true for an event the Audit Log keeps as long as the books: a change to a financial record
+ * (its payload has `audit`, #171), and changes to settings (lock dates, tax and account settings),
+ * the business profile, bank accounts, feeds and transactions (manual and reconnect syncs too),
+ * and team members and their permissions (#976). Routine events (sign-ins, the daily automatic
+ * bank sync, notifications) follow the shorter retention.
+ */
+const IS_FINANCIAL_AUDIT = `((CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.audit.action') END) IS NOT NULL
+  OR type LIKE 'settings.%' OR type LIKE 'team_members.%' OR type LIKE 'business_profile.%'
+  OR type LIKE 'bankConnections.%' OR type LIKE 'bankTransactions.%'
+  OR (type LIKE 'banking.%' AND NOT (type = 'banking.sync'
+    AND coalesce(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.automatic') END, 0) = 1)))`;
+
+/**
+ * Security advisory events are kept alongside `notification_alerts` (never pruned), so
+ * GET /api/system/update keeps flagging an unpatched release past event retention or the row cap.
+ */
+const IS_ROUTINE_EVENT = `NOT (${IS_FINANCIAL_AUDIT}) AND type != 'security.advisory_published'`;
 
 /**
  * Retention for `app_events` (the activity/notification log): deletes routine events older than
  * `retentionDays` (0 keeps them forever), caps routine events at `maxRows`, and drops read markers
  * for events that no longer exist. Changes to financial records are kept apart from both rules:
  * at least FINANCIAL_AUDIT_RETENTION_DAYS (or `retentionDays` if longer), and never by the row cap.
+ * Published security advisories are kept so the update banner keeps warning until updated.
  * Returns the number of events deleted.
  */
 export function pruneAppEvents(
@@ -604,21 +620,18 @@ export function pruneAppEvents(
   };
   let deleted = 0;
   if (retentionDays > 0) {
-    deleted += deleteWhere(
-      `received_at < ? AND NOT (${IS_FINANCIAL_AUDIT})`,
-      cutoffFor(retentionDays),
-    );
+    deleted += deleteWhere(`received_at < ? AND ${IS_ROUTINE_EVENT}`, cutoffFor(retentionDays));
     deleted += deleteWhere(
       `received_at < ? AND ${IS_FINANCIAL_AUDIT}`,
       cutoffFor(Math.max(retentionDays, FINANCIAL_AUDIT_RETENTION_DAYS)),
     );
   }
   if (maxRows > 0) {
-    const total = count(`SELECT COUNT(*) AS n FROM app_events WHERE NOT (${IS_FINANCIAL_AUDIT})`);
+    const total = count(`SELECT COUNT(*) AS n FROM app_events WHERE ${IS_ROUTINE_EVENT}`);
     if (total > maxRows) {
       sqlite
         .prepare(
-          `DELETE FROM app_events WHERE NOT (${IS_FINANCIAL_AUDIT}) AND id <= (SELECT id FROM app_events WHERE NOT (${IS_FINANCIAL_AUDIT}) ORDER BY id DESC LIMIT 1 OFFSET ?)`,
+          `DELETE FROM app_events WHERE ${IS_ROUTINE_EVENT} AND id <= (SELECT id FROM app_events WHERE ${IS_ROUTINE_EVENT} ORDER BY id DESC LIMIT 1 OFFSET ?)`,
         )
         .run(maxRows);
       deleted += total - maxRows;
@@ -642,14 +655,17 @@ export function createUserToken(
   sqlite: SqlLike,
   userSourceId: string,
   purpose: TokenPurpose,
+  replaceExisting = true,
 ): { token: string; expiresAt: Date } {
   const token = randomToken(32);
   const ttl = purpose === "invite" ? INVITE_TOKEN_TTL_MS : RESET_TOKEN_TTL_MS;
   const expiresAt = new Date(Date.now() + ttl);
-  // Only one live token per user and purpose.
-  sqlite
-    .prepare("DELETE FROM auth_tokens WHERE user_source_id = ? AND purpose = ?")
-    .run(userSourceId, purpose);
+  // Only one live token per user and purpose (unless the caller scopes replacements per business).
+  if (replaceExisting) {
+    sqlite
+      .prepare("DELETE FROM auth_tokens WHERE user_source_id = ? AND purpose = ?")
+      .run(userSourceId, purpose);
+  }
   sqlite
     .prepare(
       "INSERT INTO auth_tokens (token_hash, user_source_id, purpose, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
@@ -955,6 +971,19 @@ export function markNotificationsRead(
   }
 }
 
+export function markNotificationsUnread(
+  sqlite: SqlLike,
+  userSourceId: string,
+  eventIds: number[],
+): void {
+  const stmt = sqlite.prepare(
+    "DELETE FROM notification_reads WHERE user_source_id = ? AND event_id = ?",
+  );
+  for (const id of eventIds) {
+    if (Number.isInteger(id)) stmt.run(userSourceId, id);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Stripe event idempotency
 // ---------------------------------------------------------------------------
@@ -978,14 +1007,38 @@ export function recordStripeEventOnce(sqlite: SqlLike, id: string, type: string)
  * business's traffic never uses up another's limits when their Durable Objects share an isolate.
  */
 const rateBucketsOf = perDatabase(() => new Map<string, { count: number; resetAt: number }>());
+/** When each map may next be swept for finished windows. */
+const nextSweepOf = perDatabase(() => ({ at: 0 }));
+
+/** Buckets kept per database, at most. */
+export const MAX_RATE_BUCKETS = 10_000;
+
+/**
+ * Keeps a full map in bounds without scanning it on every request: finished windows are swept at
+ * most once a second, and when that isn't enough the oldest tenth of the buckets is dropped, so the
+ * next thousand new keys cost nothing.
+ */
+function makeRoom(scope: object, rateBuckets: Map<string, unknown>, now: number) {
+  const sweep = nextSweepOf(scope);
+  if (now >= sweep.at) {
+    sweep.at = now + 1000;
+    for (const [k, v] of rateBuckets as Map<string, { resetAt: number }>)
+      if (v.resetAt <= now) rateBuckets.delete(k);
+  }
+  if (rateBuckets.size < MAX_RATE_BUCKETS) return;
+  let drop = rateBuckets.size - Math.floor(MAX_RATE_BUCKETS * 0.9);
+  for (const k of rateBuckets.keys()) {
+    if (drop-- <= 0) break;
+    rateBuckets.delete(k);
+  }
+}
 
 /** Fixed-window limiter. Returns true when the request is allowed. */
 export function rateLimit(scope: object, key: string, limit: number, windowMs: number): boolean {
   const rateBuckets = rateBucketsOf(scope);
   const now = Date.now();
-  if (rateBuckets.size > 10_000) {
-    for (const [k, v] of rateBuckets) if (v.resetAt <= now) rateBuckets.delete(k);
-  }
+  if (rateBuckets.size >= MAX_RATE_BUCKETS && !rateBuckets.has(key))
+    makeRoom(scope, rateBuckets, now);
   const bucket = rateBuckets.get(key);
   if (!bucket || bucket.resetAt <= now) {
     rateBuckets.set(key, { count: 1, resetAt: now + windowMs });

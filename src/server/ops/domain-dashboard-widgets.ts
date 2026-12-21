@@ -22,6 +22,7 @@ import { inJsonArray } from "../../db/sql-lists";
 import { UNCATEGORIZED_LABEL, isUncategorizedName } from "../../shared/uncategorized";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
 import { expenseCost, loadRecoverableExpenseTaxMinor } from "../repositories/income";
+import { mayRead } from "./domain-shared";
 import { filterVisible, scopedExpensesSql } from "./record-scope";
 import { defineOp } from "./types";
 import type { OpContext } from "./types";
@@ -163,8 +164,12 @@ export const dashboardWidgets = defineOp({
         years.add(String(fiscalPeriod(last.toISOString().slice(0, 10), fiscal).year));
       }
 
+    // Outstanding Invoices and Spending only for members who can open invoices and expenses
+    // (Team Members → their modules); the getting-started check above still counts everything.
+    const owedRows = mayRead(ctx, "/api/resources/invoices") ? invoiceRows : [];
+    const spentRows = mayRead(ctx, "/api/expenses") ? expenseRows : [];
     const outstandingCurrency = (input.outstandingCurrency || base).toUpperCase();
-    const owed = summarizeReceivables(invoiceRows, {
+    const owed = summarizeReceivables(owedRows, {
       currency: outstandingCurrency,
       asOf: today,
       defaultCurrency: base,
@@ -185,7 +190,7 @@ export const dashboardWidgets = defineOp({
     // Each expense at its cost, as the Profit and Loss report counts it: less the tax on it that is
     // recoverable (claimed back), so Spending and the Profit and Loss widget agree (#660).
     const recoverableTaxMinor = loadRecoverableExpenseTaxMinor(db, info.expenseTaxRecoverable);
-    for (const e of expenseRows) {
+    for (const e of spentRows) {
       if ((e.currency_code || base).toUpperCase() !== spendingCurrency) continue;
       const date = (e.date ?? "").slice(0, 10);
       if (range && (!date || date < range.start || date > range.end)) continue;
@@ -223,7 +228,7 @@ export const dashboardWidgets = defineOp({
           overdue: owed.overdue,
           notYetOverdue: owed.notYetOverdue,
           aging: owed.aging,
-          invoices: owedInvoices(ctx, invoiceRows, outstandingCurrency, base, today),
+          invoices: owedInvoices(ctx, owedRows, outstandingCurrency, base, today),
         },
         spending: {
           currency: spendingCurrency,

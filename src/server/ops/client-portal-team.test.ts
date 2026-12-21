@@ -10,7 +10,7 @@ import type { RoleName } from "../services/auth-service";
 import { resetDurableRateLimit } from "../services/auth-store";
 import { readStoredZip } from "../services/zip";
 import { setup } from "./client-portal-test-setup";
-import { cleanInviteMessage, MAX_INVITE_MESSAGE } from "./client-portal-team";
+import { cleanInviteMessage, inviteMessageHasLink, MAX_INVITE_MESSAGE } from "./client-portal-team";
 
 type Setup = Awaited<ReturnType<typeof setup>>;
 
@@ -338,7 +338,7 @@ describe("client portal team: invoices and estimates only (#555)", () => {
     expect(mail.text).toContain("where you can see invoices and estimates.");
     expect(mail.text).not.toContain("pay invoices online");
     expect(mail.text).toContain(
-      "A message from ap@acme.example.com:\nHi Kim,\n\nPlease check the March invoices.\n",
+      "Message written by ap@acme.example.com (not sent by Acme Inc.):\n> Hi Kim,\n>\n> Please check the March invoices.\n",
     );
     // The email history keeps the message, never the link.
     const logged = s.t.sqlite
@@ -350,6 +350,101 @@ describe("client portal team: invoices and estimates only (#555)", () => {
     s.t.setCookie(s.staffCookie);
     const list = await s.t.request("GET", "/api/clients/c-acme/portal-team");
     expect(list.json.data).toMatchObject([{ email: "kim@acme.example.com", access: "documents" }]);
+  });
+
+  it("rejects personal messages that include URLs or web addresses", async () => {
+    const s = await setup();
+    const holder = await s.signIn("ap@acme.example.com");
+    const sentBefore = s.sent.length;
+    for (const bad of [
+      "Please pay at https://other.example/pay",
+      "Visit http://other.example now",
+      "Check www.other.example/invoices",
+      "Open other.example.com/login for details",
+      "See other.example.com",
+      "Link: //other.example/pay",
+      "Contact mailto:billing@example.org",
+      "Pay here: 198.51.100.10/pay",
+      "Click @other.example/pay to continue",
+      "Check billing at other.support",
+    ]) {
+      const res = await holder.call("POST", "/api/portal/team", {
+        email: "pat@acme.example.com",
+        message: bad,
+      });
+      expect(res.status, bad).toBe(400);
+      expect(res.json.code, bad).toBe("message_has_link");
+    }
+    expect(s.sent.length).toBe(sentBefore);
+    expect((await holder.call("GET", "/api/portal/team")).json.data).toEqual([]);
+  });
+
+  it("detects links while allowing ordinary invite messages", () => {
+    expect(inviteMessageHasLink("https://example.com/path")).toBe(true);
+    expect(inviteMessageHasLink("HTTP://EXAMPLE.COM")).toBe(true);
+    expect(inviteMessageHasLink("www.example.com")).toBe(true);
+    expect(inviteMessageHasLink("sub.example.co.uk")).toBe(true);
+    expect(inviteMessageHasLink("bit.ly/abc")).toBe(true);
+    expect(inviteMessageHasLink("//example.com/pay")).toBe(true);
+    expect(inviteMessageHasLink("mailto:ap@acme.example.com")).toBe(true);
+    expect(inviteMessageHasLink("Hi Kim, please check the March invoices.")).toBe(false);
+    expect(inviteMessageHasLink("Thanks, Dr. Smith (v2.0, $1,234.50, e.g. Q1).")).toBe(false);
+    expect(inviteMessageHasLink("Done.To confirm, check invoice.pdf.")).toBe(false);
+    expect(inviteMessageHasLink("Reply to ap@acme.example.com if you have questions.")).toBe(false);
+  });
+
+  it("detects an IP address with a path, a domain after an @, and more endings", () => {
+    for (const link of [
+      "198.51.100.10/pay",
+      "Pay here: 198.51.100.10:8080/pay",
+      "@example.com/pay",
+      "See (@pay.example.com/login)",
+      "other.club",
+      "other.vip",
+      "other.icu",
+      "other.space",
+      "other.support",
+      "other.cfd",
+      "other.sbs",
+      "other.cyou",
+      "other.pw",
+      "other.ws",
+    ])
+      expect(inviteMessageHasLink(link), link).toBe(true);
+    for (const prose of [
+      "Our server is 198.51.100.10.",
+      "Version 1.2.3 is out, and 3/4 of the 10.5 hours are billed.",
+      "Ask @kim about the and/or clause.",
+      "Send them to ap@acme.example.com/kim@acme.example.com.",
+      "Everything is in march-invoices.zip.",
+      "We need support. The club has space for a VIP.",
+      "Done.To confirm, reply to ap@acme.example.com.",
+    ])
+      expect(inviteMessageHasLink(prose), prose).toBe(false);
+  });
+
+  it("omits payment rows when a limited member opens an invoice share link with their portal session", async () => {
+    const s = await setup();
+    const { kim, holder } = await inviteLimited(s);
+    const docs = (await kim.call("GET", "/api/portal/documents")).json.data;
+    const paidInv = docs.invoices.find((i: any) => i.invoiceNumber === "A-002");
+    expect(paidInv).toBeTruthy();
+
+    // Limited portal member opening the share page sees the invoice, not payment records.
+    const limitedView = await kim.call("GET", `/api/public/invoices/${paidInv.token}`);
+    expect(limitedView.status).toBe(200);
+    expect(limitedView.json.data.invoice.invoiceNumber).toBe("A-002");
+    expect(limitedView.json.data.payments).toBeUndefined();
+
+    // Full-access holder and unauthenticated share-link viewer still receive payment rows.
+    const holderView = await holder.call("GET", `/api/public/invoices/${paidInv.token}`);
+    expect(holderView.status).toBe(200);
+    expect(holderView.json.data.payments.length).toBeGreaterThan(0);
+
+    const anon = s.browser();
+    const anonView = await anon.call("GET", `/api/public/invoices/${paidInv.token}`);
+    expect(anonView.status).toBe(200);
+    expect(anonView.json.data.payments.length).toBeGreaterThan(0);
   });
 
   it("defaults to full access, and refuses an unknown level or a long message", async () => {

@@ -4,14 +4,15 @@
  * Route an address such as receipts@books.example.com to this Worker (docs/receipts.md). For each
  * message it:
  *   1. refuses mail over MAX_EMAIL_BYTES, and mail to another address when RECEIPTS_EMAIL is set,
- *   2. requires DMARC to pass, read from the `Authentication-Results` header Email Routing adds
- *      (so a forged `From:` can't post expenses as a team member),
+ *   2. requires DMARC to pass for the domain of the one `From:` address, read from the
+ *      `Authentication-Results` header Email Routing adds (so a forged `From:` can't post expenses
+ *      as a team member),
  *   3. parses the MIME message (postal-mime) and passes the `From:` address and the attachments to
  *      the database Durable Object, which checks the sender is a team member (./inbox.ts).
  * Anything refused gets an SMTP rejection, so the sender sees a bounce explaining why.
  */
 import { isBusinessId } from "../business-id";
-import PostalMime from "postal-mime";
+import PostalMime, { addressParser } from "postal-mime";
 import type { Email } from "postal-mime";
 import { MAX_UPLOAD_BYTES } from "../file-storage";
 import { MAX_RECEIPT_ATTACHMENTS, normalizeAddress } from "./types";
@@ -42,14 +43,35 @@ export type ReceiptEmailDeps = {
 };
 
 /**
+ * The one address in the `From:` header, or null when there is none, the header appears more than
+ * once, or it lists several addresses (DMARC checks one domain, so the rest would be unchecked).
+ */
+export function singleFromAddress(headers: Email["headers"]): string | null {
+  const from = headers.filter((h) => h.key === "from");
+  if (from.length !== 1) return null;
+  const parsed = addressParser(from[0].value);
+  const addresses = parsed.flatMap((a) => ("group" in a && a.group ? a.group : [a]));
+  if (addresses.length !== 1) return null;
+  return normalizeAddress(addresses[0].address) || null;
+}
+
+/**
  * True when the first `Authentication-Results` header was added by Cloudflare's MX
- * (`mx.cloudflare.net`) and records `dmarc=pass`. Later ones may come from the sender.
+ * (`mx.cloudflare.net`) and records `dmarc=pass` for the domain of the one `From:` address
+ * (`header.from=`). Later ones may come from the sender.
  */
 export function dmarcPassed(headers: Email["headers"]): boolean {
   const first = headers.find((h) => h.key === "authentication-results");
   if (!first) return false;
   const value = first.value.trim();
-  return /^mx\.cloudflare\.net\b/i.test(value) && /\bdmarc=pass\b/i.test(value);
+  if (!/^mx\.cloudflare\.net\b/i.test(value)) return false;
+  const dmarc = /(?:^|;)\s*dmarc=pass\b([^;]*)/i.exec(value);
+  if (!dmarc) return false;
+  const checked = /\bheader\.from=([^\s;]+)/i.exec(dmarc[1])?.[1];
+  const from = singleFromAddress(headers);
+  if (!checked || !from) return false;
+  const domain = (d: string) => d.toLowerCase().replace(/\.$/, "");
+  return domain(checked) === domain(from.slice(from.lastIndexOf("@") + 1));
 }
 
 function bytesOf(content: ArrayBuffer | Uint8Array | string): Uint8Array {
@@ -115,6 +137,10 @@ export async function handleReceiptEmail(
       message.setReject(
         "Sender authentication (DMARC) failed. Send receipts from your own mailbox, not through a forwarding service.",
       );
+      return;
+    }
+    if (parsed.headers.some((h) => h.key === "from") && !singleFromAddress(parsed.headers)) {
+      message.setReject("Send each receipt from one address.");
       return;
     }
     const inbound = toInboundReceipt(parsed, message.from);

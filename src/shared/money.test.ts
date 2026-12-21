@@ -10,16 +10,26 @@ import {
   normalizeHourlyRate,
   withMarkupMinor,
   parseLocalizedAmount,
-  currencyDecimals,
+  moneyDecimals,
   formatMinor,
   inclusiveTaxMinor,
   lineTaxesMinor,
   normalizeMoney,
   parseMinor,
   percentOfMinor,
+  shownQty,
   subtractMoney,
   sumMoney,
 } from "./money";
+
+describe("shownQty", () => {
+  it("shows at most four decimals, and never 0 for a quantity that isn't", () => {
+    // A minute, 47 minutes and a second, as FreshBooks shows them.
+    expect([0.016667, 0.783333, 0.000278].map(shownQty)).toEqual([0.0167, 0.7833, 0.0003]);
+    expect([2, 1.5, 0.0125, 0, -0.016667].map(shownQty)).toEqual([2, 1.5, 0.0125, 0, -0.0167]);
+    expect(shownQty(0.00004)).toBe(0.00004);
+  });
+});
 
 describe("parseMinor / formatMinor", () => {
   it("parses decimal strings exactly, rounding half away from zero", () => {
@@ -40,13 +50,19 @@ describe("parseMinor / formatMinor", () => {
     expect(parseMinor("abc")).toBe(0);
     expect(parseMinor("1,000.00")).toBe(0);
     expect(parseMinor(Number.NaN)).toBe(0);
+    // An exponent no number has: refused rather than worked out digit by digit.
+    expect(parseMinor("1e9999999")).toBe(0);
+    expect(parseMinor("1e-9999999")).toBe(0);
   });
 
   it("supports zero- and three-decimal currencies", () => {
-    expect(currencyDecimals("JPY")).toBe(0);
-    expect(currencyDecimals("KWD")).toBe(3);
-    expect(currencyDecimals("EUR")).toBe(2);
-    expect(currencyDecimals("not-a-code")).toBe(2);
+    expect(moneyDecimals("JPY")).toBe(0);
+    expect(moneyDecimals("KWD")).toBe(3);
+    expect(moneyDecimals("EUR")).toBe(2);
+    // The currency table, not the runtime: Intl reports no decimals for HUF and IQD.
+    expect(moneyDecimals("HUF")).toBe(2);
+    expect(moneyDecimals("IQD")).toBe(3);
+    expect(moneyDecimals("not-a-code")).toBe(2);
     expect(parseMinor("1234.5", 0)).toBe(1235);
     expect(formatMinor(1235, 0)).toBe("1235");
     expect(formatMinor(1005, 3)).toBe("1.005");

@@ -128,9 +128,8 @@ export function RevenueExpensesCard({
       { key: "billsOutstanding", label: "Outstanding Bills", value: totals.billsOutstanding },
     );
 
-  const bar = (parts: Array<{ value: number; color: string }>, title: string) => (
+  const bar = (parts: Array<{ value: number; color: string }>) => (
     <div
-      title={title}
       style={{
         width: 18,
         minWidth: 3,
@@ -213,13 +212,14 @@ export function RevenueExpensesCard({
                   display: "grid",
                   gridTemplateColumns: `repeat(${months.length || 6}, minmax(0, 1fr))`,
                   gap: 8,
-                  borderBottom: "1px solid #cbd5e1",
+                  borderBottom: "1px solid var(--border-strong)",
                   position: "relative",
                 }}
               >
                 {months.map((m, i) => (
                   <div
                     key={m.month}
+                    data-month={m.month}
                     onMouseEnter={() => setHovered(i)}
                     onMouseLeave={() => setHovered(null)}
                     style={{
@@ -230,24 +230,68 @@ export function RevenueExpensesCard({
                       background: hovered === i ? "rgba(0, 117, 221, 0.05)" : "transparent",
                     }}
                   >
-                    {bar(
-                      [
-                        { value: m.received, color: COLORS.received },
-                        { value: m.outstanding, color: COLORS.outstanding },
-                      ],
-                      `${m.label}: received ${money(m.received, currency)}, outstanding ${money(m.outstanding, currency)}`,
-                    )}
+                    {bar([
+                      { value: m.received, color: COLORS.received },
+                      { value: m.outstanding, color: COLORS.outstanding },
+                    ])}
                     {showBills
-                      ? bar(
-                          [
-                            { value: m.billsPaid ?? 0, color: COLORS.billsPaid },
-                            { value: m.billsOutstanding ?? 0, color: COLORS.billsOutstanding },
-                          ],
-                          `${m.label}: bills paid ${money(m.billsPaid ?? 0, currency)}, outstanding ${money(m.billsOutstanding ?? 0, currency)}`,
-                        )
+                      ? bar([
+                          { value: m.billsPaid ?? 0, color: COLORS.billsPaid },
+                          { value: m.billsOutstanding ?? 0, color: COLORS.billsOutstanding },
+                        ])
                       : null}
                   </div>
                 ))}
+                {hovered !== null && months[hovered]
+                  ? (() => {
+                      const count = months.length || 6;
+                      const m = months[hovered];
+                      const onLeftHalf = hovered < count / 2;
+                      return (
+                        <div
+                          style={{
+                            position: "absolute",
+                            top: 4,
+                            ...(onLeftHalf
+                              ? {
+                                  left: `clamp(4px, ${((hovered + 1) / count) * 100}%, calc(100% - 190px))`,
+                                }
+                              : {
+                                  right: `clamp(4px, ${((count - hovered) / count) * 100}%, calc(100% - 190px))`,
+                                }),
+                            maxWidth: "min(220px, calc(100% - 8px))",
+                            zIndex: 20,
+                            pointerEvents: "none",
+                            background: "var(--toast-bg)",
+                            color: "#fff",
+                            border: "1px solid rgba(255, 255, 255, 0.12)",
+                            borderRadius: 6,
+                            padding: "8px 12px",
+                            fontSize: 12,
+                            boxShadow: "var(--shadow-pop)",
+                          }}
+                        >
+                          <div style={{ fontWeight: 700, marginBottom: 4 }}>{m.label}</div>
+                          <div style={{ color: "#bbf7d0" }}>
+                            Received: {money(m.received, currency)}
+                          </div>
+                          <div style={{ color: "#fef08a" }}>
+                            Outstanding: {money(m.outstanding, currency)}
+                          </div>
+                          {showBills ? (
+                            <>
+                              <div style={{ color: "#fecdd3" }}>
+                                Paid Bills: {money(m.billsPaid ?? 0, currency)}
+                              </div>
+                              <div style={{ color: "#fda4af" }}>
+                                Outstanding Bills: {money(m.billsOutstanding ?? 0, currency)}
+                              </div>
+                            </>
+                          ) : null}
+                        </div>
+                      );
+                    })()
+                  : null}
               </div>
             </div>
             <div
@@ -262,29 +306,30 @@ export function RevenueExpensesCard({
                 textAlign: "center",
               }}
             >
-              {months.map((m) => (
+              {months.map((m, i) => (
                 // Each label its own block: the month's invoices.
                 <div key={m.month}>
                   <Link
                     to="/invoices"
                     search={{ from: m.start, to: m.end, currency }}
                     style={{ color: "var(--accent)" }}
+                    onFocus={() => setHovered(i)}
+                    onBlur={() => setHovered((cur) => (cur === i ? null : cur))}
                   >
                     {m.label}
                   </Link>
                 </div>
               ))}
             </div>
-            {hovered !== null && months[hovered] ? (
-              <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 8 }}>
-                <strong style={{ color: "var(--ui-navy)" }}>{months[hovered].label}</strong>:{" "}
-                received {money(months[hovered].received, currency)}, outstanding{" "}
-                {money(months[hovered].outstanding, currency)}
-                {showBills
-                  ? `; bills paid ${money(months[hovered].billsPaid ?? 0, currency)}, outstanding ${money(months[hovered].billsOutstanding ?? 0, currency)}`
-                  : ""}
-              </div>
-            ) : null}
+            <div role="status" className="sr-only">
+              {hovered !== null && months[hovered]
+                ? `${months[hovered].label}: received ${money(months[hovered].received, currency)}, outstanding ${money(months[hovered].outstanding, currency)}${
+                    showBills
+                      ? `; bills paid ${money(months[hovered].billsPaid ?? 0, currency)}, outstanding ${money(months[hovered].billsOutstanding ?? 0, currency)}`
+                      : ""
+                  }`
+                : ""}
+            </div>
             <div
               style={{
                 display: "flex",
@@ -354,7 +399,7 @@ export function RecurringRevenueCard({
   const query = useQuery({
     queryKey: ["dashboard-mrr", currency, today],
     queryFn: () =>
-      apiGet<ReportLite & { mrrByMonth?: MrrMonth[] }>(
+      apiGet<ReportLite & { mrrByMonth?: MrrMonth[]; columns?: Array<{ key: string }> }>(
         `/api/reports/recurring-revenue?${new URLSearchParams({ start, end: today, currency })}`,
       ),
     placeholderData: (previous) => previous,
@@ -363,11 +408,17 @@ export function RecurringRevenueCard({
   const peak = niceCeil(Math.max(1, ...history.map((m) => m.mrr)));
   const rows = query.data?.rows ?? [];
   const total = rows.find((r) => r.kind === "total");
-  const monthly = num(total?.cells[4]);
-  const annual = num(total?.cells[5]);
+  // Monthly and Annualized by their column keys (cells start after the label column).
+  const cellOf = (key: string, fallback: number) => {
+    const i = query.data?.columns?.findIndex((c) => c.key === key) ?? -1;
+    return i > 0 ? i - 1 : fallback;
+  };
+  const mrrCell = cellOf("mrr", 1);
+  const monthly = num(total?.cells[mrrCell]);
+  const annual = num(total?.cells[cellOf("arr", 2)]);
   const clients = rows
-    .filter((r) => r.kind === "line" && num(r.cells[4]) > 0)
-    .map((r) => ({ name: r.label, monthly: num(r.cells[4]) }))
+    .filter((r) => r.kind === "line" && num(r.cells[mrrCell]) > 0)
+    .map((r) => ({ name: r.label, monthly: num(r.cells[mrrCell]) }))
     .slice(0, 5);
   const top = Math.max(1, ...clients.map((c) => c.monthly));
 
@@ -429,7 +480,7 @@ export function RecurringRevenueCard({
                     <div
                       style={{
                         height: 8,
-                        background: "#edf1f7",
+                        background: "var(--surface-muted)",
                         borderRadius: 4,
                         overflow: "hidden",
                       }}
@@ -446,7 +497,7 @@ export function RecurringRevenueCard({
                 ))
               )}
             </div>
-            <div style={{ borderLeft: "1px solid #e2e8f0", paddingLeft: 22, textAlign: "right" }}>
+            <div className="dash-split-side" style={{ textAlign: "right", gap: 0 }}>
               <div style={{ fontSize: 24, fontWeight: 700, color: "var(--accent)" }}>
                 {money(monthly, currency)}
               </div>
@@ -495,7 +546,7 @@ export function RecurringRevenueCard({
                   gap: 6,
                   height: 120,
                   alignItems: "end",
-                  borderBottom: "1px solid #cbd5e1",
+                  borderBottom: "1px solid var(--border-strong)",
                 }}
               >
                 {history.map((m, i) => (

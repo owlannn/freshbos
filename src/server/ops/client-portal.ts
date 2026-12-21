@@ -106,6 +106,7 @@ import { clientProject, clientProjects } from "./projects";
 import { assertVisible } from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
+import { rateLimitIp } from "../client-ip";
 
 const FIFTEEN_MIN = 15 * 60 * 1000;
 const ONE_HOUR = 60 * 60 * 1000;
@@ -262,7 +263,7 @@ export type PortalAuth = {
 };
 
 /** The signed-in client, or null. Only the portal cookie counts: never a bearer token or staff cookie. */
-function portalAuth(ctx: OpContext): PortalAuth | null {
+export function portalAuth(ctx: OpContext): PortalAuth | null {
   const token = parseClientPortalCookie(ctx.request.cookie, portalCookieName(ctx));
   if (!token) return null;
   const session = getClientPortalSession(ctx.sqlite, token);
@@ -326,7 +327,7 @@ export const requestLink = defineOp({
     // Kept in the database, so a restart of the Durable Object doesn't reset them.
     const byIp = durableRateLimit(
       ctx.sqlite,
-      `portal-link-ip:${ctx.request.clientIp}`,
+      `portal-link-ip:${rateLimitIp(ctx.request.clientIp)}`,
       5,
       FIFTEEN_MIN,
     );
@@ -412,7 +413,7 @@ export const verifyLink = defineOp({
   run: (ctx, { token }) => {
     const limit = durableRateLimit(
       ctx.sqlite,
-      `portal-verify-ip:${ctx.request.clientIp}`,
+      `portal-verify-ip:${rateLimitIp(ctx.request.clientIp)}`,
       20,
       FIFTEEN_MIN,
     );
@@ -695,7 +696,7 @@ export const portalDocuments = defineOp({
           description: p.description ?? "",
           dueDate: p.dueDate ?? "",
           complete: Boolean(p.complete),
-          files: portalFiles(ctx, p.sourceId, session.email),
+          files: portalFiles(ctx, p, session.email),
         })),
       },
     };
@@ -719,6 +720,7 @@ export const portalProjectFile = defineOp({
     const { client } = requireFullPortalAccess(ctx);
     const project = clientProject(ctx, client.sourceId, projectSourceId);
     if (!project) throw new OpError(404, "Project not found");
+    assertClientSeesFile(ctx, project, fileSourceId);
     return readDocumentAttachment(ctx, "project", project.sourceId, fileSourceId);
   },
 });
@@ -732,13 +734,44 @@ export const portalProjectFileLocate = defineOp({
     const { client } = requireFullPortalAccess(ctx);
     const project = clientProject(ctx, client.sourceId, projectSourceId);
     if (!project) throw new OpError(404, "Project not found");
+    assertClientSeesFile(ctx, project, fileSourceId);
     return locateDocumentAttachment(ctx, "project", project.sourceId, fileSourceId);
   },
 });
 
+/**
+ * The project's files a client sees: the team's, and the ones this client shared. A file another
+ * client shared (before the project moved to this one) stays with the team.
+ */
+function clientProjectFiles(
+  ctx: Pick<OpContext, "db">,
+  projectSourceId: string,
+  clientSourceId: string,
+) {
+  return listDocumentAttachments(ctx.db, "project", projectSourceId).filter(
+    (a) => !a.uploadedByClient || a.uploadedByClient === clientSourceId,
+  );
+}
+
+/** 404 for a file of the project the client doesn't see (see `clientProjectFiles`). */
+function assertClientSeesFile(
+  ctx: Pick<OpContext, "db">,
+  project: { sourceId: string; clientSourceId: string | null },
+  fileSourceId: string,
+) {
+  const seen = clientProjectFiles(ctx, project.sourceId, project.clientSourceId ?? "").some(
+    (a) => a.fileSourceId === fileSourceId,
+  );
+  if (!seen) throw new OpError(404, "File not found");
+}
+
 /** The client-facing list of a project's files: which ones this person shared (and may remove). */
-function portalFiles(ctx: Pick<OpContext, "db">, projectSourceId: string, email: string) {
-  return listDocumentAttachments(ctx.db, "project", projectSourceId).map((a) => ({
+function portalFiles(
+  ctx: Pick<OpContext, "db">,
+  project: { sourceId: string; clientSourceId: string | null },
+  email: string,
+) {
+  return clientProjectFiles(ctx, project.sourceId, project.clientSourceId ?? "").map((a) => ({
     ...attachmentDto(a),
     mine: Boolean(a.uploadedByClient) && a.uploadedByEmail === email,
   }));
@@ -765,7 +798,7 @@ function portalUploadTarget(ctx: OpContext, projectSourceId: string) {
   if (
     !rateLimit(
       ctx.sqlite,
-      `portal-upload-ip:${ctx.request.clientIp}`,
+      `portal-upload-ip:${rateLimitIp(ctx.request.clientIp)}`,
       PORTAL_UPLOADS_PER_IP,
       10 * 60 * 1000,
     ) ||
@@ -806,11 +839,11 @@ function clientFileAdded(
 /** The portal's answer to an upload: the project's files, and the one just added. */
 function portalUploadResult(
   ctx: OpContext,
-  projectSourceId: string,
+  project: { sourceId: string; clientSourceId: string | null },
   email: string,
   fileSourceId: string,
 ) {
-  const list = portalFiles(ctx, projectSourceId, email);
+  const list = portalFiles(ctx, project, email);
   return {
     ok: true as const,
     data: list,
@@ -852,7 +885,7 @@ export const portalProjectFileUpload = defineOp({
       forPost,
     );
     ctx.setStatus(201);
-    return portalUploadResult(ctx, project.sourceId, session.email, fileSourceId);
+    return portalUploadResult(ctx, project, session.email, fileSourceId);
   },
 });
 
@@ -890,7 +923,7 @@ export const portalProjectFileUploadFinish = defineOp({
       forPost,
     );
     ctx.setStatus(201);
-    return portalUploadResult(ctx, project.sourceId, session.email, fileSourceId);
+    return portalUploadResult(ctx, project, session.email, fileSourceId);
   },
 });
 
@@ -906,7 +939,7 @@ export const portalProjectFileDelete = defineOp({
     const { client, session } = requireFullPortalAccess(ctx);
     const project = clientProject(ctx, client.sourceId, projectSourceId);
     if (!project) throw new OpError(404, "Project not found");
-    const file = listDocumentAttachments(ctx.db, "project", project.sourceId).find(
+    const file = clientProjectFiles(ctx, project.sourceId, client.sourceId).find(
       (a) => a.fileSourceId === fileSourceId,
     );
     if (!file) throw new OpError(404, "File not found");
@@ -927,11 +960,32 @@ export const portalProjectFileDelete = defineOp({
       // Named in the owner's bell ("Acme Inc. removed a file from Website").
       filename: file.filename,
     });
-    return { ok: true as const, data: portalFiles(ctx, project.sourceId, session.email) };
+    return { ok: true as const, data: portalFiles(ctx, project, session.email) };
   },
 });
 
 export const PortalInviteInput = z.object({ sourceId: z.string().min(1).max(200) });
+
+/** Staff-initiated portal / project invitations allowed per client per window. */
+export const CLIENT_PORTAL_INVITE_LIMIT = 5;
+export const CLIENT_PORTAL_INVITE_WINDOW_MS = ONE_HOUR;
+
+export function assertClientPortalInviteRateLimit(ctx: OpContext, clientSourceId: string): void {
+  const limit = durableRateLimit(
+    ctx.sqlite,
+    `client-portal-invite:${clientSourceId}`,
+    CLIENT_PORTAL_INVITE_LIMIT,
+    CLIENT_PORTAL_INVITE_WINDOW_MS,
+  );
+  if (!limit.allowed) {
+    const retryAfterSeconds = Math.max(1, Math.ceil(limit.retryAfterMs / 1000));
+    throw new OpError(
+      429,
+      `Too many portal invitations sent to this client. ${retryAfterText(limit.retryAfterMs)}`,
+      { retryAfterSeconds },
+    );
+  }
+}
 
 /**
  * POST /api/clients/:sourceId/portal-invite: emails the client a one-time link to their client
@@ -1004,6 +1058,9 @@ export async function emailClientSignInLink(
   const config = resolveEmailTransportConfig(ctx.db);
   const transport = createEmailTransport(config);
   if (!transport || !config.from) throw new EmailNotConfiguredError(ctx.db);
+  if (opts.templateId === "portal_invite" || opts.templateId === "project_invite") {
+    assertClientPortalInviteRateLimit(ctx, client.sourceId);
+  }
 
   const businessName = getBusinessProfile(ctx.db).name || APP_NAME;
   const { token } = createClientPortalLinkToken(

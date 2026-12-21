@@ -10,6 +10,7 @@ import {
 import type { CapabilityKey, ModuleKey, RoleName } from "../../shared/roles";
 import {
   defaultClientAccess,
+  intersectClientAccess,
   normalizeClientAccess,
   restrictsClients,
 } from "../../shared/client-access";
@@ -477,6 +478,11 @@ export function createTeamMemberRecord(
     ceiling?: ResolvedPermissions | null;
     /** The person's id when they already have a login (another business, #290): one login, one id. */
     userSourceId?: string;
+    /**
+     * The inviter's own Client Access when it's limited: an invite that leaves Client Access to the
+     * team default gets the default within this, when it's accepted (no one grants more than they see).
+     */
+    clientAccessCap?: ClientAccess | null;
   } = {},
 ): TeamMemberRecord {
   const email = cleanString(body.email, 254).toLowerCase();
@@ -512,6 +518,7 @@ export function createTeamMemberRecord(
   // An invite that doesn't set Client Access gets the team default when it's accepted
   // (Settings → Team → Default Client Access, read then, as in FreshBooks).
   const clientAccessPending = status === "Invited" && body.clientAccess === undefined;
+  const clientAccessCap = clientAccessPending ? (options.clientAccessCap ?? null) : null;
   const phone = cleanString(body.phone, 40);
   const address = cleanString(body.address, 500);
 
@@ -520,6 +527,7 @@ export function createTeamMemberRecord(
   const accountSourceId = business?.accountId ?? null;
   const userSourceId = options.userSourceId ?? `user-${crypto.randomUUID()}`;
   const membershipSourceId = `team-${crypto.randomUUID()}`;
+  const now = new Date().toISOString();
 
   db.insert(users)
     .values({
@@ -549,7 +557,10 @@ export function createTeamMemberRecord(
         assignedProjectIds,
         clientAccess,
         clientAccessPending,
+        clientAccessCap,
         hasPassword: false,
+        createdAt: now,
+        ...(status === "Active" ? { joinedAt: now } : {}),
       },
     })
     .run();
@@ -585,6 +596,7 @@ export function createTeamMemberRecord(
         assignedProjectIds,
         clientAccess,
         clientAccessPending,
+        clientAccessCap,
         customPermissions,
       },
     })
@@ -624,6 +636,84 @@ export function normalizeCapacityHours(value: unknown): number {
 
 export type TeamMemberEditor = { member: TeamMemberRecord };
 
+const TEAM_MEMBER_STATUSES = ["Active", "Invited", "Suspended", "Archived", "Deleted"] as const;
+type TeamMemberStatus = TeamMemberRecord["status"];
+
+const TEAM_STATUS_VISIBILITY: Record<TeamMemberStatus, 0 | 1 | 2> = {
+  Active: 0,
+  Invited: 0,
+  Suspended: 0,
+  Archived: 1,
+  Deleted: 2,
+};
+
+function parseTeamVisibilityState(value: unknown): 0 | 1 | 2 {
+  if (value === 0 || value === "0") return 0;
+  if (value === 1 || value === "1") return 1;
+  if (value === 2 || value === "2") return 2;
+  throw new TeamMemberError("visibilityState must be 0, 1, or 2");
+}
+
+/**
+ * Computes the effective `status` and `visibilityState` an update body will save for `existing`.
+ * Shared by `authorizeTeamMemberChange` and `updateTeamMemberRecord` so authorization checks and
+ * persistence evaluate the exact same next status.
+ */
+export function resolveNextTeamMemberStatus(
+  existing: Pick<TeamMemberRecord, "status" | "visibilityState">,
+  body: Record<string, unknown>,
+): { status: TeamMemberStatus; visibilityState: 0 | 1 | 2 } {
+  let requestedVis: 0 | 1 | 2 | undefined;
+  for (const key of ["visibilityState", "visibility_state", "vis_state"] as const) {
+    if (body[key] === undefined) continue;
+    const parsed = parseTeamVisibilityState(body[key]);
+    if (requestedVis !== undefined && requestedVis !== parsed) {
+      throw new TeamMemberError("visibilityState, visibility_state, and vis_state must match");
+    }
+    requestedVis = parsed;
+  }
+
+  let requestedStatus: TeamMemberStatus | undefined;
+  if (body.status !== undefined) {
+    if (
+      typeof body.status !== "string" ||
+      !(TEAM_MEMBER_STATUSES as readonly string[]).includes(body.status)
+    ) {
+      throw new TeamMemberError(`status must be one of: ${TEAM_MEMBER_STATUSES.join(", ")}`);
+    }
+    requestedStatus = body.status as TeamMemberStatus;
+  }
+
+  if (requestedStatus !== undefined && requestedVis !== undefined) {
+    if (TEAM_STATUS_VISIBILITY[requestedStatus] !== requestedVis) {
+      throw new TeamMemberError(
+        `status '${requestedStatus}' conflicts with visibilityState ${requestedVis}`,
+      );
+    }
+    return { status: requestedStatus, visibilityState: requestedVis };
+  }
+
+  if (requestedStatus !== undefined) {
+    return { status: requestedStatus, visibilityState: TEAM_STATUS_VISIBILITY[requestedStatus] };
+  }
+
+  if (requestedVis !== undefined) {
+    const status: TeamMemberStatus =
+      requestedVis === 2
+        ? "Deleted"
+        : requestedVis === 1
+          ? "Archived"
+          : existing.status === "Deleted" || existing.status === "Archived"
+            ? "Active"
+            : existing.status;
+    return { status, visibilityState: requestedVis };
+  }
+
+  const currentVis: 0 | 1 | 2 =
+    existing.visibilityState === 2 ? 2 : existing.visibilityState === 1 ? 1 : 0;
+  return { status: existing.status, visibilityState: currentVis };
+}
+
 /**
  * Decides whether `editor` may apply `body` to `target`. Returns an error message, or null when allowed.
  * Rules:
@@ -647,6 +737,8 @@ export function authorizeTeamMemberChange(
 
   if (action === "delete") {
     if (isSelf) return "You cannot delete your own account";
+    if (!editorIsOwner && target.level > editor.level)
+      return "You cannot delete a member with a higher role than yours";
     if (isLastActiveOwner(db, target)) return "Cannot delete the last owner";
     return null;
   }
@@ -672,11 +764,11 @@ export function authorizeTeamMemberChange(
   }
   if (body.clientAccess !== undefined) {
     if (isSelf) return "You cannot change your own client access";
-    if (target.role === "owner") return "Owners always see every client";
+    if (nextRole === "owner") return "Owners always see every client";
     if (!editorIsOwner && restrictsClients(editor.clientAccess))
       return "Only members who see every client can change client access";
   }
-  const nextStatus = body.status !== undefined ? String(body.status) : target.status;
+  const { status: nextStatus } = resolveNextTeamMemberStatus(target, body);
   if (
     isSelf &&
     nextStatus !== target.status &&
@@ -708,7 +800,14 @@ export function updateTeamMemberRecord(
   db: AppDatabase,
   identifier: string,
   body: Record<string, any>,
-  options: { ceiling?: ResolvedPermissions | null } = {},
+  options: {
+    ceiling?: ResolvedPermissions | null;
+    /**
+     * Invited again without a Client Access: they get the team default when they accept, within the
+     * inviter's own when that's limited (`cap`), as on a new invite (createTeamMemberRecord).
+     */
+    pendingClientAccess?: { cap: ClientAccess | null };
+  } = {},
 ): TeamMemberRecord {
   const found = findTeamMemberByIdentifier(db, identifier);
   if (!found) throw new TeamMemberError("Team member not found", 404);
@@ -767,32 +866,24 @@ export function updateTeamMemberRecord(
         ? sanitizeCustomPermissions(body.permissions, options.ceiling)
         : member.customPermissions;
 
-  const nextVis =
-    body.visibilityState !== undefined
-      ? Number(body.visibilityState) || 0
-      : body.vis_state !== undefined
-        ? Number(body.vis_state) || 0
-        : body.status === "Deleted"
-          ? 2
-          : body.status === "Archived"
-            ? 1
-            : body.status === "Active" || body.status === "Invited"
-              ? 0
-              : member.visibilityState;
-  const allowedStatuses = ["Active", "Invited", "Suspended", "Archived", "Deleted"];
-  let status =
-    body.status !== undefined && allowedStatuses.includes(String(body.status))
-      ? String(body.status)
-      : nextVis === 2
-        ? "Deleted"
-        : nextVis === 1
-          ? "Archived"
-          : nextVis === 0 && (member.status === "Deleted" || member.status === "Archived")
-            ? "Active"
-            : member.status;
+  const resolvedStatus = resolveNextTeamMemberStatus(member, body);
+  const nextVis = resolvedStatus.visibilityState;
+  let status: TeamMemberStatus = resolvedStatus.status;
   // Deleting removed the member's password, so an undeleted member who hasn't set a new one is
   // Invited (they sign in again through a fresh invite link), not Active.
   if (member.status === "Deleted" && status === "Active" && !member.hasPassword) status = "Invited";
+  // An invite archived or suspended before it was accepted comes back as Invited, so accepting it
+  // still applies what acceptance does (the team's Default Client Access). Older records without
+  // the note count as never accepted when they have no password and never signed in.
+  const pausedStatuses = ["Archived", "Suspended"];
+  const neverAccepted =
+    member.status === "Invited" ||
+    (pausedStatuses.includes(member.status) &&
+      (uRaw.restoreAsInvited === true ||
+        (uRaw.restoreAsInvited === undefined && !member.hasPassword && !member.lastLoginAt)));
+  if (pausedStatuses.includes(member.status) && status === "Active" && neverAccepted)
+    status = "Invited";
+  const restoreAsInvited = pausedStatuses.includes(status) ? neverAccepted : false;
 
   const assignedProjectIds = Array.isArray(body.assignedProjectIds)
     ? body.assignedProjectIds.map(String).slice(0, 500)
@@ -801,6 +892,18 @@ export function updateTeamMemberRecord(
     body.clientAccess !== undefined
       ? normalizeClientAccess(body.clientAccess)
       : member.clientAccess;
+  const pendingAccess = options.pendingClientAccess
+    ? { clientAccessPending: true, clientAccessCap: options.pendingClientAccess.cap }
+    : body.clientAccess !== undefined
+      ? { clientAccessPending: false }
+      : {};
+
+  const joinedAt =
+    typeof uRaw.joinedAt === "string" && uRaw.joinedAt
+      ? uRaw.joinedAt
+      : member.status === "Invited" && status === "Active"
+        ? new Date().toISOString()
+        : undefined;
 
   const nextUserRaw = {
     ...uRaw,
@@ -820,8 +923,10 @@ export function updateTeamMemberRecord(
     visibilityState: nextVis,
     assignedProjectIds,
     clientAccess,
-    ...(body.clientAccess !== undefined ? { clientAccessPending: false } : {}),
+    ...pendingAccess,
     customPermissions,
+    restoreAsInvited,
+    ...(joinedAt ? { joinedAt } : {}),
   };
   delete (nextUserRaw as Record<string, unknown>).level;
 
@@ -873,7 +978,7 @@ export function updateTeamMemberRecord(
           active,
           assignedProjectIds,
           clientAccess,
-          ...(body.clientAccess !== undefined ? { clientAccessPending: false } : {}),
+          ...pendingAccess,
           customPermissions,
         },
       })
@@ -949,7 +1054,10 @@ export function touchLastLogin(db: AppDatabase, userSourceId: string): void {
   if (!row) return;
   const raw = isRecord(row.rawJson) ? { ...row.rawJson } : {};
   raw.lastLoginAt = new Date().toISOString();
-  if (raw.status === "Invited") raw.status = "Active";
+  if (raw.status === "Invited") {
+    raw.status = "Active";
+    if (typeof raw.joinedAt !== "string" || !raw.joinedAt) raw.joinedAt = raw.lastLoginAt;
+  }
   db.update(users).set({ rawJson: raw }).where(eq(users.sourceId, userSourceId)).run();
 }
 
@@ -961,22 +1069,42 @@ export function touchLastLogin(db: AppDatabase, userSourceId: string): void {
 export function activateInvitedMember(db: AppDatabase, userSourceId: string): void {
   const member = getTeamMemberByUserId(db, userSourceId);
   if (member && member.status === "Invited") {
-    const pending = member.role !== "owner" && clientAccessPendingOf(db, userSourceId);
+    const pending = member.role !== "owner" && pendingClientAccessOf(db, userSourceId);
     updateTeamMemberRecord(db, userSourceId, {
       status: "Active",
-      ...(pending ? { clientAccess: defaultClientAccess(readSettings(db)) } : {}),
+      ...(pending ? { clientAccess: pending } : {}),
     });
   }
 }
 
-/** Whether the member's invite left Client Access to the team default (not yet applied). */
-function clientAccessPendingOf(db: AppDatabase, userSourceId: string): boolean {
+/**
+ * The Client Access a member invited without one of their own gets when they accept: the team
+ * default now, within the inviter's own access when that was limited. Null when the invite set
+ * Client Access itself (or it's been set since).
+ */
+export function pendingClientAccessOf(db: AppDatabase, userSourceId: string): ClientAccess | null {
   const user = db.select().from(users).where(eq(users.sourceId, userSourceId)).get();
   const membership = db
     .select()
     .from(memberships)
     .where(eq(memberships.userSourceId, userSourceId))
     .get();
-  const flag = (raw: unknown) => (isRecord(raw) ? raw.clientAccessPending : undefined);
-  return (flag(membership?.rawJson) ?? flag(user?.rawJson)) === true;
+  const read = (key: string) => {
+    const fromMembership = isRecord(membership?.rawJson) ? membership.rawJson[key] : undefined;
+    return fromMembership ?? (isRecord(user?.rawJson) ? user.rawJson[key] : undefined);
+  };
+  if (read("clientAccessPending") !== true) return null;
+  const fallback = defaultClientAccess(readSettings(db));
+  const cap = read("clientAccessCap");
+  return isRecord(cap) ? intersectClientAccess(fallback, normalizeClientAccess(cap)) : fallback;
+}
+
+/** The Client Access a member has, or will get when they accept their invite. */
+export function effectiveClientAccess(db: AppDatabase, member: TeamMemberRecord): ClientAccess {
+  if (member.role === "owner") return normalizeClientAccess(null);
+  return (
+    (member.status === "Invited" || !member.hasPassword
+      ? pendingClientAccessOf(db, member.userSourceId)
+      : null) ?? member.clientAccess
+  );
 }

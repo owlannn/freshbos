@@ -3,7 +3,9 @@
  * apiHandlers (src/server/rpc.ts). Pages may only be framed by this origin (the app previews its
  * own files in iframes), which stops clickjacking of the login, settings and estimate-accept pages.
  * `base-uri 'self'` stops an injected <base> tag from redirecting the app's relative script and
- * API URLs. Over HTTPS, browsers are told to keep using HTTPS (HSTS, this host only).
+ * API URLs, and `form-action 'self'` an injected <form> from posting to another site (no page posts
+ * a native form elsewhere: Stripe, PayPal and sign-in providers use scripts, iframes and
+ * redirects). Permissions-Policy turns off browser features nothing here uses. Over HTTPS, browsers are told to keep using HTTPS (HSTS, this host only).
  *
  * Scripts: every page gets a fresh nonce (src/server.ts), which TanStack Start puts on the
  * scripts it renders (router `ssr.nonce`, src/router.tsx). `'strict-dynamic'` lets those scripts
@@ -12,8 +14,13 @@
  * are ignored by browsers that understand nonces and are only a fallback for very old ones.
  * Styles, images, frames and connections are not restricted (Stripe and Plaid use iframes).
  */
-export const APP_CSP = "frame-ancestors 'self'; base-uri 'self'";
+import { normalizeApiPath } from "../shared/api-permissions";
+
+export const APP_CSP = "frame-ancestors 'self'; base-uri 'self'; form-action 'self'";
 export const HSTS = "max-age=31536000";
+/** Browser features no page here uses (photos of receipts go through the file picker). */
+export const PERMISSIONS_POLICY =
+  "camera=(), microphone=(), geolocation=(), usb=(), serial=(), hid=(), midi=(), display-capture=()";
 
 /** The policy for an app page whose scripts carry `nonce`. */
 export function appCsp(nonce: string): string {
@@ -44,6 +51,8 @@ export function withDocumentHeaders(
   if (!res.headers.has("Content-Security-Policy"))
     res.headers.set("Content-Security-Policy", nonce ? appCsp(nonce) : APP_CSP);
   res.headers.set("X-Content-Type-Options", "nosniff");
+  if (!res.headers.has("Permissions-Policy"))
+    res.headers.set("Permissions-Policy", PERMISSIONS_POLICY);
   if (!res.headers.has("Referrer-Policy")) res.headers.set("Referrer-Policy", "same-origin");
   if (request && isHttps(request)) res.headers.set("Strict-Transport-Security", HSTS);
   // Client portal and signing pages show a signed-in client's documents: never kept in the
@@ -56,8 +65,8 @@ export function withDocumentHeaders(
 /** Pages that show one client's documents: the client portal and the signing pages. */
 export function isPrivatePage(request: Request): boolean {
   try {
-    const path = new URL(request.url).pathname;
-    return /^\/(portal|sign)(\/|$)/.test(path);
+    const path = normalizeApiPath(new URL(request.url).pathname);
+    return path === null || /^\/(portal|sign)(\/|$)/.test(path);
   } catch {
     return false;
   }

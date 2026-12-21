@@ -236,7 +236,7 @@ describe("cost rate and capacity (#560, #578)", () => {
     const cap = r.columns.findIndex((c) => c.key === "capacity") - 1;
     const use = r.columns.findIndex((c) => c.key === "capacityUse") - 1;
     const sam = r.rows.find((x) => x.label === "Sam Example")!;
-    expect(sam.cells[cap]).toBe("160.00h");
+    expect(sam.cells[cap]).toBe(160);
     expect(sam.cells[use]).toBe("2%");
   });
 

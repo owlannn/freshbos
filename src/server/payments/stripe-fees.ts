@@ -104,13 +104,20 @@ function rawOf(order: OrderRow): Record<string, unknown> {
   return isRecord(order.rawJson) ? order.rawJson : {};
 }
 
-/** Splits `total` across `weights` in proportion, the rounding remainder going to the largest. */
-function allocate(total: number, weights: number[]): number[] {
+/**
+ * Splits `total` across `weights` in proportion, rounded as by hand (largest remainder, #834): each
+ * part rounded down, then the units left over go to the parts that lost the most, ties to the larger
+ * weight: 5.2475 + 6.3825 is 5.25 + 6.38, not 5.24 + 6.39.
+ */
+export function allocate(total: number, weights: number[]): number[] {
   const sum = weights.reduce((s, w) => s + w, 0);
   if (sum <= 0) return weights.map((_, i) => (i === 0 ? total : 0));
-  const shares = weights.map((w) => Math.floor((total * w) / sum));
+  const exact = weights.map((w) => (total * w) / sum);
+  const shares = exact.map((x) => Math.floor(x));
   let left = total - shares.reduce((s, v) => s + v, 0);
-  const order = weights.map((w, i) => i).sort((a, b) => weights[b] - weights[a]);
+  const order = weights
+    .map((_, i) => i)
+    .sort((a, b) => exact[b] - shares[b] - (exact[a] - shares[a]) || weights[b] - weights[a]);
   for (let k = 0; left > 0; k = (k + 1) % order.length, left--) shares[order[k]] += 1;
   return shares;
 }

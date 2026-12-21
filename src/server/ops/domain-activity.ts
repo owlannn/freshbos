@@ -14,14 +14,21 @@ import {
   invoices,
   payments,
   projects,
+  recurringProfiles,
   retainers,
   timeEntries,
 } from "../../db/schema";
-import { isAccountEmailType } from "../../shared/account-emails";
+import { isAccountEmailType, sentEmailModuleAllows } from "../../shared/account-emails";
 import { resolveEmailTemplate } from "../../shared/email-templates";
 import { LOCKED_SKIP_EVENT, lockedSkipsNotification } from "../recurring/locked-skips";
-import { listReadNotificationIds, markNotificationsRead, rateLimit } from "../services/auth-store";
+import {
+  listReadNotificationIds,
+  markNotificationsRead,
+  markNotificationsUnread,
+  rateLimit,
+} from "../services/auth-store";
 import { listSentEmails, sendEmail } from "../services/email-service";
+import { statementCurrencyProblem } from "../services/pdf-service";
 import { getTeamMemberByUserId } from "../services/auth-service";
 import { moduleForEvent } from "../notifications/event-modules";
 import { formatMoney, getBusinessProfile, readSettings } from "../settings-store";
@@ -29,6 +36,7 @@ import { isoDateField, isRecord, sessionOf, stringOrNull } from "./domain-shared
 import {
   assertClientRefsVisible,
   assertVisible,
+  canSeeClient,
   canSeeSentEmail,
   clientFilterOf,
   filterVisible,
@@ -55,26 +63,45 @@ import type { OpContext } from "./types";
 // Email
 // ---------------------------------------------------------------------------
 
+/** Most sent emails one call of GET /api/emails answers (`limit`). */
+export const MAX_EMAILS_PAGE = 500;
+
 export const ListEmailsInput = z.object({
   entityType: z.string().max(100).optional(),
   entitySourceId: z.string().max(300).optional(),
   clientSourceId: z.string().max(300).optional(),
   q: z.string().max(500).optional(),
+  /** A page of at most MAX_EMAILS_PAGE (the route streams the whole list without one). */
+  limit: z.number().int().min(1).max(MAX_EMAILS_PAGE).optional(),
+  offset: z.number().int().min(0).max(10_000_000).optional(),
 });
 
 export const listEmails = defineOp({
   access: "session",
   input: ListEmailsInput,
-  run: (ctx, filters) => {
-    // Invite, reset and sign-in emails: owners only (canSeeSentEmail).
-    const rows = listSentEmails(ctx.db, filters).filter((row) => canSeeSentEmail(ctx, row));
+  run: (ctx, { limit, offset, ...filters }) => {
     // Client Access: emails to clients the member can't see are left out.
     const allow = clientFilterOf(ctx);
-    const shown = allow
-      ? rows.filter((r) => allow((r as { clientSourceId?: string | null }).clientSourceId ?? null))
-      : rows;
-    // Members who see only the clients they work with see only those clients' emails.
-    return { data: filterVisible(ctx, "sentEmails", shown).map((r) => visibleSentEmail(ctx, r)) };
+    const keep = <R extends { clientSourceId: string | null }>(rows: R[]): R[] => {
+      // Invite, reset and sign-in emails: owners only (canSeeSentEmail).
+      const seen = rows.filter((row) => canSeeSentEmail(ctx, row));
+      const shown = allow ? seen.filter((r) => allow(r.clientSourceId ?? null)) : seen;
+      // Members who see only the clients they work with see only those clients' emails.
+      return filterVisible(ctx, "sentEmails", shown);
+    };
+    const page = listSentEmails(
+      ctx.db,
+      filters,
+      // No limit (another op, an older caller): every email, still read a chunk at a time.
+      { limit: limit ?? Number.MAX_SAFE_INTEGER, offset },
+      keep,
+    );
+    const start = offset ?? 0;
+    return {
+      data: page.rows.map((r) => visibleSentEmail(ctx, r)),
+      // Where the next page starts (null on the last), for API callers paging with `limit`.
+      ...(limit !== undefined ? { nextOffset: page.more ? start + page.rows.length : null } : {}),
+    };
   },
 });
 
@@ -104,6 +131,12 @@ export const SendEmailBody = z.object({
   /** Statement period (YYYY-MM-DD) for client statements. */
   periodStart: isoDateField().nullable().optional(),
   periodEnd: isoDateField().nullable().optional(),
+  /** Client statements: the one currency to attach (the Currency filter, #968); all when left out. */
+  statementCurrency: z
+    .string()
+    .regex(/^[A-Za-z]{3}$/)
+    .nullable()
+    .optional(),
 });
 
 const joinList = (v: string | string[] | null | undefined) => (Array.isArray(v) ? v.join(", ") : v);
@@ -146,32 +179,79 @@ export const emailTemplates = defineOp({
   },
 });
 
+/**
+ * The checks every email a member sends gets, whichever route sends it (POST /api/emails/send, or
+ * the send_by_email action on an invoice, estimate or credit note): the hourly limit, the
+ * document's module and Create Invoices, and Client Access on the client and the document.
+ */
+export function assertMaySendEmail(
+  ctx: OpContext,
+  payload: {
+    entityType: string | null;
+    entitySourceId: string | null;
+    clientSourceId: string | null;
+    periodStart?: string | null;
+    periodEnd?: string | null;
+    statementCurrency?: string | null;
+  },
+) {
+  const auth = sessionOf(ctx);
+  if (!rateLimit(ctx.sqlite, `email-send:${auth.userSourceId}`, 60, 60 * 60 * 1000)) {
+    throw new OpError(429, "Too many emails sent. Try again later.");
+  }
+  // Invite, reset and sign-in emails are sent by the app only (and shown to owners only).
+  if (isAccountEmailType(payload.entityType))
+    throw new OpError(400, "This email type is sent by the app and can't be sent here");
+  // Members with Estimates may send emails so they can send estimates: each email needs its own
+  // document's module, and anything but an estimate needs Create Invoices, as the endpoint does.
+  const { role, modules, capabilities } = auth.member.permissions;
+  const type = (payload.entityType ?? "custom").toLowerCase();
+  const estimateEmail = type === "estimate" || type === "proposal" || type === "agreement";
+  if (!sentEmailModuleAllows(type, modules) || (!estimateEmail && !capabilities.canCreateInvoices))
+    throw new OpError(403, `Role '${role}' can't send this email`);
+  // Client Access: no emails to (or about the documents of) clients the member can't see.
+  assertClientRefsVisible(ctx, {
+    clientSourceId: payload.clientSourceId ?? null,
+    ...(payload.entityType === "invoice" ? { invoiceSourceId: payload.entitySourceId } : {}),
+    ...(payload.entityType === "estimate" || payload.entityType === "proposal"
+      ? { estimateSourceId: payload.entitySourceId }
+      : {}),
+    ...(payload.entityType === "credit_note" ? { creditNoteSourceId: payload.entitySourceId } : {}),
+    // A blank clientSourceId falls back to the statement's client, as sendEmail does.
+    ...(payload.entityType === "statement" || payload.entityType === "client_statement"
+      ? { clientSourceId: payload.clientSourceId || payload.entitySourceId }
+      : {}),
+  });
+  if (payload.entityType === "statement" || payload.entityType === "client_statement") {
+    const periodProblem = statementPeriodProblem(payload.periodStart, payload.periodEnd);
+    if (periodProblem) throw new OpError(400, periodProblem);
+    const statementClientId = payload.clientSourceId || payload.entitySourceId;
+    if (statementClientId && payload.statementCurrency) {
+      const found = ctx.db
+        .select({ sourceId: clients.sourceId, currencyCode: clients.currencyCode })
+        .from(clients)
+        .where(eq(clients.sourceId, statementClientId))
+        .get();
+      const currencyProblem = statementCurrencyProblem(ctx.db, found, payload.statementCurrency);
+      if (currencyProblem) throw new OpError(400, currencyProblem);
+    }
+  }
+  return auth;
+}
+
 export const sendEmailOp = defineOp({
   access: "session",
   input: SendEmailBody,
-  run: async (ctx, payload) => {
-    const auth = sessionOf(ctx);
-    if (!rateLimit(ctx.sqlite, `email-send:${auth.userSourceId}`, 60, 60 * 60 * 1000)) {
-      throw new OpError(429, "Too many emails sent. Try again later.");
-    }
-    // Invite, reset and sign-in emails are sent by the app only (and shown to owners only).
-    if (isAccountEmailType(payload.entityType))
-      throw new OpError(400, "This email type is sent by the app and can't be sent here");
-    // Client Access: no emails to (or about the documents of) clients the member can't see.
-    assertClientRefsVisible(ctx, {
-      clientSourceId: payload.clientSourceId ?? null,
-      ...(payload.entityType === "invoice" ? { invoiceSourceId: payload.entitySourceId } : {}),
-      ...(payload.entityType === "estimate" || payload.entityType === "proposal"
-        ? { estimateSourceId: payload.entitySourceId }
-        : {}),
-      ...(payload.entityType === "statement" || payload.entityType === "client_statement"
-        ? { clientSourceId: payload.clientSourceId ?? payload.entitySourceId }
-        : {}),
-    });
-    if (payload.entityType === "statement" || payload.entityType === "client_statement") {
-      const periodProblem = statementPeriodProblem(payload.periodStart, payload.periodEnd);
-      if (periodProblem) throw new OpError(400, periodProblem);
-    }
+  run: async (ctx, body) => {
+    // Trimmed, as sendEmail reads them: the checks below see the record that's sent.
+    const trimmed = (value: string | null | undefined) => value?.trim() || null;
+    const payload = {
+      ...body,
+      entityType: trimmed(body.entityType),
+      entitySourceId: trimmed(body.entitySourceId),
+      clientSourceId: trimmed(body.clientSourceId),
+    };
+    const auth = assertMaySendEmail(ctx, payload);
     // sendEmail throws EmailNotConfiguredError (503), EmailValidationError (400) or
     // EmailDeliveryError (502); executeOp keeps those statuses.
     const sent = await sendEmail(ctx.db, {
@@ -185,12 +265,21 @@ export const sendEmailOp = defineOp({
       attachPdf: payload.attachPdf,
       periodStart: payload.periodStart ?? null,
       periodEnd: payload.periodEnd ?? null,
+      statementCurrency: payload.statementCurrency ?? null,
     });
+    const statement =
+      payload.entityType === "statement" || payload.entityType === "client_statement";
     ctx.services.recordEvent("emails.send", "domain-api", {
       userSourceId: auth.userSourceId,
       entityType: sent.entityType,
       sourceId: sent.entitySourceId,
       subject: sent.subject,
+      // Who it was about, so the bell keeps it from members whose Client Access hides the client.
+      clientSourceId:
+        sent.clientSourceId ||
+        payload.clientSourceId ||
+        (statement ? payload.entitySourceId : null) ||
+        null,
     });
     return { ok: true as const, data: sent };
   },
@@ -200,8 +289,10 @@ export const sendEmailOp = defineOp({
 // Notifications (read state is per user)
 // ---------------------------------------------------------------------------
 
-/** Notifications the bell shows. */
+/** Notifications the bell shows by default. */
 const RECENT_EVENTS = 40;
+/** Most notifications one paginated call of GET /api/notifications answers (`limit`). */
+export const MAX_NOTIFICATIONS_PAGE = 200;
 /** Events read per query while looking for the caller's notifications. */
 const EVENT_PAGE = 200;
 /** Most events read for one bell, so a very busy account can't make it slow. */
@@ -226,6 +317,8 @@ const QUIET_EVENTS = new Set([
   "client_portal.link_requested",
   // Each invoice it paid has its own "Payment received" (the emails are one per charge, #721).
   "invoices.paid_together",
+  // A PayPal payment recorded on a later check: its "Payment received" is the news (#834).
+  "paypal.order_reconciled",
 ]);
 
 /** The app page of a record named by a generic event (`projects.update` with its `sourceId`). */
@@ -245,6 +338,8 @@ type AppEventRow = typeof appEvents.$inferSelect;
 function concernsCaller(ctx: OpContext, ev: AppEventRow): boolean {
   const auth = sessionOf(ctx);
   if (QUIET_EVENTS.has(ev.type)) return false;
+  // Off-site backups (#911) are the owner's alone, like Settings → Backups.
+  if (ev.type.startsWith("backups.") && auth.member.role !== "owner") return false;
   const payload = isRecord(ev.payloadJson) ? ev.payloadJson : {};
   if (payload.userSourceId && payload.userSourceId === auth.userSourceId) return false;
   // Meant for one member ("added you to the project", #571): nobody else's news.
@@ -270,22 +365,60 @@ function notificationCutoff(now = new Date()): string {
   return d.toISOString();
 }
 
+/** Parses "event-123" (or "123") into a positive safe integer event id, or null. */
+function parseNotificationEventId(id: string): number | null {
+  const match = /^(?:event-)?(\d+)$/.exec(id.trim());
+  if (!match) return null;
+  const n = Number(match[1]);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+type ScanNotificationsOptions = {
+  /** Number of items to collect into `items` (0 to only count / collect unread IDs). */
+  limit: number;
+  offset?: number;
+  filter?: "all" | "unread";
+  /** When true, collect every unread visible eventId (for Mark all as read). */
+  collectUnreadIds?: boolean;
+};
+
+type ScanNotificationsResult = {
+  items: Array<NotificationItem & { read: boolean }>;
+  hasMore: boolean;
+  unreadCount: number;
+  unseenCount: number;
+  seenAt: string;
+  unreadEventIds: number[];
+};
+
 /**
- * The caller's latest notifications, newest first: the events of the last five months that concern
- * them and that `build` turns into an item (null: hidden from them, e.g. Client Access), up to
- * `limit`. The events are read a page at a time and filtered before the limit, so a run of other
- * work (41 new clients) can't push the caller's notifications out of the bell.
+ * Walks the caller's notifications of the last five months (newest first), applying module and
+ * Client Access rules before paging (`offset` / `limit` / `filter`), while computing accurate
+ * `unreadCount` and `unseenCount` across the window. Once the requested page (and its `hasMore`
+ * probe) are filled, already-read events are skipped without building their display payload.
  */
-function collectNotifications<T>(
+function scanNotifications(
   ctx: OpContext,
-  build: (ev: AppEventRow) => T | null,
-  limit = RECENT_EVENTS,
-): T[] {
+  opts: ScanNotificationsOptions,
+): ScanNotificationsResult {
+  const auth = sessionOf(ctx);
+  const build = notificationBuilder(ctx);
+  const seenAt = readNotificationsSeenAt(ctx.sqlite, auth.userSourceId);
   const cutoff = notificationCutoff();
-  const out: T[] = [];
+  const limit = opts.limit;
+  const offset = opts.offset ?? 0;
+  const filter = opts.filter ?? "all";
+  const items: Array<NotificationItem & { read: boolean }> = [];
+  const unreadEventIds: number[] = [];
+  let hasMore = false;
+  let pageDone = limit === 0;
+  let matchedIndex = 0;
+  let unreadCount = 0;
+  let unseenCount = 0;
   let before: number | null = null;
   let scanned = 0;
-  while (out.length < limit && scanned < MAX_EVENTS_SCANNED) {
+
+  while (scanned < MAX_EVENTS_SCANNED) {
     const conditions = [
       // The audit trail of automatic changes (src/server/audit/record-changes.ts) is not news.
       notLike(appEvents.type, `${AUTOMATIC_AUDIT_PREFIX}%`),
@@ -299,17 +432,47 @@ function collectNotifications<T>(
       .orderBy(desc(appEvents.id))
       .limit(EVENT_PAGE)
       .all();
-    for (const ev of page) {
-      if (!concernsCaller(ctx, ev)) continue;
+    if (page.length === 0) break;
+
+    const candidates = page.filter((ev) => concernsCaller(ctx, ev));
+    const readIds = listReadNotificationIds(
+      ctx.sqlite,
+      auth.userSourceId,
+      candidates.map((ev) => ev.id),
+    );
+
+    for (const ev of candidates) {
+      const isRead = readIds.has(ev.id);
+      const wantForPage = !pageDone && (filter === "all" || !isRead);
+      if (!wantForPage && isRead) continue;
+
       const item = build(ev);
-      if (item !== null) out.push(item);
-      if (out.length >= limit) break;
+      if (item === null) continue;
+
+      if (!isRead) {
+        unreadCount += 1;
+        if (item.createdAt > seenAt) unseenCount += 1;
+        if (opts.collectUnreadIds) unreadEventIds.push(item.eventId);
+      }
+      if (wantForPage) {
+        if (matchedIndex < offset) {
+          matchedIndex += 1;
+        } else if (items.length < limit) {
+          items.push({ ...item, read: isRead });
+          matchedIndex += 1;
+        } else {
+          hasMore = true;
+          pageDone = true;
+        }
+      }
     }
+
     scanned += page.length;
     if (page.length < EVENT_PAGE) break;
     before = page[page.length - 1].id;
   }
-  return out;
+
+  return { items, hasMore, unreadCount, unseenCount, seenAt, unreadEventIds };
 }
 
 const EVENT_TITLES: Record<string, string> = {
@@ -330,6 +493,8 @@ const EVENT_TITLES: Record<string, string> = {
   "team_members.update": "Team member updated",
   "team_members.permissions.update": "Team member access changed",
   "team_members.delete": "Team member removed",
+  "team_members.invite_declined": "Invite declined",
+  "payments.recorded_as_credit": "Payment recorded as credit",
   "freshbooks.connected": "FreshBooks connected",
   "freshbooks.disconnected": "FreshBooks disconnected",
   "freshbooks.import.started": "FreshBooks import started",
@@ -338,6 +503,7 @@ const EVENT_TITLES: Record<string, string> = {
   "apps.expense_categorizer.run": "Expense categorizer ran",
   "files.upload": "File uploaded",
   "files.link": "File attached",
+  "reports.send": "Report emailed",
   "banking.simplefin.connect": "Bank connected",
   "banking.plaid.exchange": "Bank connected",
   "banking.plaid.sandbox_connect": "Bank connected",
@@ -633,8 +799,11 @@ function buildNotification(
           : [];
         if (shared.length > 1)
           message += ` It was one charge for invoices ${shared.join(", ")}, and the refund was taken off invoice ${p.invoiceNumber ?? "this one"}. If it was for another, record it there instead.`;
+        // A payment kept as the client's credit (its invoice was deleted meanwhile, #896).
+        if (p.creditNoteSourceId)
+          message += " The payment was the client's credit, so it was taken off the credit.";
       } else {
-        title = `A Stripe refund couldn't be recorded${label}`;
+        title = `A ${p.source === "paypal" ? "PayPal" : "Stripe"} refund couldn't be recorded${label}`;
         message = String(p.message ?? "");
       }
       linkUrl = entitySourceId ? `/invoices/${entitySourceId}` : "/payments";
@@ -647,12 +816,20 @@ function buildNotification(
       title = `Automatic payment failed, retrying${p.invoiceNumber ? ` for invoice ${p.invoiceNumber}` : ""}`;
       message = `${p.organization ? `${p.organization}: ` : ""}${p.message ?? "The payment failed."} It will be tried again${typeof p.retryAt === "string" ? ` on ${day(p.retryAt)}` : " within 24 hours"}.`;
       linkUrl = entitySourceId ? `/invoices/${entitySourceId}` : "/invoices";
+    } else if (ev.type === "invoice.saved_charge_cleared") {
+      // A charge "being confirmed" turned out not to have taken money (#659).
+      entityType = "invoice";
+      entitySourceId = stringOrNull(p.invoiceSourceId);
+      const what = `${p.kind === "autobill" ? "automatic " : ""}${p.method === "bank" ? "debit" : "charge"}`;
+      title = `${what.charAt(0).toUpperCase()}${what.slice(1)} wasn't made${p.invoiceNumber ? ` for invoice ${p.invoiceNumber}` : ""}`;
+      message = String(p.message ?? "Nothing was charged.");
+      linkUrl = entitySourceId ? `/invoices/${entitySourceId}` : "/invoices";
     } else if (ev.type === "invoice.autobill_failed") {
       entityType = "invoice";
       entitySourceId = stringOrNull(p.invoiceSourceId);
       title =
         p.unknown === true
-          ? `Automatic charge being confirmed${p.invoiceNumber ? ` for invoice ${p.invoiceNumber}` : ""}`
+          ? `Automatic ${p.method === "bank" ? "debit" : "charge"} being confirmed${p.invoiceNumber ? ` for invoice ${p.invoiceNumber}` : ""}`
           : `Automatic charge didn't go through${p.invoiceNumber ? ` for invoice ${p.invoiceNumber}` : ""}`;
       message = `${p.organization ? `${p.organization}: ` : ""}${p.message ?? "The saved card wasn't charged."}`;
       linkUrl = entitySourceId ? `/invoices/${entitySourceId}` : "/invoices";
@@ -699,6 +876,12 @@ function buildNotification(
       title = "Clients merged";
       message = `${p.mergedClientName || "A client"} was merged into ${p.clientName || "another client"}.`;
       linkUrl = entitySourceId ? `/clients/${entitySourceId}` : "/clients";
+    } else if (ev.type === "clients.duplicates_dismissed") {
+      entityType = "client";
+      entitySourceId = stringOrNull(p.clientSourceId);
+      title = "Possible duplicate dismissed";
+      message = `${p.clientName || "A client"} was marked as not a duplicate.`;
+      linkUrl = entitySourceId ? `/clients/${entitySourceId}` : "/clients";
     } else if (
       ev.type === "client_portal.team_invited" ||
       ev.type === "client_portal.team_removed"
@@ -735,11 +918,28 @@ function buildNotification(
       title = "Checkout link payment received";
       message = `${p.customerName || "A customer"} paid ${money(p.amount, p.currencyCode)}.`;
       linkUrl = "/payments";
+    } else if (ev.type === "backups.offsite_failed") {
+      entityType = "backups";
+      entitySourceId = null;
+      title = "Off-site backup failed";
+      message = `${p.message || "The off-site copy couldn't be made."} It will be tried again.`;
+      linkUrl = "/settings/backups";
+    } else if (ev.type === "backups.offsite_recovered") {
+      entityType = "backups";
+      title = "Off-site backups are working again";
+      message = "The latest off-site backup finished.";
+      linkUrl = "/settings/backups";
     } else if (ev.type === "banking.connection_broken") {
       entityType = "banking";
       entitySourceId = stringOrNull(p.connectionSourceId);
       title = "Bank connection needs attention";
       message = `${p.institutionName || "A bank account"} stopped syncing. Reconnect it to keep importing transactions.`;
+      linkUrl = "/banking";
+    } else if (ev.type === "banking.connection_restored") {
+      entityType = "banking";
+      entitySourceId = stringOrNull(p.connectionSourceId);
+      title = "Bank connection working again";
+      message = `${p.institutionName || "A bank account"} is syncing again.`;
       linkUrl = "/banking";
     } else if (ev.type === "banking.sync" || ev.type === "banking.import_statement") {
       entityType = "banking";
@@ -747,6 +947,22 @@ function buildNotification(
       title = ev.type === "banking.sync" ? "Bank feed synced" : "Bank statement imported";
       message = `${p.syncedTransactions ?? p.importedTransactionsCount ?? 0} transactions processed.`;
       linkUrl = "/accounting";
+    } else if (ev.type === "team_members.invite_declined") {
+      const who = stringOrNull(p.name) || stringOrNull(p.email);
+      message = `${who ?? "Someone you invited"} declined the invitation to join your team.`;
+      linkUrl = "/team-members";
+    } else if (ev.type === "payments.recorded_as_credit") {
+      // An online payment for an invoice that was deleted (or can't take it) became client credit.
+      const who = clientNameOf(clientSourceId) || stringOrNull(p.organization) || "A client";
+      const number = stringOrNull(p.invoiceNumber);
+      const what = number
+        ? `${p.invoiceDeleted === true ? "deleted " : ""}invoice ${number}`
+        : "an invoice";
+      title = `Payment recorded as credit${number ? ` for invoice ${number}` : ""}`;
+      message = `${who} paid ${p.amount ? money(p.amount, p.currencyCode) : "online"} for ${what}. It is their credit now: apply it to another invoice or refund it.`;
+      entityType = clientSourceId ? "client" : null;
+      entitySourceId = clientSourceId;
+      linkUrl = clientSourceId ? `/clients/${clientSourceId}` : "/payments";
     } else if (ev.type === "auth.invite_accepted" && typeof p.userSourceId === "string") {
       const member = getTeamMemberByUserId(db, p.userSourceId);
       if (member) message = `${member.fullName || member.email} joined as ${member.roleLabel}.`;
@@ -835,6 +1051,8 @@ function buildNotification(
         "agreements.expired": `${label} expired unsigned`,
         "agreements.voided": `${label} was voided`,
         "agreements.sent": `${label} was sent for signature`,
+        "agreements.completion_resent": `Signed copy of ${label} resent to ${by}`,
+        "agreements.completion_resend_failed": `Resending signed copy of ${label} to ${by} failed`,
         "agreements.invoice_sent": `Invoice sent because ${label} was signed`,
         "agreements.recurring_activated": `Recurring template started because ${label} was signed`,
       };
@@ -1084,25 +1302,36 @@ function buildNotification(
   };
 }
 
+export const ListNotificationsInput = z
+  .object({
+    limit: z.number().int().min(1).max(MAX_NOTIFICATIONS_PAGE).optional(),
+    offset: z.number().int().min(0).max(10_000).optional(),
+    filter: z.enum(["all", "unread"]).optional(),
+  })
+  .optional();
+
 export const listNotifications = defineOp({
   access: "session",
-  run: (ctx) => {
-    const auth = sessionOf(ctx);
+  input: ListNotificationsInput,
+  run: (ctx, input) => {
+    const limit = input?.limit ?? RECENT_EVENTS;
+    const offset = input?.offset ?? 0;
+    const filter = input?.filter ?? "all";
     // Client Access and assigned projects: notifications about records the member can't see are left out.
-    const items = collectNotifications(ctx, notificationBuilder(ctx));
-    const readIds = listReadNotificationIds(
-      ctx.sqlite,
-      auth.userSourceId,
-      items.map((i) => i.eventId),
-    );
-    const data = items.map(({ eventId, ...item }) => ({ ...item, read: readIds.has(eventId) }));
+    const { items, hasMore, unreadCount, unseenCount, seenAt } = scanNotifications(ctx, {
+      limit,
+      offset,
+      filter,
+    });
+    const data = items.map(({ eventId: _eventId, ...item }) => item);
     // When the bell was last opened, on any device (#595): the red count is what came in since.
-    const seenAt = readNotificationsSeenAt(ctx.sqlite, auth.userSourceId);
     return {
       ok: true as const,
-      unreadCount: data.filter((i) => !i.read).length,
+      unreadCount,
       seenAt,
-      unseenCount: data.filter((i) => !i.read && i.createdAt > seenAt).length,
+      unseenCount,
+      hasMore,
+      nextOffset: hasMore ? offset + data.length : null,
       data,
     };
   },
@@ -1110,9 +1339,38 @@ export const listNotifications = defineOp({
 
 function notificationVisible(
   ctx: OpContext,
-  item: { entityType: string | null; entitySourceId: string | null },
+  item: {
+    type?: string;
+    entityType: string | null;
+    entitySourceId: string | null;
+    clientSourceId?: string | null;
+  },
 ): boolean {
+  // The client an event names (a statement email, a recurring error, a payment) decides it first.
+  if (item.clientSourceId && !canSeeClient(ctx, item.clientSourceId)) return false;
+  const limited = Boolean(clientFilterOf(ctx));
   let id = item.entitySourceId;
+  if (item.entityType === "recurring_template") {
+    // A recurring template's notice names its client: who the template bills decides it.
+    const client = id
+      ? ctx.db
+          .select({ c: recurringProfiles.clientSourceId })
+          .from(recurringProfiles)
+          .where(eq(recurringProfiles.sourceId, id))
+          .get()?.c
+      : null;
+    if (!client) return !limited;
+    return canSeeClient(ctx, client);
+  }
+  if (item.type === "emails.send" && limited) {
+    // An email's subject usually names its client: a member whose Client Access hides clients
+    // sees it only when its client is known and theirs (or its document's, checked below).
+    const documentId =
+      item.entityType === "invoice" ||
+      item.entityType === "estimate" ||
+      item.entityType === "proposal";
+    if (!item.clientSourceId && !(documentId && id)) return false;
+  }
   if (!id) return true;
   if (item.entityType === "agreement") {
     // Who the agreement is with decides it, as for its client's documents.
@@ -1165,20 +1423,62 @@ export const markRead = defineOp({
   run: (ctx, body) => {
     const { sqlite } = ctx;
     const auth = sessionOf(ctx);
-    const build = notificationBuilder(ctx);
-    // "Mark all as read": the notifications the bell shows.
-    const shown = () => collectNotifications(ctx, build).map((i) => i.eventId);
-    const ids =
-      body.all || !body.ids || body.ids.length === 0
-        ? shown()
-        : body.ids
-            .slice(0, 500)
-            .map((id) => Number(String(id).replace(/^event-/, "")))
-            .filter((n) => Number.isInteger(n));
+    if (body.all || !body.ids || body.ids.length === 0) {
+      // "Mark all as read": every unread notification visible to the caller in the 5-month window.
+      const { unreadEventIds } = scanNotifications(ctx, { limit: 0, collectUnreadIds: true });
+      markNotificationsRead(sqlite, auth.userSourceId, unreadEventIds);
+      return { ok: true as const, unreadCount: 0 };
+    }
+    const ids = body.ids
+      .slice(0, 500)
+      .map((id) => parseNotificationEventId(String(id)))
+      .filter((n): n is number => n !== null);
     markNotificationsRead(sqlite, auth.userSourceId, ids);
-    const recent = body.all || !body.ids || body.ids.length === 0 ? ids : shown();
-    const read = listReadNotificationIds(sqlite, auth.userSourceId, recent);
-    return { ok: true as const, unreadCount: recent.filter((id) => !read.has(id)).length };
+    const { unreadCount } = scanNotifications(ctx, { limit: 0 });
+    return { ok: true as const, unreadCount };
+  },
+});
+
+export const SetNotificationReadInput = z.object({
+  id: z.string().min(1).max(100),
+  read: z.boolean(),
+});
+
+/** PATCH /api/notifications/:id { read: boolean }: mark one visible notification read or unread (#694). */
+export const setNotificationRead = defineOp({
+  access: "session",
+  input: SetNotificationReadInput,
+  run: (ctx, body) => {
+    const auth = sessionOf(ctx);
+    const eventId = parseNotificationEventId(body.id);
+    if (eventId === null) throw new OpError(404, "Notification not found");
+    const ev = ctx.db
+      .select()
+      .from(appEvents)
+      .where(
+        and(
+          eq(appEvents.id, eventId),
+          notLike(appEvents.type, `${AUTOMATIC_AUDIT_PREFIX}%`),
+          gte(appEvents.receivedAt, notificationCutoff()),
+        ),
+      )
+      .get();
+    if (!ev || !concernsCaller(ctx, ev)) throw new OpError(404, "Notification not found");
+    const item = notificationBuilder(ctx)(ev);
+    if (!item) throw new OpError(404, "Notification not found");
+    if (body.read) {
+      markNotificationsRead(ctx.sqlite, auth.userSourceId, [eventId]);
+    } else {
+      markNotificationsUnread(ctx.sqlite, auth.userSourceId, [eventId]);
+    }
+    const { unreadCount, unseenCount } = scanNotifications(ctx, { limit: 0 });
+    return {
+      ok: true as const,
+      id: item.id,
+      read: body.read,
+      unreadCount,
+      unseenCount,
+    };
   },
 });
 

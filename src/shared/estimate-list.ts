@@ -60,8 +60,12 @@ export function filterEstimateList(
     if (f.currency && e.currencyCode.toUpperCase() !== f.currency.toUpperCase()) return false;
     if (f.docType && (e.proposal ? "proposal" : "estimate") !== f.docType) return false;
     if (q) {
+      const numQ = q.startsWith("#") ? q.slice(1).trim() : "";
       const hay = [e.clientName, e.estimateNumber, e.description, e.status, e.amount ?? ""];
-      if (!hay.some((v) => v.toLowerCase().includes(q))) return false;
+      const matches =
+        hay.some((v) => v.toLowerCase().includes(q)) ||
+        (Boolean(numQ) && e.estimateNumber.toLowerCase().includes(numQ));
+      if (!matches) return false;
     }
     return true;
   });

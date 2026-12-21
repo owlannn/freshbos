@@ -93,8 +93,7 @@ const SECTIONS = [
     content:
       '<h2>Plan</h2><p onclick="alert(1)">We <strong>build</strong> it.<script>alert(1)</script></p>' +
       '<ul><li>Design</li><li>Build</li></ul><a href="javascript:alert(1)">bad</a>' +
-      '<img data-file-id="img-shown" alt="Mockup" src="https://evil.example/x.png">' +
-      '<img data-file-id="no-such-file" alt="gone">',
+      '<img data-file-id="img-shown" alt="Mockup" src="https://evil.example/x.png">',
   },
   { id: "s2", title: "Timeline", type: "timeline", content: "Week 1\nWeek 2" },
 ];
@@ -126,6 +125,14 @@ describe("proposal sections", () => {
       { id: "s2", title: "Timeline", type: "timeline", content: "<p>Week 1<br>Week 2</p>" },
     ]);
     expect(got.proposalSectionsJson).toEqual(got.rawJson.proposalSections);
+
+    // An image of a file that isn't stored is refused, not dropped without a word.
+    const missing = await t!.request("PUT", `/api/resources/estimates/${id}`, {
+      proposalSections: [
+        { title: "Terms", content: '<img data-file-id="no-such-file" alt="gone">' },
+      ],
+    });
+    expect(missing.status).toBe(404);
 
     const upd = await t!.request("PUT", `/api/resources/estimates/${id}`, {
       proposalSections: [{ id: "s3", title: "Terms", content: "<p style='x'>Net <em>30</em></p>" }],

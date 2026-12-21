@@ -88,6 +88,37 @@ function roundsToZero(fee: string | null, currencyCode: string | null): boolean 
   return roundMinorToCurrency(currencyMinor(fee, currencyCode), currencyCode) === 0;
 }
 
+/** Online payments from `from` on whose fee has a known amount and no expense yet. */
+function feeExpenseDue(from: string) {
+  return and(
+    // Recorded by Freshbos: an imported payment's fee is in the import's own expenses.
+    or(
+      like(onlinePaymentOrders.sourceId, "stripe-%"),
+      like(onlinePaymentOrders.sourceId, "paypal-%"),
+    ),
+    gte(onlinePaymentOrders.transactionDate, from),
+    gt(sql`CAST(${onlinePaymentOrders.feeAmount} AS REAL)`, 0),
+    sql`json_extract(${onlinePaymentOrders.rawJson}, '$.fee_expense_source_id') IS NULL`,
+    sql`json_extract(${onlinePaymentOrders.rawJson}, '$.fee_expense_skipped') IS NULL`,
+  );
+}
+
+/**
+ * How many fee expenses switching this on from `from` (YYYY-MM-DD) adds (#785): the payments
+ * recordFeeExpenses would pick up, less fees too small to show in their currency.
+ */
+export function countDueFeeExpenses(db: DatabaseClient, from: string): number {
+  return db
+    .select({
+      feeAmount: onlinePaymentOrders.feeAmount,
+      currencyCode: onlinePaymentOrders.currencyCode,
+    })
+    .from(onlinePaymentOrders)
+    .where(feeExpenseDue(from))
+    .all()
+    .filter((o) => !roundsToZero(o.feeAmount, o.currencyCode)).length;
+}
+
 /** One batch: how many expenses were added, and how many payments it went through. */
 function recordFeeBatch(
   db: DatabaseClient,
@@ -124,22 +155,7 @@ function recordFeeBatch(
     const orders = db
       .select()
       .from(onlinePaymentOrders)
-      .where(
-        and(
-          // Recorded by Freshbos: an imported payment's fee is in the import's own expenses.
-          or(
-            like(onlinePaymentOrders.sourceId, "stripe-%"),
-            like(onlinePaymentOrders.sourceId, "paypal-%"),
-          ),
-          gte(
-            onlinePaymentOrders.transactionDate,
-            waits && firstOpenDay > from ? firstOpenDay : from,
-          ),
-          gt(sql`CAST(${onlinePaymentOrders.feeAmount} AS REAL)`, 0),
-          sql`json_extract(${onlinePaymentOrders.rawJson}, '$.fee_expense_source_id') IS NULL`,
-          sql`json_extract(${onlinePaymentOrders.rawJson}, '$.fee_expense_skipped') IS NULL`,
-        ),
-      )
+      .where(feeExpenseDue(waits && firstOpenDay > from ? firstOpenDay : from))
       .orderBy(onlinePaymentOrders.id)
       .limit(FEE_EXPENSE_BATCH)
       .all();

@@ -35,6 +35,65 @@ function denyModule(perms: EndpointPermissions, mod: ModuleKey, label: string): 
   };
 }
 
+/**
+ * Owner and admin actions that also belong to a module: the member needs the admin level and the
+ * module, so an Owner who turns a module off for an admin takes the action away too.
+ */
+function adminWithModule(
+  perms: EndpointPermissions,
+  mod: ModuleKey,
+  label: string,
+  reason: string,
+): PermissionCheck {
+  if (!perms.modules[mod]) return denyModule(perms, mod, label);
+  if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true };
+  return { allowed: false, requiredModule: mod, reason };
+}
+
+/**
+ * Reports anyone with the Reports module may run, when their modules also cover the report's
+ * records (FreshBooks gives a Manager the aging, time and retainer reports). Every other report
+ * (Profit and Loss, Balance Sheet, General Ledger, Trial Balance, Cash Flow, taxes, journal
+ * entries, bank reconciliation, the Audit Log) needs View All Financial Reports.
+ */
+export const OPERATIONAL_REPORT_MODULES: Readonly<Record<string, ModuleKey>> = {
+  "invoice-details": "invoices",
+  "item-sales": "invoices",
+  "revenue-by-client": "invoices",
+  "recurring-revenue": "invoices",
+  "recurring-revenue-details": "invoices",
+  "accounts-aging": "invoices",
+  "retainer-summary": "invoices",
+  "payments-collected": "payments",
+  "credit-balance": "payments",
+  "online-payments": "payments",
+  "accounts-payable-aging": "bills",
+  "expense-report": "expenses",
+  mileage: "expenses",
+  "time-entry": "timeTracking",
+  "time-entry-details": "timeTracking",
+  "team-utilization": "timeTracking",
+  "project-profitability": "projects",
+  "profitability-summary": "projects",
+  "profitability-details": "projects",
+};
+
+function reportPermission(perms: EndpointPermissions, pathname: string): PermissionCheck {
+  if (!perms.modules.reports) return denyModule(perms, "reports", "Financial Reports");
+  if (perms.capabilities.canViewAllReports) return { allowed: true };
+  const type = (pathname.split("/")[3] ?? "").replace(/(:|--)(cash|accrual)$/, "");
+  const mod = OPERATIONAL_REPORT_MODULES[type];
+  if (!mod)
+    return {
+      allowed: false,
+      requiredModule: "reports",
+      requiredCapability: "canViewAllReports",
+      reason: `Role '${perms.role}' can't view this financial report`,
+    };
+  if (!perms.modules[mod]) return denyModule(perms, mod, "this report's records");
+  return { allowed: true };
+}
+
 /** Deleting one time entry or expense: allowed past the Delete Records check for its owner. */
 export const OWN_WORK_DELETE =
   /^\/api\/(?:resources\/(?:timeentries|expenses)|expenses)\/(?!drafts$|mileage$|recurring$)[^/]+$/;
@@ -182,30 +241,56 @@ const BLOCKED_GENERIC_RESOURCES_LOWER = new Set(
 );
 
 /**
- * The path the rules below compare against. The router matches routes case-insensitively and
- * ignores a trailing slash (`/api/clients/x/MERGE/` reaches the merge route), so the rules must see
- * the same path the router does: lowercased, repeated slashes collapsed, no trailing slash. Every
- * literal path in this file is lowercase for that reason.
+ * Generic resources of no module, for owners and admins with Settings: files, webhook callbacks, and
+ * the FreshBooks records an import keeps under names the app has no table for.
  */
-export function normalizeApiPath(pathname: string): string {
-  const path = pathname
-    .split(/[?#]/, 1)[0]
-    .replaceAll(/\/{2,}/g, "/")
-    .toLowerCase();
-  return path.length > 1 ? path.replace(/\/+$/, "") : path;
+const SETTINGS_RESOURCES =
+  /^(?:files|webhookcallbacks|expenseprofiles|teammembers|ledgeraccounts|report:[a-z_]+)$/;
+
+/**
+ * The path the rules below compare against. The router matches routes case-insensitively, decodes
+ * each segment, ignores a trailing slash or encoded space (`/api/clients/x/MERGE/` and
+ * `/api/clients/x/%6Derge%20` reach the merge route), and resolves `.` and `..` segments, so the
+ * rules must see the same path the router does: decoded once, lowercased, repeated slashes
+ * collapsed, nothing trailing, dot segments resolved. A slash inside a segment stays encoded, so an
+ * id never reads as two segments. Null when an escape is malformed. Every literal path in this file
+ * is lowercase for that reason.
+ */
+export function normalizeApiPath(pathname: string): string | null {
+  let path: string;
+  try {
+    path = pathname
+      .split(/[?#]/, 1)[0]
+      .split("/")
+      .map((segment) => decodeURIComponent(segment).replaceAll("/", "%2f"))
+      .join("/")
+      .replaceAll(/\/{2,}/g, "/")
+      .toLowerCase();
+  } catch {
+    return null;
+  }
+  if (path.length > 1) path = path.replace(/[\s/]+$/, "");
+  const resolved: string[] = [];
+  for (const segment of path.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") resolved.pop();
+    else resolved.push(segment);
+  }
+  return `/${resolved.join("/")}`;
 }
 
 /**
  * Checks if a request to an API path/method is permitted for the given user's resolved permissions.
- * Deny by default: any path that is not explicitly listed is only available to owners and admins.
+ * Deny by default: any path that is not explicitly listed is only available to the owner.
  * Authentication (a valid session) is enforced separately by the API middleware.
  */
 export function checkApiEndpointPermission(
   method: string,
-  pathname: string,
+  rawPathname: string,
   perms: EndpointPermissions,
 ): PermissionCheck {
-  pathname = normalizeApiPath(pathname);
+  const pathname = normalizeApiPath(rawPathname);
+  if (pathname === null) return { allowed: false, reason: "This address isn't valid" };
   method = method.toUpperCase();
   const isMutation =
     method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
@@ -234,6 +319,7 @@ export function checkApiEndpointPermission(
     pathname === "/api/auth/connected-apps" ||
     pathname === "/api/auth/access-review" ||
     pathname.startsWith("/api/auth/connected-apps/") ||
+    pathname === "/api/auth/oidc/link" ||
     pathname === "/api/oauth/authorize" ||
     pathname === "/api/mcp" ||
     // Another business's MCP endpoint (#290); the Worker only routes real business ids here.
@@ -242,11 +328,13 @@ export function checkApiEndpointPermission(
     pathname === "/api/notifications/mark-read" ||
     pathname === "/api/notifications/seen" ||
     pathname === "/api/notifications/preferences" ||
+    (method === "PATCH" && /^\/api\/notifications\/[^/]+$/.test(pathname)) ||
     // Each member's own dashboard layout (widget order and hidden widgets, #567).
     pathname === "/api/dashboard/layout" ||
     pathname === "/api/team-members/roles" ||
     (pathname === "/api/business-profile" && method === "GET") ||
-    // Anyone may start a business of their own (#755); it changes nothing in this one.
+    // Starting a business of your own (#755) changes nothing in this one; the op checks Create New
+    // Business Entities.
     (pathname === "/api/businesses" && (method === "GET" || method === "POST")) ||
     // Your own invitations and memberships (#290): accept, decline, leave.
     /^\/api\/businesses\/[^/]+\/(?:accept|decline|leave)$/.test(pathname)
@@ -259,28 +347,31 @@ export function checkApiEndpointPermission(
   if (
     pathname.startsWith("/api/admin/") ||
     pathname.startsWith("/api/backups") ||
+    pathname === "/api/settings/oidc" ||
+    pathname.startsWith("/api/settings/oidc/") ||
     pathname === "/api/system/error-tracking-test" ||
     pathname === "/api/system/run-alarm"
   ) {
     return { allowed: false, reason: "Only the account owner can use this endpoint" };
   }
 
-  // Importing data (Settings → Import from FreshBooks) is for owners and admins.
-  if (pathname.startsWith("/api/import/")) {
-    if (perms.level < ROLE_DEFINITIONS.admin.level) {
-      return {
-        allowed: false,
-        requiredModule: "settings",
-        reason: "Only owners and admins can import data",
-      };
-    }
-    return { allowed: true };
-  }
+  // Importing data (Settings → Import from FreshBooks) is for owners and admins with Settings.
+  if (pathname.startsWith("/api/import/"))
+    return adminWithModule(
+      perms,
+      "settings",
+      "Business Settings",
+      "Only owners and admins can import data",
+    );
 
   // Discarding an emailed receipt waiting for review isn't deleting a record (a draft never reached
   // the books), so it doesn't need Delete Records. The op lets a member without it discard only their
   // own drafts (src/server/ops/domain-expense-drafts.ts); the Expenses module check below still applies.
   const isDraftDiscard = isDelete && /^\/api\/expenses\/drafts\/[^/]+$/.test(pathname);
+
+  // Clearing your own running or paused timer isn't deleting a logged record, so it doesn't need
+  // Delete Records. The Time Tracking module check below still applies.
+  const isTimerClear = isDelete && pathname === "/api/timer";
 
   // A member's own unbilled time entries and expenses are theirs to delete, as in FreshBooks (an
   // Employee manages "only their own time entries" and "only their own expenses"). The ops check
@@ -288,7 +379,13 @@ export function checkApiEndpointPermission(
   // anything else still needs Delete Records.
   const isOwnWorkDelete = isDelete && OWN_WORK_DELETE.test(pathname);
 
-  if (isDelete && !isDraftDiscard && !isOwnWorkDelete && !perms.capabilities.canDeleteRecords) {
+  if (
+    isDelete &&
+    !isDraftDiscard &&
+    !isTimerClear &&
+    !isOwnWorkDelete &&
+    !perms.capabilities.canDeleteRecords
+  ) {
     return {
       allowed: false,
       requiredCapability: "canDeleteRecords",
@@ -343,6 +440,18 @@ export function checkApiEndpointPermission(
     return { allowed: true };
   }
 
+  // How many processing-fee expenses saving Payment Options adds (#785): for those who can save it.
+  if (pathname === "/api/settings/payment-options/fee-expenses-preview") {
+    if (!perms.modules.settings) return denyModule(perms, "settings", "Business Settings");
+    if (perms.level < ROLE_DEFINITIONS.admin.level)
+      return {
+        allowed: false,
+        requiredModule: "settings",
+        reason: "Only owners and admins can change settings",
+      };
+    return { allowed: true };
+  }
+
   if (
     pathname.startsWith("/api/settings") ||
     pathname.startsWith("/api/business-profile") ||
@@ -373,10 +482,7 @@ export function checkApiEndpointPermission(
     };
   }
 
-  if (pathname.startsWith("/api/reports")) {
-    if (!perms.modules.reports) return denyModule(perms, "reports", "Financial Reports");
-    return { allowed: true };
-  }
+  if (pathname.startsWith("/api/reports")) return reportPermission(perms, pathname);
 
   if (
     pathname.startsWith("/api/invoices") ||
@@ -421,14 +527,13 @@ export function checkApiEndpointPermission(
   }
 
   // Mileage rates (Expenses → Mileage → Rates) apply to everyone's trips: owners and admins change them.
-  if (pathname === "/api/expenses/mileage/rates" && isMutation) {
-    if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true };
-    return {
-      allowed: false,
-      requiredModule: "expenses",
-      reason: "Only owners and admins can change mileage rates",
-    };
-  }
+  if (pathname === "/api/expenses/mileage/rates" && isMutation)
+    return adminWithModule(
+      perms,
+      "expenses",
+      "Expenses",
+      "Only owners and admins can change mileage rates",
+    );
 
   // "Send a thank you" for a payment (#629): whoever works with payments, or creates invoices.
   if (/^\/api\/payments\/[^/]+\/thank-you$/.test(pathname)) {
@@ -439,14 +544,13 @@ export function checkApiEndpointPermission(
 
   // Refunding an online payment sends money back to the client: owners and admins only, as in
   // FreshBooks.
-  if (pathname.startsWith("/api/payments/") && pathname.endsWith("/refund")) {
-    if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true };
-    return {
-      allowed: false,
-      requiredModule: "payments",
-      reason: "Only owners and admins can refund payments",
-    };
-  }
+  if (pathname.startsWith("/api/payments/") && pathname.endsWith("/refund"))
+    return adminWithModule(
+      perms,
+      "payments",
+      "Payments",
+      "Only owners and admins can refund payments",
+    );
 
   // Employees see the clients they work with, read-only (src/server/services/record-scope.ts).
   if (
@@ -472,44 +576,43 @@ export function checkApiEndpointPermission(
     };
   }
 
-  // Merging two clients moves every record of one onto the other and deletes it; taking away a
-  // client team member's portal access: owners and admins only.
-  if (/^\/api\/clients\/[^/]+\/merge$/.test(pathname)) {
-    if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true };
-    return {
-      allowed: false,
-      requiredModule: "clients",
-      reason: "Only owners and admins can merge clients",
-    };
-  }
-  if (isMutation && /^\/api\/clients\/[^/]+\/portal-team(\/|$)/.test(pathname)) {
-    if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true };
-    return {
-      allowed: false,
-      requiredModule: "clients",
-      reason: "Only owners and admins can remove portal team members",
-    };
-  }
+  // Merging two clients moves every record of one onto the other and deletes it; dismissing the
+  // possible-duplicate notice uses the same permission; taking away a client team member's portal
+  // access: owners and admins only.
+  if (/^\/api\/clients\/[^/]+\/merge$/.test(pathname))
+    return adminWithModule(perms, "clients", "Clients", "Only owners and admins can merge clients");
+  if (/^\/api\/clients\/[^/]+\/dismiss-duplicates$/.test(pathname))
+    return adminWithModule(
+      perms,
+      "clients",
+      "Clients",
+      "Only owners and admins can dismiss duplicate client notices",
+    );
+  if (isMutation && /^\/api\/clients\/[^/]+\/portal-team(\/|$)/.test(pathname))
+    return adminWithModule(
+      perms,
+      "clients",
+      "Clients",
+      "Only owners and admins can remove portal team members",
+    );
 
   // Inviting a client to their client account emails them a sign-in link: owners and admins only.
-  if (/^\/api\/clients\/[^/]+\/portal-invite$/.test(pathname)) {
-    if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true };
-    return {
-      allowed: false,
-      requiredModule: "clients",
-      reason: "Only owners and admins can send portal invites",
-    };
-  }
+  if (/^\/api\/clients\/[^/]+\/portal-invite$/.test(pathname))
+    return adminWithModule(
+      perms,
+      "clients",
+      "Clients",
+      "Only owners and admins can send portal invites",
+    );
 
   // Requesting a client's card details emails them a sign-in link too: owners and admins only.
-  if (/^\/api\/clients\/[^/]+\/card-request$/.test(pathname)) {
-    if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true };
-    return {
-      allowed: false,
-      requiredModule: "clients",
-      reason: "Only owners and admins can request card details",
-    };
-  }
+  if (/^\/api\/clients\/[^/]+\/card-request$/.test(pathname))
+    return adminWithModule(
+      perms,
+      "clients",
+      "Clients",
+      "Only owners and admins can request card details",
+    );
 
   // Sending an email (an invoice, estimate or statement) is a change, not a read: members with
   // read-only Invoices (Accountants, as in FreshBooks) can read the email history but not send.
@@ -549,6 +652,12 @@ export function checkApiEndpointPermission(
     return { allowed: true };
   }
 
+  // A member's own synced running/paused timer (#695): requires the Time Tracking module.
+  if (pathname === "/api/timer") {
+    if (perms.modules.timeTracking) return { allowed: true };
+    return denyModule(perms, "timeTracking", "Time Tracking");
+  }
+
   for (const rule of RESOURCE_MODULES) {
     if (
       rule.prefixes.some(
@@ -568,19 +677,21 @@ export function checkApiEndpointPermission(
     }
   }
 
-  // Owner/admin areas with no module of their own: outbound webhooks (Settings → Webhooks), the
-  // update check, and generic resources no rule above names.
+  // Owner/admin areas under Settings: outbound webhooks (Settings → Webhooks), the update check,
+  // and the generic resources of no module. Any other resource name is refused below.
   if (
     pathname.startsWith("/api/integrations/") ||
     pathname === "/api/system/update" ||
-    pathname.startsWith("/api/resources/")
-  ) {
-    if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true };
-    return { allowed: false, reason: "Only owners and admins can use this endpoint" };
-  }
+    (resourceMatch && SETTINGS_RESOURCES.test(resourceMatch[1]))
+  )
+    return adminWithModule(
+      perms,
+      "settings",
+      "Business Settings",
+      "Only owners and admins can use this endpoint",
+    );
 
-  // Deny by default. Admins (who hold every module) may use the remaining endpoints.
-  if (perms.level >= ROLE_DEFINITIONS.admin.level) return { allowed: true, fallback: true };
+  // Deny by default: an endpoint no rule names is for the owner alone (handled above).
   return {
     allowed: false,
     fallback: true,

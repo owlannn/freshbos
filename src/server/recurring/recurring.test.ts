@@ -399,4 +399,44 @@ describe("issuing recurring invoices", () => {
     updateTypedResource(t.db, "recurringProfiles", tpl.sourceId, { description: "Retainer" });
     expect(profile(tpl.sourceId).autoBill).toBe(false);
   });
+
+  it("skips client credit when a recurring invoice stays a draft, and applies it when sending (#1018)", async () => {
+    const { t, deps, client, template, invoices, profile, sends } = setup({ email: true });
+    const cn = any(
+      createTypedResource(t.db, "creditNotes", {
+        clientSourceId: client.sourceId,
+        amount: 40,
+      }),
+    );
+
+    // sendEmail: false -> invoice stays a draft, no credit applied.
+    const draftTpl = template({
+      nextDate: "2027-01-01",
+      sendEmail: false,
+      lines: [{ name: "Retainer", qty: 1, unitCost: 100 }],
+    });
+    const [draftRes] = await runProfile(deps, profile(draftTpl.sourceId), { today: "2027-01-01" });
+    expect(draftRes.sent).toBe(false);
+    expect(draftRes.creditApplied).toBeUndefined();
+    const draftInv = any(getResource(t.db, "invoices", draftRes.invoiceSourceId!));
+    expect(draftInv.displayStatus).toBe("draft");
+    expect(draftInv.outstanding).toBe("100.00");
+    expect(any(getResource(t.db, "creditNotes", cn.sourceId)).remainingAmount).toBe("40.00");
+
+    // sendEmail: true -> credit is applied internally before sending, then marked sent.
+    const sendTpl = template({
+      nextDate: "2027-02-01",
+      sendEmail: true,
+      lines: [{ name: "Retainer", qty: 1, unitCost: 100 }],
+    });
+    const [sentRes] = await runProfile(deps, profile(sendTpl.sourceId), { today: "2027-02-01" });
+    expect(sentRes.sent).toBe(true);
+    expect(sentRes.creditApplied).toBe("40.00");
+    expect(sends).toHaveLength(1);
+    const sentInv = any(getResource(t.db, "invoices", sentRes.invoiceSourceId!));
+    expect(sentInv.displayStatus).not.toBe("draft");
+    expect(sentInv.outstanding).toBe("60.00");
+    expect(any(getResource(t.db, "creditNotes", cn.sourceId)).remainingAmount).toBe("0.00");
+    expect(invoices()).toHaveLength(2);
+  });
 });

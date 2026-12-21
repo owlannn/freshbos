@@ -62,6 +62,29 @@ export type FreshbosVars = {
    * (or it is https://api.stripe.com itself).
    */
   STRIPE_API_BASE_URL?: string;
+  /** Google Cloud OAuth 2.0 Client ID for Google Drive off-site backups (docs/offsite-backups.md). */
+  GOOGLE_CLIENT_ID?: string;
+  /** Google Cloud OAuth 2.0 Client Secret for Google Drive off-site backups (docs/offsite-backups.md). */
+  GOOGLE_CLIENT_SECRET?: string;
+  /**
+   * Development only: override Google OAuth origin (authorize + token endpoints) for tests.
+   * Refused unless ENVIRONMENT is "development".
+   */
+  GOOGLE_OAUTH_BASE_URL?: string;
+  /**
+   * Development only: override Google Drive API origin (v3 API + resumable uploads) for tests.
+   * Refused unless ENVIRONMENT is "development".
+   */
+  GOOGLE_DRIVE_API_BASE_URL?: string;
+  /**
+   * Development only: allow http://localhost / 127.0.0.1 OIDC issuers and endpoints for local testing.
+   * Refused unless ENVIRONMENT is "development".
+   */
+  OIDC_ALLOW_LOCALHOST?: string;
+  /** This copy's GitHub repository ("owner/name") for the update banner's links (docs/updating.md). */
+  FRESHBOS_REPOSITORY?: string;
+  /** "off" stops the check for newer releases (docs/updating.md). */
+  UPDATE_CHECK?: string;
   /** Optional Sentry error tracking: your own project's DSN. Off when unset (docs/configuration.md). */
   SENTRY_DSN?: string;
   /** Share of errors sent to Sentry, 0 to 1 (default 1). */
@@ -162,6 +185,17 @@ const VarsSchema = z
       (v) => v === undefined || httpOrigin(v) !== null,
       "STRIPE_API_BASE_URL must be an absolute http(s) URL, e.g. http://localhost:4392",
     ),
+    GOOGLE_CLIENT_ID: optionalString,
+    GOOGLE_CLIENT_SECRET: optionalString,
+    GOOGLE_OAUTH_BASE_URL: optionalString.refine(
+      (v) => v === undefined || httpOrigin(v) !== null,
+      "GOOGLE_OAUTH_BASE_URL must be an absolute http(s) URL, e.g. http://localhost:4393",
+    ),
+    GOOGLE_DRIVE_API_BASE_URL: optionalString.refine(
+      (v) => v === undefined || httpOrigin(v) !== null,
+      "GOOGLE_DRIVE_API_BASE_URL must be an absolute http(s) URL, e.g. http://localhost:4394",
+    ),
+    OIDC_ALLOW_LOCALHOST: optionalString,
   })
   .superRefine((v, ctx) => {
     // A fake Stripe is for development and tests only: a production Worker must talk to Stripe.
@@ -171,6 +205,30 @@ const VarsSchema = z
         code: "custom",
         path: ["STRIPE_API_BASE_URL"],
         message: `STRIPE_API_BASE_URL is for development only (ENVIRONMENT=development). Remove it, or set it to ${STRIPE_API_BASE}`,
+      });
+    }
+    if (v.GOOGLE_OAUTH_BASE_URL && v.ENVIRONMENT !== "development") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["GOOGLE_OAUTH_BASE_URL"],
+        message:
+          "GOOGLE_OAUTH_BASE_URL is for development only (ENVIRONMENT=development). Remove it in production.",
+      });
+    }
+    if (v.GOOGLE_DRIVE_API_BASE_URL && v.ENVIRONMENT !== "development") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["GOOGLE_DRIVE_API_BASE_URL"],
+        message:
+          "GOOGLE_DRIVE_API_BASE_URL is for development only (ENVIRONMENT=development). Remove it in production.",
+      });
+    }
+    if (v.OIDC_ALLOW_LOCALHOST && v.ENVIRONMENT !== "development") {
+      ctx.addIssue({
+        code: "custom",
+        path: ["OIDC_ALLOW_LOCALHOST"],
+        message:
+          "OIDC_ALLOW_LOCALHOST is for development only (ENVIRONMENT=development). Remove it in production.",
       });
     }
   });
@@ -189,7 +247,7 @@ export type RuntimeConfig = {
   /** Runtime settings the ops read (ctx.env). */
   runtimeEnv: RuntimeEnv;
   adminSeedToken: string | null;
-  /** BACKUP_TOKEN: only /api/admin/export accepts it. */
+  /** BACKUP_TOKEN: only /api/admin/export and /api/admin/export-file accept it. */
   backupToken: string | null;
   settingsEncryptionKey: string | null;
   /** String vars/secrets for optional integrations (email). Never sent to the browser. */

@@ -7,6 +7,15 @@ import {
   taxesOnAmountMinor,
 } from "./document-math";
 
+it.each([
+  [100, 101],
+  [300, 302],
+])("rounds 1.005% tax and discount on %i at the half cent", (unitCost, expected) => {
+  const line = { qty: 1, unitCost };
+  expect(computeDocumentMath([{ ...line, taxRate1: 1.005 }]).taxMinor).toBe(expected);
+  expect(computeDocumentMath([line], { discountPercent: 1.005 }).discountMinor).toBe(expected);
+});
+
 describe("documentLineBasesMinor", () => {
   it("gives each line the base the document charged its tax on (#173)", () => {
     // Two $10.05 lines, 10% off: the document spreads the $2.01 discount as 100 + 101 cents.

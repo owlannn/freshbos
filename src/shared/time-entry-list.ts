@@ -28,6 +28,8 @@ export type TimeEntryListFilters = {
   q?: string;
   status?: TimeEntryStatusFilter;
   project?: string;
+  from?: string;
+  to?: string;
 };
 
 export function filterTimeEntryList(
@@ -38,6 +40,8 @@ export function filterTimeEntryList(
   return rows.filter((e) => {
     if (f.member && e.identitySourceId !== f.member) return false;
     if (f.project && (e.projectSourceId ?? "") !== f.project) return false;
+    if (f.from && e.date < f.from) return false;
+    if (f.to && e.date > f.to) return false;
     if (f.status === "Billed" && !e.billed) return false;
     if (f.status === "Unbilled" && !(!e.billed && e.billable)) return false;
     if (f.status === "Billable" && !e.billable) return false;
@@ -79,7 +83,7 @@ export function sortTimeEntryList(
 
 /**
  * One day's totals on the month calendar, in seconds. Unbilled is billable time not yet invoiced,
- * as the All list's Unbilled filter counts it: non-billable time is in the total only.
+ * as the All list's Unbilled filter counts it. The three parts add up to the total.
  */
 export function dayTimeTotals(
   entries: Array<{ seconds: number; billed: boolean; billable: boolean }>,
@@ -87,14 +91,17 @@ export function dayTimeTotals(
   totalSec: number;
   billedSec: number;
   unbilledSec: number;
+  nonBillableSec: number;
 } {
   let totalSec = 0;
   let billedSec = 0;
   let unbilledSec = 0;
+  let nonBillableSec = 0;
   for (const e of entries) {
     totalSec += e.seconds;
     if (e.billed) billedSec += e.seconds;
     else if (e.billable) unbilledSec += e.seconds;
+    else nonBillableSec += e.seconds;
   }
-  return { totalSec, billedSec, unbilledSec };
+  return { totalSec, billedSec, unbilledSec, nonBillableSec };
 }
