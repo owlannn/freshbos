@@ -36,6 +36,7 @@ import {
   deleteSavedCard,
   getSavedCard,
   padPayerType,
+  paymentTypeFor,
   savedCardDto,
   storeSavedCard,
 } from "../payments/saved-cards";
@@ -496,7 +497,8 @@ export function recordPortalInvoicesPayment(
       amountMinor,
       currency,
       date: today,
-      type: "Credit Card",
+      // A saved bank account names its method; a Checkout doesn't.
+      type: paymentTypeFor(stringOrNull(meta.payment_method_type)),
       gateway: "Stripe",
       transactionId: chargeRef,
       note: `Paid online with ${rows.length} invoice${rows.length === 1 ? "" : "s"} in the client portal (Stripe ${chargeRef})`,

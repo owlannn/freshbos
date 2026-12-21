@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 describe("importExpense", () => {
-  it("decomposes an expense with category, taxes, attachment, file metadata, and file link", () => {
+  it("decomposes an expense with taxes, attachment, file metadata, and file link", () => {
     sqlite = new Database(":memory:");
     migrateDatabase(sqlite);
 
@@ -43,15 +43,6 @@ describe("importExpense", () => {
       has_receipt: true,
       include_receipt: true,
       vis_state: 0,
-      category: {
-        categoryid: 11,
-        category: "Meals",
-        parentid: 0,
-        is_cogs: false,
-        is_editable: true,
-        transaction_posted: true,
-        vis_state: 0,
-      },
       attachment: {
         id: 999,
         media_type: "image/jpeg",
@@ -73,12 +64,6 @@ describe("importExpense", () => {
       amount: "12.34",
       billable: 1,
       version: 2,
-    });
-    expect(
-      sqlite.prepare("SELECT category, transaction_posted FROM expense_categories").get(),
-    ).toMatchObject({
-      category: "Meals",
-      transaction_posted: 1,
     });
     expect(sqlite.prepare("SELECT tax_name, tax_amount FROM expense_taxes").get()).toMatchObject({
       tax_name: "VAT",

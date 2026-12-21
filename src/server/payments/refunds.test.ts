@@ -323,6 +323,20 @@ describe("refunding a Stripe payment", () => {
     expect(januarySales()).toBe(100);
   });
 
+  it("names the earlier Stripe refund in locked books that stops a new one", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const daysAgo = (n: number) => Date.now() - n * 86_400_000;
+    // Made in the Stripe dashboard, and its webhook never arrived; the books were locked since.
+    stripe.dashboardRefund(1000, "succeeded", Math.floor(daysAgo(10) / 1000));
+    writeSettingsSection(s.t.db, "accounting", {
+      financialLockDate: new Date(daysAgo(5)).toISOString().slice(0, 10),
+    });
+    const res = await s.refund({ amount: "20.00" });
+    expect(res.json.error).toMatch(/so this refund of 10\.00 USD made on \S+ can't be added/);
+    expect(stripe.posts).toHaveLength(0);
+  });
+
   it("refuses a refund dated in locked books, from the app or a webhook", async () => {
     const s = await setup();
     const stripe = fakeStripe();

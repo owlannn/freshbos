@@ -4,7 +4,7 @@
  * owner-only access to Settings → Backups → Off-site backups.
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
+import { createTestApp, signAgreement, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { decryptBytes, encryptBytes, newBackupKey } from "./encryption";
 import {
   applyRetention,
@@ -412,6 +412,41 @@ describe("pruning unused copied files (#940)", () => {
     expect(s3.calls.filter((c) => c.includes("manifest.json.enc") && c.startsWith("GET "))).toEqual(
       [],
     );
+  });
+
+  it("never deletes a signed agreement's PDF, even when no kept backup lists it", async () => {
+    const t = await setUp();
+    const s3 = fakeS3();
+    const signed = await signAgreement(t);
+    await addStoredFile(t, "receipts/gone.pdf", new TextEncoder().encode("gone"));
+    configure(t, { keepCopies: 1 });
+    await step(t, s3, Date.parse("2026-12-20T02:00:00Z"));
+    expect(s3Files(s3)).toEqual([signed.key, "receipts/gone.pdf"]);
+
+    // The only kept backup's list is empty, as if it were made before signed PDFs were copied.
+    const [day1] = folders(s3);
+    s3.objects.set(
+      `freshbos/backups/${day1}/manifest.json.enc`,
+      await encryptBytes(
+        await newBackupKey(PASS),
+        new TextEncoder().encode(JSON.stringify({ fileKeys: [] })),
+      ),
+    );
+    await deleteStoredFile(t, "receipts/gone.pdf");
+    const client = createS3Client(
+      {
+        endpoint: ENDPOINT,
+        region: "auto",
+        bucket: "books-backup",
+        accessKeyId: "AKIDEXAMPLE",
+        secretAccessKey: "secret-example-key",
+      },
+      s3.fetch,
+    );
+    expect(
+      await pruneUnusedFiles({ sqlite: t.sqlite, client, prefix: "freshbos/", passphrase: PASS }),
+    ).toEqual({ deleted: 1, done: true });
+    expect(s3Files(s3)).toEqual([signed.key]);
   });
 
   it("skips pruning conservatively while any kept backup has a legacy manifest without fileKeys", async () => {

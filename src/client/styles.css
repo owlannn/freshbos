@@ -491,6 +491,69 @@ select:not([multiple], [size]) {
 .ui-paper-sheet select:not([multiple], [size]) {
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235f6e82' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") !important;
 }
+/* Where a page may draw a select's open list itself (Chrome, Edge, Safari 27), it looks like the
+   Select component's (.ctl-pop). Touch screens keep their own picker, and high contrast its colors. */
+@supports selector(::picker(select)) {
+  @media (pointer: fine) and (forced-colors: none) {
+    /* :where, so a field's own padding still wins: this only takes out the browser's default. */
+    :where(select:not([multiple], [size])) {
+      padding: 0;
+    }
+    select:not([multiple], [size]) {
+      appearance: base-select;
+      align-items: center;
+      min-block-size: 0;
+      line-height: normal;
+      white-space: nowrap;
+      /* A long choice ends before the chevron, not under it. */
+      overflow: clip;
+      overflow-clip-margin: content-box;
+    }
+    select:not([multiple], [size])::picker-icon {
+      display: none;
+    }
+    select:not([multiple], [size])::picker(select) {
+      appearance: base-select;
+      max-width: min(480px, 90vw);
+      max-height: 280px;
+      /* Below the field; above it only when there is no room. */
+      position-try-order: normal;
+      margin-block: 4px;
+      padding: 5px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      box-shadow: var(--shadow-pop);
+    }
+    select:not([multiple], [size]) option {
+      padding: 8px 10px;
+      border-radius: 6px;
+      color: var(--text);
+      font-size: 13.5px;
+      font-weight: 400;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      cursor: pointer;
+    }
+    select:not([multiple], [size]) option:is(:hover, :focus-visible) {
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    select:not([multiple], [size]) option:checked {
+      font-weight: 600;
+    }
+    select:not([multiple], [size]) option::checkmark {
+      order: 1;
+      margin-left: auto;
+      color: var(--accent);
+    }
+    select:not([multiple], [size]) option:disabled {
+      background: none;
+      color: var(--text-muted);
+      cursor: not-allowed;
+    }
+  }
+}
 a {
   color: inherit;
   text-decoration: none;
@@ -724,6 +787,10 @@ a {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--sidebar-text-dim);
@@ -1217,8 +1284,6 @@ a {
   border-color: var(--ui-green);
   color: #ffffff;
   font-weight: 700;
-  padding: 9px 20px;
-  font-size: 15px;
   box-shadow: 0 1px 2px rgba(10, 31, 68, 0.12);
 }
 .btn.primary:hover,
@@ -1230,7 +1295,7 @@ a {
   color: var(--red);
   border-color: transparent;
   background: transparent;
-  padding: 6px 8px;
+  padding: 8px;
 }
 .btn.danger:hover {
   background: var(--red-soft);
@@ -1264,8 +1329,8 @@ a {
   background: var(--ui-green);
   color: #fff;
   border: 0;
-  padding: 9px 18px;
-  font-size: 15px;
+  padding: 9px 16px;
+  font-size: 14px;
   font-weight: 700;
   cursor: pointer;
   display: inline-flex;
@@ -3174,6 +3239,11 @@ body:has(.ui-floating-timer:not(.ui-floating-timer-popout)) main.content {
 }
 /* An open expense: the same two columns, each scrolling by itself. On narrow screens the details and
    then the receipt scroll as one page under the title and buttons. */
+.expense-detail-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .expense-detail-body {
   flex: 1;
   display: grid;
@@ -3207,6 +3277,12 @@ body:has(.ui-floating-timer:not(.ui-floating-timer-popout)) main.content {
 @media (max-width: 640px) {
   .expense-detail-pair {
     grid-template-columns: minmax(0, 1fr);
+  }
+  /* Under the title, which keeps the close button beside it. */
+  .expense-detail-actions {
+    order: 1;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
   }
 }
 @media (max-width: 480px) {
@@ -3339,6 +3415,98 @@ textarea.grow-textarea {
   background: 0;
   cursor: pointer;
   color: var(--text-muted);
+}
+
+/* ---------- Feedback dialog ---------- */
+.feedback-intro {
+  margin: 0;
+  font-size: 13.5px;
+}
+.feedback-choices {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.feedback-choice {
+  text-decoration: none;
+  padding: 11px 14px;
+  font-size: 14px;
+  min-width: 0;
+  white-space: normal;
+  text-align: center;
+}
+.feedback-choice-ext {
+  opacity: 0.75;
+  flex-shrink: 0;
+}
+.feedback-details-box {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+.feedback-details-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+.feedback-details-list {
+  margin: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+.feedback-details-list > div {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+}
+.feedback-details-list dt {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.feedback-details-list dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.feedback-note {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.feedback-footer {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.feedback-footer-status {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  min-height: 18px;
+}
+.feedback-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+@media (max-width: 520px) {
+  .feedback-choices {
+    grid-template-columns: 1fr;
+  }
+  .feedback-details-list > div {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
 }
 
 /* ---------- Rich inputs ---------- */
@@ -3520,6 +3688,7 @@ textarea.grow-textarea {
   display: inline-flex;
   align-items: center;
   gap: 10px;
+  text-align: start;
   cursor: pointer;
   border: 0;
   background: transparent;
@@ -4049,7 +4218,8 @@ table.report tr.indent td:first-child {
   text-decoration: underline;
 }
 /* Small text links still get a 24px-tall target (WCAG 2.5.8, #523). */
-/* Links inside hint text look like links, not like the grey text around them (#523). */
+/* A link inside a sentence looks like a link, not like the text around it (#523). */
+.text-link,
 .auth-hint a {
   color: var(--accent);
   text-decoration: underline;
@@ -5018,11 +5188,78 @@ main.content:focus {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 20px;
 }
+.settings-page-frame {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding-bottom: 48px;
+}
+.settings-standalone-solo {
+  max-width: 820px;
+  min-width: 0;
+  padding-bottom: 48px;
+}
+.settings-page-title {
+  font-size: 26px;
+  font-weight: 700;
+  color: var(--text);
+  margin: 0;
+}
 .settings-detail-layout {
   display: grid;
   grid-template-columns: 230px minmax(0, 1fr);
   gap: 24px;
   align-items: start;
+}
+.settings-section-nav {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.settings-section-nav > button {
+  text-align: left;
+  padding: 9px 12px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-weight: 500;
+  font-size: 13px;
+  cursor: pointer;
+}
+.settings-section-nav > button[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+.settings-detail-stack {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+}
+.mcp-copy-btn {
+  min-width: 94px;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.offsite-provider-group {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-self: start;
+  gap: 8px;
+  max-width: 100%;
+}
+.offsite-provider-group > button.btn {
+  justify-content: center;
+  font-weight: 600;
+}
+.services-bulk-btn {
+  min-width: 84px;
+  justify-content: center;
 }
 .settings-detail-body {
   padding: 24px;

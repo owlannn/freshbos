@@ -28,6 +28,19 @@ export function isBeforeImportFrom(
   return date.slice(0, 10) < importFrom;
 }
 
+/**
+ * True when all the rows of a statement that would be imported are in the account already, with money
+ * in and money out the other way around: the same file, read with the other plus/minus choice. A
+ * single row can just as well be a refund.
+ */
+export function importedOtherWayAround(
+  rows: ReadonlyArray<{ date: string; isDuplicate?: boolean; isOppositeImported?: boolean }>,
+  importFrom: string | null,
+): boolean {
+  const used = rows.filter((r) => !isBeforeImportFrom(r.date, importFrom));
+  return used.length > 1 && used.every((r) => !r.isDuplicate && r.isOppositeImported);
+}
+
 /** The start date a preset means on `today` (YYYY-MM-DD); null for everything the bank sends. */
 export function importFromForPreset(
   preset: ImportFromPreset,

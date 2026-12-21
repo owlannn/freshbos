@@ -209,6 +209,12 @@ export const StatementInput = z.object({
   amountSign: z.enum(AMOUNT_SIGNS).optional(),
   /** Skip rows before this date; null imports all; omitted uses the account's start date. */
   importFrom: ImportFrom,
+  /**
+   * Import possible duplicates too: rows the account has with day and month swapped
+   * (`possibleDuplicateOf` in the preview). Omitted leaves them out; the answer's
+   * `skippedPossibleDuplicatesCount` and `warning` say how many.
+   */
+  importPossibleDuplicates: z.boolean().optional(),
 });
 export type StatementInput = z.infer<typeof StatementInput>;
 

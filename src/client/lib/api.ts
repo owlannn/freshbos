@@ -133,6 +133,8 @@ export type InvoiceRow = {
   visibilityState: number | null;
   /** Stored line rows (amounts and tax amounts as the server worked them out). */
   lines?: Raw[];
+  /** Its payments and applied credits, not deleted ones (one invoice only, not lists). */
+  payments?: Array<{ currencyCode: string | null }>;
   /** This invoice's late-payment reminders and late fee (FreshBooks shapes, src/shared/late-payments). */
   lateRemindersJson?: unknown;
   lateFeeJson?: unknown;

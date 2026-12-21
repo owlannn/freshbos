@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import type { DatabaseClient } from "../../db/client";
 import { migrateDatabase } from "../../db/migrations";
 import * as schema from "../../db/schema";
+import { importedOtherWayAround } from "../../shared/bank-import-from";
 import {
   categorizeTransaction,
   configureBankingEnv,
@@ -56,6 +57,8 @@ describe("extractInclusiveTax", () => {
     expect(extractInclusiveTax(113, 13)).toBe(13);
     expect(extractInclusiveTax("120.00", 20)).toBe(20);
     expect(extractInclusiveTax(50, 0)).toBe(0);
+    expect(extractInclusiveTax(1000, 10, "JPY")).toBe(91);
+    expect(extractInclusiveTax("10.100", 10, "KWD")).toBe(0.918);
   });
 });
 
@@ -309,6 +312,204 @@ describe("statement import", () => {
       expect(sqlite.prepare("SELECT date FROM bank_transactions").pluck().get()).toBe("2024-02-29");
     },
   );
+
+  // A shop's refund on the day of the purchase has the same day, amount and name as the charge.
+  const charge: [string, string, string, string] = ["a", "20261210", "-49.99", "ACME CLOUD"];
+  const refund: [string, string, string, string] = ["b", "20261210", "49.99", "ACME CLOUD"];
+  const lines = () =>
+    sqlite
+      .prepare("SELECT amount, matched_expense_source_id IS NOT NULL FROM bank_transactions")
+      .raw()
+      .all();
+
+  it.each([
+    ["OFX", ofx("1111", [charge]), ofx("1111", [refund, charge])],
+    [
+      "OFX without the bank's ids",
+      ofx("1111", [charge]).replaceAll(/<FITID>\w/g, ""),
+      ofx("1111", [refund, charge]).replaceAll(/<FITID>\w/g, ""),
+    ],
+    [
+      "CSV",
+      "Date,Description,Amount\n2026-12-10,Acme Cloud,-49.99",
+      "Date,Description,Amount\n2026-12-10,Acme Cloud,49.99\n2026-12-10,Acme Cloud,-49.99",
+    ],
+  ])("imports a same-day refund that comes in a later file: %s", (_format, first, later) => {
+    parseAndImportBankStatement(db, { content: first });
+    expect(parseAndImportBankStatement(db, { content: later })).toMatchObject({
+      importedTransactionsCount: 1,
+      createdExpensesCount: 0,
+      skippedDuplicatesCount: 1,
+    });
+    expect(lines()).toEqual([
+      ["49.99", 1],
+      ["-49.99", 0],
+    ]);
+    // Either file again adds nothing.
+    for (const content of [first, later])
+      expect(parseAndImportBankStatement(db, { content }).importedTransactionsCount).toBe(0);
+  });
+
+  it("sees a CSV imported with the other plus/minus choice", () => {
+    const content =
+      "Date,Description,Amount\n2026-12-01,Old Shop,-3.00\n2026-12-10,Coffee Shop,-4.50\n2026-12-11,Client Deposit,500.00";
+    const importFrom = "2026-12-05";
+    const preview = (amountSign: "positive-in" | "positive-out") =>
+      parseStatementRaw(db, { content, amountSign }).transactions;
+    expect(importedOtherWayAround(preview("positive-in"), importFrom)).toBe(false);
+    parseAndImportBankStatement(db, { content, amountSign: "positive-in", importFrom });
+    expect(importedOtherWayAround(preview("positive-in"), importFrom)).toBe(false);
+    expect(importedOtherWayAround(preview("positive-out"), importFrom)).toBe(true);
+    // Leaving only one row in range doesn't warn.
+    expect(importedOtherWayAround(preview("positive-out"), "2026-12-11")).toBe(false);
+    // All rows imported without a start date also warns when flipped.
+    parseAndImportBankStatement(db, { content, amountSign: "positive-in" });
+    expect(importedOtherWayAround(preview("positive-out"), null)).toBe(true);
+  });
+
+  it("doesn't warn on a mixed file, and still warns on a file of two or more same-day refunds", () => {
+    const conn = "conn-1";
+    const rows = (...items: string[]) => ["Date,Description,Amount", ...items].join("\n");
+    parseAndImportBankStatement(db, {
+      bankConnectionSourceId: conn,
+      content: rows(
+        "2026-12-10,Acme Cloud,-49.99",
+        "2026-12-11,Office Supply,-19.50",
+        "2026-12-12,Coffee Shop,-4.50",
+      ),
+    });
+    // Two same-day refunds only (CSV and OFX): both match their charges with direction reversed.
+    const refundsCsv = rows("2026-12-10,Acme Cloud,49.99", "2026-12-11,Office Supply,19.50");
+    expect(
+      importedOtherWayAround(
+        parseStatementRaw(db, {
+          bankConnectionSourceId: conn,
+          content: refundsCsv,
+          amountSign: "positive-in",
+        }).transactions,
+        null,
+      ),
+    ).toBe(true);
+    const refundsOfx = ofx("1111", [
+      ["r1", "20261210", "49.99", "Acme Cloud"],
+      ["r2", "20261211", "19.50", "Office Supply"],
+    ]).replaceAll("<TRNTYPE>DEBIT", "<TRNTYPE>CREDIT");
+    expect(
+      importedOtherWayAround(
+        parseStatementRaw(db, { bankConnectionSourceId: conn, content: refundsOfx }).transactions,
+        null,
+      ),
+    ).toBe(true);
+    // Mixed: one swapped refund, one already-imported charge, one brand-new row.
+    const mixed = rows(
+      "2026-12-10,Acme Cloud,49.99",
+      "2026-12-12,Coffee Shop,-4.50",
+      "2026-12-13,New Vendor,-20.00",
+    );
+    const mixedPreview = parseStatementRaw(db, {
+      bankConnectionSourceId: conn,
+      content: mixed,
+      amountSign: "positive-in",
+    });
+    expect(importedOtherWayAround(mixedPreview.transactions, null)).toBe(false);
+    expect(
+      parseAndImportBankStatement(db, {
+        bankConnectionSourceId: conn,
+        content: mixed,
+        amountSign: "positive-in",
+      }),
+    ).toMatchObject({ importedTransactionsCount: 2, skippedDuplicatesCount: 1 });
+  });
+
+  it("doesn't take a refund, alone or beside other rows, for the other plus/minus choice", () => {
+    const rows = (...amounts: string[]) =>
+      ["Date,Description,Amount", ...amounts.map((a) => `2026-12-10,${a}`)].join("\n");
+    parseAndImportBankStatement(db, { content: rows("Acme Cloud,-49.99") });
+    for (const content of [
+      rows("Acme Cloud,49.99"),
+      rows("Acme Cloud,49.99", "Acme Cloud,-49.99"),
+      rows("Acme Cloud,49.99", "Coffee Shop,-4.50"),
+    ]) {
+      const { transactions } = parseStatementRaw(db, {
+        content,
+        amountSign: "positive-in",
+      });
+      expect(transactions[0]).toMatchObject({ isDuplicate: false, isOppositeImported: true });
+      expect(importedOtherWayAround(transactions, null)).toBe(false);
+    }
+  });
+
+  it("matches an expense entered by hand to the charge, not to its refund", () => {
+    sqlite.exec(
+      "INSERT INTO expenses (source_id, vendor, date, amount, currency_code, visibility_state, raw_json) VALUES ('7', 'Acme Cloud', '2026-12-10', '49.99', 'USD', 0, '{}')",
+    );
+    parseAndImportBankStatement(db, { content: ofx("1111", [charge, refund]) });
+    expect(lines()).toEqual([
+      ["49.99", 1],
+      ["-49.99", 0],
+    ]);
+  });
+
+  it("keeps a charge and refund separate when they share a made-up id in one account", () => {
+    const csvCharge = "Date,Description,Debit,Credit\n2026-12-10,Acme Cloud,49.99,";
+    const csvRefund = "Date,Description,Debit,Credit\n2026-12-10,Acme Cloud,,49.99";
+    parseAndImportBankStatement(db, { content: csvCharge, bankConnectionSourceId: "conn-1" });
+    parseAndImportBankStatement(db, { content: csvRefund, bankConnectionSourceId: "conn-1" });
+    const refundPreview = parseStatementRaw(db, {
+      content: csvRefund,
+      bankConnectionSourceId: "conn-1",
+    });
+    expect(refundPreview.transactions[0]).toMatchObject({
+      isDuplicate: true,
+      matchedExpenseSourceId: null,
+    });
+    // OFX without bank ids omits the merchant, so a third file's charge at the same line matches
+    // the first charge in preview just as import skips it.
+    const noId = (amount: string, name: string) =>
+      ofx("1111", [["a", "20261210", amount, name]]).replaceAll(/<FITID>\w/g, "");
+    parseAndImportBankStatement(db, {
+      content: noId("-49.99", "SHOP A"),
+      bankConnectionSourceId: "conn-2",
+    });
+    parseAndImportBankStatement(db, {
+      content: noId("49.99", "SHOP B"),
+      bankConnectionSourceId: "conn-2",
+    });
+    expect(
+      parseStatementRaw(db, {
+        content: noId("-49.99", "SHOP C"),
+        bankConnectionSourceId: "conn-2",
+      }).transactions[0].isDuplicate,
+    ).toBe(true);
+  });
+
+  it("imports a second account's same-day refund when both accounts share a made-up id", () => {
+    const csvCharge = "Date,Description,Debit,Credit\n2026-12-10,Acme Cloud,49.99,";
+    const csvRefund = "Date,Description,Debit,Credit\n2026-12-10,Acme Cloud,,49.99";
+    parseAndImportBankStatement(db, { content: csvCharge, bankConnectionSourceId: "conn-a" });
+    parseAndImportBankStatement(db, { content: csvCharge, bankConnectionSourceId: "conn-b" });
+    expect(
+      parseStatementRaw(db, { content: csvRefund, bankConnectionSourceId: "conn-b" })
+        .transactions[0].isDuplicate,
+    ).toBe(false);
+    expect(
+      parseAndImportBankStatement(db, { content: csvRefund, bankConnectionSourceId: "conn-b" }),
+    ).toMatchObject({ importedTransactionsCount: 1, skippedDuplicatesCount: 0 });
+    expect(
+      parseAndImportBankStatement(db, { content: csvRefund, bankConnectionSourceId: "conn-b" }),
+    ).toMatchObject({ importedTransactionsCount: 0, skippedDuplicatesCount: 1 });
+    expect(
+      parseAndImportBankStatement(db, { content: csvCharge, bankConnectionSourceId: "conn-b" }),
+    ).toMatchObject({ importedTransactionsCount: 0, skippedDuplicatesCount: 1 });
+    expect(
+      sqlite
+        .prepare(
+          "SELECT amount FROM bank_transactions WHERE bank_connection_source_id = 'conn-b' ORDER BY id",
+        )
+        .pluck()
+        .all(),
+    ).toEqual(["49.99", "-49.99"]);
+  });
 
   // Was a bug (critical): bank_transactions.source_id was the bare FITID, which is only unique per
   // account. A second account's statement reusing a FITID was "matched" to the first account's

@@ -1,16 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { lastExpenseCurrency, rememberExpenseCurrency } from "./expense-form";
+import { forgetRefundRequest, pendingRefundRequest, rememberRefundRequest } from "./refund-request";
 import { rememberSessionBusiness, tabBusiness, tabUrl } from "./tab-business";
 
-/** A tab showing `business` (sessionStorage), on the app's origin. */
-function tab(business: string | null) {
-  const store = new Map<string, string>(business ? [["freshbos.business", business]] : []);
+const storageOf = (store: Map<string, string>) => ({
+  getItem: (k: string) => store.get(k) ?? null,
+  setItem: (k: string, v: string) => void store.set(k, v),
+  removeItem: (k: string) => void store.delete(k),
+});
+
+/** A tab showing `business` (sessionStorage), on the app's origin. `local`: the browser's own. */
+function tab(business: string | null, local = new Map<string, string>()) {
   vi.stubGlobal("window", {
     location: { href: "https://books.example.com/invoices", origin: "https://books.example.com" },
-    sessionStorage: {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => store.set(k, v),
-    },
+    sessionStorage: storageOf(new Map(business ? [["freshbos.business", business]] : [])),
+    localStorage: storageOf(local),
   });
+  return storageOf(local);
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -36,6 +42,41 @@ describe("links name the tab's business (#747)", () => {
     expect(tabUrl("/invoices/7")).toBe("/invoices/7");
     tab(null);
     expect(tabUrl("/api/invoices/7/pdf")).toBe("/api/invoices/7/pdf");
+  });
+});
+
+describe("what the browser remembers is kept per business", () => {
+  const FIRST = "biz_0123456789";
+  const SECOND = "biz_abcdef0123";
+
+  it("starts a new expense in the currency last used in that business", () => {
+    const browser = new Map<string, string>();
+    tab(FIRST, browser);
+    rememberExpenseCurrency("USD");
+    tab(SECOND, browser);
+    expect(lastExpenseCurrency("CAD")).toBe("CAD");
+    rememberExpenseCurrency("EUR");
+    tab(FIRST, browser);
+    expect(lastExpenseCurrency("CAD")).toBe("USD");
+  });
+
+  it("keeps an unanswered refund apart from the same payment number elsewhere", () => {
+    const browser = new Map<string, string>();
+    const store = tab(FIRST, browser);
+    rememberRefundRequest("5", "req-first", store);
+    tab(SECOND, browser);
+    expect(pendingRefundRequest("5", store)).toBeNull();
+    rememberRefundRequest("5", "req-second", store);
+    forgetRefundRequest("5", store);
+    tab(FIRST, browser);
+    expect(pendingRefundRequest("5", store)).toBe("req-first");
+  });
+
+  it("still finds an unanswered refund kept before ids were per business", () => {
+    const store = tab(FIRST, new Map([["freshbos:refund-request:5", "req-old"]]));
+    expect(pendingRefundRequest("5", store)).toBe("req-old");
+    forgetRefundRequest("5", store);
+    expect(pendingRefundRequest("5", store)).toBeNull();
   });
 });
 

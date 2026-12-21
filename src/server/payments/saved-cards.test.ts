@@ -2,6 +2,7 @@ import { createHmac } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
+import { deliverNotificationEmails } from "../notifications/notification-emails";
 import { runProfile } from "../recurring/recurring";
 import { createTypedResource } from "../repositories/resources";
 import { getOrCreatePublicToken } from "../services/auth-store";
@@ -496,6 +497,41 @@ describe("auto-bill on recurring invoices", () => {
     // A retried run for the same date never charges again.
     expect(await s.run(tpl.sourceId)).toEqual([]);
     expect(stripe.posts("/v1/payment_intents")).toHaveLength(1);
+  });
+
+  it("is issued, not a draft, when the card is charged and the email fails", async () => {
+    const s = await setup({ email: true });
+    fakeStripe();
+    s.saveCard();
+    const toOwner: string[] = [];
+    configureEmailBinding({
+      send: async (m) => {
+        if (m.to.includes("ap@example.com")) throw new Error("Mailbox unavailable");
+        toOwner.push(m.text);
+        return { messageId: "<m@example.com>" };
+      },
+    });
+    // A credit on it already shows the draft as sent, but keeps it marked as one.
+    createTypedResource(s.t.db, "creditNotes", { clientSourceId: s.client.sourceId, amount: 40 });
+    const tpl = await s.template({ autoBill: true, sendEmail: true });
+    const [result] = await s.run(tpl.sourceId);
+    expect(result).toMatchObject({
+      sent: false,
+      sendError: expect.stringContaining("Mailbox unavailable"),
+      creditApplied: "40.00",
+      autoBill: { status: "charging" },
+    });
+    const invoiceId = result.invoiceSourceId!;
+    expect(s.invoice(invoiceId).displayStatus).toBe("sent");
+    expect(s.invoice(invoiceId).rawJson).not.toHaveProperty("draft_until_paid");
+    // The owner isn't told it's a draft.
+    await deliverNotificationEmails({ db: s.t.db, sqlite: s.t.sqlite });
+    expect(toOwner.join("\n")).toContain(
+      "Visa ending 4242 is being charged for it, so it's marked as sent. Check the client's email address and send it again.",
+    );
+
+    expect((await s.webhook(succeeded(invoiceId, "pi_auto_1", 146000))).status).toBe(200);
+    expect(s.invoice(invoiceId)).toMatchObject({ v3Status: "paid", outstanding: "0.00" });
   });
 
   it("emails the invoice with its pay link when the card is declined, and schedules a retry", async () => {

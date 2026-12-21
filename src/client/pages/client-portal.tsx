@@ -1035,7 +1035,7 @@ function InvoiceTable({
             </div>
           ) : null}
           {notice ? (
-            <div role="status" style={{ color: "var(--green)", marginTop: 8 }}>
+            <div role="status" style={{ color: "var(--success)", marginTop: 8 }}>
               {notice}
             </div>
           ) : null}

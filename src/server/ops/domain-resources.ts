@@ -64,7 +64,10 @@ import {
   removeBankMatch,
   transferCounterpart,
 } from "../repositories/reconciliation-lock";
-import { assertAccountTypeChangeable } from "../services/reconciliation-service";
+import {
+  assertAccountCurrencyChangeable,
+  assertAccountTypeChangeable,
+} from "../services/reconciliation-service";
 import { revokePublicToken } from "../services/auth-store";
 import {
   BLOCKED_GENERIC_RESOURCES,
@@ -946,6 +949,15 @@ async function updateResource(ctx: OpContext, input: z.infer<typeof UpdateResour
         rawJson: currentRaw,
       },
       accountType,
+    );
+    assertAccountCurrencyChangeable(
+      db,
+      {
+        sourceId,
+        currencyCode: stringOrNull(existingRecord.currencyCode),
+        rawJson: currentRaw,
+      },
+      currencyCode,
     );
     // Set on the Accounting page; it has no column of its own. It posts an opening entry (#757).
     const nextRaw = nextOpeningBalanceRaw(

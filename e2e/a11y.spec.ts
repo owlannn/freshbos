@@ -160,6 +160,72 @@ test("open dialogs and menus have no serious accessibility violations", async ({
   await expectNoSeriousViolations(page, "Report Settings panel", testInfo);
 });
 
+test("forms name their fields and icon buttons for a screen reader", async ({ page }, testInfo) => {
+  const client = await createClient(page);
+  const project = await create(page, "projects", {
+    title: uniq("Website redesign"),
+    clientSourceId: client.sourceId,
+  });
+  const dialog = page.getByRole("dialog");
+  const button = (name: string | RegExp) => page.getByRole("button", { name }).first();
+
+  await visit(page, "/journal-entries");
+  await button("New Journal Entry").click();
+  await expect(dialog).toBeVisible();
+  // Remove line buttons appear from the third line on.
+  await button("Add Line").click();
+  await expect(dialog.getByRole("button", { name: "Remove line 1" })).toBeVisible();
+  await expectNoSeriousViolations(page, "New Journal Entry", testInfo);
+  await dialog.getByLabel("Line 2 description").fill("Second line");
+  await dialog.getByLabel("Line 3 description").fill("Third line");
+  await dialog.getByRole("button", { name: "Remove line 2" }).click();
+  await expect(dialog.getByLabel("Line 2 description")).toHaveValue("Third line");
+
+  await visit(page, "/accounts");
+  await button("New Account").click();
+  await expect(dialog).toBeVisible();
+  await expectNoSeriousViolations(page, "New Account", testInfo);
+
+  await visit(page, "/vendors");
+  await button("New Vendor").click();
+  await expect(dialog).toBeVisible();
+  await expectNoSeriousViolations(page, "New Vendor", testInfo);
+
+  await page.goto("/expenses?receipt=1");
+  await expect(dialog).toBeVisible();
+  await expectNoSeriousViolations(page, "Upload Receipt", testInfo);
+
+  await visit(page, "/projects");
+  const row = page.getByRole("row").filter({ hasText: project.title });
+  await row.getByRole("button", { name: "More Actions" }).click();
+  await page.getByRole("menuitem", { name: "Log Time" }).click();
+  await expect(dialog).toBeVisible();
+  await expectNoSeriousViolations(page, "Log Time", testInfo);
+
+  await visit(page, "/payments");
+  await button("Add a new payment").click();
+  await expect(page.getByText("Record New Invoice Payment")).toBeVisible();
+  await expectNoSeriousViolations(page, "New payment", testInfo);
+
+  await visit(page, `/clients/${client.sourceId}`);
+  await page.getByText("Relationship", { exact: true }).first().click();
+  await expect(page.getByText("Postal / ZIP Code").first()).toBeVisible();
+  await expectNoSeriousViolations(page, "Client relationship", testInfo);
+
+  await visit(page, "/expenses/new");
+  await button(/^(Other|Add) tax$/).click();
+  await expect(page.getByText("Taxes (1)")).toBeVisible();
+  await expectNoSeriousViolations(page, "Expense tax row", testInfo);
+
+  // axe takes a placeholder for a name, but it's the same in every row.
+  await visit(page, "/clients/new");
+  await button("Add Contact").click();
+  await button("Add Contact").click();
+  await page.getByLabel("Contact 2 first name").fill("Jane");
+  await button("Remove contact 1").click();
+  await expect(page.getByLabel("Contact 1 first name")).toHaveValue("Jane");
+});
+
 test("a dialog opens with Enter, keeps Tab inside, and Escape returns focus", async ({ page }) => {
   const client = await createClient(page);
   const invoice = await createInvoice(page, client.sourceId, 75);

@@ -56,7 +56,11 @@ export function GettingStartedCard({ state }: { state: GettingStartedState }) {
         {remaining === steps.length
           ? "Your books are empty. Here is how to get started."
           : `${remaining} step${remaining === 1 ? "" : "s"} left to finish setting up.`}{" "}
-        Moving from FreshBooks? <Link to={IMPORT_PAGE_PATH}>Import from FreshBooks</Link> instead.
+        Moving from FreshBooks?{" "}
+        <Link className="text-link" to={IMPORT_PAGE_PATH}>
+          Import from FreshBooks
+        </Link>{" "}
+        instead.
       </p>
       <ol style={{ listStyle: "none", margin: 0, padding: 0, display: "grid", gap: 12 }}>
         {steps.map((s) => (

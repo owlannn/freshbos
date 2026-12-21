@@ -3,6 +3,7 @@ import { chosenAmountError, paymentChoices } from "./deposit";
 import {
   addMonths,
   convertedSchedule,
+  evenInstallmentAmountsMinor,
   evenSchedule,
   installmentAmountsMinor,
   invoicePaymentSchedule,
@@ -221,6 +222,14 @@ describe("editing a schedule (#314)", () => {
     expect(back.installments.map((i) => i.value)).toEqual(["100.00", "100.00", "100.00"]);
     expect(validatePaymentSchedule(back, 30000)).toBe(null);
     expect(convertedSchedule(flat, "amount", 30000)).toBe(flat);
+  });
+
+  it("splits yen in whole yen, the last one taking the rest", () => {
+    const flat = convertedSchedule(evenSchedule(3, "2027-01-17"), "amount", 10000, "JPY");
+    expect(flat.installments.map((i) => i.value)).toEqual(["33.00", "33.00", "34.00"]);
+    expect(evenInstallmentAmountsMinor(10000, 3, "JPY")).toEqual([3300, 3300, 3400]);
+    expect(evenInstallmentAmountsMinor(10001, 3, "KWD")).toEqual([3333, 3333, 3335]);
+    expect(evenInstallmentAmountsMinor(108501, 3, "USD")).toEqual([36167, 36167, 36167]);
   });
 
   it("keeps an even split even with odd cents, both ways", () => {

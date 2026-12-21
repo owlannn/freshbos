@@ -15,7 +15,14 @@
  * amount that can be charged exactly (1,234 UGX + 18% is 1,456, never 1,456.12). Amounts stay in
  * cents (multiples of 100), so storage and the rest of the books don't change.
  */
-import { lineAmountMinor, minorStep, moneyDecimals, parseMinor, percentOfMinor } from "./money";
+import {
+  lineAmountMinor,
+  minorStep,
+  moneyDecimals,
+  parseMinor,
+  percentOfMinor,
+  roundMinorToCurrency,
+} from "./money";
 import type { MoneyInput } from "./money";
 
 export type DocumentMathLine = {
@@ -211,22 +218,25 @@ export function compoundTaxLookup(
 
 /**
  * Up to two taxes added on top of a pre-tax amount (an expense entered before tax), each from its
- * percent and rounded to the cent, half away from zero. A compound tax beside a primary tax
- * (lineCompounding) is charged on the amount plus the primary tax.
+ * percent and rounded to the cent (the whole unit in JPY), half away from zero. A compound tax beside
+ * a primary tax (lineCompounding) is charged on the amount plus the primary tax.
  */
 export function taxesOnAmountMinor(
   subtotalMinor: number,
   taxes: ReadonlyArray<{ name?: string | null; percent: unknown }>,
   isCompound: (taxName: string) => boolean = () => false,
+  currency?: string | null,
 ): number[] {
   const { swap, compounded } = lineCompounding(
     { taxName1: taxes[0]?.name, taxName2: taxes[1]?.name },
     isCompound,
   );
-  const out = taxes.map((t) => lineTaxMinor(subtotalMinor, finite(t.percent)));
+  const taxOn = (minor: number, percent: unknown) =>
+    roundMinorToCurrency(lineTaxMinor(minor, finite(percent)), currency);
+  const out = taxes.map((t) => taxOn(subtotalMinor, t.percent));
   if (compounded && taxes.length === 2) {
     const [primary, compound] = swap ? [1, 0] : [0, 1];
-    out[compound] = lineTaxMinor(subtotalMinor + out[primary], finite(taxes[compound].percent));
+    out[compound] = taxOn(subtotalMinor + out[primary], taxes[compound].percent);
   }
   return out;
 }

@@ -288,6 +288,18 @@ describe("not viewed, overdue and thank you (#570)", () => {
       status: "draft",
       displayStatus: "draft",
     });
+    // A draft that shows as sent only because a payment was recorded on it (#427): never sent.
+    invoice({
+      sourceId: "inv-paid-draft",
+      invoiceNumber: "0053",
+      dueDate: "2027-03-09",
+      status: "overdue",
+      v3Status: "overdue",
+      displayStatus: "sent",
+      paymentStatus: "partial",
+      outstanding: "250.00",
+      rawJson: { draft_until_paid: true },
+    });
     const run = () => {
       t.sqlite.prepare("DELETE FROM app_meta WHERE key = 'notification_alerts_day'").run();
       runDocumentAlertsStep({

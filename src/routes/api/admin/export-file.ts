@@ -6,7 +6,7 @@ import { ApiError, apiHandlers, callOp, opResponse } from "../../../server/rpc";
 /**
  * GET /api/admin/export-file?key=<key>: one stored file, for `pnpm run backup` (#911). Needs the
  * ADMIN_SEED_TOKEN or BACKUP_TOKEN bearer token. The Durable Object checks the token and that a
- * `files` row of this business names the key (`admin.exportFile`); a file in R2 is then streamed
+ * record of this business names the key (`admin.exportFile`); a file in R2 is then streamed
  * from the FILES bucket under the business's own prefix, so its size isn't limited by the 32 MiB a
  * Durable Object call may return.
  */

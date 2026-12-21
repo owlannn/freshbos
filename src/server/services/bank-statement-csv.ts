@@ -113,7 +113,8 @@ export function detectDecimalComma(cells: Array<string | undefined>): boolean | 
 
 /**
  * Parses a money cell into a signed number. Handles "-45.00", "(45.00)", "45.00-", "45.00 DR",
- * "$1,234.56", "1.234,56" / "1 234,56" (decimal comma) and "+660". Returns null for an empty or
+ * "$1,234.56", "1.234,56" / "1 234,56" (decimal comma) and "+660", and what some banks write for the
+ * hyphen: the minus sign (U+2212), an en dash or a full-width hyphen. Returns null for an empty or
  * non-numeric cell.
  */
 export function parseMoneyCell(
@@ -122,7 +123,7 @@ export function parseMoneyCell(
   currency?: string,
 ): number | null {
   const cell = (raw ?? "").trim();
-  const negative = /-|^\(.*\)$|(?:^|[^a-z])DR\.?$/i.test(cell);
+  const negative = /[-\u2212\u2013\uFF0D]|^\(.*\)$|(?:^|[^a-z])DR\.?$/i.test(cell);
   const s = moneyDigits(cell);
   if (!/\d/.test(s)) return null;
   const comma = decimalComma ?? decimalCommaFor(s);

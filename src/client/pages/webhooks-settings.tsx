@@ -10,9 +10,8 @@
 import { useEstimateWording } from "../lib/estimate-wording";
 import { Fragment, useState } from "react";
 import type { FormEvent } from "react";
-import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Copy, Plus, RotateCcw, Send, Trash2 } from "lucide-react";
+import { Check, Copy, Plus, RotateCcw, Send, Trash2 } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
 import { ROLE_DEFINITIONS } from "../../shared/roles";
 import {
@@ -25,6 +24,7 @@ import { WEBHOOKS_GUIDE_URL } from "../lib/docs-links";
 import { Loading } from "../components/ui";
 import { useToast } from "../components/toast";
 import { useSession } from "../lib/session";
+import { SettingsPageFrame } from "./settings/settings-nav";
 
 type DeliveryStatus = "pending" | "sending" | "succeeded" | "failed";
 
@@ -627,42 +627,26 @@ export function WebhooksSettingsPage() {
     enabled: allowed,
   });
 
+  const description =
+    "Tell Zapier, Make, n8n or your own app when records are created, changed or deleted.";
+
   if (!allowed) {
     return (
-      <div className="card pad" style={{ maxWidth: 720 }}>
-        Only owners and admins can manage webhooks.
-      </div>
+      <SettingsPageFrame section="webhooks" title="Webhooks" description={description}>
+        <div className="card pad">Only owners and admins can manage webhooks.</div>
+      </SettingsPageFrame>
     );
   }
-  if (isLoading) return <Loading />;
+  if (isLoading)
+    return (
+      <SettingsPageFrame section="webhooks" title="Webhooks" description={description}>
+        <Loading />
+      </SettingsPageFrame>
+    );
   const hooks = data?.data ?? [];
 
   return (
-    <div
-      style={{
-        maxWidth: 900,
-        minWidth: 0,
-        display: "grid",
-        gridTemplateColumns: "minmax(0, 1fr)",
-        gap: 20,
-      }}
-    >
-      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-        <Link
-          to="/settings"
-          className="btn btn-secondary"
-          style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-        >
-          <ArrowLeft size={14} /> Settings
-        </Link>
-        <div style={{ minWidth: 0 }}>
-          <h1 style={{ margin: 0, fontSize: 22 }}>Webhooks</h1>
-          <p className="muted" style={{ margin: "2px 0 0", fontSize: 13.5 }}>
-            Tell Zapier, Make, n8n or your own app when records are created, changed or deleted.
-          </p>
-        </div>
-      </div>
-
+    <SettingsPageFrame section="webhooks" title="Webhooks" description={description}>
       {error ? (
         <div className="notice warn" role="alert">
           {errorMessage(error, "Couldn't load webhooks.")}
@@ -679,7 +663,7 @@ export function WebhooksSettingsPage() {
           the timestamp and the body). A delivery that doesn't get a 2xx answer is retried with
           backoff, up to {data?.maxAttempts ?? 8} attempts over about two days. The log keeps{" "}
           {data?.logRetentionDays ?? 30} days.{" "}
-          <a href={WEBHOOKS_GUIDE_URL} target="_blank" rel="noreferrer">
+          <a className="text-link" href={WEBHOOKS_GUIDE_URL} target="_blank" rel="noreferrer">
             Webhooks guide
           </a>
           .
@@ -724,6 +708,6 @@ export function WebhooksSettingsPage() {
           </div>
         )}
       </section>
-    </div>
+    </SettingsPageFrame>
   );
 }

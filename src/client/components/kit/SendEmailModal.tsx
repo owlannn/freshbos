@@ -485,7 +485,7 @@ function EmailForm({
                     display: "flex",
                     alignItems: "center",
                     gap: 8,
-                    color: "var(--green)",
+                    color: "var(--success)",
                     fontWeight: 700,
                     fontSize: 15,
                   }}
@@ -493,7 +493,7 @@ function EmailForm({
                   <Check size={18} />
                   <span>Email sent to {to}</span>
                 </div>
-                <div style={{ fontSize: 13, color: "var(--green)", lineHeight: 1.5 }}>
+                <div style={{ fontSize: 13, color: "var(--success)", lineHeight: 1.5 }}>
                   Your mail server returned a preview link for this message (development mail
                   transport).
                 </div>

@@ -103,6 +103,7 @@ export function BillPaymentsToReview({
               {c.billSourceId ? ` (names bill ${c.billSourceId})` : ""}. {c.reviewReason}
             </span>
             <select
+              className="select"
               aria-label={`Bill that payment #${p.sourceId} paid`}
               value={picked[p.sourceId] ?? ""}
               onChange={(e) => setPicked((s) => ({ ...s, [p.sourceId]: e.target.value }))}

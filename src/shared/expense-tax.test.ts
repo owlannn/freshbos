@@ -155,3 +155,38 @@ describe("expense form: amount includes tax", () => {
     expect(expenseTaxesForEntry("", gstPst, true).map((t) => t.amount)).toEqual(["", ""]);
   });
 });
+
+describe("a currency without decimals", () => {
+  const compound = (name: string) => name === "QST";
+  const amounts = (taxes: Array<{ amount: string }>) => taxes.map((t) => t.amount);
+
+  it("backs whole yen out of a total", () => {
+    const one = splitExpenseTotal("1000", [{ name: "CT", percent: "10" }], undefined, "JPY");
+    expect(one).toMatchObject({ subtotal: "909.00", tax: "91.00", total: "1000.00" });
+    // 1,000 × 10 / 110 = 91, then 909 × 5 / 105 = 43.
+    const two = [
+      { name: "GST", percent: "5" },
+      { name: "QST", percent: "10" },
+    ];
+    const split = splitExpenseTotal("1000", two, compound, "JPY");
+    expect(split.subtotal).toBe("866.00");
+    expect(amounts(split.taxes)).toEqual(["43.00", "91.00"]);
+  });
+
+  it("adds whole yen on top of a subtotal", () => {
+    const taxes = [
+      { name: "GST", percent: "5" },
+      { name: "QST", percent: "10" },
+    ];
+    // 5% of 1,013 = 51 (50.65); 10% of 1,013 + 51 = 106 (106.4).
+    expect(amounts(expenseTaxesOnSubtotal("1013", taxes, compound, "JPY"))).toEqual([
+      "51.00",
+      "106.00",
+    ]);
+  });
+
+  it("leaves a typed tax as it is", () => {
+    const typed = [{ name: "CT", amount: "90.91" }];
+    expect(amounts(splitExpenseTotal("1000", typed, undefined, "JPY").taxes)).toEqual(["90.91"]);
+  });
+});

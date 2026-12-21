@@ -132,6 +132,7 @@ export function Select({
   placeholder = "Select…",
   searchable,
   disabled,
+  ariaLabel,
 }: {
   value: string;
   options: Option[];
@@ -139,6 +140,8 @@ export function Select({
   placeholder?: string;
   searchable?: boolean;
   disabled?: boolean;
+  /** The name where no Field labels it; the choice is read after it. */
+  ariaLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
@@ -189,6 +192,9 @@ export function Select({
         type="button"
         ref={kb.triggerRef}
         className={`ctl-trigger ${open ? "open" : ""}`}
+        aria-label={
+          ariaLabel ? `${ariaLabel}, ${selected ? selected.label : placeholder}` : undefined
+        }
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}

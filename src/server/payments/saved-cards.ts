@@ -39,8 +39,9 @@ import {
 } from "../../shared/gateway-amounts";
 import { currencyMinor, formatCurrencyMinor, parseMinor } from "../../shared/money";
 import { isRecord } from "../app-helpers";
+import { isDraft } from "../reminders/reminders";
 import { loadReportBusinessInfo } from "../repositories/business-info";
-import { inTransaction } from "../repositories/resources";
+import { executeResourceAction, inTransaction } from "../repositories/resources";
 import { chargeSavedCardPatiently, detachStripePaymentMethod, isBankMethodType } from "../stripe";
 import type { SavedCardDetails, StripeConfig } from "../stripe";
 
@@ -792,6 +793,11 @@ export async function autoBillInvoice(
       attempt,
       paymentIntentId: result.paymentIntentId,
     });
+    // A charged invoice has been issued, emailed or not: it isn't a draft waiting for review. Read
+    // again, since the charge took a while. An archived one refuses to be marked sent.
+    const now = db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get();
+    if (now && !now.visibilityState && isDraft(now))
+      await executeResourceAction(db, "invoices", invoiceSourceId, "mark_sent", {});
     return { status: "charging", paymentIntentId: result.paymentIntentId, card: label };
   }
   const message =

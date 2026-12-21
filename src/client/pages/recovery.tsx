@@ -208,7 +208,12 @@ export function RecoveryPage() {
               </li>
               <li>
                 Please{" "}
-                <a href={FEEDBACK_URL} target="_blank" rel="noopener noreferrer">
+                <a
+                  className="text-link"
+                  href={FEEDBACK_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
                   open an issue
                 </a>{" "}
                 with the error, without any of your data.

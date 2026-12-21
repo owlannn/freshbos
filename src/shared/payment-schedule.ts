@@ -19,6 +19,7 @@
 import { isRealIsoDay } from "./iso-date";
 import {
   formatMinor,
+  minorStep,
   moneyAmountProblem,
   moneyScale,
   parseMinor,
@@ -301,6 +302,22 @@ function percentShares(amounts: number[]): string[] {
 }
 
 /**
+ * Even split of `baseMinor` into `count` installments in the currency's smallest unit (whole yen in
+ * JPY, fils in KWD, cents in USD); the last installment takes the remainder.
+ */
+export function evenInstallmentAmountsMinor(
+  baseMinor: number,
+  count: number,
+  currency?: string | null,
+): number[] {
+  const step = minorStep(currency);
+  const share = Math.floor(baseMinor / count / step) * step;
+  return Array.from({ length: count }, (_, i) =>
+    i === count - 1 ? baseMinor - share * (count - 1) : share,
+  );
+}
+
+/**
  * The editor's schedule switched between percents and fixed amounts, keeping the split: amounts become
  * percents that add up to exactly 100 (3 × $100 of $300 is 33.33, 33.33, 33.34), percents become the
  * amounts they come to. Unchanged when the invoice has no total yet.
@@ -325,9 +342,7 @@ export function convertedSchedule(
       (inst, i) => Number(inst.value) === Number(schedule.installments[i]?.value),
     );
   const amounts = even
-    ? Array.from({ length: n }, (_, i) =>
-        i === n - 1 ? baseMinor - Math.floor(baseMinor / n) * (n - 1) : Math.floor(baseMinor / n),
-      )
+    ? evenInstallmentAmountsMinor(baseMinor, n, currency)
     : installmentAmountsMinor(schedule, baseMinor, currency);
   const values =
     mode === "amount" ? amounts.map((a) => formatMinor(a, scale)) : percentShares(amounts);

@@ -371,7 +371,8 @@ export function ChargeCardModal({
       stripeRef.current = null;
       setReady(false);
     };
-  }, [enteringCard, info?.available, info?.publishableKey, info?.outstanding, info?.currencyCode]);
+    // Not when only the balance changed: that would empty the card field. The amount is updated below.
+  }, [enteringCard, info?.available, info?.publishableKey, info?.currencyCode]);
 
   // Stripe's field must know the amount and whether the card is saved before it confirms.
   useEffect(() => {
@@ -437,7 +438,6 @@ export function ChargeCardModal({
     } catch (err) {
       setError(errorMessage(err, "The payment method wasn't charged"));
       // What's due may have changed (another tab, the client): the dialog shows it now (#829).
-      void q.refetch();
       void q.refetch();
     } finally {
       setBusy(false);

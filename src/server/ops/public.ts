@@ -86,6 +86,7 @@ import { normalizeProposalSections } from "../../shared/rich-text";
 import { documentBrandFrom, resolveDocumentStyle } from "../../shared/document-style";
 import { getBusinessProfile } from "../settings-store";
 import {
+  assertDocumentNotDeleted,
   documentStyleFields,
   executeResourceAction,
   recomputeInvoiceBalances,
@@ -206,6 +207,12 @@ export const shareLink = defineOp({
         .prepare(`SELECT client_source_id AS id FROM ${kind}s WHERE source_id = ?`)
         .get(row.sourceId) as { id: string | null } | undefined;
       if (!canSeeClient(ctx, doc?.id ?? null)) throw new OpError(404, `${spec.label} not found`);
+      assertDocumentNotDeleted(
+        ctx.db,
+        kind === "invoice" ? "invoices" : "estimates",
+        row.sourceId,
+        "share_link",
+      );
     }
     const token = getOrCreatePublicToken(ctx.sqlite, kind satisfies PublicEntityType, row.sourceId);
     const business = kind === "checkout_link" ? nonPrimaryBusinessId(ctx.sqlite) : null;
@@ -1108,14 +1115,13 @@ function estimateDeposit(ctx: OpContext, est: EstimateRow) {
   if (amountMinor <= 0) return null;
   const accepted = Boolean(est.accepted);
   const inv = invoiceFromEstimate(ctx, est.sourceId);
+  const currency = (
+    est.currencyCode ||
+    inv?.currencyCode ||
+    getBusinessProfile(ctx.db).currency
+  ).toUpperCase();
   const stripeConfig = getStripeCheckoutConfig(ctx);
-  const stripe =
-    Boolean(stripeConfig) &&
-    stripeCanCharge(
-      ctx.db,
-      stripeConfig,
-      est.currencyCode || inv?.currencyCode || getBusinessProfile(ctx.db).currency,
-    );
+  const stripe = Boolean(stripeConfig) && stripeCanCharge(ctx.db, stripeConfig, currency);
   if (inv) {
     // Converted: the invoice holds the deposit and its payments.
     const choices = invoicePaymentChoices(ctx, inv);
@@ -1132,10 +1138,16 @@ function estimateDeposit(ctx: OpContext, est: EstimateRow) {
     };
   }
   const { dueMinor, status } = depositProgress(amountMinor, 0);
+  // Rounded up as the invoice it becomes will ask for it (chargeableChoices).
+  const step = chargeStepOfChoices(ctx, currency);
+  const offeredMinor = Math.min(
+    Math.ceil(dueMinor / step) * step,
+    currencyMinor(est.amount, est.currencyCode),
+  );
   const invoiceDeleted = estimateInvoiceDeleted(ctx, est.sourceId);
   return {
     amount: formatCurrencyMinor(amountMinor, est.currencyCode),
-    due: formatCurrencyMinor(dueMinor, est.currencyCode),
+    due: formatCurrencyMinor(offeredMinor, est.currencyCode),
     status,
     // Payable once accepted, while the estimate isn't archived or deleted and staff haven't deleted
     // the invoice it became.
@@ -1428,7 +1440,9 @@ export const getCheckoutLink = defineOp({
     const taxRow = link.taxSourceId
       ? ctx.db.select().from(taxes).where(eq(taxes.sourceId, link.taxSourceId)).get()
       : undefined;
-    const stripe = getStripeCheckoutConfig(ctx);
+    const currencyCode = (link.currencyCode || getBusinessProfile(ctx.db).currency).toUpperCase();
+    const stripeConfig = getStripeCheckoutConfig(ctx);
+    const stripe = Boolean(stripeConfig) && stripeCanCharge(ctx.db, stripeConfig, currencyCode);
     return {
       ok: true as const,
       data: {
@@ -1436,11 +1450,11 @@ export const getCheckoutLink = defineOp({
         name: link.name ?? "",
         description: link.description ?? "",
         amount: link.amount ?? "",
-        currencyCode: (link.currencyCode || getBusinessProfile(ctx.db).currency).toUpperCase(),
+        currencyCode,
         tax: taxRow ? { name: taxRow.name ?? "", rate: taxRow.amount ?? "0" } : null,
         allowTips: Boolean(settingsOf(ctx)["payment-options"]?.allowTips),
         onlinePayment: {
-          available: Boolean(stripe),
+          available: stripe,
           provider: stripe ? ("stripe" as const) : null,
         },
         paymentInstructions: paymentInstructions(ctx),
@@ -1472,6 +1486,7 @@ export const checkoutLinkCheckout = defineOp({
         paymentInstructions: paymentInstructions(ctx),
       });
     const pricing = checkoutLinkPricing(ctx, link, input);
+    assertStripeCurrency(ctx, stripe, pricing.currency);
     const base = publicBase(ctx);
     const encoded = encodeURIComponent(input.slug);
     const business = businessLinkParam(ctx.sqlite);
@@ -1492,7 +1507,10 @@ export const checkoutLinkCheckout = defineOp({
       });
       return { ok: true as const, url: session.url, checkoutUrl: session.url };
     } catch (err) {
-      throw checkoutFailure(ctx, err, { checkoutLinkSourceId: link.sourceId });
+      throw checkoutFailure(ctx, err, {
+        checkoutLinkSourceId: link.sourceId,
+        currencyCode: pricing.currency,
+      });
     }
   },
 });

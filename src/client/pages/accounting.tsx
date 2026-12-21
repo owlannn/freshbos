@@ -1407,7 +1407,12 @@ export function JournalEntriesPage() {
                   ? `Edit Journal Entry #${editingEntryId}`
                   : "New Manual Journal Entry"}
               </h3>
-              <button type="button" className="icon-btn" onClick={() => setShowNewModal(false)}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Close"
+                onClick={() => setShowNewModal(false)}
+              >
                 <X size={16} />
               </button>
             </div>
@@ -1421,8 +1426,9 @@ export function JournalEntriesPage() {
               }}
             >
               <div className="field">
-                <label>Entry Name *</label>
+                <label htmlFor="journal-entry-name">Entry Name *</label>
                 <input
+                  id="journal-entry-name"
                   className="input"
                   value={entryName}
                   onChange={(e) => setEntryName(e.target.value)}
@@ -1434,8 +1440,9 @@ export function JournalEntriesPage() {
                 <DatePicker aria-label="Date" value={entryDate} onChange={(v) => setEntryDate(v)} />
               </div>
               <div className="field">
-                <label>Currency</label>
+                <label htmlFor="journal-entry-currency">Currency</label>
                 <select
+                  id="journal-entry-currency"
                   className="select"
                   value={entryCurrency}
                   onChange={(e) => setEntryCurrency(e.target.value)}
@@ -1450,8 +1457,9 @@ export function JournalEntriesPage() {
             </div>
 
             <div className="field" style={{ marginBottom: 16 }}>
-              <label>Description / Memo</label>
+              <label htmlFor="journal-entry-memo">Description / Memo</label>
               <input
+                id="journal-entry-memo"
                 className="input"
                 value={entryMemo}
                 onChange={(e) => setEntryMemo(e.target.value)}
@@ -1478,6 +1486,7 @@ export function JournalEntriesPage() {
                   <tr key={idx} style={{ cursor: "default" }}>
                     <td>
                       <select
+                        aria-label={`Line ${idx + 1} account`}
                         className="select"
                         style={{ width: "100%" }}
                         value={line.accountKey}
@@ -1501,6 +1510,7 @@ export function JournalEntriesPage() {
                       <input
                         className="input"
                         style={{ width: "100%" }}
+                        aria-label={`Line ${idx + 1} description`}
                         placeholder="Line memo…"
                         value={line.description}
                         onChange={(e) =>
@@ -1547,6 +1557,7 @@ export function JournalEntriesPage() {
                         <button
                           type="button"
                           className="btn ghost sm"
+                          aria-label={`Remove line ${idx + 1}`}
                           onClick={() => setDraftLines((prev) => prev.filter((_, i) => i !== idx))}
                         >
                           <Trash2 size={14} />

@@ -3,9 +3,11 @@
  * the refund and sends to the gateway as its idempotency key. When a refund request gets no clear
  * answer (a 502 page, a dropped connection), the id is kept for that payment, in this browser, until
  * the refund is seen: reopening the Refund form reuses it, so sending it again returns the first
- * refund instead of making a second one.
+ * refund instead of making a second one. Payment ids repeat between businesses, so it is kept per
+ * business.
  */
 import { ApiError } from "./api";
+import { businessStorageKey } from "./tab-business";
 
 const PREFIX = "freshbos:refund-request:";
 
@@ -21,7 +23,12 @@ function storage(): Store | null {
 
 /** The id left by an unanswered refund of this payment, if any. */
 export function pendingRefundRequest(paymentSourceId: string, store = storage()): string | null {
-  return store?.getItem(PREFIX + paymentSourceId) ?? null;
+  // One kept before ids were per business still counts: without it the refund could be made twice.
+  return (
+    store?.getItem(businessStorageKey(PREFIX + paymentSourceId)) ??
+    store?.getItem(PREFIX + paymentSourceId) ??
+    null
+  );
 }
 
 export function rememberRefundRequest(
@@ -30,13 +37,14 @@ export function rememberRefundRequest(
   store = storage(),
 ): void {
   try {
-    store?.setItem(PREFIX + paymentSourceId, requestId);
+    store?.setItem(businessStorageKey(PREFIX + paymentSourceId), requestId);
   } catch {
     // Storage full or blocked: the in-memory id still protects retries from this form.
   }
 }
 
 export function forgetRefundRequest(paymentSourceId: string, store = storage()): void {
+  store?.removeItem(businessStorageKey(PREFIX + paymentSourceId));
   store?.removeItem(PREFIX + paymentSourceId);
 }
 

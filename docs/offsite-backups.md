@@ -22,7 +22,8 @@ Each backup is a folder in the bucket:
   (every record, password hashes, bank credentials and Settings secrets), encrypted.
 - `manifest.json.enc`: when it was made, the row count of each table, and which files in `files/`
   this backup needs.
-- `files/`: every file kept in your R2 bucket (receipts, attachments, logos, project files).
+- `files/`: every file kept in your R2 bucket (receipts, attachments, logos, project files,
+  signed agreements).
   A file is copied once and copied again only if it changes, so later backups are quick. Files
   deleted in Freshbos stay in `files/` while an older kept backup still needs them, and are pruned
   automatically once the last backup that referenced them ages out.

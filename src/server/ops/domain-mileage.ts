@@ -14,6 +14,7 @@
  */
 import { z } from "zod";
 import { expenseCategories } from "../../db/schema";
+import { splitExpenseTotal } from "../../shared/expense-tax";
 import {
   CUSTOM_RATE_ID,
   mileageAmount,
@@ -28,8 +29,10 @@ import type { MileageCalculation, MileageSettings, MileageUnit } from "../../sha
 import { ROLE_DEFINITIONS } from "../../shared/roles";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { auditSnapshot, recordAudit } from "../audit/record-changes";
-import { assertTransactionUnlocked } from "../repositories/lock-date";
+import { assertTransactionUnlocked, isDateLocked } from "../repositories/lock-date";
+import { isRecordReconciled } from "../repositories/reconciliation-lock";
 import {
+  compoundTaxes,
   createTypedResource,
   deleteTypedResource,
   inTransaction,
@@ -206,6 +209,135 @@ export function valueTrip(
   return { ...calc, unit: table.unit, currency: table.currency, distance };
 }
 
+type LaterTrip = TripRow & {
+  expense_status: number | null;
+  expense_invoice_source_id: string | null;
+  expense_date: string | null;
+  expense_amount: string | null;
+  expense_currency: string | null;
+  expense_notes: string | null;
+};
+type RevaluedExpense = {
+  sourceId: string;
+  tripSourceId: string;
+  before: ReturnType<typeof auditSnapshot>;
+};
+
+/**
+ * Values the driver's trips from `date` to the end of its (tax) year again, because the distance
+ * before them changed: the CRA and HMRC rate drops after a yearly distance. Runs in the transaction
+ * that saved or deleted the trip.
+ *
+ * A trip keeps its amount when its expense is deleted, on an invoice, in a locked period, in a
+ * completed bank reconciliation, no longer the amount the trip gave (changed by hand) or carrying
+ * tax larger than the new amount, and when the rates were edited since it was saved.
+ */
+function revalueLaterTrips(
+  ctx: OpContext,
+  { rateId, date, staff }: { rateId: string; date: string; staff: string | null },
+): RevaluedExpense[] {
+  const table = mileageSettings(ctx).rates.find((r) => r.id === rateId);
+  if (!table?.periods.some((p) => p.threshold !== null)) return [];
+  const trips = ctx.sqlite
+    .prepare(
+      `SELECT t.*, e.status AS expense_status, e.invoice_source_id AS expense_invoice_source_id,
+         e.date AS expense_date, e.amount AS expense_amount, e.currency_code AS expense_currency,
+         e.notes AS expense_notes
+       FROM mileage_trips t
+       LEFT JOIN expenses e ON e.source_id = t.expense_source_id AND COALESCE(e.visibility_state, 0) <> 1
+       WHERE t.rate_id = ? AND t.staff_source_id IS ? AND t.date >= ? AND t.date < ?
+       ORDER BY t.date, t.id`,
+    )
+    .all(
+      rateId,
+      staff,
+      yearStartFor(table.yearStart, date),
+      yearEndFor(table.yearStart, date),
+    ) as LaterTrip[];
+  const changed: RevaluedExpense[] = [];
+  let driven = 0;
+  for (const trip of trips) {
+    const prior = driven;
+    // A trip that keeps its amount was still driven.
+    driven = Math.round((driven + Number(trip.distance)) * 100) / 100;
+    const period = periodFor(table, trip.date);
+    if (trip.date < date || !period || !trip.expense_source_id || trip.expense_amount === null)
+      continue;
+    if (trip.expense_invoice_source_id || Number(trip.expense_status ?? 0) >= 2) continue;
+    if (isDateLocked(ctx.db, trip.expense_date)) continue;
+    if (isRecordReconciled(ctx.db, "expenses", trip.expense_source_id)) continue;
+    if (
+      Number(trip.expense_amount) !== Number(trip.amount) ||
+      trip.expense_currency !== trip.currency_code
+    )
+      continue;
+    const sameRate = (a: string, b: string | null) => b !== null && Number(a) === Number(b);
+    const savedRates = [...(trip.rate_breakdown ?? "").matchAll(/× ([\d.]+)/g)].map((m) => m[1]);
+    if (
+      !savedRates.length ||
+      !savedRates.every((rate) => sameRate(rate, period.rate) || sameRate(rate, period.rateAfter))
+    )
+      continue;
+    const valued = mileageAmount(period, Number(trip.distance), prior, table.unit);
+    if (valued.amount === trip.amount) continue;
+    const expTaxes = ctx.sqlite
+      .prepare(
+        "SELECT tax_name, tax_percent, tax_amount FROM expense_taxes WHERE expense_source_id = ? ORDER BY slot LIMIT 2",
+      )
+      .all(trip.expense_source_id) as Array<{
+      tax_name: string | null;
+      tax_percent: string | null;
+      tax_amount: string | null;
+    }>;
+    if (
+      expTaxes.length > 0 &&
+      Number(
+        splitExpenseTotal(
+          valued.amount,
+          expTaxes.map((t) => ({ name: t.tax_name, percent: t.tax_percent, amount: t.tax_amount })),
+          compoundTaxes(ctx.db),
+          trip.expense_currency,
+        ).subtotal,
+      ) < 0
+    )
+      continue;
+
+    const before = auditSnapshot(ctx.db, "expenses", trip.expense_source_id);
+    const note = `Mileage: ${trip.rate_breakdown} `;
+    const notes = trip.expense_notes ?? "";
+    withStoredAmounts(() =>
+      updateTypedResource(ctx.db, "expenses", trip.expense_source_id!, {
+        amount: valued.amount,
+        ...(notes.startsWith(note)
+          ? { notes: `Mileage: ${valued.breakdown} ${notes.slice(note.length)}` }
+          : {}),
+      }),
+    );
+    ctx.sqlite
+      .prepare(
+        "UPDATE mileage_trips SET rate = ?, rate_breakdown = ?, amount = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(valued.rate, valued.breakdown, valued.amount, new Date().toISOString(), trip.id);
+    changed.push({
+      sourceId: trip.expense_source_id,
+      tripSourceId: trip.source_id,
+      before,
+    });
+  }
+  return changed;
+}
+
+/** Each expense changed by revalueLaterTrips gets its own line in the change history. */
+function recordRevalued(ctx: OpContext, changed: RevaluedExpense[]) {
+  for (const { sourceId, tripSourceId, before } of changed)
+    ctx.services.recordEvent("expenses.update", "mileage", {
+      userSourceId: ctx.session?.userSourceId ?? null,
+      sourceId,
+      tripSourceId,
+      ...recordAudit(ctx.db, "expenses", sourceId, before),
+    });
+}
+
 /** The expense for a trip: "Mileage" from the driver, with how the amount was worked out. */
 function expenseBody(input: TripWrite, valued: Valued, categorySourceId: string | null) {
   const route = [input.startLocation, input.endLocation].filter(Boolean).join(" → ");
@@ -353,7 +485,8 @@ export const create = defineOp({
             now,
             now,
           );
-        return { expenseSourceId };
+        const later = revalueLaterTrips(ctx, { ...input, staff: actor.userSourceId });
+        return { expenseSourceId, later };
       }),
     );
     ctx.services.recordEvent("expenses.create", "mileage", {
@@ -362,8 +495,13 @@ export const create = defineOp({
       tripSourceId: sourceId,
       ...recordAudit(ctx.db, "expenses", result.expenseSourceId, null),
     });
+    recordRevalued(ctx, result.later);
     ctx.setStatus(201);
-    return { ok: true as const, data: findTrip(ctx, sourceId) };
+    return {
+      ok: true as const,
+      data: findTrip(ctx, sourceId),
+      laterTripsChanged: result.later.length,
+    };
   },
 });
 
@@ -442,7 +580,17 @@ export const update = defineOp({
             new Date().toISOString(),
             sourceId,
           );
-        return { expenseSourceId, created };
+        const staff = existing.staff_source_id;
+        const old = { rateId: existing.rate_id, date: existing.date, staff };
+        const moved =
+          old.rateId !== body.rateId ||
+          old.date !== body.date ||
+          Number(existing.distance) !== valued.distance;
+        // Where the trip was and where it is now: another day, year or rate table.
+        const later = moved
+          ? [...revalueLaterTrips(ctx, old), ...revalueLaterTrips(ctx, { ...body, staff })]
+          : [];
+        return { expenseSourceId, created, later };
       }),
     );
     ctx.services.recordEvent(result.created ? "expenses.create" : "expenses.update", "mileage", {
@@ -451,7 +599,12 @@ export const update = defineOp({
       tripSourceId: sourceId,
       ...recordAudit(ctx.db, "expenses", result.expenseSourceId, result.created ? null : before),
     });
-    return { ok: true as const, data: findTrip(ctx, sourceId) };
+    recordRevalued(ctx, result.later);
+    return {
+      ok: true as const,
+      data: findTrip(ctx, sourceId),
+      laterTripsChanged: result.later.length,
+    };
   },
 });
 
@@ -471,9 +624,14 @@ export const remove = defineOp({
         .get(expenseId) !== undefined;
     if (hasExpense) assertTransactionUnlocked(ctx.db, "expenses", expenseId);
     const before = hasExpense ? auditSnapshot(ctx.db, "expenses", expenseId) : undefined;
-    inTransaction(ctx.db, () => {
+    const later = inTransaction(ctx.db, () => {
       if (hasExpense) deleteTypedResource(ctx.db, "expenses", expenseId);
       ctx.sqlite.prepare("DELETE FROM mileage_trips WHERE source_id = ?").run(sourceId);
+      return revalueLaterTrips(ctx, {
+        rateId: existing.rate_id,
+        date: existing.date,
+        staff: existing.staff_source_id,
+      });
     });
     if (hasExpense)
       ctx.services.recordEvent("expenses.delete", "mileage", {
@@ -482,7 +640,8 @@ export const remove = defineOp({
         tripSourceId: sourceId,
         ...recordAudit(ctx.db, "expenses", expenseId, before, "delete"),
       });
-    return { ok: true as const };
+    recordRevalued(ctx, later);
+    return { ok: true as const, laterTripsChanged: later.length };
   },
 });
 

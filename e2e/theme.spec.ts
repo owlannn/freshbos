@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page, TestInfo } from "@playwright/test";
-import { api, createClient, createInvoice, expect, test } from "./helpers";
+import { api, create, createClient, createInvoice, expect, test, today, uniq } from "./helpers";
 
 const TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const FAILING_IMPACTS = new Set(["serious", "critical"]);
@@ -215,3 +215,72 @@ test("public invoice page follows dark mode with the invoice itself on white pap
     await context.close();
   }
 });
+
+for (const scheme of ["light", "dark"] as const) {
+  test(`${scheme} theme: links in a sentence stand out, and green text can be read`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    for (const [path, name] of [
+      ["/settings/import", "Read the import guide"],
+      ["/settings/import", "FreshBooks developer page"],
+      ["/settings/backups", "How to set it up and restore"],
+      ["/settings/webhooks", "Webhooks guide"],
+    ]) {
+      await page.goto(path);
+      const link = page.getByRole("main").getByRole("link", { name }).first();
+      await expect(link).toBeVisible();
+      const [color, around] = await link.evaluate((a) => [
+        getComputedStyle(a).color,
+        getComputedStyle(a.parentElement!).color,
+      ]);
+      expect.soft(color, `${name} has a color of its own`).not.toBe(around);
+    }
+
+    // The note under a stored receipt, on light green.
+    const { sourceId } = await create(page, "expenses", {
+      vendor: uniq("Harbor Print Shop"),
+      amount: 48.6,
+      date: today(),
+    });
+    await page.goto(`/expenses/${sourceId}`);
+    const dialog = page.getByRole("dialog");
+    await dialog.locator('input[type="file"]').setInputFiles({
+      name: "receipt.png",
+      mimeType: "image/png",
+      buffer: await page.screenshot(),
+    });
+    await expect(dialog.getByText("Verified Local Receipt Binary")).toBeVisible();
+    // axe skips this box, so the contrast is measured here (WCAG's formula).
+    const ratios = await dialog
+      .getByText("Verified Local Receipt Binary")
+      .locator("xpath=..")
+      .evaluate((note) => {
+        const ctx = document
+          .createElement("canvas")
+          .getContext("2d", { willReadFrequently: true })!;
+        const paint = (color: string, alpha = 1) => {
+          ctx.globalAlpha = alpha;
+          ctx.fillStyle = color;
+          ctx.fillRect(0, 0, 1, 1);
+        };
+        const luminance = () => {
+          const [r, g, b] = [...ctx.getImageData(0, 0, 1, 1).data].map((v) =>
+            v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4,
+          );
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        return [...note.children].map((line) => {
+          const style = getComputedStyle(line);
+          paint(getComputedStyle(document.body).backgroundColor);
+          paint(getComputedStyle(note).backgroundColor);
+          const back = luminance();
+          paint(style.color, Number(style.opacity));
+          const text = luminance();
+          return (Math.max(back, text) + 0.05) / (Math.min(back, text) + 0.05);
+        });
+      });
+    expect(ratios).toHaveLength(3);
+    expect(Math.min(...ratios), `contrast ${ratios.join(", ")}`).toBeGreaterThanOrEqual(4.5);
+  });
+}

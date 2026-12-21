@@ -308,15 +308,17 @@ function isActive(p: Profile, deletedClients?: Set<string>): boolean {
   return scheduleLive(p);
 }
 
-/** Active templates whose next issue date is today or earlier (business timezone). */
+/** Active templates whose next issue date is today or earlier (business timezone), or just `sourceId`. */
 export function dueProfiles(
   db: DatabaseClient,
   today = businessToday(loadReportBusinessInfo(db)),
+  sourceId?: string,
 ): Profile[] {
   const deletedClients = deletedClientIds(db);
   return db
     .select()
     .from(recurringProfiles)
+    .where(sourceId ? eq(recurringProfiles.sourceId, sourceId) : undefined)
     .all()
     .filter((p) => isActive(p, deletedClients) && p.nextDate! <= today && !failedToday(p, today));
 }
@@ -744,12 +746,7 @@ export async function deliverIssuedInvoice(
       }),
     );
   }
-  if (!opts.send) {
-    // A charged invoice has been issued: it isn't a draft waiting for review.
-    if (result.autoBill?.status === "charging")
-      await executeResourceAction(deps.db, "invoices", invoiceSourceId, "mark_sent", {});
-    return result;
-  }
+  if (!opts.send) return result;
 
   try {
     await sendEmail(deps.db, {
@@ -763,12 +760,14 @@ export async function deliverIssuedInvoice(
     result.sent = true;
     opts.recordEvent?.("recurring.invoice_sent", "recurring", { ...source, invoiceSourceId });
   } catch (err) {
-    // The invoice stays a draft for the owner to send; the run is never retried by email.
+    // The invoice stays a draft for the owner to send, unless its saved card is being charged; the
+    // run is never retried by email.
     result.sendError = (err instanceof Error ? err.message : String(err)).slice(0, 300);
     opts.recordEvent?.("recurring.send_failed", "recurring", {
       ...source,
       invoiceSourceId,
       message: result.sendError,
+      ...(result.autoBill?.status === "charging" ? { charging: result.autoBill.card } : {}),
     });
   }
   return result;
@@ -794,16 +793,16 @@ export async function runProfile(
 
   // Every missed date up to today (bounded), then what's left of the template's run.
   const { dates, next } = datesDue(schedule, today);
-  let issued = profile.occurrences ?? 0;
-  const total = profile.totalOccurrences ?? 0;
   if (!dates.length) return [];
+  // More are due than one run makes: a later run has the most recent one.
+  const more = moreDue(deps.db, dates, next, today, profile.occurrences, profile.totalOccurrences);
 
   const results: IssueResult[] = [];
   // An issue date whose invoice couldn't be made (it threw): the schedule stops there, so that date
   // is tried again (once a day, or as soon as the template is saved) instead of being skipped (#313).
   let failed: { issueDate: string; error: unknown } | null = null;
   for (let i = 0; i < dates.length; i++) {
-    const latest = i === dates.length - 1;
+    const latest = !more && i === dates.length - 1;
     // A missed date in locked books (Settings → Accounting) isn't back-dated into the closed period.
     if (isDateLocked(deps.db, dates[i])) {
       addLockedSkip(
@@ -832,20 +831,26 @@ export async function runProfile(
     }
   }
 
-  issued += results.filter((r) => r.invoiceSourceId).length;
+  // The template as it is now: while the invoice was emailed or charged it may have been paused,
+  // edited or invoiced by hand. Dates moved meanwhile stay (one already issued isn't issued twice).
+  const now = profileRow(deps.db, profile.sourceId) ?? profile;
+  const moved = now.nextDate !== profile.nextDate;
+  const issued = (now.occurrences ?? 0) + results.filter((r) => r.invoiceSourceId).length;
+  const total = now.totalOccurrences ?? 0;
   const finished = !failed && total > 0 && issued >= total;
-  const nextDate = failed ? failed.issueDate : finished ? null : next;
-  const { issue_error: _previous, ...rest } = raw;
+  const due = failed ? failed.issueDate : next;
+  const nextDate = finished ? null : moved ? now.nextDate : due;
+  const { issue_error: _previous, ...rest } = isRecord(now.rawJson) ? now.rawJson : {};
   deps.db
     .update(recurringProfiles)
     .set({
       nextDate,
       occurrences: issued,
-      status: finished ? "completed" : profile.status,
+      status: finished ? "completed" : now.status,
       updatedAt: new Date().toISOString().replace("T", " ").slice(0, 19),
       rawJson: {
         ...rest,
-        anchor_day: anchorDay,
+        ...(moved ? {} : { anchor_day: anchorDay }),
         next_date: nextDate,
         occurrences_to_date: issued,
         ...(failed
@@ -865,6 +870,27 @@ export async function runProfile(
   if (finished) recordRecurringHistory(deps.db, [profile.sourceId], today);
   if (failed) throw failed.error;
   return results;
+}
+
+/**
+ * Whether dates are still due once `dates` are issued: more were missed than one run makes. Dates in
+ * locked books are skipped and don't count toward the template's total.
+ */
+export function moreDue(
+  db: DatabaseClient,
+  dates: string[],
+  next: string | null,
+  today: string,
+  occurrences: number | null,
+  totalOccurrences: number | null,
+): boolean {
+  if (!next || next > today) return false;
+  const issued = (occurrences ?? 0) + dates.filter((d) => !isDateLocked(db, d)).length;
+  return !totalOccurrences || issued < totalOccurrences;
+}
+
+function profileRow(db: DatabaseClient, sourceId: string): Profile | undefined {
+  return db.select().from(recurringProfiles).where(eq(recurringProfiles.sourceId, sourceId)).get();
 }
 
 function errorText(err: unknown): string {
@@ -905,7 +931,10 @@ export async function runRecurringStep(
   // A batch of templates per alarm (each may issue, email and charge several invoices), so many
   // due on one day never run past the Durable Object's CPU limit: the rest go a second later.
   const due = dueProfiles(deps.db);
-  for (const profile of due.slice(0, RECURRING_PROFILES_PER_RUN)) {
+  for (const { sourceId } of due.slice(0, RECURRING_PROFILES_PER_RUN)) {
+    // Read again: it may have been paused or edited while the one before it was emailed.
+    const [profile] = dueProfiles(deps.db, undefined, sourceId);
+    if (!profile) continue;
     try {
       const results = await runProfile(deps, profile, {
         recordEvent: deps.recordEvent,
@@ -1041,11 +1070,7 @@ export async function generateNow(
   profileSourceId: string,
   recordEvent?: RecordEvent,
 ): Promise<IssueResult> {
-  const profile = deps.db
-    .select()
-    .from(recurringProfiles)
-    .where(eq(recurringProfiles.sourceId, profileSourceId))
-    .get();
+  const profile = profileRow(deps.db, profileSourceId);
   if (!profile) throw Object.assign(new Error("Recurring template not found"), { status: 404 });
   const clientBlock = profile.clientSourceId
     ? clientBillingBlock(deps.db, profile.clientSourceId)
@@ -1078,14 +1103,17 @@ export async function generateNow(
   // or paused through its dates), this invoice stands in for those missed dates too: the schedule
   // moves on to its first date after today, so the scheduler doesn't also bill them and the client
   // never gets two invoices for one period.
-  const raw = isRecord(profile.rawJson) ? { ...profile.rawJson } : {};
-  const issued = (profile.occurrences ?? 0) + 1;
-  const total = profile.totalOccurrences ?? 0;
+  // Worked out from the template as it is now: the schedule may have run, or someone paused or edited
+  // it, while this invoice was emailed or charged.
+  const now = profileRow(deps.db, profileSourceId) ?? profile;
+  const raw = isRecord(now.rawJson) ? now.rawJson : {};
+  const issued = (now.occurrences ?? 0) + 1;
+  const total = now.totalOccurrences ?? 0;
   const finished = total > 0 && issued >= total;
-  const anchorDay = Number(raw.anchor_day) || parseISO(profile.nextDate ?? "")?.d;
-  let next = profile.nextDate;
+  const anchorDay = Number(raw.anchor_day) || parseISO(now.nextDate ?? "")?.d;
+  let next = now.nextDate;
   for (let i = 0; next && next <= today && i < 100_000; i++) {
-    const after = nextIssueDate(next, profile.frequency, anchorDay);
+    const after = nextIssueDate(next, now.frequency, anchorDay);
     if (!after || after === next) break;
     next = after;
   }
@@ -1094,7 +1122,7 @@ export async function generateNow(
     .set({
       occurrences: issued,
       nextDate: finished ? null : next,
-      status: finished ? "completed" : profile.status,
+      status: finished ? "completed" : now.status,
     })
     .where(eq(recurringProfiles.sourceId, profileSourceId))
     .run();

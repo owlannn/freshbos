@@ -133,6 +133,9 @@ test("sending several drafts says which one the lock date holds back, and sends 
   await api(page, "PUT", "/api/settings/accounting", { financialLockDate: `${LOCK_YEAR}-06-30` });
 
   await page.goto(`/invoices?client=${client.sourceId}`);
+  const table = page.getByRole("table");
+  await expect(table).toContainText(locked.invoiceNumber);
+  await expect(table).toContainText(open.invoiceNumber);
   await page.getByRole("checkbox", { name: "Select all rows on page" }).check();
   const inline = page.locator(".ui-bulk-bar").getByRole("button", { name: "Send by Email" });
   const more = page.getByRole("button", { name: "More Bulk Actions" });

@@ -123,6 +123,40 @@ test("Charge Card with a card typed into Stripe's field, saved to the client for
   await expect.poll(async () => (await invoiceRow(page, next.sourceId)).paymentStatus).toBe("paid");
 });
 
+test("Charge Card keeps the typed card when the balance changed in the meantime", async ({
+  page,
+}) => {
+  await enableStripe(page);
+  await fakeStripeJs(page);
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 60);
+
+  const dialog = await openChargeCard(page, invoice.sourceId);
+  const field = dialog.getByText("Test card field (mock Stripe)");
+  await expect(field).toBeVisible();
+  // Stands in for the digits typed into Stripe's own field.
+  await field.evaluate((el) => (el.textContent += " 4242 4242"));
+  await create(page, "payments", {
+    invoiceSourceId: invoice.sourceId,
+    amount: 20,
+    date: today(),
+    type: "Check",
+  });
+
+  // The old amount is refused, and the dialog shows what is due now.
+  await dialog.getByRole("button", { name: "Charge $60.00" }).click();
+  await expect(dialog).toContainText("Amount ($40.00 due)");
+  await expect
+    .poll(() => page.evaluate(() => (window as any).fakeStripeOptions?.amount))
+    .toBe(4000);
+  await expect(dialog).toContainText("4242 4242");
+  await dialog.getByRole("button", { name: "Charge $40.00" }).click();
+  await expect(dialog).toBeHidden();
+  await expect
+    .poll(async () => (await invoiceRow(page, invoice.sourceId)).paymentStatus)
+    .toBe("paid");
+});
+
 type SentEmail = { subject?: string; body?: string; rawJson?: { type?: string } };
 
 async function emailsAbout(page: Page, entityType: string, id: string): Promise<SentEmail[]> {

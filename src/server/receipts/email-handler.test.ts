@@ -303,6 +303,34 @@ describe("receipts emailed in", () => {
     expect(drafts()).toHaveLength(1);
   });
 
+  it("stores the rest of a message that failed part way when it comes again", async () => {
+    const { t, deliver, fileCount } = setup({});
+    const email = {
+      from: "sam@example.com",
+      subject: "Two receipts",
+      messageId: "two-files@example.com",
+      attachments: [
+        { filename: "a.png", bytes: PNG },
+        { filename: "b.png", bytes: new Uint8Array([...PNG, 1]) },
+      ],
+    };
+    const put = t.services.storage.put.bind(t.services.storage);
+    let puts = 0;
+    t.services.storage.put = (async (...args: Parameters<typeof put>) => {
+      if (++puts === 2) throw new Error("Storage is unavailable");
+      return put(...args);
+    }) as typeof put;
+    await expect(deliver(email)).rejects.toThrow("Storage is unavailable");
+    expect(fileCount()).toBe(1);
+
+    const again = await deliver(email);
+    expect(again).toMatchObject({ ok: true, uploads: [expect.any(String)] });
+    expect(fileCount()).toBe(2);
+    // A third time, nothing is left to store.
+    expect(await deliver(email)).toMatchObject({ ok: true, duplicate: true });
+    expect(fileCount()).toBe(2);
+  });
+
   it("keeps the receipt in Uploads when AI is off", async () => {
     const { deliver, drafts, fileCount } = setup({});
     const { msg, rejected } = message(mime({}));

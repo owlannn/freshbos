@@ -57,6 +57,14 @@ export type MileageTrip = {
 
 type RatesResponse = { data: MileageSettings; canEdit: boolean };
 
+/** Saving or deleting a trip can change what the driver's later trips in the year are worth. */
+type TripSaved = { laterTripsChanged: number };
+
+function withLaterTrips(message: string, { laterTripsChanged: n }: TripSaved): string {
+  if (!n) return message;
+  return `${message}. The yearly distance changed the amount of ${n} later ${n === 1 ? "trip" : "trips"}.`;
+}
+
 const TRIPS_KEY = ["mileage-trips"];
 const RATES_KEY = ["mileage-rates"];
 
@@ -93,11 +101,14 @@ export function MileagePage() {
     )
       return;
     try {
-      await apiSend(`/api/expenses/mileage/${encodeURIComponent(t.source_id)}`, "DELETE");
+      const result = await apiSend<TripSaved>(
+        `/api/expenses/mileage/${encodeURIComponent(t.source_id)}`,
+        "DELETE",
+      );
       await qc.invalidateQueries({ queryKey: TRIPS_KEY });
       await qc.invalidateQueries({ queryKey: ["expenses"] });
       await invalidateFinancialViews(qc);
-      toast("Trip deleted", "success");
+      toast(withLaterTrips("Trip deleted", result), "success");
     } catch (err) {
       toast((err as Error).message, "error");
     }
@@ -338,13 +349,20 @@ function TripModal({
     }
     setSaving(true);
     try {
-      if (trip)
-        await apiSend(`/api/expenses/mileage/${encodeURIComponent(trip.source_id)}`, "PUT", body);
-      else await apiSend("/api/expenses/mileage", "POST", body);
+      const result = trip
+        ? await apiSend<TripSaved>(
+            `/api/expenses/mileage/${encodeURIComponent(trip.source_id)}`,
+            "PUT",
+            body,
+          )
+        : await apiSend<TripSaved>("/api/expenses/mileage", "POST", body);
       await qc.invalidateQueries({ queryKey: TRIPS_KEY });
       await qc.invalidateQueries({ queryKey: ["expenses"] });
       await invalidateFinancialViews(qc);
-      toast(trip ? "Trip saved" : "Trip logged and added to Expenses", "success");
+      toast(
+        withLaterTrips(trip ? "Trip saved" : "Trip logged and added to Expenses", result),
+        "success",
+      );
       onClose();
     } catch (err) {
       toast((err as Error).message, "error");

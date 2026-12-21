@@ -339,6 +339,16 @@ describe("tagged PDFs (#413)", () => {
     dump("invoice-en", buf);
     const pdf = readPdf(buf);
     expectTagged(pdf);
+    // The picture's own bytes, and a table of contents (xref) that points at every object.
+    const bytes = buf.toString("latin1");
+    const picture = `/Length ${logo!.data.length} >>\nstream\n${Buffer.from(logo!.data).toString("latin1")}\nendstream\nendobj\n`;
+    expect(bytes).toContain(picture);
+    const xref = Number(/startxref\n(\d+)\n/.exec(bytes)![1]);
+    expect(bytes.slice(xref, xref + 5)).toBe("xref\n");
+    const entries = [...bytes.slice(xref).matchAll(/^(\d{10}) 00000 n $/gm)];
+    expect(entries.length).toBeGreaterThan(5);
+    for (const [i, entry] of entries.entries())
+      expect(bytes.startsWith(`${i + 1} 0 obj\n`, Number(entry[1])), `object ${i + 1}`).toBe(true);
 
     expect(pdf.lang).toBe("en");
     expect(pdf.infoTitle).toBe("Invoice #0042 — Acme Inc.");

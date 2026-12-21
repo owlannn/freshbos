@@ -121,7 +121,7 @@ type OpenFields = Pick<
  * A draft: by status, or one that shows as sent only because a payment was recorded on it
  * (`draft_until_paid`). The client was never sent it, so it gets no reminders (#427).
  */
-function isDraft(inv: OpenFields): boolean {
+export function isDraft(inv: OpenFields): boolean {
   if (inv.displayStatus === "draft" || inv.v3Status === "draft" || inv.status === "draft")
     return true;
   if ("draftUntilPaid" in inv)

@@ -10,14 +10,14 @@
  */
 import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, Check, Copy, ExternalLink } from "lucide-react";
+import { Check, Copy, ExternalLink } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
 import { ApiError, apiGet, apiSend, errorMessage } from "../lib/api";
 import { IMPORT_GUIDE_URL } from "../lib/docs-links";
 import { Loading } from "../components/ui";
 import { useToast } from "../components/toast";
+import { SettingsPageFrame } from "./settings/settings-nav";
 
 type Business = {
   businessId: string;
@@ -242,44 +242,32 @@ export function ImportFreshBooksPage() {
     }
   };
 
-  const header = (
-    <div style={{ marginBottom: 20 }}>
-      <Link
-        to="/settings"
-        className="link-btn"
-        style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 13 }}
-      >
-        <ArrowLeft size={14} /> Settings
-      </Link>
-      <h1 style={{ fontSize: 26, margin: "8px 0 4px" }}>Import from FreshBooks</h1>
-      <p className="muted" style={{ margin: 0 }}>
-        Copy your clients, invoices, estimates, payments, expenses (with receipts), projects, time
-        and more from FreshBooks into {APP_NAME}. Nothing is changed in FreshBooks.{" "}
-        <a href={IMPORT_GUIDE_URL} target="_blank" rel="noreferrer">
-          Read the import guide <ExternalLink size={12} />
-        </a>
-      </p>
-    </div>
+  const description = (
+    <>
+      Copy your clients, invoices, estimates, payments, expenses (with receipts), projects, time and
+      more from FreshBooks into {APP_NAME}. Nothing is changed in FreshBooks.{" "}
+      <a className="text-link" href={IMPORT_GUIDE_URL} target="_blank" rel="noreferrer">
+        Read the import guide <ExternalLink size={12} />
+      </a>
+    </>
   );
 
   if (isLoading)
     return (
-      <div style={{ maxWidth: 880, margin: "0 auto" }}>
-        {header}
+      <SettingsPageFrame section="import" title="Import from FreshBooks" description={description}>
         <Loading />
-      </div>
+      </SettingsPageFrame>
     );
   if (error || !data) {
     const forbidden = error instanceof ApiError && error.status === 403;
     return (
-      <div style={{ maxWidth: 880, margin: "0 auto" }}>
-        {header}
+      <SettingsPageFrame section="import" title="Import from FreshBooks" description={description}>
         <div className="notice warn" role="alert">
           {forbidden
             ? "Only owners and admins can import from FreshBooks."
             : `Couldn't load the import status: ${errorMessage(error)}`}
         </div>
-      </div>
+      </SettingsPageFrame>
     );
   }
 
@@ -290,9 +278,7 @@ export function ImportFreshBooksPage() {
   const jobActive = Boolean(job && ACTIVE.has(job.status));
 
   return (
-    <div style={{ maxWidth: 880, margin: "0 auto", display: "grid", gap: 18, paddingBottom: 48 }}>
-      {header}
-
+    <SettingsPageFrame section="import" title="Import from FreshBooks" description={description}>
       {outcome.connected && connected ? (
         <div className="notice" role="status">
           FreshBooks is connected.{" "}
@@ -318,7 +304,12 @@ export function ImportFreshBooksPage() {
         <ol style={{ margin: 0, paddingLeft: 20, display: "grid", gap: 6 }}>
           <li>
             Open the{" "}
-            <a href={data.docs.developerApps} target="_blank" rel="noreferrer">
+            <a
+              className="text-link"
+              href={data.docs.developerApps}
+              target="_blank"
+              rel="noreferrer"
+            >
               FreshBooks developer page <ExternalLink size={12} />
             </a>{" "}
             and create an app (any name, for example "{APP_NAME} import").
@@ -346,7 +337,7 @@ export function ImportFreshBooksPage() {
         ) : null}
         <p className="muted" style={{ margin: 0, fontSize: 13 }}>
           More detail in FreshBooks'{" "}
-          <a href={data.docs.authentication} target="_blank" rel="noreferrer">
+          <a className="text-link" href={data.docs.authentication} target="_blank" rel="noreferrer">
             authentication docs <ExternalLink size={12} />
           </a>
           .
@@ -514,7 +505,7 @@ export function ImportFreshBooksPage() {
         />
         {job ? <JobProgressView job={job} /> : null}
       </Section>
-    </div>
+    </SettingsPageFrame>
   );
 }
 

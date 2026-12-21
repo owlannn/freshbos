@@ -115,6 +115,8 @@ function overdueInvoices(sqlite: SqliteDatabase, today: string): OverdueRow[] {
           AND coalesce(payment_status, '') <> 'paid'
           AND ${lc("status")} <> 'draft' AND ${lc("v3_status")} <> 'draft'
           AND ${lc("display_status")} <> 'draft'
+          -- A draft shown as sent only because of a payment was never sent (#427).
+          AND coalesce(json_extract(raw_json, '$.draft_until_paid'), 0) <> 1
           AND coalesce(CAST(outstanding AS REAL), CAST(amount AS REAL), 0) > 0`,
     )
     .all(addDays(today, -OVERDUE_CATCH_UP_DAYS), today) as OverdueRow[];

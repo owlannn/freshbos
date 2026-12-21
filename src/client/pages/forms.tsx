@@ -124,7 +124,9 @@ import { expenseEntryTotals, expenseTaxesForEntry } from "../../shared/expense-t
 import { clientIdParam, useNewDocumentClientId } from "../lib/new-document-search";
 import { fromMinor, toMinor } from "../../shared/business";
 import {
+  moneyDecimals,
   settleAmountProblem,
+  settleAmountText,
   settleDecimals,
   parseLocalizedAmount,
   storedMoney,
@@ -996,6 +998,17 @@ export function InvoiceFormPage() {
   );
 }
 
+/** Why the currency picker is disabled on a paid invoice (matches the server's currency lock). */
+export function invoiceCurrencyLockedReason(
+  inv: Pick<InvoiceRow, "currencyCode" | "payments">,
+): string | undefined {
+  const code = inv.currencyCode?.toUpperCase();
+  if (!code) return undefined;
+  return inv.payments?.some((p) => (p.currencyCode || code).toUpperCase() === code)
+    ? "An invoice with payments keeps its currency"
+    : undefined;
+}
+
 export function InvoiceEditPage() {
   const { invoiceId } = useParams({ from: "/invoices/$invoiceId/edit" });
   const navigate = useNavigate();
@@ -1146,6 +1159,8 @@ export function InvoiceEditPage() {
           return false;
         }}
         saveControl={saveControl}
+        // The server refuses the change too.
+        currencyLockedReason={invoiceCurrencyLockedReason(inv)}
         onCreateInlineClient={createInlineClient}
         attachmentsSlot={<DocumentAttachments kind="invoice" sourceId={invoiceId} compact />}
         renderUnbilledImport={renderUnbilledImport}
@@ -1522,7 +1537,8 @@ export function RecurringTemplateEditPage() {
   const { templateId } = useParams({ from: "/recurring-templates/$templateId/edit" });
   return (
     <>
-      <RecurringTemplateEditor templateId={templateId} />
+      {/* A new form for each template: the bell links from one straight to another. */}
+      <RecurringTemplateEditor key={templateId} templateId={templateId} />
       <LinkedAgreements
         filter={{ recurringProfileSourceId: templateId }}
         note={(r) =>
@@ -2242,12 +2258,14 @@ function ClientForm({
                     >
                       <input
                         className="input"
+                        aria-label={`Contact ${idx + 1} first name`}
                         placeholder="First Name"
                         value={ct.firstName}
                         onChange={(e) => updateSecondaryContact(idx, { firstName: e.target.value })}
                       />
                       <input
                         className="input"
+                        aria-label={`Contact ${idx + 1} last name`}
                         placeholder="Last Name"
                         value={ct.lastName}
                         onChange={(e) => updateSecondaryContact(idx, { lastName: e.target.value })}
@@ -2255,12 +2273,14 @@ function ClientForm({
                       <input
                         className="input"
                         type="email"
+                        aria-label={`Contact ${idx + 1} email`}
                         placeholder="Email address"
                         value={ct.email}
                         onChange={(e) => updateSecondaryContact(idx, { email: e.target.value })}
                       />
                       <input
                         className="input"
+                        aria-label={`Contact ${idx + 1} phone`}
                         placeholder="Phone"
                         value={ct.phone}
                         onChange={(e) => updateSecondaryContact(idx, { phone: e.target.value })}
@@ -2269,7 +2289,7 @@ function ClientForm({
                         type="button"
                         className="btn ghost sm"
                         onClick={() => removeSecondaryContact(idx)}
-                        title="Remove contact"
+                        title={`Remove contact ${idx + 1}`}
                       >
                         <Trash2 size={14} />
                       </button>
@@ -2826,8 +2846,10 @@ export function withExpenseTaxAmounts(
   currency?: string | null,
 ): ExpenseTaxEntry[] {
   if (!(entered > 0)) return taxes;
-  // In the currency's decimals: 3 for KWD and the other three-decimal currencies (#481).
-  return expenseTaxesForEntry(entered, taxes, includesTax, isCompound, currency);
+  // In the currency's decimals: 3 for KWD (#481), whole units without ".00" for JPY so MoneyInput accepts it.
+  return expenseTaxesForEntry(entered, taxes, includesTax, isCompound, currency).map((t) =>
+    Number(t.percent ?? 0) > 0 ? { ...t, amount: settleAmountText(t.amount, currency) } : t,
+  );
 }
 
 function ExpenseForm({
@@ -2948,7 +2970,7 @@ function ExpenseForm({
             id: `tax-${Date.now()}-${s.taxes.length}`,
             name: preset.name,
             percent: preset.percent,
-            amount: "0.00",
+            amount: moneyText(0, s.currencyCode),
           },
         ],
         isCompound,
@@ -3106,7 +3128,22 @@ function ExpenseForm({
               <Select
                 value={f.currencyCode}
                 options={CURRENCIES}
-                onChange={(v) => set("currencyCode", v)}
+                onChange={(v) =>
+                  setF((s) => ({
+                    ...s,
+                    currencyCode: v,
+                    taxes:
+                      moneyDecimals(v) !== moneyDecimals(s.currencyCode)
+                        ? withExpenseTaxAmounts(
+                            typedAmount(s.amount) ?? 0,
+                            s.taxes,
+                            isCompound,
+                            s.amountIncludesTax,
+                            v,
+                          )
+                        : s.taxes,
+                  }))
+                }
               />
             </Field>
             <TextField
@@ -3194,6 +3231,7 @@ function ExpenseForm({
                   <div key={t.id} className="expense-tax-row">
                     <input
                       className="input"
+                      aria-label={`Tax ${idx + 1} name`}
                       placeholder="Tax name (e.g. Sales tax)"
                       value={t.name}
                       onChange={(e) =>
@@ -3228,6 +3266,7 @@ function ExpenseForm({
                       }}
                     />
                     <MoneyInput
+                      ariaLabel={`Tax ${idx + 1} amount`}
                       value={t.amount}
                       currency={f.currencyCode}
                       onChange={(val) =>
@@ -3242,6 +3281,7 @@ function ExpenseForm({
                     <button
                       type="button"
                       className="btn ghost sm"
+                      aria-label={`Remove tax ${idx + 1}`}
                       onClick={() =>
                         setF((s) => ({
                           ...s,
@@ -3365,7 +3405,7 @@ function ExpenseForm({
                       border: "1px solid var(--green-border)",
                       borderRadius: 6,
                       fontWeight: 700,
-                      color: "var(--green)",
+                      color: "var(--success)",
                     }}
                   >
                     {money(billableTotal, f.currencyCode)}
@@ -3807,14 +3847,18 @@ export function ExpenseFormPage() {
 
 /** The full form's values for what was typed in the quick New Expense panel (#315). */
 export function expenseValuesFromDraft(base: ExpenseValues, d: QuickExpenseDraft): ExpenseValues {
+  const draftCurrency = d.currencyCode || base.currencyCode;
   const taxes: ExpenseTaxEntry[] = d.tax
     ? expenseTaxesForEntry(
         typedAmount(d.amount) ?? 0,
         [{ id: "tax-1", name: d.tax.name, percent: d.tax.percent, amount: d.tax.amount }],
         d.amountIncludesTax,
         undefined,
-        d.currencyCode || base.currencyCode,
-      ).map((t) => (d.tax?.amount ? { ...t, amount: d.tax.amount } : t))
+        draftCurrency,
+      ).map((t) => ({
+        ...t,
+        amount: d.tax?.amount ? d.tax.amount : settleAmountText(t.amount, draftCurrency),
+      }))
     : [];
   return {
     ...base,
@@ -3850,7 +3894,7 @@ function expenseValuesFromTemplate(t: Record<string, unknown>, today: string): E
       id: `tax-${n}`,
       name: str(t[`taxName${n}`]),
       percent: Number(t[`taxPercent${n}`] ?? 0) ? String(Number(t[`taxPercent${n}`])) : "",
-      amount: storedMoney(amt(t[`taxAmount${n}`]), templateCurrency),
+      amount: settleAmountText(amt(t[`taxAmount${n}`]), templateCurrency),
     }));
   // Stored amounts include tax unless the template says otherwise; the form edits the subtotal.
   // In thousandths, so a KWD template keeps its fils (#460).
@@ -3867,7 +3911,7 @@ function expenseValuesFromTemplate(t: Record<string, unknown>, today: string): E
     vendor: str(t.vendor),
     categorySourceId: str(t.categorySourceId),
     description: str(t.notes ?? t.description),
-    amount: subtotal ? storedMoney(subtotal, templateCurrency) : "",
+    amount: subtotal ? settleAmountText(subtotal, templateCurrency) : "",
     currencyCode: templateCurrency,
     taxes,
     billable: Boolean(t.billable),
@@ -3961,12 +4005,13 @@ export function ExpenseEditPage() {
   const e = data.data;
   const raw = (e.rawJson ?? {}) as Raw;
 
+  const expenseCurrency = e.currencyCode ?? e.currency_code ?? defaultCurrency();
   // Taxes come from the stored tax rows; the subtotal is the total minus those taxes.
   const existingTaxes: ExpenseTaxEntry[] = (e.taxes ?? []).map((t) => ({
     id: `tax-${t.slot}`,
     name: t.taxName ?? "",
     percent: t.taxPercent && Number(t.taxPercent) !== 0 ? String(Number(t.taxPercent)) : "",
-    amount: storedMoney(amt(t.taxAmount), e.currencyCode),
+    amount: settleAmountText(amt(t.taxAmount), expenseCurrency),
   }));
   const receipt = (e.attachments ?? [])[0];
   const receiptFileSourceId = receipt?.fileSourceId ?? "";
@@ -3976,9 +4021,12 @@ export function ExpenseEditPage() {
     categorySourceId: e.categorySourceId ?? e.category_source_id ?? String(raw.categoryid ?? ""),
     date: e.date ?? today,
     description: e.notes ?? String(raw.notes ?? ""),
-    amount: String(e.subtotalAmount ?? e.amount ?? ""),
+    amount:
+      e.subtotalAmount != null || e.amount != null
+        ? settleAmountText(e.subtotalAmount ?? e.amount, expenseCurrency)
+        : "",
     amountIncludesTax: false,
-    currencyCode: e.currencyCode ?? e.currency_code ?? defaultCurrency(),
+    currencyCode: expenseCurrency,
     taxes: existingTaxes,
     billable: Boolean(e.billable ?? raw.billable),
     isPersonal: Boolean(e.isPersonal ?? e.is_personal ?? raw.is_personal),
@@ -4179,7 +4227,11 @@ export function ItemFormPage() {
               <Select value={f.taxSourceId} options={tax1Options} onChange={onPickTax(1)} />
             ) : (
               <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-                No taxes set up yet. <a href="/settings">Add taxes in Settings</a>.
+                No taxes set up yet.{" "}
+                <a className="text-link" href="/settings">
+                  Add taxes in Settings
+                </a>
+                .
               </div>
             )}
           </Field>
@@ -5283,7 +5335,11 @@ export function ItemEditPage() {
               <Select value={f.taxSourceId} options={tax1Options} onChange={onPickTax(1)} />
             ) : (
               <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-                No taxes set up yet. <a href="/settings">Add taxes in Settings</a>.
+                No taxes set up yet.{" "}
+                <a className="text-link" href="/settings">
+                  Add taxes in Settings
+                </a>
+                .
               </div>
             )}
           </Field>

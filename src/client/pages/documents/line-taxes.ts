@@ -1,5 +1,11 @@
 import { depositProgress } from "../../../shared/deposit";
 import { isLateFeeLine, normalizeLateFee, normalizeReminders } from "../../../shared/late-payments";
+import {
+  currencyMinor,
+  formatCurrencyMinor,
+  percentOfMinor,
+  roundMinorToCurrency,
+} from "../../../shared/money";
 
 // Per-line tax fields. Lines carry up to two taxes. The rate is a percent and is stored explicitly in
 // taxPercentN / taxRateN. taxAmountN follows the FreshBooks line convention (also a percent) and is only
@@ -37,12 +43,17 @@ export function copyLineTaxes(l: Raw): Raw {
 export function documentDeposit(
   raw: Raw,
   total: number,
+  currency?: string | null,
 ): { depositPercent?: number; depositAmount?: number } {
   const percent = rate(raw.depositPercent ?? raw.deposit_percentage ?? raw.deposit_percent);
-  let amount = rate(raw.depositAmount ?? raw.deposit_amount);
-  if (amount <= 0 && percent > 0) amount = Math.round(total * percent) / 100;
+  const saved = rate(raw.depositAmount ?? raw.deposit_amount);
+  const totalMinor = currencyMinor(total, currency);
+  const minor = roundMinorToCurrency(
+    saved > 0 ? currencyMinor(saved, currency) : percentOfMinor(totalMinor, Math.max(0, percent)),
+    currency,
+  );
   // Never more than the total: a flat deposit saved before the lines were lowered (as Checkout charges it).
-  amount = Math.min(amount, Math.max(0, total));
+  const amount = Number(formatCurrencyMinor(Math.min(minor, Math.max(0, totalMinor)), currency));
   return amount > 0 ? { depositPercent: percent || undefined, depositAmount: amount } : {};
 }
 
@@ -51,12 +62,13 @@ export function invoiceDeposit(
   raw: Raw,
   total: number,
   amountPaid: number,
+  currency?: string | null,
 ): { depositPercent?: number; depositAmount?: number; depositStatus?: "due" | "partial" | "paid" } {
-  const deposit = documentDeposit(raw, total);
+  const deposit = documentDeposit(raw, total, currency);
   if (!deposit.depositAmount) return deposit;
   const { status } = depositProgress(
-    Math.round(deposit.depositAmount * 100),
-    Math.round(amountPaid * 100),
+    currencyMinor(deposit.depositAmount, currency),
+    currencyMinor(amountPaid, currency),
   );
   return status === "none" ? deposit : { ...deposit, depositStatus: status };
 }
@@ -65,9 +77,14 @@ export function invoiceDeposit(
 export function depositStillDue(
   deposit: ReturnType<typeof invoiceDeposit>,
   amountPaid: number,
+  currency?: string | null,
 ): number {
   if (!deposit.depositAmount || deposit.depositStatus === "paid") return 0;
-  return Math.max(0, Math.round((deposit.depositAmount - amountPaid) * 100) / 100);
+  const { dueMinor } = depositProgress(
+    currencyMinor(deposit.depositAmount, currency),
+    currencyMinor(amountPaid, currency),
+  );
+  return Number(formatCurrencyMinor(dueMinor, currency));
 }
 
 const FONTS = ["sans", "serif", "classic", "mono"] as const;

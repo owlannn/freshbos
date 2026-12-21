@@ -72,7 +72,7 @@ If **I countersign** is on, the agreement shows **Awaiting countersignature** on
 When everyone has signed (and you have countersigned, if needed), the agreement is **Completed**:
 
 - The signed PDF is made: the agreement, every signature, and an **Audit trail** page. The audit trail lists when it was created, sent, opened, signed, reminded and countersigned, with IP addresses and browsers, and the SHA-256 of the signed text. Times are in UTC.
-- The PDF is stored in your R2 bucket with its own SHA-256. It's checked whenever it's downloaded. A stored file that changed is refused.
+- The PDF is stored in your R2 bucket with its own SHA-256. It's checked whenever it's downloaded. A stored file that changed is refused. If the file is missing (a database restored without its files), it's made again only when the new one is exactly the same file. That isn't so after the client was renamed, for example. The download is then refused until you put the file back from a backup. The copy emailed to the signers is the signed one, and the agreement's page still shows the text, the signatures and the audit trail.
 - Every signer is emailed the signed PDF.
 - You download it with **Download signed PDF**. Signers download it from their link.
 

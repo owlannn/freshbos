@@ -4,7 +4,7 @@ import { REPO_URL } from "../../shared/app-info";
 import { compareVersions } from "../../shared/version";
 import { claimNotificationAlert } from "../notifications/preferences";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
-import { resetReleaseCache, updateLinks } from "./system";
+import { resetReleaseCache, updateChecksOff, updateLinks } from "./system";
 
 afterEach(() => resetReleaseCache());
 
@@ -13,6 +13,16 @@ describe("versions", () => {
     expect(compareVersions("0.1.0", "0.0.10")).toBeGreaterThan(0);
     expect(compareVersions("v1.2.3", "1.2.3")).toBe(0);
     expect(compareVersions("1.9.0", "1.10.0")).toBeLessThan(0);
+  });
+});
+
+describe("UPDATE_CHECK", () => {
+  it("is off for the usual words for off, and on for anything else", () => {
+    for (const value of ["off", "OFF", " off ", "false", "False", "0", "no"])
+      expect(updateChecksOff({ UPDATE_CHECK: value }), value).toBe(true);
+    for (const value of ["", "on", "true", "1", "yes"])
+      expect(updateChecksOff({ UPDATE_CHECK: value }), value).toBe(false);
+    expect(updateChecksOff({})).toBe(false);
   });
 });
 

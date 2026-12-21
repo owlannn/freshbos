@@ -1464,7 +1464,7 @@ export function EstimateDetailPage() {
             discountAmount: stored.discountAmount,
             taxes: stored.taxes,
             total: totalAmount,
-            ...documentDeposit(raw, totalAmount),
+            ...documentDeposit(raw, totalAmount, currency),
             ...documentStyle(raw),
             amountPaid: 0,
             amountDue: totalAmount,

@@ -196,7 +196,10 @@ function addDays(date: string, days: number): string {
 // Lookups
 // ---------------------------------------------------------------------------
 
-function connectionCurrency(db: DatabaseClient, conn: BankConnectionRow): string {
+function connectionCurrency(
+  db: DatabaseClient,
+  conn: Pick<BankConnectionRow, "currencyCode">,
+): string {
   return (conn.currencyCode || getBusinessProfile(db).currency || "USD").toUpperCase();
 }
 
@@ -264,6 +267,28 @@ export function assertAccountTypeChangeable(
     throw fail(
       409,
       "This account has a finished reconciliation, which a change between a bank account and a credit card would put out of balance. Undo its reconciliations first.",
+    );
+}
+
+/** Transactions and reconciliations keep the currency they were made in, so the account does too. */
+export function assertAccountCurrencyChangeable(
+  db: DatabaseClient,
+  conn: { sourceId: string; currencyCode: string | null; rawJson: unknown },
+  currencyCode: string | null,
+): void {
+  if (connectionCurrency(db, conn) === connectionCurrency(db, { currencyCode })) return;
+  const opening = openingBalanceOf(conn.rawJson);
+  if (opening) assertDateUnlocked(db, opening.date, "opening balance");
+  const hasTransactions = db
+    .select({ id: bankTransactions.id })
+    .from(bankTransactions)
+    .where(eq(bankTransactions.bankConnectionSourceId, conn.sourceId))
+    .limit(1)
+    .get();
+  if (hasTransactions || accountReconciliations(db, conn.sourceId).length > 0)
+    throw fail(
+      409,
+      "This account has transactions or reconciliations in its currency, so the currency can't change. Add another account for the other currency.",
     );
 }
 
@@ -1300,6 +1325,9 @@ function candidateTransactions(
       if (!date || date > rec.statementEndDate) return false;
       if (floor && date < floor) return false;
       if (elsewhere.has(tx.sourceId)) return false;
+      // A statement is in one currency: the balance can't add up another one's amounts.
+      if (tx.currencyCode && tx.currencyCode.toUpperCase() !== rec.currencyCode.toUpperCase())
+        return false;
       // A completed reconciliation lists only what it cleared.
       return rec.status !== "completed";
     })

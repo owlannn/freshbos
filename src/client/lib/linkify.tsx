@@ -31,7 +31,13 @@ export function linkParts(text: string): TextPart[] {
 export function LinkifiedText({ text }: { text: string }): ReactNode {
   return linkParts(text).map((p, i) =>
     p.href ? (
-      <a key={i} href={p.href} target="_blank" rel="noopener noreferrer nofollow">
+      <a
+        key={i}
+        className="text-link"
+        href={p.href}
+        target="_blank"
+        rel="noopener noreferrer nofollow"
+      >
         {p.text}
       </a>
     ) : (

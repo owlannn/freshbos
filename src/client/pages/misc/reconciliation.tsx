@@ -188,7 +188,10 @@ export function ReconciliationsPage() {
           <Landmark size={36} color="var(--text-faint)" />
           <p className="muted">
             Add a bank account and import its transactions first, on{" "}
-            <Link to="/banking">Bank Connections</Link>.
+            <Link className="text-link" to="/banking">
+              Bank Connections
+            </Link>
+            .
           </p>
         </section>
       ) : (

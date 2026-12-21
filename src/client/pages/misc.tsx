@@ -1808,6 +1808,7 @@ function InviteLinkModal({
       <input
         className="input"
         readOnly
+        aria-label="Invite link"
         value={invite.inviteUrl ?? ""}
         onFocus={(e) => e.currentTarget.select()}
         style={{ width: "100%" }}

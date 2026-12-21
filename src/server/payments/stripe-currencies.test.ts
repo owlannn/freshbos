@@ -397,4 +397,33 @@ describe("a currency the Stripe account can't charge", () => {
     expect(payments.stripeCurrencies).toMatchObject({ country: "US", currencies: ["EUR", "USD"] });
     expect(payments.stripeAccount).toBeUndefined();
   });
+
+  it("isn't offered on a payment link, and never reaches Stripe", async () => {
+    const stripe = mockStripe();
+    const { t, call, config } = await setup();
+    await refreshStripeAccountCurrencies(t.db, config);
+    const linkIn = async (currencyCode: string) => {
+      const sourceId = `link-${currencyCode}`;
+      t.db
+        .insert(schema.checkoutLinks)
+        .values({ sourceId, name: "Consultation", amount: "10.000", currencyCode, rawJson: {} })
+        .run();
+      const slug = getOrCreatePublicToken(t.sqlite, "checkout_link", sourceId);
+      const page = await call("GET", `/api/public/checkout-links/${slug}`);
+      const pay = await call("POST", `/api/public/checkout-links/${slug}/checkout`, {
+        customerName: "Jane Doe",
+        email: "jane@example.com",
+      });
+      return { online: page.json.data.onlinePayment, pay };
+    };
+    const kwd = await linkIn("KWD");
+    expect(kwd.online).toEqual({ available: false, provider: null });
+    expect(kwd.pay.status).toBe(409);
+    expect(kwd.pay.json).toMatchObject({ code: "currency_unsupported", currency: "KWD" });
+    expect(stripe.charges()).toHaveLength(0);
+
+    const usd = await linkIn("USD");
+    expect(usd.online).toEqual({ available: true, provider: "stripe" });
+    expect(usd.pay.status).not.toBe(409);
+  });
 });

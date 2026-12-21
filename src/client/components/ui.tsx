@@ -487,19 +487,39 @@ export function PaginationFooter({
           </option>
         ))}
       </select>
-      <button className="page-btn" disabled={page <= 1} onClick={() => onPage(1)}>
+      <button
+        className="page-btn"
+        disabled={page <= 1}
+        onClick={() => onPage(1)}
+        aria-label="First page"
+      >
         «
       </button>
-      <button className="page-btn" disabled={page <= 1} onClick={() => onPage(page - 1)}>
+      <button
+        className="page-btn"
+        disabled={page <= 1}
+        onClick={() => onPage(page - 1)}
+        aria-label="Previous page"
+      >
         ‹
       </button>
       <span style={{ margin: "0 4px" }}>
         Page {page} of {pageCount || 1}
       </span>
-      <button className="page-btn" disabled={page >= pageCount} onClick={() => onPage(page + 1)}>
+      <button
+        className="page-btn"
+        disabled={page >= pageCount}
+        onClick={() => onPage(page + 1)}
+        aria-label="Next page"
+      >
         ›
       </button>
-      <button className="page-btn" disabled={page >= pageCount} onClick={() => onPage(pageCount)}>
+      <button
+        className="page-btn"
+        disabled={page >= pageCount}
+        onClick={() => onPage(pageCount)}
+        aria-label="Last page"
+      >
         »
       </button>
     </div>

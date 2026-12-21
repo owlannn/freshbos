@@ -144,8 +144,11 @@ export function TwoFactorSettings() {
         <form onSubmit={confirm} noValidate style={{ display: "grid", gap: 10 }}>
           <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
             Scan this code with your authenticator app (1Password, Google Authenticator, Authy…),
-            enter the key below, or <a href={setup.totpURI}>open it in the app</a> on this device.
-            Then enter the code it shows.
+            enter the key below, or{" "}
+            <a className="text-link" href={setup.totpURI}>
+              open it in the app
+            </a>{" "}
+            on this device. Then enter the code it shows.
           </p>
           <img
             src={qrCodeDataUrl(setup.totpURI)}

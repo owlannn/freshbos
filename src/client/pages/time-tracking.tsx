@@ -52,7 +52,7 @@ import {
   formatHMM,
 } from "../lib/format";
 import { useBusinessProfile, useToday } from "../lib/business";
-import { FEEDBACK_URL } from "../../shared/app-info";
+import { FeedbackModal } from "../components/feedback-modal";
 import { projectsForClient } from "./ops/projects";
 import { GenerateInvoiceModal } from "./ops/generate-invoice-modal";
 import { useCanRequest } from "../lib/can";
@@ -554,6 +554,7 @@ export function TimeTrackingPage() {
   /** Entries picked in the All view: the modal bills exactly these. */
   const [genSelectedIds, setGenSelectedIds] = useState<string[] | null>(null);
   const [copyingWeek, setCopyingWeek] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
 
   // The names of the clients on screen only (the pickers search clients on the server, #492).
   const cMap = useClientNames(
@@ -2256,10 +2257,11 @@ export function TimeTrackingPage() {
 
           <div className="ui-share-feedback" style={{ marginTop: 40 }}>
             We’d like to hear your thoughts on how we can make Time Tracking better.{" "}
-            <a href={FEEDBACK_URL} target="_blank" rel="noopener noreferrer">
+            <button type="button" onClick={() => setFeedbackOpen(true)}>
               Share Feedback
-            </a>
+            </button>
           </div>
+          {feedbackOpen ? <FeedbackModal onClose={() => setFeedbackOpen(false)} /> : null}
         </section>
       )}
 
@@ -2695,7 +2697,7 @@ export function TimeTrackingPage() {
                     {cell.totalSec > 0 && (
                       <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 6 }}>
                         {cell.billedSec > 0 && (
-                          <div style={{ color: "var(--green)", fontWeight: 600 }}>
+                          <div style={{ color: "var(--success)", fontWeight: 600 }}>
                             Billed: {formatHMM(cell.billedSec)}
                           </div>
                         )}

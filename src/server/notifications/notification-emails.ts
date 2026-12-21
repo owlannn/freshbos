@@ -755,9 +755,11 @@ function buildMessages(
         }),
       );
     }
+    // The saved card or bank account AutoPay is charging for it, so it isn't a draft.
+    const charging = text(p.charging);
     const push = {
       path,
-      summary: `Invoice ${number} for ${who} couldn't be emailed. It's saved as a draft.`,
+      summary: `Invoice ${number} for ${who} couldn't be emailed. ${charging ? `${charging} is being charged for it.` : "It's saved as a draft."}`,
     };
     return toOwners(
       ctx,
@@ -778,7 +780,7 @@ function buildMessages(
             "",
             text(p.message) || "The email couldn't be delivered.",
             "",
-            "The invoice is saved as a draft. Check the client's email address and send it again.",
+            `${charging ? `${charging} is being charged for it, so it's marked as sent.` : "The invoice is saved as a draft."} Check the client's email address and send it again.`,
             ...(link ? ["", `View the invoice: ${link}`] : []),
           ],
           "An invoice couldn't be delivered",
@@ -1275,16 +1277,21 @@ function shareLinkMarker(kind: "invoice" | "estimate", sourceId: string): string
 }
 const SHARE_LINK_MARKER = /\[\[freshbos-share-link:(invoice|estimate):([^\]\s]+)\]\]/g;
 
-/** What was sent (with the real share links) and what Sent Emails keeps (without them). */
+/**
+ * What was sent (with the real share link) and what Sent Emails keeps (without it). An email only
+ * gets the link of the document it is about (`about`).
+ */
 export function resolveShareLinks(
   db: DatabaseClient,
   body: string,
+  about: { entityType: string | null; entitySourceId: string | null },
 ): { sent: string; stored: string } {
   if (!body.includes("[[freshbos-share-link:")) return { sent: body, stored: body };
   return {
-    sent: body.replaceAll(
-      SHARE_LINK_MARKER,
-      (_m, kind: "invoice" | "estimate", id: string) => portalUrlFor(db, kind, id) ?? "",
+    sent: body.replaceAll(SHARE_LINK_MARKER, (_m, kind: "invoice" | "estimate", id: string) =>
+      kind === about.entityType && id === about.entitySourceId
+        ? (portalUrlFor(db, kind, id) ?? "")
+        : "",
     ),
     stored: body.replaceAll(SHARE_LINK_MARKER, "[link to view online, not stored]"),
   };
@@ -2678,7 +2685,7 @@ export async function deliverNotificationEmails(
           .run();
       try {
         // Share links go into the email but not into Sent Emails.
-        const links = resolveShareLinks(db, row.body);
+        const links = resolveShareLinks(db, row.body, row);
         const sent = await sendEmail(db, {
           toEmail: row.toEmail,
           subject: row.subject,
@@ -2816,6 +2823,7 @@ export async function sendPaymentThankYou(
   const links = resolveShareLinks(
     deps.db,
     input.body.replaceAll(THANK_YOU_LINK_FIELD, shareLinkMarker("invoice", input.invoiceSourceId)),
+    { entityType: "invoice", entitySourceId: input.invoiceSourceId },
   );
   return sendEmail(deps.db, {
     toEmail: input.to,

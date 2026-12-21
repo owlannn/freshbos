@@ -147,4 +147,9 @@ describe("entry value", () => {
     expect(entryHours(seconds)).toBe(hours);
     expect(timeEntryValue(seconds, rate)).toBe(value);
   });
+
+  it("rounds as an invoice line in the currency does", () => {
+    expect(timeEntryValue(900, 10.1, "KWD")).toBe(2.525);
+    expect(timeEntryValue(4500, 1001, "JPY")).toBe(1251); // 1.25 h
+  });
 });

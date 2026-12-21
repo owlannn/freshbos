@@ -28,6 +28,12 @@ export function tabBusiness(): string | null {
   }
 }
 
+/** The storage key for something of the tab's business: record ids repeat between them (#747). */
+export function businessStorageKey(key: string): string {
+  const business = tabBusiness();
+  return business ? `${key}:${business}` : key;
+}
+
 /** Makes `businessId` this tab's business from now on (no reload), e.g. right after signing in. */
 export function setTabBusiness(businessId: string): void {
   try {

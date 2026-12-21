@@ -98,5 +98,40 @@ function requestedBusinessOf(request: Request): {
 /** Forgets the remembered business (a stale `freshbos_business` cookie). */
 export const CLEAR_BUSINESS_COOKIE = `${BUSINESS_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`;
 
+/** How an OAuth `state` starts: with the business the sign-in began in (see oauthCallbackBusiness). */
+export function oauthStatePrefix(businessId: string | null): string {
+  return businessId ? `${businessId}.` : "primary.";
+}
+
+/**
+ * An OAuth callback, sent to the business its `state` names (all businesses share one redirect
+ * URI), whichever one this browser switched to last. Once connected, set `cookie` on the answer:
+ * the browser then remembers that business.
+ */
+export function oauthCallbackBusiness(
+  incoming: Request,
+  state: string | undefined,
+): { request: Request; cookie: string | null } {
+  const business = state ? businessOfToken(state) : null;
+  if (!business && !state?.startsWith("primary.")) return { request: incoming, cookie: null };
+  const headers = new Headers(incoming.headers);
+  if (business) headers.set(BUSINESS_HEADER, business);
+  else {
+    const kept = (headers.get("cookie") ?? "")
+      .split(";")
+      .map((part) => part.trim())
+      .filter((part) => part && !part.startsWith(`${BUSINESS_COOKIE}=`))
+      .join("; ");
+    if (kept) headers.set("cookie", kept);
+    else headers.delete("cookie");
+  }
+  return {
+    request: new Request(incoming.url, { method: incoming.method, headers }),
+    cookie: business
+      ? `${BUSINESS_COOKIE}=${business}; Path=/; SameSite=Lax; Max-Age=31536000`
+      : CLEAR_BUSINESS_COOKIE,
+  };
+}
+
 /** Set on an answer to someone signed in who isn't a member of the business (rpc.ts callOp). */
 export const NOT_MEMBER_HEADER = "X-Freshbos-Not-Member";

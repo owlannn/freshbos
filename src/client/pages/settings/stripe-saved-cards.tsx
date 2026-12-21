@@ -264,7 +264,7 @@ export function StripeSavedCardsLink() {
         card on the matching client (by the client id in the customer's metadata, else by email), so
         Charge card, AutoPay and the client portal can use it. You see the matches first. Nothing is
         charged.{" "}
-        <a href={MOVING_CARDS_GUIDE_URL} target="_blank" rel="noreferrer">
+        <a className="text-link" href={MOVING_CARDS_GUIDE_URL} target="_blank" rel="noreferrer">
           How to copy the cards
         </a>
       </div>
@@ -403,7 +403,7 @@ export function StripeSavedCardsLink() {
                     <td>
                       {result ? (
                         result.status === "linked" ? (
-                          <span style={{ color: "var(--green)" }}>Linked</span>
+                          <span style={{ color: "var(--success)" }}>Linked</span>
                         ) : (
                           <span style={{ color: "var(--amber)" }}>Skipped: {result.reason}</span>
                         )

@@ -20,6 +20,7 @@ import type { BackupStats, ExportApi } from "../../scripts/lib/backup-file";
 import type { RuntimeEnv } from "../app-context";
 import { exportTablePage, listExportTables } from "../ops/admin";
 import type { FileStorage } from "../file-storage";
+import { STORED_FILES_SQL } from "../storage/stored-files";
 import { isNotFoundError, OffsiteStorageError } from "./destination";
 import type { OffsiteDestination } from "./destination";
 import { BackupEncryptor, decryptBytes, encryptBytes, newBackupKey } from "./encryption";
@@ -232,22 +233,18 @@ async function uploadEncrypted(
 function bucketFiles(sqlite: SqliteDatabase) {
   return sqlite
     .prepare(
-      `SELECT local_path AS key, MAX(byte_length) AS size, MAX(sha256) AS sha256 FROM files
-       WHERE local_path IS NOT NULL AND local_path != ''
-         AND local_path NOT IN (SELECT key FROM file_blobs)
-       GROUP BY local_path ORDER BY local_path`,
+      `SELECT key, MAX(size) AS size, MAX(sha256) AS sha256 FROM (${STORED_FILES_SQL})
+       WHERE key NOT IN (SELECT key FROM file_blobs)
+       GROUP BY key ORDER BY key`,
     )
     .all() as Array<{ key: string; size: number | null; sha256: string | null }>;
 }
 
-/** Every stored file key currently active in the live `files` table (safety net for pruning). */
+/** Every stored file key a live record names (safety net for pruning). */
 function liveFileKeys(sqlite: SqliteDatabase): Set<string> {
-  const rows = sqlite
-    .prepare(
-      `SELECT DISTINCT local_path AS key FROM files
-       WHERE local_path IS NOT NULL AND local_path != ''`,
-    )
-    .all() as Array<{ key: string }>;
+  const rows = sqlite.prepare(`SELECT DISTINCT key FROM (${STORED_FILES_SQL})`).all() as Array<{
+    key: string;
+  }>;
   return new Set(rows.map((r) => r.key));
 }
 
@@ -314,7 +311,7 @@ export type PruneUnusedFilesOptions = {
 
 /**
  * Deletes `<prefix>files/<key>.enc` objects (and their `offsite_backup_files` rows) that neither
- * any kept backup's manifest nor the live `files` table references any more (#940).
+ * any kept backup's manifest nor a live record references any more (#940).
  *
  * Skips pruning conservatively if ANY kept backup has a legacy manifest without `fileKeys` or a
  * manifest that can't be read or decrypted (e.g. after a passphrase change or with a write-only
@@ -466,8 +463,12 @@ export async function runOffsiteBackupStep(deps: OffsiteRunDeps): Promise<number
     for (const file of bucketFiles(deps.sqlite)) {
       let size = file.size === null ? null : Number(file.size);
       let etag = file.sha256;
-      // Known size (and SHA-256, when recorded): no need to ask R2.
-      if (size !== null && alreadyCopied(deps.sqlite, file.key, size, etag ?? undefined)) continue;
+      // Known size or SHA-256 (a signed PDF has no size on record): no need to ask R2.
+      if (
+        (size !== null || etag !== null) &&
+        alreadyCopied(deps.sqlite, file.key, size, etag ?? undefined)
+      )
+        continue;
       if (now() - started > budget) {
         patchOffsiteState(deps.sqlite, { run_files: copied, run_bytes: bytes });
         return now();

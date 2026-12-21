@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import { updateChecksOff } from "../ops/system";
 import { loadRuntimeConfig } from "./env";
 import type { WorkerEnv } from "./env";
 
@@ -64,6 +65,36 @@ describe("STRIPE_API_BASE_URL", () => {
       expect(() => load({ ENVIRONMENT: "development", STRIPE_API_BASE_URL: bad })).toThrow(
         /STRIPE_API_BASE_URL must be an absolute http\(s\) URL/,
       );
+    }
+  });
+});
+
+describe("APP_URL", () => {
+  it("keeps only the site's address, so links work when a page's address was pasted", () => {
+    const appUrl = (value: string) => load({ APP_URL: value }).runtimeEnv.appUrl;
+    expect(load({}).runtimeEnv.appUrl).toBeNull();
+    for (const value of [
+      "https://books.example.com",
+      "https://books.example.com/",
+      "https://books.example.com/dashboard",
+      "https://books.example.com/dashboard/?tab=1#top",
+    ])
+      expect(appUrl(value), value).toBe("https://books.example.com");
+    expect(appUrl("http://localhost:5173/")).toBe("http://localhost:5173");
+    // An address that can't be read counts as not set: the Worker still starts.
+    expect(appUrl("https://books.example.com:99999")).toBeNull();
+  });
+});
+
+describe("UPDATE_CHECK", () => {
+  it("keeps boolean false and number 0 from JSON Worker vars", () => {
+    for (const value of [false, 0]) {
+      const cfg = loadRuntimeConfig({ UPDATE_CHECK: value } as unknown as WorkerEnv);
+      expect(updateChecksOff(cfg.runtimeEnv.vars), String(value)).toBe(true);
+    }
+    for (const value of [true, 1]) {
+      const cfg = loadRuntimeConfig({ UPDATE_CHECK: value } as unknown as WorkerEnv);
+      expect(updateChecksOff(cfg.runtimeEnv.vars), String(value)).toBe(false);
     }
   });
 });

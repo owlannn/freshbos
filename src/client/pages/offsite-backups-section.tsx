@@ -326,7 +326,7 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
         control outside this Cloudflare account: Google Drive, Cloudflare R2 in another account,
         Backblaze B2, AWS S3 or any S3-compatible bucket. Everything is encrypted with your backup
         passphrase before it leaves, so the storage provider can't read it.{" "}
-        <a href={DOCS_URL} target="_blank" rel="noopener noreferrer">
+        <a className="text-link" href={DOCS_URL} target="_blank" rel="noopener noreferrer">
           How to set it up and restore
         </a>
       </p>
@@ -453,7 +453,8 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
 
       {/* Hidden until the settings load: empty, it would say S3, or that Drive isn't connected. */}
       <div
-        style={{ display: data ? "flex" : "none", flexWrap: "wrap", gap: 8 }}
+        className="offsite-provider-group"
+        style={{ display: data ? undefined : "none" }}
         role="radiogroup"
         aria-label="Backup destination"
       >
@@ -501,7 +502,12 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
                 <div>
                   Then set the <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code>{" "}
                   secrets on your Worker and reload this page.{" "}
-                  <a href={GOOGLE_DOCS_URL} target="_blank" rel="noopener noreferrer">
+                  <a
+                    className="text-link"
+                    href={GOOGLE_DOCS_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
                     Step-by-step setup guide
                   </a>
                 </div>

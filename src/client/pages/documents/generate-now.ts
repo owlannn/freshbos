@@ -26,7 +26,7 @@ export function generateNowMessage(res: GenerateNowResult): {
     res.sent
       ? "Generated the invoice and emailed it to the client"
       : res.sendError
-        ? `Generated the invoice, but it couldn't be emailed (${res.sendError}). It's a draft for you to send`
+        ? `Generated the invoice, but it couldn't be emailed (${res.sendError})${charged ? "" : ". It's a draft for you to send"}`
         : charged
           ? "Generated the invoice"
           : "Generated a draft invoice from the template",

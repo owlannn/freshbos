@@ -57,6 +57,28 @@ test("My Account: a name saved in one business shows in every business", async (
   await person.context.close();
 });
 
+test("signing out stops this browser's push notifications, also when it is slow to answer", async ({
+  page,
+  browser,
+}) => {
+  const person = await newLogin(page, browser, { role: "owner" });
+  await person.page.goto("/");
+  await person.page.evaluate(() => navigator.serviceWorker.ready.then(() => null));
+  // A made-up subscription: nothing is ever sent to it.
+  const endpoint = "https://push.example.com/device-1";
+  await person.page.evaluate((url) => {
+    const sub = { endpoint: url, unsubscribe: async () => true };
+    PushManager.prototype.getSubscription = () =>
+      new Promise((resolve) => setTimeout(() => resolve(sub as never), 700));
+  }, endpoint);
+  const logout = person.page.waitForRequest((r) => r.url().endsWith("/api/auth/logout"));
+  await person.page.getByRole("button", { name: "Account menu" }).click();
+  await person.page.getByRole("button", { name: "Sign out" }).click();
+  expect((await logout).postData() ?? "nothing sent").toContain(endpoint);
+  await expect(person.page.getByLabel("Email or username")).toBeVisible();
+  await person.context.close();
+});
+
 test("My Account: a new sign-in email takes effect only from the link sent to it", async ({
   page,
   browser,

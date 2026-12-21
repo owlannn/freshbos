@@ -283,6 +283,7 @@ export function BulkAddPaymentsModal({
                   </td>
                   <td>
                     <Select
+                      ariaLabel={`Payment method, ${r.label}`}
                       value={row.type}
                       options={PAYMENT_METHODS}
                       onChange={(v) => setRow(r.sourceId, "type", v)}

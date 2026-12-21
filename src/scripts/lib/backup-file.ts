@@ -73,7 +73,7 @@ export type BackupStats = {
   exportedAt: string;
   tables: Array<{ name: string; rows: number }>;
   rows: number;
-  /** Storage keys of files rows (`files.local_path`). */
+  /** Storage keys the rows name: `files.local_path`, and agreements' signed PDFs. */
   fileKeys: string[];
   /** Keys of files stored in the database (`file_blobs`), which are inside the backup. */
   databaseFileKeys: Set<string>;
@@ -131,8 +131,9 @@ export async function* backupSqlLines(
       for (const row of page.rows) {
         const cols = Object.keys(row);
         chunk += `INSERT OR REPLACE INTO ${ident(t.name)} (${cols.map(ident).join(", ")}) VALUES (${cols.map((c) => sqlLiteral(row[c])).join(", ")});\n`;
-        if (t.name === "files" && typeof row.local_path === "string" && row.local_path)
-          stats.fileKeys.push(row.local_path);
+        const fileKey =
+          t.name === "files" ? row.local_path : t.name === "agreements" ? row.signed_pdf_key : null;
+        if (typeof fileKey === "string" && fileKey) stats.fileKeys.push(fileKey);
         if (t.name === "file_blobs" && typeof row.key === "string")
           stats.databaseFileKeys.add(row.key);
         stats.rows++;

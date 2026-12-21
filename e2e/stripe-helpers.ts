@@ -131,7 +131,7 @@ export async function fakeStripeJs(page: Page) {
                 destroy: function () {},
               };
             },
-            update: function () {},
+            update: function (options) { window.fakeStripeOptions = options; },
             submit: function () { return Promise.resolve({}); },
           };
         },

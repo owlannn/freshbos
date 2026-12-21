@@ -213,7 +213,11 @@ export function ClientCreditsPanel({
                       {fromInvoice ? (
                         <>
                           Overpayment on{" "}
-                          <Link to="/invoices/$invoiceId" params={{ invoiceId: fromInvoice }}>
+                          <Link
+                            className="text-link"
+                            to="/invoices/$invoiceId"
+                            params={{ invoiceId: fromInvoice }}
+                          >
                             invoice #{invoiceNumber.get(fromInvoice) ?? fromInvoice}
                           </Link>
                         </>

@@ -141,7 +141,7 @@ export const connect = defineOp({
         redirectUri,
       }),
     );
-    const state = createOAuthState(ctx.sqlite, session);
+    const state = createOAuthState(ctx.sqlite, session, ctx.request.businessId ?? null);
     return {
       authorizeUrl: buildAuthorizeUrl({
         clientId: input.clientId,
