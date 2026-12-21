@@ -3,6 +3,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { and, eq } from "drizzle-orm";
 import * as schema from "../../db/schema";
+import { CLIENT_PORTAL_INVITE_LIMIT } from "./client-portal";
 import { nextIp, setup } from "./client-portal-test-setup";
 
 async function staff(opts?: { email?: boolean }) {
@@ -190,5 +191,130 @@ describe("project invitation email", () => {
       sendClientInvite: true,
     });
     expect(s.sent[0].subject).toContain("vous a invité au projet Site");
+  });
+
+  it("refuses sendClientInvite for roles without portal-invite permission and leaves the project unchanged", async () => {
+    const s = await staff();
+    const { data: project } = await s.createProject({
+      title: "Client portal toggle",
+      clientSourceId: "c-acme",
+      clientAccess: false,
+    });
+    // Invite an employee assigned to the project (and give them project-edit capability if needed)
+    // plus a manager who can edit projects but cannot send portal invites.
+    const inviteAndSignIn = async (
+      email: string,
+      role: "employee" | "manager",
+      assignedProjectIds: string[] = [],
+    ) => {
+      s.t.setCookie(s.staffCookie);
+      const inv = await s.t.request("POST", "/api/team-members", {
+        firstName: role,
+        email,
+        role,
+        assignedProjectIds,
+      });
+      expect(inv.status, JSON.stringify(inv.json)).toBe(201);
+      const url =
+        (inv.json.inviteUrl as string | undefined) ??
+        s.sent.at(-1)!.text.match(/https?:\/\/\S+/)![0];
+      const token = new URL(url).searchParams.get("reset") ?? "";
+      s.t.setCookie("");
+      const accepted = await s.t.request("POST", "/api/auth/reset-password", {
+        token,
+        password: `pw-${crypto.randomUUID()}`,
+      });
+      expect(accepted.status).toBe(200);
+      return { cookie: s.t.getCookie(), userSourceId: inv.json.data.userSourceId as string };
+    };
+
+    const employee = await inviteAndSignIn("emp-proj@example.com", "employee", [project.sourceId]);
+    const manager = await inviteAndSignIn("mgr-proj@example.com", "manager");
+    // Make the employee this project's manager so they can edit it, confirming the 403 is from sendClientInvite.
+    s.t.setCookie(s.staffCookie);
+    await s.updateProject(project.sourceId, { projectManagerId: employee.userSourceId });
+    const sentBefore = s.sent.length;
+
+    s.t.setCookie(employee.cookie);
+    const empRes = await s.t.request("PUT", `/api/resources/projects/${project.sourceId}`, {
+      clientAccess: true,
+      sendClientInvite: true,
+    });
+    expect(empRes.status).toBe(403);
+
+    s.t.setCookie(manager.cookie);
+    const mgrUpdate = await s.t.request("PUT", `/api/resources/projects/${project.sourceId}`, {
+      clientAccess: true,
+      sendClientInvite: true,
+    });
+    expect(mgrUpdate.status).toBe(403);
+
+    const mgrCreate = await s.t.request("POST", "/api/resources/projects", {
+      title: "Manager project",
+      clientSourceId: "c-acme",
+      clientAccess: true,
+      sendClientInvite: true,
+    });
+    expect(mgrCreate.status).toBe(403);
+
+    // No portal invite email was sent and Client Access stayed off.
+    expect(s.sent.length).toBe(sentBefore);
+    const row = s.t.db
+      .select()
+      .from(schema.projects)
+      .where(eq(schema.projects.sourceId, project.sourceId))
+      .get()!;
+    expect(row.clientAccess).toBe(false);
+
+    // Without sendClientInvite, the employee project manager can still save the project normally.
+    s.t.setCookie(employee.cookie);
+    const empWithoutInvite = await s.t.request(
+      "PUT",
+      `/api/resources/projects/${project.sourceId}`,
+      { clientAccess: true },
+    );
+    expect(empWithoutInvite.status).toBe(200);
+    expect(s.sent.length).toBe(sentBefore);
+  });
+
+  it("rate limits client portal invitations per client across project toggles and portal-invite", async () => {
+    const s = await staff();
+    const { data: project } = await s.createProject({
+      title: "Rate limit check",
+      clientSourceId: "c-acme",
+      clientAccess: false,
+    });
+
+    for (let i = 0; i < CLIENT_PORTAL_INVITE_LIMIT; i++) {
+      const on = await s.updateProject(project.sourceId, {
+        clientAccess: true,
+        sendClientInvite: true,
+      });
+      expect(on.clientInvite, `attempt ${i + 1}`).toMatchObject({ sent: true });
+      await s.updateProject(project.sourceId, { clientAccess: false });
+    }
+    expect(s.sent).toHaveLength(CLIENT_PORTAL_INVITE_LIMIT);
+
+    // The next project invite for the same client is rate-limited and sends no email.
+    const limited = await s.updateProject(project.sourceId, {
+      clientAccess: true,
+      sendClientInvite: true,
+    });
+    expect(limited.clientInvite).toMatchObject({ sent: false, reason: "rate_limited" });
+    expect(s.sent).toHaveLength(CLIENT_PORTAL_INVITE_LIMIT);
+
+    // Direct portal-invite shares the same per-client limit and returns 429.
+    const direct = await s.t.request("POST", "/api/clients/c-acme/portal-invite");
+    expect(direct.status).toBe(429);
+    expect(Number(direct.headers.get("retry-after"))).toBeGreaterThan(0);
+
+    // Another client is unaffected.
+    const other = await s.createProject({
+      title: "Other client project",
+      clientSourceId: "c-globex",
+      clientAccess: true,
+      sendClientInvite: true,
+    });
+    expect(other.clientInvite).toMatchObject({ sent: true, email: "billing@globex.example.com" });
   });
 });

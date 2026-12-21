@@ -6,7 +6,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Field } from "../components/form-bits";
 import { DatePicker, Select } from "../components/inputs";
-import { apiGet, apiSend } from "../lib/api";
+import { apiGet, apiSend, invalidateFinancialViews } from "../lib/api";
 import { DecimalInput } from "../components/decimal-input";
 
 export type RecurringExpense = {
@@ -313,6 +313,7 @@ function useInvalidate() {
       qc.invalidateQueries({ queryKey: KEY });
       // A template due today creates its expense right away.
       qc.invalidateQueries({ queryKey: ["expenses"] });
+      void invalidateFinancialViews(qc);
     });
   };
 }

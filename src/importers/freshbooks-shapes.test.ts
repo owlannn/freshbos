@@ -171,3 +171,58 @@ describe("a record that can't be saved", () => {
     ).toBeUndefined();
   });
 });
+
+describe("manual journal amounts", () => {
+  it.each([
+    ["KWD", "10.125", ["10.125"], "10.125"],
+    ["KWD", "10.125", ["5.062", "5.063"], "10.125"],
+    ["USD", "1.005", ["1.005"], "1.01"],
+    ["JPY", "42", ["42"], "42.00"],
+  ] as const)(
+    "balances and stores %s %s at the entry's scale (%#)",
+    (code, debit, credits, expected) => {
+      const c = ctx();
+      const options = { exportId: "x", mode: "merge" } as const;
+      importRecordBatch(c, options, "ledgerAccounts", [
+        { id: "a", account_uuid: "cash", account_name: "Cash", account_type: "asset" },
+        { id: "b", account_uuid: "sales", account_name: "Sales", account_type: "income" },
+      ]);
+      const result = importRecordBatch(c, options, "manualJournalEntries", [
+        {
+          id: "journal",
+          userEnteredDate: "2026-05-01",
+          details: [
+            { accountId: "cash", type: "DEBIT", amount: { amount: debit } },
+            ...credits.map((amount) => ({
+              accountId: "sales",
+              type: "CREDIT",
+              amount: { amount, code },
+            })),
+          ],
+        },
+      ]);
+      expect(result.imported).toBe(1);
+      const row = sqlite!.prepare("SELECT * FROM manual_journal_entries").get() as {
+        lines_json: string;
+      };
+      expect(row).toMatchObject({
+        currency_code: code,
+        total_debit: expected,
+        total_credit: expected,
+      });
+      const amounts = credits.length === 1 ? [expected] : credits;
+      expect(JSON.parse(row.lines_json)).toMatchObject([
+        { debit: Number(expected) },
+        ...amounts.map((v) => ({ credit: Number(v) })),
+      ]);
+      expect(
+        sqlite!
+          .prepare(
+            "SELECT debit_amount,credit_amount,balance FROM journal_entry_details ORDER BY source_id",
+          )
+          .raw()
+          .all(),
+      ).toEqual([[expected, null, expected], ...amounts.map((v) => [null, v, "-" + v])]);
+    },
+  );
+});

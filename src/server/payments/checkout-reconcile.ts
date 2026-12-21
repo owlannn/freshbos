@@ -191,3 +191,36 @@ export async function runCheckoutReconcileStep(
     return null;
   }
 }
+
+/** An invoice view asks Stripe about its Checkout at most this often. */
+const VIEW_CHECK_MS = 60 * 1000;
+
+/**
+ * Called when a client opens an invoice (back from Checkout's success page, #830): a paid Checkout
+ * whose webhook hasn't arrived (it may never, in development with one `stripe listen`) is recorded
+ * now, so the page shows the payment. At most once a minute per session; never throws.
+ */
+export async function healStripeCheckoutOnView(
+  ctx: CheckoutRecorder,
+  stripe: StripeConfig | null,
+  invoiceSourceId: string,
+  now = Date.now(),
+): Promise<void> {
+  if (!stripe) return;
+  try {
+    const row = ctx.db
+      .select({ rawJson: invoices.rawJson })
+      .from(invoices)
+      .where(eq(invoices.sourceId, invoiceSourceId))
+      .get();
+    const raw = isRecord(row?.rawJson) ? row.rawJson : {};
+    const current = isRecord(raw.stripe_checkout) ? raw.stripe_checkout : null;
+    const sessionId = current ? stringOrNull(current.id) : null;
+    if (!current || !sessionId || isCheckoutRecorded(ctx.sqlite, sessionId)) return;
+    if (Number(current.viewed_check_at ?? 0) > now - VIEW_CHECK_MS) return;
+    updateRemembered(ctx.db, invoiceSourceId, sessionId, { viewed_check_at: now });
+    await settlePriorCheckout(ctx, stripe, sessionId);
+  } catch (err) {
+    console.error("[Freshbos] Checking a Stripe Checkout on an invoice view failed", err);
+  }
+}

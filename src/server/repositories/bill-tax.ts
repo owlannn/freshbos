@@ -12,7 +12,7 @@ import { billLineCategory } from "../../shared/bill-category";
 import type { BillLineCategory } from "../../shared/bill-category";
 import type { DatabaseClient } from "../../db/client";
 import { billPayments, bills } from "../../db/schema";
-import { moneyScale, parseMinor, percentOfMinor } from "../../shared/money";
+import { minorStep, moneyScale, parseMinor, percentOfMinor } from "../../shared/money";
 import type { TaxRules } from "./account-mapping";
 import { allocateCash } from "./cash-allocation";
 import type { CashDocument, CashEntry, CashStep } from "./cash-allocation";
@@ -138,6 +138,29 @@ export function billTaxBases(
     }
   }
   return bases;
+}
+
+/**
+ * The amount before tax of a bill's lines that carry any of `taxNames` (lower case), each line
+ * once (#970): what the Sales Tax Summary's Taxable Expenses total counts for the bill.
+ */
+export function billTaxedNetMinor(
+  rawJson: unknown,
+  currency: string | null | undefined,
+  taxNames: ReadonlySet<string>,
+): number {
+  const raw = asRecord(rawJson);
+  const { lines } = raw;
+  if (!Array.isArray(lines)) return 0;
+  const cur = currency ?? rawCurrency(raw);
+  let total = 0;
+  for (const l of lines.filter(isRecord)) {
+    const taxed = [1, 2].some((i) =>
+      taxNames.has((text(l[`tax_name${i}`] ?? l[`taxName${i}`]) ?? "").trim().toLowerCase()),
+    );
+    if (taxed) total += moneyMinor(l.amount ?? l.subtotal, cur);
+  }
+  return total;
 }
 
 export type BillCostLine = {
@@ -367,7 +390,7 @@ export function allocateBillCash(
   baseCurrency: string,
 ): { byBill: Map<string, CashDocument>; byPayment: Map<string, CashStep> } {
   const billRows = new Map<string, BillRow>();
-  const totals = new Map<string, { grossMinor: number; netMinor: number }>();
+  const totals = new Map<string, { grossMinor: number; netMinor: number; unitMinor: number }>();
   for (const b of db.select().from(bills).all()) {
     billRows.set(b.sourceId, b);
     // In the bill's currency's minor units (#481); its payments are in the same currency.
@@ -376,7 +399,12 @@ export function allocateBillCash(
     const recoverableMinor = billTaxes(b.rawJson, currency)
       .filter((t) => rules.recoverable(t.name, b.issueDate))
       .reduce((s, t) => s + t.amountMinor, 0);
-    totals.set(b.sourceId, { grossMinor, netMinor: grossMinor - recoverableMinor });
+    // A whole-unit currency (JPY) is shared out in whole units (#858).
+    totals.set(b.sourceId, {
+      grossMinor,
+      netMinor: grossMinor - recoverableMinor,
+      unitMinor: minorStep(currency),
+    });
   }
   const grouped = new Map<string, CashEntry[]>();
   const byPayment = new Map<string, CashStep>();
@@ -401,7 +429,10 @@ export function allocateBillCash(
   const byBill = new Map<string, CashDocument>();
   for (const [billId, list] of grouped) {
     const t = totals.get(billId)!;
-    const doc = allocateCash(t.grossMinor, t.netMinor, list, { capAtTotal: true });
+    const doc = allocateCash(t.grossMinor, t.netMinor, list, {
+      capAtTotal: true,
+      unitMinor: t.unitMinor,
+    });
     byBill.set(billId, doc);
     for (const step of doc.steps) byPayment.set(step.id, step);
   }
@@ -554,4 +585,26 @@ export function billsOutstandingAsOf(
     if (outstandingMinor > 0) out.push({ bill: b, outstandingMinor });
   }
   return out;
+}
+
+/**
+ * Bills in `currency` with a valid payment dated after `asOf` (#991): Accounts Payable Aging
+ * doesn't subtract future-dated payments yet, while the Bills list already counts them, so a
+ * vendor with one has no drill-down links (matching Accounts Aging's `changedLater` rule).
+ */
+export function billsWithLaterPayments(
+  db: DatabaseClient,
+  currency: string,
+  baseCurrency: string,
+  asOf: string,
+): Set<string> {
+  const later = new Set<string>();
+  const rows = billsById(db);
+  for (const p of db.select().from(billPayments).all()) {
+    if (p.visibilityState === 1 || !p.billSourceId || !p.date) continue;
+    if ((p.currencyCode || baseCurrency).toUpperCase() !== currency) continue;
+    if (billPaymentProblem(p, rows.get(p.billSourceId), baseCurrency) !== null) continue;
+    if (day(p.date) > asOf) later.add(p.billSourceId);
+  }
+  return later;
 }

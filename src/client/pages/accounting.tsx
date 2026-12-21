@@ -690,7 +690,7 @@ export function AccountingPage() {
                   <Star
                     size={16}
                     style={{
-                      color: isStarred ? "#b45309" : "var(--text-faint)",
+                      color: isStarred ? "var(--amber)" : "var(--text-faint)",
                       fill: isStarred ? "#f59e0b" : "transparent",
                     }}
                   />
@@ -818,7 +818,7 @@ export function AccountingPage() {
           style={{
             position: "fixed",
             inset: 0,
-            background: "rgba(10, 31, 68, 0.45)",
+            background: "var(--scrim)",
             display: "grid",
             placeItems: "center",
             zIndex: 100,
@@ -1376,7 +1376,7 @@ export function JournalEntriesPage() {
           style={{
             position: "fixed",
             inset: 0,
-            background: "rgba(10, 31, 68, 0.45)",
+            background: "var(--scrim)",
             display: "grid",
             placeItems: "center",
             zIndex: 100,
@@ -1571,8 +1571,12 @@ export function JournalEntriesPage() {
               style={{
                 marginTop: 16,
                 padding: "14px 18px",
-                background: isBalanced ? "#ecfdf5" : isEmptyEntry ? "#f8fafc" : "#fef2f2",
-                border: `1px solid ${isBalanced ? "#34d399" : isEmptyEntry ? "#cbd5e1" : "#fca5a5"}`,
+                background: isBalanced
+                  ? "var(--green-soft)"
+                  : isEmptyEntry
+                    ? "var(--surface-subtle)"
+                    : "var(--danger-bg)",
+                border: `1px solid ${isBalanced ? "var(--green-border)" : isEmptyEntry ? "var(--border-strong)" : "var(--danger-border)"}`,
                 borderRadius: 6,
                 display: "flex",
                 alignItems: "center",
@@ -1598,7 +1602,11 @@ export function JournalEntriesPage() {
               <div
                 style={{
                   fontWeight: 700,
-                  color: isBalanced ? "#047857" : isEmptyEntry ? "#475569" : "#b91c1c",
+                  color: isBalanced
+                    ? "var(--green-text)"
+                    : isEmptyEntry
+                      ? "var(--text-muted)"
+                      : "var(--danger-text)",
                   fontSize: 14,
                 }}
               >

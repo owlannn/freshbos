@@ -25,7 +25,11 @@ import {
   sortOnlineTx,
 } from "../../shared/online-payment-list";
 import type { OnlineTx } from "../../shared/online-payment-list";
-import { filterTimeEntryList, sortTimeEntryList } from "../../shared/time-entry-list";
+import {
+  dayTimeTotals,
+  filterTimeEntryList,
+  sortTimeEntryList,
+} from "../../shared/time-entry-list";
 import type { TimeEntryListRow } from "../../shared/time-entry-list";
 import { inJsonArray } from "../../db/sql-lists";
 import {
@@ -673,6 +677,7 @@ export const ExpensesPageInput = z.object({
   dateFrom: isoDate,
   dateTo: isoDate,
   merchant: text,
+  exact: z.enum(["1", ""]).optional(),
   currency: z
     .string()
     .trim()
@@ -695,7 +700,7 @@ function expenseListRows(ctx: OpContext): ExpenseListRow[] {
     .prepare(
       `SELECT
          e.source_id, e.vendor, e.notes, e.amount, e.currency_code, e.date, e.client_source_id,
-         e.billable, e.has_receipt, coalesce(e.visibility_state, 0) AS vis,
+         e.billable, e.is_personal, e.has_receipt, coalesce(e.visibility_state, 0) AS vis,
          coalesce(
            nullif(c.category, ''),
            nullif(cast(${raw("$.category_name")} AS text), ''),
@@ -721,6 +726,7 @@ function expenseListRows(ctx: OpContext): ExpenseListRow[] {
     date: string | null;
     client_source_id: string | null;
     billable: number | null;
+    is_personal: number | null;
     has_receipt: number | null;
     vis: number;
     category_name: string | null;
@@ -743,6 +749,7 @@ function expenseListRows(ctx: OpContext): ExpenseListRow[] {
         : e.category_name,
     categoryParent: e.category_parent ?? "",
     billable: Boolean(e.billable),
+    isPersonal: Boolean(e.is_personal),
     hasReceipt: Boolean(e.has_receipt) || Boolean(e.any_receipt),
     visibilityState: Number(e.vis ?? 0),
   }));
@@ -848,7 +855,10 @@ function timeEntryListRows(
   const raw = (path: string) =>
     `CASE WHEN json_valid(t.raw_json) THEN json_extract(t.raw_json, '${path}') END`;
   const day = `substr(coalesce(${raw("$.local_started_at")}, ${raw("$.started_at")}, t.started_at, ${raw("$.created_at")}, ''), 1, 10)`;
-  const where: string[] = [];
+  const where: string[] = [
+    // Unlogged active timers (the floating timer or an in-progress start_timer) aren't logged entries yet.
+    "NOT (coalesce(t.is_logged, 1) = 0 AND coalesce(t.active_timer, 0) <> 0)",
+  ];
   const params: string[] = [];
   if (between?.from) {
     where.push(`${day} >= ?`);
@@ -912,12 +922,20 @@ export const timeEntriesPage = defineOp({
   access: "session",
   input: TimeEntriesPageInput,
   run: (ctx, input) => {
+    // Only members with the Invoices module see invoice numbers (as client balances, #681).
+    const showInvoiceNumbers =
+      !ctx.session || ctx.session.member.permissions.modules.invoices === true;
     if (input.window) {
       // A calendar's days: whole entries, the member's only.
       const ids = filterTimeEntryList(timeEntryListRows(ctx, { from: input.from, to: input.to }), {
         member: input.member,
       }).map((r) => r.sourceId);
-      return { data: { rows: timeEntryListRowsByIds(ctx.db, ids), total: ids.length } };
+      return {
+        data: {
+          rows: timeEntryListRowsByIds(ctx.db, ids, showInvoiceNumbers),
+          total: ids.length,
+        },
+      };
     }
     const every = timeEntryListRows(ctx);
     const mine = filterTimeEntryList(every, { member: input.member });
@@ -926,7 +944,11 @@ export const timeEntriesPage = defineOp({
       input.sort ?? "date",
       input.dir === "asc" ? 1 : -1,
     );
-    if (input.all) return { data: { rows: matching, total: matching.length } };
+    // Unbilled total across every matching entry (the All list pages on the server).
+    const { unbilledSec: unbilledSeconds } = dayTimeTotals(
+      matching.map((e) => ({ seconds: e.duration, billed: e.billed, billable: e.billable })),
+    );
+    if (input.all) return { data: { rows: matching, total: matching.length, unbilledSeconds } };
     const offset = input.offset ?? 0;
     const page = matching.slice(offset, offset + (input.limit ?? 30)).map((r) => r.sourceId);
     let latest = "";
@@ -938,8 +960,9 @@ export const timeEntriesPage = defineOp({
     }
     return {
       data: {
-        rows: timeEntryListRowsByIds(ctx.db, page),
+        rows: timeEntryListRowsByIds(ctx.db, page, showInvoiceNumbers),
         total: matching.length,
+        unbilledSeconds,
         latestDate: latest || null,
         latestBefore: latestBefore || null,
         // Everyone whose time is listed (a former member too), for "Hours Logged By".

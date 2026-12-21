@@ -6,6 +6,9 @@ import { useState } from "react";
 import { DecimalField, Modal, TextField } from "../form-bits";
 import type { PaperClientInfo, TaxOption } from "./PaperDocument";
 import { isValidEmail } from "../../pages/settings/options";
+import { useCreateResource } from "../../lib/api";
+import type { GenericRow } from "../../lib/api";
+import { useCanRequest } from "../../lib/can";
 
 function splitName(client: PaperClientInfo): { first: string; last: string } {
   const full = (client.contactName ?? "").trim();
@@ -112,7 +115,7 @@ export function EditClientModal({
         <TextField label="Country" value={v.country} onChange={set("country")} />
       </div>
       {error ? (
-        <p role="alert" className="error">
+        <p role="alert" className="field-error">
           {error}
         </p>
       ) : null}
@@ -120,15 +123,45 @@ export function EditClientModal({
   );
 }
 
+/** Sentinel option value for "+ Create Tax" in tax selects (#519, #998). */
+export const CREATE_TAX = "__create_tax__";
+
+/** Option entry appended to `<Select>` tax pickers when the member can create taxes (#998). */
+export const CREATE_TAX_OPTION = { value: CREATE_TAX, label: "+ Create Tax" } as const;
+
 export type NewTax = { name: string; percent: number; number?: string; compound: boolean };
+
+/**
+ * Shared inline "+ Create Tax" permission check and mutation (#519, #998): used by invoice/estimate
+ * editors, bill lines, item/service forms, vendor forms and Other Income.
+ */
+export function useInlineCreateTax() {
+  const canCreateTax = useCanRequest()("POST", "/api/resources/taxes");
+  const createTaxResource = useCreateResource<GenericRow>("taxes");
+  const createTax = async (t: NewTax): Promise<TaxOption> => {
+    const res = await createTaxResource.mutateAsync({
+      name: t.name,
+      amount: String(t.percent),
+      ...(t.number ? { number: t.number } : {}),
+      compound: t.compound,
+    });
+    const id = res.data?.sourceId;
+    if (!id) throw new Error("The server didn't return the new tax.");
+    return { id, name: t.name, percent: t.percent, number: t.number, compound: t.compound };
+  };
+  return { canCreateTax, createTax };
+}
 
 export function CreateTaxModal({
   onSave,
   onClose,
+  description = "The tax is added to Settings → Taxes and selected here.",
 }: {
   /** Creates the tax; throw to show the error. */
   onSave: (tax: NewTax) => Promise<TaxOption | void>;
   onClose: () => void;
+  /** Explanatory text shown above the form fields. */
+  description?: string;
 }) {
   const [name, setName] = useState("");
   const [rate, setRate] = useState("");
@@ -176,7 +209,7 @@ export function CreateTaxModal({
       }
     >
       <p className="muted" style={{ marginTop: 0 }}>
-        The tax is added to Settings → Taxes and to this line.
+        {description}
       </p>
       <TextField label="Tax Name" required value={name} onChange={setName} placeholder="GST" />
       <DecimalField
@@ -193,7 +226,7 @@ export function CreateTaxModal({
         Compound tax (charged on top of the line's other tax)
       </label>
       {error ? (
-        <p role="alert" className="error">
+        <p role="alert" className="field-error">
           {error}
         </p>
       ) : null}

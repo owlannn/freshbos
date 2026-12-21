@@ -21,10 +21,17 @@ function displayName(c: ClientRow): string {
 }
 
 const mergePath = (sourceId: string) => `/api/clients/${encodeURIComponent(sourceId)}/merge`;
+export const dismissDuplicatesPath = (sourceId: string) =>
+  `/api/clients/${encodeURIComponent(sourceId)}/dismiss-duplicates`;
 
 /** Whether the signed-in member may merge clients (owners and admins). */
 export function useCanMergeClients(): boolean {
   return useCanRequest()("POST", mergePath("x"));
+}
+
+/** Whether the signed-in member may dismiss possible-duplicate notices (same rule as merge). */
+export function useCanDismissDuplicates(): boolean {
+  return useCanRequest()("POST", dismissDuplicatesPath("x"));
 }
 
 type MergeResult = {
@@ -141,8 +148,8 @@ export function MergeClientsModal({
                 marginTop: 12,
                 padding: "10px 12px",
                 borderRadius: 6,
-                border: `1px solid ${confirmed ? "#86efac" : "#fcd34d"}`,
-                background: confirmed ? "#f0fdf4" : "#fffbeb",
+                border: `1px solid ${confirmed ? "var(--green-border)" : "var(--warning-border)"}`,
+                background: confirmed ? "var(--green-soft)" : "var(--warning-bg)",
                 cursor: "pointer",
               }}
             >

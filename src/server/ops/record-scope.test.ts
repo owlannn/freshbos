@@ -12,6 +12,7 @@
  * Records outside the scope answer 404 over REST, actions and MCP alike.
  */
 import { beforeAll, afterAll, describe, expect, it } from "vite-plus/test";
+import * as schema from "../../db/schema";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { recordScopeFor } from "../services/record-scope";
 import { resolveMemberPermissions } from "../services/auth-service";
@@ -121,7 +122,6 @@ beforeAll(async () => {
     const exp = await as(role).request("POST", "/api/resources/expenses", {
       vendor: `${role} vendor`,
       amount: 10,
-      ...(role === "employee" ? { clientSourceId: expenseClient } : {}),
     });
     if (exp.status === 201) ownExpense[role] = exp.json.data.sourceId;
     const entry = await as(role).request("POST", "/api/resources/timeEntries", {
@@ -130,6 +130,16 @@ beforeAll(async () => {
     });
     if (entry.status === 201) ownEntry[role] = entry.json.data.sourceId;
   }
+
+  // The owner bills the employee's expense to a client the employee didn't work with before: it
+  // becomes one they work with (the employee can only pick clients they already see).
+  expect(
+    (
+      await as("owner").request("PUT", `/api/resources/expenses/${ownExpense.employee}`, {
+        clientSourceId: expenseClient,
+      })
+    ).status,
+  ).toBe(200);
 });
 
 afterAll(() => t?.close());
@@ -467,6 +477,111 @@ describe("employees see only the clients they work with", () => {
     expect(
       (await as("manager").request("GET", `/api/clients/${otherClient}/statement`)).status,
     ).toBe(200);
+  });
+});
+
+describe("employees name only clients they already see", () => {
+  it("refuses an unseen client on every write that would tie it to their work", async () => {
+    const hidden = (
+      await as("owner").request("POST", "/api/resources/clients", { organization: "Hooli Inc." })
+    ).json.data.sourceId as string;
+    const hiddenProject = (
+      await as("owner").request("POST", "/api/resources/projects", {
+        title: "Hooli Project",
+        clientSourceId: hidden,
+      })
+    ).json.data.sourceId as string;
+    const own = ownExpense.employee!;
+    const entry = ownEntry.employee!;
+    t.db
+      .insert(schema.expenseDrafts)
+      .values({
+        sourceId: "draft-hidden-client",
+        staffSourceId: memberIds.employee,
+        fieldsJson: { vendor: "Paper Co.", amount: "12.00", clientSourceId: hidden },
+        reviewJson: {},
+        createdAt: new Date().toISOString(),
+      })
+      .run();
+
+    const attempts: Array<[string, string, Record<string, unknown>]> = [
+      ["POST", "/api/resources/expenses", { vendor: "x", amount: 5, clientSourceId: hidden }],
+      ["POST", "/api/resources/expenses", { vendor: "x", amount: 5, client_id: hidden }],
+      [
+        "POST",
+        "/api/resources/expenses",
+        { vendor: "x", amount: 5, projectSourceId: hiddenProject },
+      ],
+      ["PUT", `/api/resources/expenses/${own}`, { clientSourceId: hidden }],
+      ["POST", "/api/expenses", { vendor: "x", amount: 5, clientSourceId: hidden }],
+      ["PUT", `/api/expenses/${own}`, { clientSourceId: hidden }],
+      [
+        "POST",
+        "/api/expenses/bulk-update",
+        { sourceIds: [own], changes: { clientSourceId: hidden } },
+      ],
+      ["POST", "/api/expenses/drafts/draft-hidden-client", {}],
+      [
+        "POST",
+        "/api/expenses/mileage",
+        { date: "2026-01-05", distance: 10, rateId: "US", clientSourceId: hidden },
+      ],
+      [
+        "POST",
+        "/api/expenses/recurring",
+        {
+          frequency: "m",
+          nextDate: "2027-01-01",
+          template: { vendor: "x", amount: "5", clientSourceId: hidden },
+        },
+      ],
+      ["POST", "/api/resources/timeEntries", { duration: 60, clientSourceId: hidden }],
+      ["POST", "/api/resources/timeEntries", { duration: 60, client_id: hidden }],
+      ["PUT", `/api/resources/timeEntries/${entry}`, { clientSourceId: hidden }],
+      ["POST", "/api/resources/timeEntries/new/actions/start_timer", { clientSourceId: hidden }],
+    ];
+    for (const [method, path, body] of attempts) {
+      const res = await as("employee").request(method, path, body);
+      expect(res.status, `${method} ${path} ${JSON.stringify(body)}`).toBe(404);
+    }
+    const viaMcp = await mcp("employee", "create_expense", {
+      vendor: "x",
+      amount: 5,
+      clientSourceId: hidden,
+    });
+    expect(viaMcp.isError).toBe(true);
+    const timeViaMcp = await mcp("employee", "create_time_entry", {
+      data: { duration: 60, clientSourceId: hidden },
+    });
+    expect(timeViaMcp.isError).toBe(true);
+
+    // The client stays hidden, and nothing was saved under it.
+    expect((await as("employee").request("GET", `/api/resources/clients/${hidden}`)).status).toBe(
+      404,
+    );
+    const ownRow = (await as("owner").request("GET", `/api/resources/expenses/${own}`)).json.data;
+    expect(ownRow.clientSourceId).toBe(expenseClient);
+
+    // A client they already work with is fine.
+    expect(
+      (
+        await as("employee").request("POST", "/api/resources/expenses", {
+          vendor: "Paper Co.",
+          amount: 5,
+          clientSourceId: projectClient,
+        })
+      ).status,
+    ).toBe(201);
+    // The owner still names any client.
+    expect(
+      (
+        await as("owner").request("POST", "/api/resources/expenses", {
+          vendor: "Paper Co.",
+          amount: 5,
+          clientSourceId: hidden,
+        })
+      ).status,
+    ).toBe(201);
   });
 });
 
@@ -891,6 +1006,48 @@ describe("project settings are for owners, admins, managers and the project mana
     expect((await put("owner", { projectManagerId: memberIds.employee })).status).toBe(200);
     expect((await put("employee", { rate: 61 })).status).toBe(200);
     expect((await put("owner", { projectManagerId: null })).status).toBe(200);
+  });
+
+  it("lets a project manager move the project only to a client they see", async () => {
+    const hidden = (
+      await as("owner").request("POST", "/api/resources/clients", { organization: "Umbrella Co." })
+    ).json.data.sourceId as string;
+    expect((await put("owner", { projectManagerId: memberIds.employee })).status).toBe(200);
+    try {
+      for (const clientSourceId of [hidden, "999999"]) {
+        for (const body of [{ clientSourceId }, { client_id: clientSourceId }]) {
+          const res = await put("employee", { ...body, clientAccess: true });
+          expect(res.status, JSON.stringify(body)).toBe(404);
+        }
+      }
+      const project = (
+        await as("owner").request("GET", `/api/resources/projects/${assignedProject}`)
+      ).json.data;
+      expect(project.clientSourceId ?? null).toBeNull();
+      expect(project.clientAccess).toBeFalsy();
+      // The client they couldn't see stays hidden.
+      expect((await as("employee").request("GET", `/api/resources/clients/${hidden}`)).status).toBe(
+        404,
+      );
+      // A client they already work with is fine.
+      expect((await put("employee", { clientSourceId: expenseClient })).status).toBe(200);
+    } finally {
+      expect((await put("owner", { projectManagerId: null, clientSourceId: null })).status).toBe(
+        200,
+      );
+    }
+  });
+
+  it("refuses a client that doesn't exist, for anyone", async () => {
+    expect((await put("owner", { clientSourceId: "999999" })).status).toBe(400);
+    expect(
+      (
+        await as("owner").request("POST", "/api/resources/projects", {
+          title: "Nowhere",
+          clientSourceId: "999999",
+        })
+      ).status,
+    ).toBe(400);
   });
 });
 

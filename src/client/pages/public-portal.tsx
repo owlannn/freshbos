@@ -43,6 +43,7 @@ import {
   businessTaxNumbers,
   businessToCompany,
   clientPortalHref,
+  shownBusiness,
   documentClient,
   documentLines,
   isProposalDocument,
@@ -56,9 +57,18 @@ import {
 } from "./documents/portal-data";
 import type { Raw } from "./documents/portal-data";
 import { documentDeposit, documentStyle } from "./documents/line-taxes";
-import { payWithSavedMethod, savedMethodName, useSavedMethod } from "./documents/saved-method-pay";
+import {
+  payWithSavedMethod,
+  savedMethodName,
+  usePaymentAction,
+  useSavedMethod,
+} from "./documents/saved-method-pay";
 import { storedDocumentTotals } from "./documents/totals";
 import { DecimalInput } from "../components/decimal-input";
+import { Field } from "../components/form-bits";
+
+/** Decimals in a field's text, read as is: 75.555 is never charged as 75.56, nor as the balance (#701). */
+const typedDecimals = (text: string) => /\.(\d*)$/.exec(text.trim())?.[1]?.length ?? 0;
 
 /** Subtotal, discount, taxes and total for PaperDocumentSheet from the stored line rows and document. */
 function storedSheetTotals(lines: unknown, doc: Raw, business?: unknown) {
@@ -131,12 +141,12 @@ export function PortalShell({
 }) {
   usePageTitle(title);
   return (
-    <div style={{ minHeight: "100vh", background: "#f1f5f9" }}>
+    <div style={{ minHeight: "100vh", background: "var(--surface-muted)" }}>
       <header
         className="no-print"
         style={{
-          background: "#fff",
-          borderBottom: "1px solid #e2e8f0",
+          background: "var(--surface)",
+          borderBottom: "1px solid var(--border)",
           padding: "12px 24px",
           display: "flex",
           alignItems: "center",
@@ -153,7 +163,7 @@ export function PortalShell({
               style={{ maxHeight: 36, maxWidth: 140, objectFit: "contain" }}
             />
           ) : null}
-          <strong style={{ fontSize: 16, color: "#0f172a" }}>{company?.name}</strong>
+          <strong style={{ fontSize: 16, color: "var(--text)" }}>{company?.name}</strong>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{actions}</div>
       </header>
@@ -173,7 +183,7 @@ function PortalMessage({ title, children }: { title: string; children?: ReactNod
         className="card pad"
         style={{ textAlign: "center", padding: "48px 32px", maxWidth: 560, margin: "48px auto" }}
       >
-        <h1 style={{ marginTop: 0, fontSize: 24, color: "#0f172a" }}>{title}</h1>
+        <h1 style={{ marginTop: 0, fontSize: 24, color: "var(--text)" }}>{title}</h1>
         {children ? (
           <div className="muted" style={{ maxWidth: 440, margin: "8px auto 0" }}>
             {children}
@@ -356,25 +366,6 @@ function invoiceStatus(
 }
 
 /** Tell the server the client opened the document (it marks a sent invoice or estimate as viewed), once per load. */
-/**
- * Back from Stripe Checkout or PayPal with the browser's Back button, the page can come back from the
- * back/forward cache as it was left ("Opening secure checkout…", disabled): `reset` puts it right
- * (#701).
- */
-function useResetOnBack(reset: () => void) {
-  const latest = useRef(reset);
-  useEffect(() => {
-    latest.current = reset;
-  }, [reset]);
-  useEffect(() => {
-    const onShow = (event: PageTransitionEvent) => {
-      if (event.persisted) latest.current();
-    };
-    window.addEventListener("pageshow", onShow);
-    return () => window.removeEventListener("pageshow", onShow);
-  }, []);
-}
-
 function useMarkViewed(kind: "invoices" | "estimates", token: string, loaded: boolean) {
   const sent = useRef(false);
   useEffect(() => {
@@ -406,9 +397,7 @@ export function PublicInvoicePortalPage() {
       ),
     retry: false,
   });
-  const [payState, setPayState] = useState<"idle" | "redirecting" | "unavailable" | "error">(
-    "idle",
-  );
+  const [payState, setPayState] = useState<"idle" | "unavailable" | "error">("idle");
   const [payError, setPayError] = useState("");
   // Payment Options: the amount to pay ("" = the full balance) and an optional tip.
   const [payAmount, setPayAmount] = useState("");
@@ -422,14 +411,10 @@ export function PublicInvoicePortalPage() {
   const [provider, setProvider] = useState<"stripe" | "paypal" | null>(null);
   // Signed in to the client portal as this invoice's client: pay with the saved card (#553).
   const [savedVersion, setSavedVersion] = useState(0);
-  const [payingSaved, setPayingSaved] = useState(false);
+  const payment = usePaymentAction();
   const [savedNotice, setSavedNotice] = useState<{ paid: boolean; message: string } | null>(null);
   const savedMethod = useSavedMethod(Boolean(token), token, savedVersion);
   useMarkViewed("invoices", token, Boolean(q.data?.data?.invoice));
-  useResetOnBack(() => {
-    setPayState((state) => (state === "redirecting" ? "idle" : state));
-    setPayingSaved(false);
-  });
   // Back from PayPal (?paypal=return&token=<order id>): capture the approved order, then reload.
   const paypalOrder = searchParam("paypal") === "return" ? searchParam("token") : null;
   const capture = useQuery({
@@ -552,8 +537,6 @@ export function PublicInvoicePortalPage() {
       ? selectedInstallmentsDue(openInstallments, ticked, outstanding)
       : num(installment.due);
   const chosenTip = allowTips && tipAmount.trim() ? Number(tipAmount) : 0;
-  // Each field's text, read as is: 75.555 is never charged as 75.56, nor as the balance (#701).
-  const typedDecimals = (text: string) => /\.(\d*)$/.exec(text.trim())?.[1]?.length ?? 0;
   const tipToAdd = Number.isFinite(chosenTip) && chosenTip > 0 ? chosenTip : 0;
   // A card is charged in the steps Stripe takes (KWD 0.010s), PayPal in whole HUF and TWD: a partial
   // amount is typed in them, and each button shows what is charged, the tip taking the rounding
@@ -617,7 +600,7 @@ export function PublicInvoicePortalPage() {
       : chosenTip > MAX_TIP
         ? t("enterTipUpTo", { max: fmtMoney(MAX_TIP, currency) })
         : "";
-  const amountProblem =
+  const amountError =
     amountTextBad ||
     !Number.isFinite(chosenAmount) ||
     chosenAmount < minimum - 1e-9 ||
@@ -628,7 +611,8 @@ export function PublicInvoicePortalPage() {
           min: fmtMoney(minimum, currency),
           max: fmtMoney(maxPayable, currency),
         })
-      : tipProblem;
+      : "";
+  const amountProblem = amountError || tipProblem;
   const cardChargeNote = str(
     byCard ? payload.paymentOptions?.cardChargeNote : payload.paymentOptions?.paypalChargeNote,
   );
@@ -661,7 +645,8 @@ export function PublicInvoicePortalPage() {
    * payments), else the balance. A tip, when entered, goes on top.
    */
   const startCheckout = async (pay?: "deposit" | "installment" | "full") => {
-    setPayState("redirecting");
+    if (!payment.begin("checkout")) return;
+    setPayState("idle");
     setPayError("");
     const amount =
       pay === "deposit"
@@ -683,6 +668,7 @@ export function PublicInvoicePortalPage() {
         window.location.assign(res.data.url);
         return;
       }
+      payment.finish();
       if (res.status === 501 || res.status === 404) {
         setPayState("unavailable");
         return;
@@ -690,6 +676,7 @@ export function PublicInvoicePortalPage() {
       setPayState("error");
       setPayError(clientPayError(t, res));
     } catch {
+      payment.finish();
       setPayState("error");
       setPayError(t("payError"));
     }
@@ -703,10 +690,9 @@ export function PublicInvoicePortalPage() {
     tipToAdd === 0 &&
     !amountProblem;
   const payWithSaved = async () => {
-    if (!savedMethod) return;
+    if (!savedMethod || !payment.begin("saved")) return;
     setPayError("");
     setSavedNotice(null);
-    setPayingSaved(true);
     const outcome = await payWithSavedMethod(t, savedMethod, {
       token,
       amount:
@@ -715,14 +701,15 @@ export function PublicInvoicePortalPage() {
           : undefined,
       formatAmount: (amount) => fmtMoney(num(amount), currency),
     });
-    setPayingSaved(false);
     if (outcome.kind === "confirm") {
+      payment.finish();
       // The bank wants the cardholder to confirm the payment: Stripe Checkout asks them.
       await startCheckout();
       return;
     }
     setSavedVersion((v) => v + 1);
     if (outcome.kind === "error") {
+      payment.finish();
       setPayState("error");
       setPayError(outcome.message);
       return;
@@ -730,6 +717,7 @@ export function PublicInvoicePortalPage() {
     setSavedNotice({ paid: outcome.kind === "paid", message: outcome.message });
     setPayAmount("");
     await q.refetch().catch(() => undefined);
+    payment.finish();
   };
 
   const actions = (
@@ -751,10 +739,10 @@ export function PublicInvoicePortalPage() {
         <button
           type="button"
           className="btn primary"
-          disabled={payState === "redirecting" || Boolean(amountProblem)}
+          disabled={!!payment.pending || Boolean(amountProblem)}
           onClick={() => startCheckout()}
         >
-          {payState === "redirecting"
+          {payment.pending === "checkout"
             ? t("openingCheckout")
             : amountProblem
               ? // Not an amount it won't charge (UGX 500.5 isn't "Pay UGX 2,501"; #701).
@@ -763,13 +751,8 @@ export function PublicInvoicePortalPage() {
         </button>
       ) : null}
       {canPaySaved && savedMethod ? (
-        <button
-          type="button"
-          className="btn"
-          disabled={payState === "redirecting" || payingSaved}
-          onClick={payWithSaved}
-        >
-          {payingSaved
+        <button type="button" className="btn" disabled={!!payment.pending} onClick={payWithSaved}>
+          {payment.pending === "saved"
             ? t("payingWithSaved", { method: savedMethodName(t, savedMethod) })
             : t("payWithSaved", { method: savedMethodName(t, savedMethod) })}
         </button>
@@ -859,7 +842,7 @@ export function PublicInvoicePortalPage() {
             <button
               type="button"
               className="btn primary"
-              disabled={payState === "redirecting" || Boolean(tipProblem)}
+              disabled={!!payment.pending || Boolean(tipProblem)}
               onClick={() => startCheckout("deposit")}
             >
               {t("payDeposit", { amount: fmtMoney(charged(depositDue), currency) })}
@@ -868,7 +851,7 @@ export function PublicInvoicePortalPage() {
               type="button"
               className="btn"
               // The whole of a ¥798.50 balance can't be charged (#701).
-              disabled={payState === "redirecting" || Boolean(tipProblem) || balanceBlocked}
+              disabled={!!payment.pending || Boolean(tipProblem) || balanceBlocked}
               onClick={() => startCheckout("full")}
             >
               {t("payInFull", { amount: fmtMoney(charged(outstanding), currency) })}
@@ -926,7 +909,7 @@ export function PublicInvoicePortalPage() {
             <button
               type="button"
               className="btn primary"
-              disabled={payState === "redirecting" || Boolean(tipProblem)}
+              disabled={!!payment.pending || Boolean(tipProblem)}
               onClick={() => startCheckout("installment")}
             >
               {ticked > 1
@@ -940,7 +923,7 @@ export function PublicInvoicePortalPage() {
               type="button"
               className="btn"
               // The whole of a ¥798.50 balance can't be charged (#701).
-              disabled={payState === "redirecting" || Boolean(tipProblem) || balanceBlocked}
+              disabled={!!payment.pending || Boolean(tipProblem) || balanceBlocked}
               onClick={() => startCheckout("full")}
             >
               {t("payInFull", { amount: fmtMoney(charged(outstanding), currency) })}
@@ -985,11 +968,10 @@ export function PublicInvoicePortalPage() {
         {canPayOnline && !autoBillCard && (allowPartial || allowTips) ? (
           <div
             className="card pad"
-            style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-end" }}
+            style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}
           >
             {allowPartial ? (
-              <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
-                <span style={{ fontWeight: 600 }}>{t("amountToPay")}</span>
+              <Field label={t("amountToPay")} error={amountRefused ? null : amountError}>
                 <DecimalInput
                   className="input"
                   style={{ width: 160 }}
@@ -1001,11 +983,10 @@ export function PublicInvoicePortalPage() {
                   onRefusedChange={setAmountRefused}
                   onValueChange={(_, text) => setPayAmount(text)}
                 />
-              </label>
+              </Field>
             ) : null}
             {allowTips ? (
-              <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
-                <span style={{ fontWeight: 600 }}>{t("addTip")}</span>
+              <Field label={t("addTip")} error={tipRefused ? null : tipProblem}>
                 <DecimalInput
                   className="input"
                   style={{ width: 160 }}
@@ -1017,21 +998,20 @@ export function PublicInvoicePortalPage() {
                   currency={currency}
                   onValueChange={(_, text) => setTipAmount(text)}
                 />
-              </label>
+              </Field>
             ) : null}
-            <div style={{ fontSize: 12.5, color: "#64748b", flexBasis: "100%" }}>
-              {amountProblem ||
-                (allowPartial
-                  ? wholePartOnline
-                    ? t("payWholePartNote", {
-                        amount: fmtMoney(payableWhole, currency),
-                        // Written out: a yen amount is formatted without decimals ("¥1").
-                        fraction:
-                          `${formatCurrencyMinor(fractionMinor, currency)} ${currency ?? ""}`.trim(),
-                      })
-                    : t("payFullOrPart", { amount: fmtMoney(outstanding, currency) })
-                  : "")}
-            </div>
+            {allowPartial ? (
+              <div style={{ fontSize: 12.5, color: "var(--text-muted)", flexBasis: "100%" }}>
+                {wholePartOnline
+                  ? t("payWholePartNote", {
+                      amount: fmtMoney(payableWhole, currency),
+                      // Written out: a yen amount is formatted without decimals ("¥1").
+                      fraction:
+                        `${formatCurrencyMinor(fractionMinor, currency)} ${currency ?? ""}`.trim(),
+                    })
+                  : t("payFullOrPart", { amount: fmtMoney(outstanding, currency) })}
+              </div>
+            ) : null}
           </div>
         ) : null}
         {(canPayOnline || balanceBlocked) && !wholePartOnline && !autoBillCard && cardChargeNote ? (
@@ -1053,7 +1033,7 @@ export function PublicInvoicePortalPage() {
         {outstanding > 0 && !canPayOnline && !autoBillCard ? (
           <div className="card pad" style={{ fontSize: 13.5, lineHeight: 1.6 }}>
             <strong>{t("howToPay")}</strong>
-            <div style={{ whiteSpace: "pre-line", marginTop: 4 }}>
+            <div style={{ whiteSpace: "pre-line", overflowWrap: "anywhere", marginTop: 4 }}>
               {instructions || (docData.terms ? t("seePaymentTerms") : null)}
             </div>
             <div style={{ marginTop: 4 }}>{contactLine(company, t)}</div>
@@ -1082,7 +1062,14 @@ type PublicEstimatePayload = {
   client?: unknown;
   business?: Raw;
   /** The deposit the estimate asks for: payable once accepted; then on the invoice it became. */
-  deposit?: (PortalDeposit & { payable?: boolean; invoiceUrl?: string | null }) | null;
+  deposit?:
+    | (PortalDeposit & {
+        payable?: boolean;
+        invoiceUrl?: string | null;
+        /** Can't be paid here (staff deleted its invoice): the client contacts the business. */
+        contactToPay?: boolean;
+      })
+    | null;
   pdfUrl?: string;
   documentLocale?: DocumentLocale;
   attachments?: PortalAttachment[];
@@ -1105,7 +1092,7 @@ export function PublicEstimatePortalPage() {
   const [consent, setConsent] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
-  const [paying, setPaying] = useState(false);
+  const payment = usePaymentAction();
   const [payError, setPayError] = useState("");
   useMarkViewed("estimates", token, Boolean(q.data?.data?.estimate));
 
@@ -1203,7 +1190,7 @@ export function PublicEstimatePortalPage() {
 
   /** Pays the deposit (or everything): the estimate becomes an invoice and Stripe Checkout opens for it. */
   const payDeposit = async (pay: "deposit" | "full") => {
-    setPaying(true);
+    if (!payment.begin("checkout")) return;
     setPayError("");
     try {
       const res = await publicPost<{ url?: string }>(
@@ -1218,7 +1205,7 @@ export function PublicEstimatePortalPage() {
     } catch {
       setPayError(t("payError"));
     }
-    setPaying(false);
+    payment.finish();
   };
 
   const actions = (
@@ -1235,10 +1222,10 @@ export function PublicEstimatePortalPage() {
         <button
           type="button"
           className="btn primary"
-          disabled={paying}
+          disabled={!!payment.pending}
           onClick={() => payDeposit("deposit")}
         >
-          {paying
+          {payment.pending
             ? t("openingCheckout")
             : t("payDeposit", { amount: fmtMoney(depositDue, currency) })}
         </button>
@@ -1289,9 +1276,14 @@ export function PublicEstimatePortalPage() {
               message={
                 deposit.status === "paid"
                   ? t("depositPaidThanks", { amount: fmtMoney(num(deposit.amount), currency) })
-                  : isAccepted
-                    ? `${t("depositDue")}: ${fmtMoney(depositDue, currency)}.`
-                    : t("depositAfterAccept", { amount: fmtMoney(depositDue, currency) })
+                  : isAccepted && deposit.contactToPay
+                    ? t("depositContactToPay", {
+                        amount: fmtMoney(depositDue, currency),
+                        name: company.name || t("theSender"),
+                      })
+                    : isAccepted
+                      ? `${t("depositDue")}: ${fmtMoney(depositDue, currency)}.`
+                      : t("depositAfterAccept", { amount: fmtMoney(depositDue, currency) })
               }
             />
           </div>
@@ -1310,7 +1302,7 @@ export function PublicEstimatePortalPage() {
             <button
               type="button"
               className="btn primary"
-              disabled={paying}
+              disabled={!!payment.pending}
               onClick={() => payDeposit("deposit")}
             >
               {t("payDeposit", { amount: fmtMoney(depositDue, currency) })}
@@ -1318,7 +1310,7 @@ export function PublicEstimatePortalPage() {
             <button
               type="button"
               className="btn"
-              disabled={paying}
+              disabled={!!payment.pending}
               onClick={() => payDeposit("full")}
             >
               {t("payInFull", { amount: fmtMoney(num(est.amount), currency) })}
@@ -1389,7 +1381,10 @@ export function PublicEstimatePortalPage() {
             <span>{t("signConsent")}</span>
           </label>
           {error ? (
-            <div role="alert" style={{ color: "#b91c1c", fontSize: 13, marginBottom: 10 }}>
+            <div
+              role="alert"
+              style={{ color: "var(--danger-text)", fontSize: 13, marginBottom: 10 }}
+            >
               {error}
             </div>
           ) : null}
@@ -1427,7 +1422,7 @@ export function PublicCheckoutPage() {
   const slug = useToken("slug");
   const q = useQuery({
     enabled: Boolean(slug),
-    queryKey: ["public-checkout-link", slug],
+    queryKey: ["public-checkout-link", slug, shownBusiness()],
     queryFn: () =>
       publicGet<{ data?: PublicCheckoutLink }>(
         `/api/public/checkout-links/${encodeURIComponent(slug)}`,
@@ -1436,10 +1431,11 @@ export function PublicCheckoutPage() {
   });
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
-  const [state, setState] = useState<"idle" | "redirecting" | "unavailable" | "error">("idle");
+  const [state, setState] = useState<"idle" | "unavailable" | "error">("idle");
   const [error, setError] = useState("");
   const [tip, setTip] = useState("");
-  useResetOnBack(() => setState((now) => (now === "redirecting" ? "idle" : now)));
+  const [tipRefused, setTipRefused] = useState<string | null>(null);
+  const payment = usePaymentAction();
 
   if (!slug) return <PortalMessage title="Checkout link not found" />;
   if (q.isLoading) return <Loading />;
@@ -1465,8 +1461,16 @@ export function PublicCheckoutPage() {
   const taxRate = tax ? num(tax.amount ?? tax.rate) : 0;
   const taxName = tax ? str(tax.name) : "";
   const tipValue = link.allowTips && tip.trim() ? Number(tip) : 0;
-  const tipTooLarge = tipValue > MAX_TIP;
-  const tipOk = Number.isFinite(tipValue) && tipValue >= 0 && !tipTooLarge;
+  // As on the invoice page: refused text or extra decimals hold Continue, never a rounded tip.
+  const tipTextBad =
+    link.allowTips && (Boolean(tipRefused) || typedDecimals(tip) > moneyDecimals(currency));
+  const tipProblem =
+    tipTextBad || !Number.isFinite(tipValue) || tipValue < 0
+      ? "Enter a tip of 0 or more."
+      : tipValue > MAX_TIP
+        ? `Enter a tip up to ${money(MAX_TIP, currency)}.`
+        : "";
+  const tipOk = !tipProblem;
   // The server's own sums (in the currency's decimals), so the page shows what Stripe is asked for.
   const sums = checkoutLinkTotalsMinor(price, taxRate, tipOk ? tipValue : 0, currency);
   const taxAmount = checkoutMinorNumber(sums.taxMinor, currency);
@@ -1478,10 +1482,9 @@ export function PublicCheckoutPage() {
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !email.trim() || !tipOk) return;
-    setState("redirecting");
+    if (!name.trim() || !email.trim() || !tipOk || !payment.begin("checkout")) return;
+    setState("idle");
     setError("");
-    const here = `${window.location.origin}${window.location.pathname}`;
     try {
       const res = await publicPost<{ url?: string; checkoutUrl?: string }>(
         `/api/public/checkout-links/${encodeURIComponent(slug)}/checkout`,
@@ -1489,8 +1492,6 @@ export function PublicCheckoutPage() {
           customerName: name.trim(),
           email: email.trim(),
           ...(tipValue > 0 ? { tipAmount: moneyText(tipValue, currency) } : {}),
-          successUrl: `${here}?checkout=success`,
-          cancelUrl: `${here}?checkout=cancelled`,
         },
       );
       const url = res.data.url ?? res.data.checkoutUrl;
@@ -1498,6 +1499,7 @@ export function PublicCheckoutPage() {
         window.location.assign(url);
         return;
       }
+      payment.finish();
       if (res.status === 501 || res.status === 404) {
         setState("unavailable");
         return;
@@ -1510,6 +1512,7 @@ export function PublicCheckoutPage() {
           : "Checkout couldn't be started. Please try again later.",
       );
     } catch {
+      payment.finish();
       setState("error");
       setError("Checkout couldn't be started. Please try again later.");
     }
@@ -1536,7 +1539,7 @@ export function PublicCheckoutPage() {
               <CompanyLogo logoUrl={company.logoUrl} name={company.name} />
             </div>
           ) : null}
-          <h2 style={{ margin: "0 0 6px", color: "#0f172a" }}>{title || "Checkout"}</h2>
+          <h2 style={{ margin: "0 0 6px", color: "var(--text)" }}>{title || "Checkout"}</h2>
           {description ? (
             <p className="muted" style={{ marginTop: 0, whiteSpace: "pre-line" }}>
               {description}
@@ -1572,7 +1575,7 @@ export function PublicCheckoutPage() {
                 display: "flex",
                 justifyContent: "space-between",
                 fontWeight: 700,
-                borderTop: "1px solid #e2e8f0",
+                borderTop: "1px solid var(--border)",
                 paddingTop: 6,
               }}
             >
@@ -1619,8 +1622,7 @@ export function PublicCheckoutPage() {
               />
             </div>
             {link.allowTips ? (
-              <div className="field">
-                <label htmlFor="co-tip">Add a tip (optional)</label>
+              <Field label="Add a tip (optional)" error={tipRefused ? null : tipProblem}>
                 <DecimalInput
                   id="co-tip"
                   currency={currency}
@@ -1628,31 +1630,30 @@ export function PublicCheckoutPage() {
                   maxDecimals={moneyDecimals(currency)}
                   placeholder={moneyText(0, currency)}
                   value={tip}
+                  onRefusedChange={setTipRefused}
                   onValueChange={(_, text) => setTip(text)}
                 />
-                {!tipOk ? (
-                  <div style={{ color: "#b91c1c", fontSize: 12.5 }}>
-                    {tipTooLarge
-                      ? `Enter a tip up to ${money(MAX_TIP, currency)}.`
-                      : "Enter a tip of 0 or more."}
-                  </div>
-                ) : null}
-              </div>
+              </Field>
             ) : null}
             {state === "error" ? (
-              <div role="alert" style={{ color: "#b91c1c", fontSize: 13, marginBottom: 10 }}>
+              <div
+                role="alert"
+                style={{ color: "var(--danger-text)", fontSize: 13, marginBottom: 10 }}
+              >
                 {error}
               </div>
             ) : null}
             <button
               type="submit"
               className="btn primary"
-              disabled={state === "redirecting" || !tipOk}
+              disabled={!!payment.pending || !tipOk}
               style={{ width: "100%" }}
             >
-              {state === "redirecting"
+              {payment.pending
                 ? "Opening secure checkout…"
-                : `Continue to payment · ${money(total, currency)}`}
+                : tipOk
+                  ? `Continue to payment · ${money(total, currency)}`
+                  : "Continue to payment"}
             </button>
             <p className="muted" style={{ fontSize: 12, marginBottom: 0, textAlign: "center" }}>
               You'll enter your payment details on a secure page hosted by our payment provider.

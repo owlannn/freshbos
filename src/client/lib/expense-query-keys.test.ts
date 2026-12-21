@@ -13,6 +13,10 @@ describe("expense category change keys", () => {
       ["expenses", "?category=Travel"],
       ["expense-detail", "exp-1"],
       ["dashboard", "summary"],
+      ["report", "expense-report", "start=2026-01-01"],
+      ["dashboard-pl", "2026-01-01", "2026-12-31", "USD", "accrual", "month"],
+      ["dashboard-revenue-streams", "2026-01-01", "2026-12-31", "USD", "accrual"],
+      ["dashboard-mrr", "USD", "2026-06-01"],
     ];
     for (const key of cached) qc.setQueryData(key, { n: 1 });
     qc.setQueryData(["invoices"], { n: 1 });

@@ -6,9 +6,10 @@
  * agreement. The PDF can only draw PNG (not interlaced) and JPEG, so an agreement that shows any
  * other image (GIF, WebP…) can't be sent: the signed PDF must show what the signer saw.
  */
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { files } from "../../db/schema";
+import { fileLinks, files } from "../../db/schema";
+import { INLINE_IMAGE_RELATION } from "../repositories/files";
 import { sha256Hex } from "../../shared/agreements";
 import type { AgreementImageDigest } from "../../shared/agreements";
 import { richTextFileIds } from "../../shared/rich-text";
@@ -66,17 +67,38 @@ export async function agreementImageDigests(
   return out;
 }
 
+/** Whether saving the agreement linked the file to it (relation `inline-image`). */
+function linkedToAgreement(db: DatabaseClient, agreementSourceId: string, fileSourceId: string) {
+  return Boolean(
+    db
+      .select({ id: fileLinks.id })
+      .from(fileLinks)
+      .where(
+        and(
+          eq(fileLinks.fileSourceId, fileSourceId),
+          eq(fileLinks.entityType, "agreement"),
+          eq(fileLinks.entitySourceId, agreementSourceId),
+          eq(fileLinks.relation, INLINE_IMAGE_RELATION),
+        ),
+      )
+      .get(),
+  );
+}
+
 /**
  * An image the agreement text shows, for the signing page: null when the text doesn't show it, it
- * isn't an inline-safe image, or it's missing. Only keys from the database are read.
+ * isn't linked to the agreement, it isn't an inline-safe image, or it's missing. Only keys from
+ * the database are read.
  */
 export async function readAgreementImage(
   db: DatabaseClient,
   storage: FileStorage,
   html: string | null | undefined,
   fileSourceId: string,
+  agreementSourceId: string,
 ): Promise<{ bytes: Uint8Array; mediaType: string; filename: string } | null> {
   if (!agreementImageIds(html).includes(fileSourceId)) return null;
+  if (!linkedToAgreement(db, agreementSourceId, fileSourceId)) return null;
   const found = await fileBytes(db, storage, fileSourceId);
   if (!found) return null;
   const raw = found.row.mediaType ?? "";
@@ -90,12 +112,13 @@ export async function loadAgreementPdfImages(
   db: DatabaseClient,
   storage: FileStorage | null,
   html: string | null | undefined,
+  agreementSourceId: string,
 ): Promise<Map<string, PdfImage>> {
   const out = new Map<string, PdfImage>();
   if (!storage) return out;
   for (const id of agreementImageIds(html)) {
     try {
-      const found = await readAgreementImage(db, storage, html, id);
+      const found = await readAgreementImage(db, storage, html, id, agreementSourceId);
       if (!found) continue;
       const img = await pdfImageFrom(found.bytes);
       if (img) out.set(id, img);

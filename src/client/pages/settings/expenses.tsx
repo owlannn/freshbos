@@ -30,10 +30,10 @@ export function ExpenseSettings() {
   const sensitivity = normalizeSensitivity(q.data?.sensitivity);
   return (
     <div>
-      <h3 style={{ fontSize: 16, fontWeight: 700, color: "#18294a", margin: "0 0 4px" }}>
+      <h3 style={{ fontSize: 16, fontWeight: 700, color: "var(--text)", margin: "0 0 4px" }}>
         Duplicate Expenses
       </h3>
-      <p style={{ fontSize: 13, color: "#556b82", margin: "0 0 14px" }}>
+      <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 14px" }}>
         Before an expense is saved (typed in, from a receipt, an emailed receipt, a bank line or a
         CSV import), it is checked against the expenses you already have, and likely duplicates are
         flagged with the reasons. Expenses → Review Duplicates lists the ones already in your books.

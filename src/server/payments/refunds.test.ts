@@ -172,7 +172,11 @@ async function setup() {
         amount_total: 10000,
         currency: "usd",
         payment_intent: "pi_1",
-        metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceSourceId },
+        metadata: {
+          freshbos_kind: "invoice",
+          freshbos_business: "primary",
+          invoice_source_id: invoiceSourceId,
+        },
       },
     },
   });
@@ -505,7 +509,11 @@ describe("refunding a Stripe payment", () => {
           amount_total: 20000,
           currency: "usd",
           payment_intent: "pi_2",
-          metadata: { freshbos_kind: "invoice", invoice_source_id: second },
+          metadata: {
+            freshbos_kind: "invoice",
+            freshbos_business: "primary",
+            invoice_source_id: second,
+          },
         },
       },
     });

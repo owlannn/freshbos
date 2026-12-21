@@ -110,7 +110,7 @@ export function AmountStatusCell({
   return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
       <div style={{ display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}>
-        {hasAttachment && <Paperclip size={13} style={{ color: "#64748b" }} />}
+        {hasAttachment && <Paperclip size={13} style={{ color: "var(--text-muted)" }} />}
         <span style={{ fontWeight: 500, color: "var(--ui-navy)", fontSize: 14 }}>
           {money(amount, cur)}
         </span>
@@ -195,6 +195,15 @@ export function tableVisibility(stored: unknown): number {
   return v === 1 ? 2 : v === 2 ? 1 : v;
 }
 
+/** Display label for an applied filter value: the matching option's label, or the raw value. */
+export function filterOptionLabel(field: FilterField | undefined, value: string): string {
+  const match = field?.options?.find((opt) =>
+    typeof opt === "string" ? opt === value : opt.value === value,
+  );
+  if (!match) return value;
+  return typeof match === "string" ? match : match.label;
+}
+
 /** "Currency" → "Currencies", "Status" → "Statuses", "Type" → "Types" (the All option of a filter). */
 export function pluralLabel(label: string): string {
   if (/[^aeiou]y$/i.test(label)) return `${label.slice(0, -1)}ies`;
@@ -244,6 +253,8 @@ export interface ListTableProps<T> {
   dashedAddRow?: { label: string; onClick: () => void };
   /** Optional banner row inside table header (e.g. duplicate expense notice) */
   noticeBanner?: ReactNode;
+  /** Optional footer bar directly below the table, above pagination (e.g. unbilled total). */
+  tableFooter?: ReactNode;
   /** Search & Advanced Search */
   searchPlaceholder?: string;
   showSearch?: boolean;
@@ -335,6 +346,7 @@ export function ListTable<T>({
   quickAddTitle = "Create New",
   dashedAddRow,
   noticeBanner,
+  tableFooter,
   searchPlaceholder = "Search",
   showSearch = true,
   advancedLabel,
@@ -955,16 +967,17 @@ export function ListTable<T>({
                   gap: 6,
                   background: "var(--accent-soft)",
                   color: "var(--accent)",
-                  border: "1px solid #9ec5fe",
+                  border: "1px solid var(--accent-border)",
                   borderRadius: 999,
                   padding: "3px 10px",
                   fontSize: 12.5,
                   fontWeight: 600,
                 }}
               >
-                {fDef?.label ?? k}: {v}
+                {fDef?.label ?? k}: {filterOptionLabel(fDef, v)}
                 <button
                   type="button"
+                  aria-label={`Remove ${fDef?.label ?? k} filter`}
                   style={{
                     border: 0,
                     background: "transparent",
@@ -1477,6 +1490,8 @@ export function ListTable<T>({
         ) : null}
         {!loading && pageRows.length === 0 && !loadError && <EmptyState message={emptyMessage} />}
       </div>
+
+      {tableFooter}
 
       {/* Pagination Footer (1-30 of 610 with page-range select dropdown) */}
       {total > 0 && (

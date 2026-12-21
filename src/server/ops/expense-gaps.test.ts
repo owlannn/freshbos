@@ -65,6 +65,20 @@ beforeAll(async () => {
 afterAll(() => t?.close());
 
 describe("mileage", () => {
+  it.each(["start=&end=", "start=&end=2026-12-31", "start=2026-01-01&end="])(
+    "ignores empty date filters in %s",
+    async (filter) => {
+      expect((await req(ownerCookie, "GET", `/api/expenses/mileage?${filter}`)).status).toBe(200);
+    },
+  );
+
+  it.each(["start=not-a-date", "end=2026-02-30", "start=2026-02-29"])(
+    "rejects an invalid filter %s",
+    async (filter) => {
+      expect((await req(ownerCookie, "GET", `/api/expenses/mileage?${filter}`)).status).toBe(400);
+    },
+  );
+
   it("values a trip at the IRS rate on its date and records it as an expense", async () => {
     const res = await req(ownerCookie, "POST", "/api/expenses/mileage", {
       date: "2026-03-02",
@@ -320,6 +334,41 @@ describe("expense bulk edit", () => {
   const make = async (cookie: string, body: Record<string, unknown>) =>
     (await req(cookie, "POST", "/api/expenses", { amount: "110.00", date: "2026-05-01", ...body }))
       .json.data.sourceId as string;
+
+  it.each(["single", "bulk"])(
+    "rolls back a %s edit if clearing receipt review fails",
+    async (mode) => {
+      const a = await make(ownerCookie, { vendor: "Paper Co" });
+      const b = await make(ownerCookie, { vendor: "Ink Co" });
+      t.sqlite
+        .prepare(
+          "UPDATE expenses SET raw_json = json_set(raw_json, '$.receiptReview', 1) WHERE source_id = ?",
+        )
+        .run(b);
+      const before = [expense(a), expense(b)];
+      const count = events("expenses.update").length;
+      t.sqlite
+        .prepare(`CREATE TRIGGER fail_review BEFORE UPDATE OF raw_json ON expenses
+      WHEN json_extract(OLD.raw_json, '$.receiptReview') = 1 AND json_extract(NEW.raw_json, '$.receiptReview') IS NULL
+      BEGIN SELECT RAISE(ABORT, 'review failed'); END`)
+        .run();
+      try {
+        const changes = { vendor: "Changed" };
+        const res =
+          mode === "single"
+            ? await req(ownerCookie, "PUT", `/api/expenses/${b}`, changes)
+            : await req(ownerCookie, "POST", "/api/expenses/bulk-update", {
+                sourceIds: [a, b],
+                changes,
+              });
+        expect(res.status).toBeGreaterThanOrEqual(400);
+        expect([expense(a), expense(b)]).toEqual(before);
+        expect(events("expenses.update")).toHaveLength(count);
+      } finally {
+        t.sqlite.prepare("DROP TRIGGER fail_review").run();
+      }
+    },
+  );
 
   it("changes the merchant, client and project, and taxes of many expenses at once", async () => {
     const a = await make(ownerCookie, { vendor: "Paper Co" });

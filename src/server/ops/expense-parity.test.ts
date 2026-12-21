@@ -95,6 +95,23 @@ describe("bank deposit marked as an expense refund", () => {
   });
 });
 
+it("lists active and optionally archived expenses, never deleted ones", async () => {
+  const { api } = await setup();
+  const add = (vendor: string) =>
+    api("POST", "resources/expenses", { vendor, date: "2026-11-01", amount: "10.00" });
+  const active = await add("Paper Co.");
+  const archived = await add("Ink Co.");
+  const deleted = await add("Old Co.");
+  await api("PUT", `expenses/${archived.sourceId}`, { visibilityState: 2 });
+  await api("PUT", `expenses/${deleted.sourceId}`, { visibilityState: 1 });
+
+  expect(await api("GET", "expenses")).toMatchObject([{ source_id: active.sourceId }]);
+  const rows = await api("GET", "expenses?includeArchived=true");
+  expect(rows).toHaveLength(2);
+  expect(rows).toContainEqual(expect.objectContaining({ source_id: active.sourceId }));
+  expect(rows).toContainEqual(expect.objectContaining({ source_id: archived.sourceId }));
+});
+
 describe("Export Expense Receipts", () => {
   it("zips the receipts in the range, active and archived, named by date and merchant", async () => {
     const { app, api } = await setup();

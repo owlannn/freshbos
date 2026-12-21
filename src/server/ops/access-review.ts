@@ -4,13 +4,16 @@
  * A reset signs out every session, but personal access tokens and connected apps (MCP OAuth
  * grants) keep working, and an intruder may have created one. Revoking them automatically would
  * break working integrations, so a reset marks the member for review instead (markAccessReview);
- * the app then shows them the list once with "Revoke all" or "Keep them".
+ * the app then shows them the list once with "Revoke all" or "Keep them". A login is shared by the
+ * person's businesses, so the list and "Revoke all" cover every one of them, and the review shows
+ * in whichever business they open (the request is kept in the directory). A password change asks
+ * for it too.
  *
  *   GET  /api/auth/access-review            { pending, since, tokens, apps }
  *   POST /api/auth/access-review { revokeAll }  revoke everything (or keep it) and clear the notice
  */
 import { z } from "zod";
-import { getMeta, setMeta } from "../services/auth-store";
+import { getMeta } from "../services/auth-store";
 import type { SqlLike } from "../services/auth-store";
 import { requireBrowserSession } from "./connected-apps";
 import { defineOp } from "./types";
@@ -18,13 +21,9 @@ import type { OpContext } from "./types";
 
 const reviewKey = (userSourceId: string) => `access-review:${userSourceId}`;
 
-/** What still has access to the account, besides browser sessions. */
+/** What still has access to the account, besides browser sessions, in every business. */
 export async function accessItems(ctx: OpContext, userSourceId: string) {
-  const identity = ctx.services.identity;
-  const [tokens, apps] = await Promise.all([
-    identity.listApiTokens(userSourceId),
-    identity.listConnectedApps(userSourceId),
-  ]);
+  const { tokens, apps } = await ctx.services.identity.accessEverywhere(userSourceId);
   return {
     tokens: tokens.map((t) => ({
       id: t.id,
@@ -33,6 +32,8 @@ export async function accessItems(ctx: OpContext, userSourceId: string) {
       readOnly: t.readOnly,
       createdAt: t.createdAt,
       lastUsedAt: t.lastUsedAt,
+      /** The business the token works in. */
+      businessName: t.businessName,
     })),
     apps: apps.map((a) => ({
       id: a.id,
@@ -41,16 +42,31 @@ export async function accessItems(ctx: OpContext, userSourceId: string) {
       readOnly: a.readOnly,
       createdAt: a.createdAt,
       lastUsedAt: a.lastUsedAt,
+      /** The businesses the app is connected to. */
+      businessNames: a.businessNames,
     })),
   };
 }
 
-/** Asks the member to review their tokens and apps next time they're signed in. */
-export function markAccessReview(sqlite: SqlLike, userSourceId: string): void {
-  setMeta(sqlite, reviewKey(userSourceId), new Date().toISOString());
+/** Asks the person to review their tokens and apps next time they're signed in, anywhere. */
+export async function markAccessReview(ctx: OpContext, userSourceId: string): Promise<void> {
+  await ctx.services.identity.markAccessReview(userSourceId);
 }
 
-function clearAccessReview(sqlite: SqlLike, userSourceId: string): void {
+/** When the review was asked for: kept in the directory (older versions kept it in the business). */
+async function reviewSince(ctx: OpContext, userSourceId: string): Promise<string | null> {
+  return (
+    (await ctx.services.identity.accessReviewSince(userSourceId)) ??
+    getMeta(ctx.sqlite, reviewKey(userSourceId))
+  );
+}
+
+async function clearAccessReview(ctx: OpContext, userSourceId: string): Promise<void> {
+  await ctx.services.identity.clearAccessReview(userSourceId);
+  clearLegacyReview(ctx.sqlite, userSourceId);
+}
+
+function clearLegacyReview(sqlite: SqlLike, userSourceId: string): void {
   sqlite.prepare("DELETE FROM app_meta WHERE key = ?").run(reviewKey(userSourceId));
 }
 
@@ -59,12 +75,12 @@ export const get = defineOp({
   access: "session",
   run: async (ctx) => {
     const auth = requireBrowserSession(ctx);
-    const since = getMeta(ctx.sqlite, reviewKey(auth.userSourceId));
+    const since = await reviewSince(ctx, auth.userSourceId);
     if (!since) return { pending: false, since: null, tokens: [], apps: [] };
     const items = await accessItems(ctx, auth.userSourceId);
     if (items.tokens.length === 0 && items.apps.length === 0) {
       // Nothing left to review (revoked on Settings → AI Assistants in the meantime).
-      clearAccessReview(ctx.sqlite, auth.userSourceId);
+      await clearAccessReview(ctx, auth.userSourceId);
       return { pending: false, since: null, tokens: [], apps: [] };
     }
     return { pending: true, since, ...items };
@@ -83,12 +99,12 @@ export const resolve = defineOp({
     let tokens = 0;
     let apps = 0;
     if (revokeAll) {
-      const items = await accessItems(ctx, userSourceId);
-      tokens = items.tokens.length;
-      await ctx.services.identity.revokeApiTokens(userSourceId);
-      apps = await ctx.services.identity.disconnectAllApps(userSourceId);
+      // Every business's: an intruder's token may be in any of them.
+      const revoked = await ctx.services.identity.revokeAccessEverywhere(userSourceId);
+      tokens = revoked.tokens;
+      apps = revoked.apps;
     }
-    clearAccessReview(ctx.sqlite, userSourceId);
+    await clearAccessReview(ctx, userSourceId);
     ctx.services.recordEvent(
       revokeAll ? "auth.access_review.revoke_all" : "auth.access_review.keep",
       "auth-api",

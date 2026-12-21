@@ -54,14 +54,17 @@ describe("Accounting → Lock Date", () => {
       (await app.request("POST", "/api/resources/clients", { organization: "Acme Inc." })).json
         .data,
     );
-    const newInvoice = async (createDate: string) =>
+    const newInvoice = async (createDate: string, extra: Record<string, unknown> = {}) =>
       app.request("POST", "/api/resources/invoices", {
         clientSourceId: client.sourceId,
         createDate,
         dueDate: createDate,
         lines: [{ name: "Design", qty: 1, unitCost: 100 }],
+        ...extra,
       });
     const oldInvoice = any((await newInvoice("2025-06-15")).json.data);
+    // A sent one too: a draft takes no payments (#1018).
+    const oldSentInvoice = any((await newInvoice("2025-06-15", { status: "sent" })).json.data);
     const oldExpense = any(
       (
         await app.request("POST", "/api/expenses", {
@@ -131,12 +134,12 @@ describe("Accounting → Lock Date", () => {
       ).status,
     ).toBe(409);
 
-    // A payment made today on the old invoice is in an open period: allowed.
+    // A payment made today on an old invoice is in an open period: allowed.
     const today = new Date().toISOString().slice(0, 10);
     expect(
       (
         await app.request("POST", "/api/resources/payments", {
-          invoiceSourceId: oldInvoice.sourceId,
+          invoiceSourceId: oldSentInvoice.sourceId,
           amount: 10,
           date: today,
         })

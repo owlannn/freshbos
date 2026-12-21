@@ -79,7 +79,9 @@ describe("bank account opening balance (#757)", () => {
   it("posts a card's balance owed the other way", async () => {
     await addAccount("card-1", "credit card");
     await setOpening("card-1", { openingBalance: "500", openingBalanceDate: "2026-11-30" });
-    expect(balance("2026-11-30", "Cash")).toBe(-50000);
+    // A new card has its own account under Cards Payable (#832), not Cash.
+    expect(balance("2026-11-30", "Cash")).toBe(0);
+    expect(balance("2026-11-30", "Cards Payable")).toBe(-50000);
     expect(balance("2026-11-30", "Opening Balance Equity")).toBe(50000);
   });
 

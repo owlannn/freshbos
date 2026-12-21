@@ -156,10 +156,10 @@ describe("General Ledger and Journal Entry with more lines than they list", () =
     const db = books();
     const params = { start: "2022-01-01", end: "2025-04-30" };
     const fullGl = runReport(db, "general-ledger", { ...params });
-    const fullJe = runReport(db, "journal-entry", { ...params });
+    const fullJe = runReport(db, "journal-entry", { ...params, includeAutomatic: "1" });
     REPORT_LIMITS.maxLines = 10;
     const gl = runReport(db, "general-ledger", { ...params });
-    const je = runReport(db, "journal-entry", { ...params });
+    const je = runReport(db, "journal-entry", { ...params, includeAutomatic: "1" });
 
     expect(gl.subtitle).toMatch(/Balances by account .* pick a shorter period or one account/);
     expect(

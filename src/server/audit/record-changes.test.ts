@@ -120,12 +120,12 @@ describe("expenses", () => {
     ]);
 
     // The Audit Log report reads the same way.
-    const rows = auditLog().filter((c) => String(c[1]).startsWith("Expense #"));
-    expect(rows.map((c) => c[2])).toEqual(Array(5).fill("Jane Doe"));
-    expect(rows.map((c) => c[3])).toContain(NO_TRACKED_CHANGES);
-    expect(rows.some((c) => String(c[3]).includes("Amount: 100.00 → 140.00"))).toBe(true);
-    expect(rows.some((c) => String(c[1]).endsWith("(Deleted)"))).toBe(true);
-    expect(rows.some((c) => String(c[1]).endsWith("(Restored)"))).toBe(true);
+    // Cells: Change Type, Entry Type, Entry Number, User, Details, Event (#976).
+    const rows = auditLog().filter((c) => c[1] === "Expense" && c[2] === e.sourceId);
+    expect(rows.map((c) => c[3])).toEqual(Array(5).fill("Jane Doe"));
+    expect(rows.map((c) => c[4])).toContain(NO_TRACKED_CHANGES);
+    expect(rows.some((c) => String(c[4]).includes("Amount: 100.00 → 140.00"))).toBe(true);
+    expect(rows.map((c) => c[0])).toEqual(["Undelete", "Delete", "Edit", "Edit", "Create"]);
   });
 
   it("records the same through /api/expenses, including tax, category and client", async () => {
@@ -262,6 +262,7 @@ describe("other financial records", () => {
     const client = await api("POST", "resources/clients", { organization: "Acme Inc." });
     const inv = await api("POST", "resources/invoices", {
       clientSourceId: client.sourceId,
+      status: "sent",
       createDate: "2026-11-01",
       currencyCode: "CAD",
       lines: [{ name: "Work", qty: 1, unitCost: 100 }],

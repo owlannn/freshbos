@@ -44,11 +44,13 @@ import { clientDisplayName } from "./client-portal";
 import { sessionOf } from "./domain-shared";
 import { getStripeConfig } from "./public-shared";
 import { assertVisible } from "./record-scope";
+import { POSSIBLE_DUPLICATES } from "./stripe";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
 export const MergeClientsBody = z.object({ duplicateSourceId: z.string().min(1).max(200) });
 export const MergeClientsInput = MergeClientsBody.extend({ sourceId: z.string().min(1).max(200) });
+export const DismissDuplicatesInput = z.object({ sourceId: z.string().min(1).max(200) });
 
 /**
  * Tables whose rows belong to a client through `client_source_id`, with what each is called in the
@@ -71,6 +73,7 @@ export const CLIENT_LINKED_TABLES = [
   ["journal_entry_details", "journalLines"],
   ["business_resources", "otherRecords"],
   ["mileage_trips", "mileageTrips"],
+  ["other_incomes", "otherIncome"],
 ] as const;
 
 /** Keys FreshBooks-shaped raw records use for the client id. */
@@ -384,4 +387,57 @@ export const mergeClients = defineOp({
   },
 });
 
-export const clientMergeOps = { "clients.merge": mergeClients } as const;
+/**
+ * POST /api/clients/:sourceId/dismiss-duplicates: clears `possible_duplicates` from a client made
+ * by a checkout-link sale when staff confirm it's a different person (#949). A later checkout-link
+ * sale with the same email flags it again (src/server/ops/stripe.ts). Owners and admins only.
+ */
+export const dismissClientDuplicates = defineOp({
+  access: "session",
+  input: DismissDuplicatesInput,
+  run: (ctx, { sourceId }) => {
+    const auth = sessionOf(ctx);
+    if (auth.member.role !== "owner" && auth.member.role !== "admin")
+      throw new OpError(403, "Only owners and admins can dismiss duplicate client notices");
+    if (!auth.member.permissions.modules.clients)
+      throw new OpError(403, "Your role doesn't have access to Clients");
+
+    return inTransaction(ctx.db, () => {
+      const client = requireClient(ctx, sourceId, "Client");
+      const raw = isRecord(client.rawJson) ? client.rawJson : {};
+      const dismissed = Array.isArray(raw[POSSIBLE_DUPLICATES])
+        ? (raw[POSSIBLE_DUPLICATES] as unknown[]).map(String)
+        : [];
+      if (POSSIBLE_DUPLICATES in raw) {
+        const nextRaw = { ...raw };
+        delete nextRaw[POSSIBLE_DUPLICATES];
+        const now = new Date().toISOString();
+        ctx.db
+          .update(clients)
+          .set({ updatedAt: now, rawJson: nextRaw })
+          .where(eq(clients.sourceId, client.sourceId))
+          .run();
+        if (dismissed.length > 0) {
+          ctx.services.recordEvent("clients.duplicates_dismissed", "domain-api", {
+            userSourceId: auth.userSourceId,
+            clientSourceId: client.sourceId,
+            clientName: clientDisplayName(client),
+            dismissedSourceIds: dismissed,
+          });
+        }
+      }
+      return {
+        ok: true as const,
+        data: {
+          sourceId: client.sourceId,
+          dismissed,
+        },
+      };
+    });
+  },
+});
+
+export const clientMergeOps = {
+  "clients.merge": mergeClients,
+  "clients.dismissDuplicates": dismissClientDuplicates,
+} as const;

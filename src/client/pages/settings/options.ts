@@ -1,5 +1,6 @@
 // Locale-neutral option lists for settings forms, derived from the runtime's Intl data.
 import type { Option } from "../../components/inputs";
+import { DEFAULT_DOCUMENT_BRAND } from "../../../shared/document-style";
 
 type IntlWithSupported = typeof Intl & { supportedValuesOf?: (key: string) => string[] };
 
@@ -156,8 +157,8 @@ export function fiscalYearEndForMonth(prev: { month: string; day: number }, mont
 
 export const isValidHex = (v: string) => /^#[0-9a-fA-F]{6}$/.test(v);
 /**
- * The documents' default accent colour (Settings → Brand). A hex value: it's stored, validated and
- * drawn into PDFs, so it can't be the app theme's CSS variable.
+ * The accent colour documents have until one is saved in Settings → Brand. A hex value: it's stored,
+ * validated and drawn into PDFs, so it can't be the app theme's CSS variable.
  */
-export const DEFAULT_ACCENT = "#0075dd";
+export const DEFAULT_ACCENT = DEFAULT_DOCUMENT_BRAND.accentColor;
 export const isValidEmail = (v: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.trim());

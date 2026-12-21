@@ -10,7 +10,8 @@ export const test = base.extend({
     await provide(page);
   },
 });
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -148,5 +149,56 @@ function safeReaddir(dir: string): string[] {
     return readdirSync(dir);
   } catch {
     return [];
+  }
+}
+
+/**
+ * Signs a client in to the client portal with the emailed one-time link. The simulated mailbox
+ * doesn't say who an email is to, so tests in other workers asking for links at the same time could
+ * take each other's (single-use) link: one at a time, across workers, with a lock directory.
+ */
+export async function signInToPortal(clientPage: Page, email: string): Promise<void> {
+  const lock = join(tmpdir(), `freshbos-e2e-portal-sign-in-${process.env.E2E_PORT ?? "4391"}`);
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch {
+      // A lock left by a crashed worker is taken over after a minute.
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 60_000) rmSync(lock, { recursive: true });
+      } catch {
+        // Gone already.
+      }
+      if (Date.now() > deadline) throw new Error("Timed out waiting for the portal sign-in lock");
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+  try {
+    const since = Date.now() - 1000;
+    const linksSince = () =>
+      simulatedEmailsSince(since)
+        .map((text) => /https?:\/\/\S+\/portal#token=\S+/.exec(text)?.[0])
+        .filter((l): l is string => Boolean(l));
+    // The last sign-in's link (used already) can be in the window too: only a new one is ours.
+    const used = new Set(linksSince());
+    await clientPage.goto("/portal");
+    await clientPage.getByLabel("Email").fill(email);
+    await clientPage.getByRole("button", { name: "Email me a sign-in link" }).click();
+    await expect(clientPage.getByRole("main")).toContainText(/emailed a sign-in link/);
+    let link: string | undefined;
+    await expect
+      .poll(() => {
+        link = linksSince().find((l) => !used.has(l));
+        return link;
+      })
+      .toBeTruthy();
+    await clientPage.goto(link!);
+    // The link asks for a click first, so an email scanner opening it doesn't use it up.
+    await clientPage.getByRole("button", { name: "Continue" }).click();
+    await expect(clientPage.getByRole("main")).not.toContainText("Signing in");
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
   }
 }

@@ -16,12 +16,14 @@ logs (`pnpm exec cf observability tail --worker freshbos`).
 | `APP_URL`                                                         | var    | Public URL, e.g. `https://books.example.com`. Used for links in emails, share links and Stripe redirects                                                                                                                                                                                    |
 | `ENVIRONMENT`                                                     | var    | `development` locally (relaxes origin checks, shows error details). Anything else is production                                                                                                                                                                                             |
 | `ALLOWED_ORIGINS`                                                 | var    | Extra origins allowed to call the API with credentials (comma separated)                                                                                                                                                                                                                    |
-| `APP_EVENTS_RETENTION_DAYS`                                       | var    | Days to keep the activity log. Default 365, `0` keeps it forever. Changes to financial records (the audit trail) are kept at least 7 years (2,562 days) whatever this says, and the log's 100,000-row cap never removes them                                                                |
+| `APP_EVENTS_RETENTION_DAYS`                                       | var    | Days to keep the activity log. Default 365, `0` keeps it forever. Changes to financial records, settings, banking and team members (the audit trail) are kept at least 7 years (2,562 days) whatever this says, and the log's 100,000-row cap never removes them                            |
 | `SETTINGS_ENCRYPTION_KEY`                                         | secret | 32+ characters. Encrypts secrets saved in Settings (SMTP password, API keys), live bank credentials and the FreshBooks import's client secret and tokens. Required to connect a bank through SimpleFIN or Plaid, and to connect FreshBooks in production                                    |
 | `EMAIL_PROVIDER`                                                  | var    | `smtp` (default), `cloudflare`, `resend` or `postmark`. Overrides the choice in Settings → Email                                                                                                                                                                                            |
 | `EMAIL_API_KEY`                                                   | secret | Resend API key or Postmark server token                                                                                                                                                                                                                                                     |
+| `RESEND_API_KEY`, `POSTMARK_SERVER_TOKEN`                         | secret | The Resend key or the Postmark token, used for that provider when `EMAIL_API_KEY` is unset. Either one is used instead of a key saved in Settings → Email                                                                                                                                   |
 | `EMAIL_FROM` / `SMTP_FROM`                                        | var    | Sender address. Defaults to the business email in Settings                                                                                                                                                                                                                                  |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS` | secret | SMTP server. Can also be set in Settings → Email                                                                                                                                                                                                                                            |
+| `SMTP_ALLOW_INSECURE`                                             | var    | `1` or `true` sends mail, and the SMTP password, unencrypted when the server doesn't offer STARTTLS. For local test servers (`localhost`, `127.0.0.1` and `::1` are always allowed). It applies in production too                                                                           |
 | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`                      | secret | Stripe Checkout ("Pay now") on the client portal, and charging saved cards for recurring invoices. Both are required, and Stripe must be switched on in Settings → Payments. Webhook: `/api/webhooks/stripe` (see [Stripe](#stripe) for the events). Can also be set in Settings → Payments |
 | `STRIPE_PUBLISHABLE_KEY`                                          | var    | `pk_live_…` or `pk_test_…`. Turns on [Charge card](#charge-card-virtual-terminal). Not secret. Overrides the key in Settings → Payments, which then shows it read-only. Use the same mode (live or test) as the secret key                                                                  |
 | `PLAID_CLIENT_ID`, `PLAID_SECRET`                                 | secret | Plaid bank feeds. Can also be set in Settings → Payments                                                                                                                                                                                                                                    |
@@ -31,19 +33,35 @@ logs (`pnpm exec cf observability tail --worker freshbos`).
 | `FRESHBOS_ENCRYPTION_KEY`                                         | secret | Optional, 32+ characters. An older, separate key for bank credentials; when unset they use `SETTINGS_ENCRYPTION_KEY`                                                                                                                                                                        |
 | `SETUP_TOKEN`                                                     | secret | 12+ characters. The first-run setup wizard asks for it. Without it, a deployed Worker asks for a one-time code printed to its log (`pnpm exec cf observability tail --worker freshbos`)                                                                                                     |
 | `ADMIN_SEED_TOKEN`                                                | secret | 16+ characters. Enables `/api/admin/*`, used to load an imported database. Those endpoints don't exist without it                                                                                                                                                                           |
-| `BACKUP_TOKEN`                                                    | secret | 16+ characters. Works only for `/api/admin/export` (`pnpm run backup`), so a [scheduled backup](deploy-cloudflare.md#scheduled-backups) can't restore, seed or set passwords                                                                                                                |
+| `BACKUP_TOKEN`                                                    | secret | 16+ characters. Works only for `/api/admin/export` and `/api/admin/export-file` (`pnpm run backup`: the database and the stored files), so a [scheduled backup](deploy-cloudflare.md#scheduled-backups) can't restore, seed or set passwords                                                |
 | `SENTRY_DSN`                                                      | var    | Optional [error tracking](#error-tracking-sentry) with your own Sentry project. Off when unset                                                                                                                                                                                              |
 | `SENTRY_SAMPLE_RATE`, `SENTRY_TRACES_SAMPLE_RATE`                 | var    | Share of errors (default `1`) and of requests traced (default `0`, no tracing) sent to Sentry, from `0` to `1`                                                                                                                                                                              |
+| `RECEIPTS_EMAIL`                                                  | var    | The address [receipts are emailed to](receipts.md#emailing-receipts-in). When set, mail to any other address is refused                                                                                                                                                                     |
+| `FRESHBOS_REPOSITORY`                                             | var    | Your copy's GitHub repository (`owner/name`) for the update banner's links ([updating.md](updating.md)). When set, it's used instead of the repository found from the build                                                                                                                 |
+| `UPDATE_CHECK`                                                    | var    | `off` stops the check for newer releases and the security release emails ([updating.md](updating.md))                                                                                                                                                                                       |
+| `STRIPE_API_BASE_URL`                                             | var    | Development only (`ENVIRONMENT=development`): sends Stripe API calls to a mock server (see [Stripe](#stripe)). Anywhere else, any value but `https://api.stripe.com` is refused with an error                                                                                               |
+| `FRESHBOOKS_API_BASE_URL`                                         | var    | Development only (`ENVIRONMENT=development`): sends every FreshBooks request (sign-in, API, files) to a [mock server](importing-from-freshbooks.md#trying-the-import-without-a-freshbooks-account-development). Ignored anywhere else                                                       |
+| `OIDC_ALLOW_LOCALHOST`                                            | var    | Development only (`ENVIRONMENT=development`): allows `http://localhost` / `127.0.0.1` OIDC issuers and endpoints for local testing ([oidc.md](oidc.md)). Refused in production                                                                                                              |
 
 ## Audit trail retention
 
 Every change to an invoice, estimate, payment, credit, expense, bill, bill payment, journal entry,
 other income, tax payment or time entry is kept in the activity log with the values before and
 after, who made it (a team member, or "System" / the integration for automatic changes) and when.
-These entries are kept for **at least 7 years** (2,562 days), the longest of the CRA's six years
-and the IRS's seven years for business records. A larger `APP_EVENTS_RETENTION_DAYS` keeps them
-longer, and `0` keeps them forever. Routine activity (sign-ins, emails sent, settings changes) still
-follows `APP_EVENTS_RETENTION_DAYS` and the 100,000-row cap. Backups include the whole log.
+Changes to settings (lock dates included), the business profile, bank accounts, feeds and
+transactions (manual and reconnect syncs too), and team members and their permissions are kept the
+same way. These entries are kept for **at least 7 years** (2,562 days),
+the longest of the CRA's six years and the IRS's seven years for business records. A larger
+`APP_EVENTS_RETENTION_DAYS` keeps them longer, and `0` keeps them forever. Routine activity
+(sign-ins, emails sent, automatic bank syncs) still follows `APP_EVENTS_RETENTION_DAYS` and the
+100,000-row cap. Backups include the whole log.
+
+## Single Sign-On (OIDC)
+
+Freshbos supports optional OpenID Connect sign-in (Pocket ID or any standard OIDC provider) with
+PKCE (`S256`), account linking in My Account, and opt-in automatic non-owner user provisioning.
+Configure it in **Settings → Single Sign-On (OIDC)** as the account owner. Local email and password
+sign-in always stays available as a break-glass fallback. See [docs/oidc.md](oidc.md).
 
 ## Email
 
@@ -56,21 +74,58 @@ Choose a provider in Settings → Email (or with `EMAIL_PROVIDER`).
   no API key. Onboard your From address's domain in the Cloudflare dashboard
   under Email Service → Email Sending (it must use Cloudflare DNS). Sending to
   customers needs the Workers Paid plan.
-- **Resend** or **Postmark** over their HTTP APIs, with `EMAIL_API_KEY` or the
-  key entered in Settings.
+- **Resend** or **Postmark** over their HTTP APIs, with `EMAIL_API_KEY` (or
+  `RESEND_API_KEY` / `POSTMARK_SERVER_TOKEN`) or the key entered in Settings.
 
 Without any email configuration, sending is disabled and the app says so;
 nothing is marked as sent.
 
-Several businesses: email is set up per business. Someone who already has a
-login and is invited to another business confirms their sign-in email before
-they can accept, with a link the inviting business emails them. Until that
-business has email set up, they can't accept: the invite says so to the owner
-(with a link to Settings → Email), and Accept tells the person to ask the owner
-to set up email. People whose email is already confirmed aren't affected. See
-[multiple-businesses.md](multiple-businesses.md).
+Only an **Owner** can change how a business sends email: the provider, the
+SMTP server and its sign-in, the API key and the From address. Admins can
+still edit the templates, reply-to address and signature.
 
-### Email templates
+### Several businesses: set up install-level email
+
+On an install with more than one business, set up email for the whole install
+with the Worker's variables: `EMAIL_PROVIDER` with `SMTP_HOST` / `SMTP_USER` /
+`SMTP_PASS`, or `EMAIL_API_KEY` (Resend or Postmark), and `EMAIL_FROM`. Or use
+Cloudflare Email Service (the Worker's `EMAIL` binding), which no business can
+read either.
+
+Why: a login is shared by every business its person belongs to, and a
+password reset or sign-in email link acts on that login everywhere. A
+business's own SMTP server or API key is its Owner's, who could read what goes
+through it. So a business's own email sends these links only for people who
+belong to that business alone. For anyone else, Freshbos sends them through:
+
+1. the install's email (above), when it's set up;
+2. otherwise the email of a business the person owns;
+3. otherwise nothing. **Forgot password?** answers the same as always (so it
+   never tells whether an address has an account), and no email arrives. The
+   person can ask whoever runs the install to set up install-level email, or
+   to reset it with `pnpm run auth:set-password`.
+
+Changing the sign-in email (My Account) follows the same rule: someone who
+belongs to several businesses changes it from a business they own, or once
+the install has its own email.
+
+Someone with a login who is invited to another business confirms their
+sign-in email before they can accept, with a link the inviting business (or
+the install) emails them. An address confirmed through one business's own
+email doesn't count for another. Until the inviting business (or the install)
+has email set up, they can't accept: Accept tells them to ask the owner to set
+up email. See [multiple-businesses.md](multiple-businesses.md).
+
+A single-business install works as before with the business's own email.
+
+### Single Sign-On (OIDC)
+
+Freshbos supports optional OpenID Connect sign-in (Pocket ID or any standard OIDC provider) with
+PKCE (`S256`), account linking in My Account, and opt-in automatic non-owner user provisioning.
+Configure it in **Settings → Single Sign-On (OIDC)** as the account owner. Local email and password
+sign-in always stays available as a break-glass fallback. See [docs/oidc.md](oidc.md).
+
+## Email templates
 
 Settings → Email → Email templates has a template for every email sent to
 clients: invoices, estimates and proposals, statements, payment reminders,
@@ -91,6 +146,16 @@ Notifications. Credit and credit refund emails are sent when you tick "Email the
 client" on them.
 
 ## Stripe
+
+The Stripe and PayPal keys in Settings → Payments decide where clients' payments
+go, so only the owner can change them, and saving a change asks for the owner's
+password (and two-factor code, when it's on). Admins see the page with the
+secrets masked and can turn payment methods on or off.
+
+A sale through a checkout link is never added to a client you made or imported
+just because the payer typed the same email: Stripe doesn't verify it. The sale
+gets its own client, flagged on its page as a possible duplicate, so you can
+merge it into yours (Clients → Merge).
 
 Payments are recorded from Stripe's signed webhook. In the Stripe
 dashboard, add a webhook endpoint at `<APP_URL>/api/webhooks/stripe` and send it
@@ -119,7 +184,9 @@ Charge card don't try them, and Settings → Payments lists the currencies of op
 clients it can't charge. Until the list has been read, nothing is blocked.
 
 In development, forward the same events with the Stripe CLI (use the signing
-secret it prints as `STRIPE_WEBHOOK_SECRET`):
+secret it prints as `STRIPE_WEBHOOK_SECRET`). This forwards to business #1; a
+second business has its own URL, `/api/webhooks/stripe/<business id>`, so run one
+more `stripe listen` for it (see [multiple-businesses.md](multiple-businesses.md#stripe-keys)):
 
 ```sh
 stripe listen --forward-to localhost:5173/api/webhooks/stripe --events \
@@ -136,7 +203,8 @@ to `https://api.stripe.com`.
 
 If a "Pay now" webhook is missed (the endpoint was down, the signing secret was
 wrong, or `stripe listen` stopped in development), the invoice isn't left
-waiting: Freshbos reads the Checkout Session from Stripe the next time someone
+waiting: Freshbos reads the Checkout Session from Stripe when the client comes
+back to the invoice from Checkout (or opens it later), the next time someone
 tries to pay the invoice, and in the background an hour after the Checkout
 started and again when Stripe expires it (24 hours). A paid session is recorded
 then, once; a late webhook for it is ignored as a duplicate. An expired session
@@ -153,8 +221,9 @@ payment is recorded (and from `charge.updated`), so Online Payments shows Fee an
 Net for Stripe payments as it does for PayPal. Stripe payments recorded in the
 last 90 days without a fee are filled in the background, a few at a time. A fee
 already set is never changed. When your Stripe account settles in another
-currency than the payment's (a EUR payment on a USD account), no fee is filled,
-since Stripe's fee isn't in the payment's currency.
+currency than the payment's (a EUR payment on a USD account), the fee is
+converted into the payment's currency at Stripe's exchange rate for that payment,
+and marked approximate.
 
 Settings → Payment Options → Processing Fees records each Stripe or PayPal fee as
 an expense, from a date you choose. It is off until you switch it on.
@@ -256,7 +325,7 @@ are on, they choose on the invoice page. PayPal uses its Orders v2 REST API.
 1. In the [PayPal Developer Dashboard](https://developer.paypal.com/dashboard/), under Apps &
    Credentials, create an app (or open yours) and copy its **client ID** and **secret**. Use the
    Sandbox tab for test payments and the Live tab for real ones.
-2. In the app, add a webhook for `<APP_URL>/api/webhooks/paypal` and subscribe it to **all four of
+2. In the app, add a webhook for `<APP_URL>/api/webhooks/paypal` and subscribe it to **all five of
    these events**. PayPal doesn't pick them for you, and Freshbos can't see which ones you chose:
 
 | Event                       | Used for                                                                     | Without it                                                                                                                                                                                |
@@ -265,6 +334,7 @@ are on, they choose on the invoice page. PayPal uses its Orders v2 REST API.
 | `PAYMENT.CAPTURE.COMPLETED` | Recording a payment, including one PayPal finished later (an eCheck)         | A payment that PayPal completes later (an eCheck) is never recorded.                                                                                                                      |
 | `PAYMENT.CAPTURE.REFUNDED`  | Refunds made in PayPal                                                       | Refunds made in PayPal's dashboard show up only when you open the payment's **Refund** form, which re-reads them from PayPal.                                                             |
 | `PAYMENT.CAPTURE.REVERSED`  | Payments PayPal took back                                                    | Freshbos isn't told when PayPal takes a payment back (a chargeback): the payment stays as recorded.                                                                                       |
+| `PAYMENT.REFUND.FAILED`     | Refunds PayPal couldn't pay out after all                                    | A refund that fails after it went through (the bank couldn't pay it out) stays recorded until the next refund event or a look at the payment's **Refund** form.                           |
 
 To check that events arrive, watch the Worker's log (`pnpm exec cf observability tail --worker freshbos`). Each PayPal webhook logs one line with its event type, its id and whether it was verified, for example `[webhook] paypal CHECKOUT.ORDER.APPROVED WH-… verified: processed`. Nothing from the payload is logged. In the Developer Dashboard, the app's webhook page can send a test event, and Webhooks Events lists each delivery.
 

@@ -11,13 +11,20 @@ export function TeamMemberSelect(props: {
   currentUserId: string;
   /** Name for a value not in `members` (an entry of a member who has since left). */
   fallbackName?: string;
+  disabled?: boolean;
   style?: CSSProperties;
 }) {
-  const { id, value, onChange, members, currentUserId, fallbackName, style } = props;
+  const { id, value, onChange, members, currentUserId, fallbackName, disabled, style } = props;
   return (
     <div className="field" style={style}>
       <label htmlFor={id}>Team Member</label>
-      <select id={id} className="select" value={value} onChange={(e) => onChange(e.target.value)}>
+      <select
+        id={id}
+        className="select"
+        value={value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+      >
         {value && !members.some((m) => m.id === value) ? (
           <option value={value}>{fallbackName || "Team member"}</option>
         ) : null}

@@ -27,6 +27,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { z } from "zod";
 import { clients, documentComments, estimates, files, invoices, projects } from "../../db/schema";
 import { listDocumentAttachments } from "../repositories/files";
+import { inTransaction } from "../repositories/resources";
 import { MAX_POST_FILES } from "../../shared/project-files";
 import type { DocumentAttachment } from "../repositories/files";
 import { getOrCreatePublicToken, rateLimit } from "../services/auth-store";
@@ -44,6 +45,7 @@ import { clientProject, projectIsDeleted } from "./projects";
 import { assertVisible, scopeWriteBody } from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
+import { rateLimitIp } from "../client-ip";
 
 export const MAX_COMMENT_LENGTH = 2000;
 export { MAX_POST_FILES };
@@ -119,6 +121,22 @@ function listFor(ctx: OpContext, kind: ThreadKind, sourceId: string): CommentRow
     )
     .orderBy(asc(documentComments.createdAt), asc(documentComments.sourceId))
     .all();
+}
+
+/**
+ * The thread as the document's current client sees it: what was said while the document (or
+ * project) was theirs. Each comment keeps the client it was posted under, so after a move to
+ * another client the earlier conversation, and replies under it, stay with the team and the first
+ * client's words never reach the new client. The team sees the whole thread.
+ */
+function clientThread(rows: CommentRow[], clientSourceId: string | null): CommentRow[] {
+  const shown = rows.filter((c) => !c.clientSourceId || c.clientSourceId === clientSourceId);
+  const ids = new Set(shown.map((c) => c.sourceId));
+  return shown.filter((c) => !c.parentSourceId || ids.has(c.parentSourceId));
+}
+
+function clientListFor(ctx: OpContext, kind: ThreadKind, doc: ThreadTarget): CommentRow[] {
+  return clientThread(listFor(ctx, kind, doc.sourceId), doc.clientSourceId ?? null);
 }
 
 /** A file shared with a project discussion post (downloaded from the project's files). */
@@ -238,6 +256,8 @@ function parentPost(
   projectSourceId: string,
   parentSourceId: string | undefined,
   sharesFiles: boolean,
+  /** A client's reply: the post must be one they see (see `clientThread`). */
+  clientSourceId?: string,
 ): CommentRow | null {
   if (!parentSourceId) return null;
   const parent = ctx.db
@@ -249,7 +269,10 @@ function parentPost(
     !parent ||
     parent.entityType !== "project" ||
     parent.entitySourceId !== projectSourceId ||
-    parent.parentSourceId
+    parent.parentSourceId ||
+    (clientSourceId !== undefined &&
+      parent.clientSourceId &&
+      parent.clientSourceId !== clientSourceId)
   )
     throw new OpError(400, "That post isn't in this discussion.", { code: "parent_invalid" });
   if (sharesFiles)
@@ -287,8 +310,10 @@ function insertComment(
     createdAt: new Date().toISOString(),
     parentSourceId: parent?.sourceId ?? null,
   };
-  ctx.db.insert(documentComments).values(row).run();
-  attachFilesToPost(ctx, row.sourceId, shared);
+  inTransaction(ctx.db, () => {
+    ctx.db.insert(documentComments).values(row).run();
+    attachFilesToPost(ctx, row.sourceId, shared);
+  });
   ctx.services.recordEvent("document.comment_added", via, {
     commentSourceId: row.sourceId,
     entityType: kind,
@@ -317,7 +342,7 @@ function insertComment(
 /** Client comments: a few per minute from one IP, and a cap per document per hour. */
 function limitClientComment(ctx: OpContext, kind: ThreadKind, sourceId: string) {
   if (
-    !rateLimit(ctx.sqlite, `comment-ip:${ctx.request.clientIp}`, 5, 60 * 1000) ||
+    !rateLimit(ctx.sqlite, `comment-ip:${rateLimitIp(ctx.request.clientIp)}`, 5, 60 * 1000) ||
     !rateLimit(ctx.sqlite, `comment-doc:${kind}:${sourceId}`, 20, ONE_HOUR)
   )
     throw new OpError(429, "Too many comments. Please wait a few minutes.", {
@@ -359,7 +384,7 @@ export const publicList = defineOp({
   run: (ctx, { kind, token }) => {
     publicRateLimit(ctx, "comments");
     const doc = docByToken(ctx, kind, token);
-    return { ok: true as const, data: clientDto(ctx, listFor(ctx, kind, doc.sourceId)) };
+    return { ok: true as const, data: clientDto(ctx, clientListFor(ctx, kind, doc)) };
   },
 });
 
@@ -379,7 +404,7 @@ export const publicCreate = defineOp({
       text,
       "share-page",
     );
-    return { ok: true as const, data: clientDto(ctx, listFor(ctx, kind, doc.sourceId)) };
+    return { ok: true as const, data: clientDto(ctx, clientListFor(ctx, kind, doc)) };
   },
 });
 
@@ -408,7 +433,7 @@ export const portalList = defineOp({
   run: (ctx, { kind, token }) => {
     publicRateLimit(ctx, "portal-comments", 60);
     const { doc } = portalDoc(ctx, kind, token);
-    return { ok: true as const, data: clientDto(ctx, listFor(ctx, kind, doc.sourceId)) };
+    return { ok: true as const, data: clientDto(ctx, clientListFor(ctx, kind, doc)) };
   },
 });
 
@@ -428,7 +453,7 @@ export const portalCreate = defineOp({
       text,
       "client-portal",
     );
-    return { ok: true as const, data: clientDto(ctx, listFor(ctx, kind, doc.sourceId)) };
+    return { ok: true as const, data: clientDto(ctx, clientListFor(ctx, kind, doc)) };
   },
 });
 
@@ -544,7 +569,7 @@ export const portalProjectList = defineOp({
     const { project } = portalProject(ctx, projectSourceId);
     return {
       ok: true as const,
-      data: clientDto(ctx, listFor(ctx, "project", project.sourceId)),
+      data: clientDto(ctx, clientListFor(ctx, "project", project)),
     };
   },
 });
@@ -560,6 +585,7 @@ export const portalProjectCreate = defineOp({
       project.sourceId,
       parentSourceId,
       Boolean(fileSourceIds?.length),
+      auth.client.sourceId,
     );
     const shared = filesForPost(ctx, project.sourceId, fileSourceIds, {
       client: auth.client.sourceId,
@@ -579,7 +605,7 @@ export const portalProjectCreate = defineOp({
     );
     return {
       ok: true as const,
-      data: clientDto(ctx, listFor(ctx, "project", project.sourceId)),
+      data: clientDto(ctx, clientListFor(ctx, "project", project)),
     };
   },
 });

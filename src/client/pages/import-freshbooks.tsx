@@ -42,7 +42,7 @@ type ResourceProgress = {
   failed?: number;
   /** Deleted in FreshBooks since an earlier import, and marked deleted here. */
   deleted?: { count: number; ids: string[] };
-  /** Deleted in FreshBooks, but kept here because something made in Freshbos uses it. */
+  /** Kept here as it is: deleted in FreshBooks but used in Freshbos, or a template that issued here. */
   inUse?: number;
   notImported?: Array<{
     reason: "conflict" | "locked" | "failed" | "in_use";
@@ -165,7 +165,7 @@ function Section({
             display: "inline-grid",
             placeItems: "center",
             fontSize: 13,
-            background: done ? "var(--green, #16a34a)" : "var(--accent-soft)",
+            background: done ? "var(--ui-green)" : "var(--accent-soft)",
             color: done ? "#fff" : "var(--accent)",
           }}
         >
@@ -329,6 +329,11 @@ export function ImportFreshBooksPage() {
               <CopyField value={data.redirectUri} />
             </div>
           </li>
+          <li>
+            Tick <strong>every Read scope</strong> on the app, and leave the Write scopes off.
+            FreshBooks refuses to connect ("The requested scope is invalid") when any Read scope is
+            missing.
+          </li>
           <li>Copy the app's Client ID and Client Secret into the form below.</li>
         </ol>
         {!data.redirectUriIsHttps ? (
@@ -448,7 +453,7 @@ export function ImportFreshBooksPage() {
                     gap: 12,
                     alignItems: "flex-start",
                     padding: "10px 12px",
-                    border: `1px solid ${checked ? "var(--accent)" : "var(--border, #d5dbe1)"}`,
+                    border: `1px solid ${checked ? "var(--accent)" : "var(--border)"}`,
                     borderRadius: 8,
                     cursor: jobActive ? "default" : "pointer",
                   }}
@@ -804,7 +809,7 @@ function JobProgressView({ job }: { job: Job }) {
       style={{
         display: "grid",
         gap: 12,
-        borderTop: "1px solid var(--border, #e2e7ed)",
+        borderTop: "1px solid var(--border)",
         paddingTop: 14,
       }}
     >
@@ -828,7 +833,7 @@ function JobProgressView({ job }: { job: Job }) {
           style={{
             height: 8,
             borderRadius: 4,
-            background: "var(--surface-2, #eef1f5)",
+            background: "var(--surface-muted)",
             overflow: "hidden",
           }}
         >
@@ -836,7 +841,7 @@ function JobProgressView({ job }: { job: Job }) {
             style={{
               width: `${percent}%`,
               height: "100%",
-              background: job.status === "failed" ? "var(--red, #dc2626)" : "var(--accent)",
+              background: job.status === "failed" ? "var(--red)" : "var(--accent)",
               transition: "width 0.3s",
             }}
           />

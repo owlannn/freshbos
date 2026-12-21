@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { documentStyleForUpdate } from "../../shared/document-style";
 import { invalidDateMessage, isRealIsoDate, isRealIsoDay } from "../../shared/iso-date";
 import { lineTimeEntryIds } from "../../shared/line-time-entries";
 import {
@@ -11,10 +12,14 @@ import {
   isKnownCurrency,
   unknownCurrencyMessage,
 } from "../../shared/currencies";
-import { and, asc, desc, eq, getTableName, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableName, inArray, isNull, ne, sql } from "drizzle-orm";
 import type { SQL, SQLWrapper } from "drizzle-orm";
 import { transactionsMatchedTo, unmatchFromOthers } from "./bank-match-records";
-import { assertRecordDeletable, assertRecordUpdatable } from "./reconciliation-lock";
+import {
+  assertRecordDeletable,
+  assertRecordUpdatable,
+  dropOneWayTransfer,
+} from "./reconciliation-lock";
 import { assertDocumentNumberFree, nextDocumentNumber } from "./document-numbers";
 import {
   baselineItemInventory,
@@ -69,6 +74,7 @@ import {
   recurringExpenses,
   recurringProfiles,
   recurringRuns,
+  autobillRetries,
   retainers,
   sentEmails,
   serviceRates,
@@ -154,7 +160,7 @@ import {
   overpaymentInvoiceSourceId,
 } from "../../shared/credits";
 import { billLineCategory } from "../../shared/bill-category";
-import { validateResourceBody } from "./validation";
+import { isEntryStart, validateResourceBody } from "./validation";
 import {
   billPaymentMismatch,
   billPaymentProblem,
@@ -168,6 +174,7 @@ import {
   assertTransactionUnlocked,
 } from "./lock-date";
 import { setExpenseReceipt, syncInlineImageLinks } from "./files";
+import { proposalSectionsInput } from "../services/proposal-images";
 import { teamNames } from "./team-names";
 import { readdressClientDrafts, readdressForClient } from "./document-client";
 import {
@@ -175,6 +182,7 @@ import {
   flatProjectsWithoutTime,
   inTimeInvoiceRange,
   noRateAdvice,
+  projectCurrencyResolver,
   projectServiceAmounts,
   timeInvoiceRange,
   timeRateResolver,
@@ -189,16 +197,23 @@ import {
   retainerPeriodsWithUsage,
   syncTimeEntryRetainer,
 } from "./retainer-usage";
-import { monthlyProfitLoss, summarizeUnbilledTime } from "./reports";
+import { emptyUnbilledTime, monthlyProfitLoss, summarizeUnbilledTime } from "./reports";
 import { expenseCost, loadRecoverableExpenseTaxMinor } from "./income";
-import { transactionMatch } from "../services/reconciliation-service";
+import { bankTransactionListRow } from "../services/reconciliation-service";
 import {
   canonicalUncategorized,
   isUncategorizedName,
   UNCATEGORIZED_LABEL,
 } from "../../shared/uncategorized";
 import { entryHours, isFlatRateProject, normalizeBillingMethod } from "../../shared/time-rates";
-import { startEndToEntry, timeInvoiceFormat } from "../../shared/time-entry-times";
+import {
+  entryLocalStart,
+  entryStartMs,
+  isInstant,
+  startEndToEntry,
+  timeInvoiceFormat,
+  timerMinuteSeconds,
+} from "../../shared/time-entry-times";
 import { timeInvoiceLines } from "../../shared/time-invoice-lines";
 import { formatBusinessDate } from "../../shared/field-date-format";
 
@@ -214,7 +229,16 @@ const sumMoney = (values: number[]): number =>
 import { ensureDefaultChartOfAccounts } from "./chart-of-accounts";
 import { normalizeAccountType } from "./ledger";
 import { accountUsage, archiveBlocker, deleteBlocker, typeLocked } from "./chart-account-usage";
-import { accountRoleSummary, checkedAccountMapping, sameNameAccount } from "./account-mapping";
+import {
+  accountRoleSummary,
+  checkedAccountMapping,
+  isActiveTax,
+  loadChart,
+  resolveRoleAccounts,
+  sameNameAccount,
+  SUB_ACCOUNT_PREFIX,
+  uniqueTaxesByName,
+} from "./account-mapping";
 import { fiscalPeriod, fiscalStartOf, fiscalYearDates } from "../../shared/fiscal-year";
 import { splitExpenseTotal } from "../../shared/expense-tax";
 import {
@@ -313,6 +337,11 @@ export type ResourceWriteOptions = {
   actor?: ResourceActor | null;
   /** send_by_email: files to send with the email (the document's attachments). */
   emailAttachments?: Array<{ filename: string; mediaType: string; bytes: Uint8Array }>;
+  /**
+   * Internal recurring/retainer delivery: allows applying client credit to a freshly created
+   * invoice right before it is emailed and marked sent.
+   */
+  allowDraftInvoice?: boolean;
 };
 
 /** Error carrying an HTTP status for the route error handler (e.g. 409 for a refused delete). */
@@ -329,7 +358,7 @@ function auditStamp(actor: ResourceActor | null | undefined, nowIso: string) {
   };
 }
 
-const ALL_RESOURCE_NAMES = new Set<string>([
+export const ALL_RESOURCE_NAMES = new Set<string>([
   "clients",
   "clientContacts",
   "sentEmails",
@@ -409,14 +438,35 @@ export function stripCredentialKeys<T>(value: T): T {
   return out as T;
 }
 
-/** Description and default tax (tax1) of a service, kept in its rawJson. */
-function serviceExtras(rawJson: unknown): { description: string; tax1: string | null } {
+/** Description and default taxes (tax1, tax2) of a service, kept in its rawJson. */
+function serviceExtras(rawJson: unknown): {
+  description: string;
+  tax1: string | null;
+  tax2: string | null;
+} {
   const raw = isRecord(rawJson) ? rawJson : {};
-  return { description: str(raw.description) ?? "", tax1: str(raw.tax1) };
+  return {
+    description: str(raw.description) ?? "",
+    tax1: str(raw.tax1),
+    tax2: str(raw.tax2),
+  };
 }
 
 function withSafeRaw<T extends { rawJson?: unknown }>(row: T): T {
   return { ...row, rawJson: stripCredentialKeys(row.rawJson ?? {}) };
+}
+
+/**
+ * A bank account as every reader gets it. One added by hand before its balance could be left out was
+ * saved with 0.00, in the column and in raw_json, whether or not that was entered. Nothing tells that
+ * zero from a real one, so it reads as unknown. A feed's zero, or a statement's, is real.
+ */
+function bankConnectionRow(row: typeof bankConnections.$inferSelect) {
+  const safe = withSafeRaw(row);
+  if (!isRecord(safe.rawJson) || safe.rawJson.provider === "simplefin") return safe;
+  const { balance: addedWith, ...rawJson } = safe.rawJson;
+  if (addedWith === undefined || Number(addedWith) !== 0 || Number(row.balance) !== 0) return safe;
+  return { ...safe, balance: null, rawJson };
 }
 
 /** A client language from a request: a supported document language code, or the cleaned value as sent. */
@@ -443,7 +493,7 @@ function mappedAccountFromBody(
   body: Record<string, unknown>,
   type: "expense" | "liability",
 ): string | null | undefined {
-  const value = body.accountSourceId ?? body.account_source_id;
+  const value = body.accountSourceId !== undefined ? body.accountSourceId : body.account_source_id;
   if (value === undefined) return undefined;
   try {
     return checkedAccountMapping(db, value, type);
@@ -467,6 +517,12 @@ function str(value: unknown): string | null {
   if (value === undefined || value === null) return null;
   const s = String(value).trim();
   return s.length > 0 ? s : null;
+}
+
+/** An id in an update, under either name: undefined when it's left out, null when it's cleared. */
+function sentId(body: Record<string, unknown>, key: string, alias: string) {
+  const value = body[key] !== undefined ? body[key] : body[alias];
+  return value === undefined ? undefined : str(value);
 }
 
 function num(value: unknown): number {
@@ -562,29 +618,39 @@ export function discountCopied(doc: {
 }
 
 /** A document line, as fields for a copy of it: amounts, taxes and the saved item it sells. */
-function lineCopied(l: Record<string, unknown>): Record<string, unknown> {
+function lineCopied(
+  l: Record<string, unknown>,
+  opts: { keepProject?: boolean } = {},
+): Record<string, unknown> {
   const raw = isRecord(l.rawJson) ? l.rawJson : {};
   const itemSourceId = str(l.itemSourceId ?? l.itemid ?? raw.itemid);
+  const projectSourceId = opts.keepProject
+    ? str(l.projectSourceId ?? l.project_id ?? raw.project_id ?? raw.projectSourceId)
+    : null;
   return {
     name: l.name,
     description: l.description,
     qty: l.quantity ?? l.qty ?? 1,
     unitCost: l.unitCostAmount ?? l.unitCost ?? 0,
     taxName1: l.taxName1,
-    taxRate1: l.taxRate1,
+    taxRate1: l.taxRate1 ?? raw.taxRate1 ?? raw.taxPercent1 ?? raw.tax_rate_1,
     taxName2: l.taxName2,
-    taxRate2: l.taxRate2,
-    compoundedTax: l.compoundedTax,
+    taxRate2: l.taxRate2 ?? raw.taxRate2 ?? raw.taxPercent2 ?? raw.tax_rate_2,
+    compoundedTax: l.compoundedTax ?? raw.compoundedTax ?? raw.compounded_tax,
     ...(itemSourceId ? { itemSourceId } : {}),
+    ...(projectSourceId ? { projectSourceId, project_id: projectSourceId } : {}),
   };
 }
 
 /** A document's lines, as fields for a copy of it. A late fee is left out: it was charged for that
  *  document being paid late, and the copy gets its own if it is paid late. */
-function linesCopied(lines: unknown): Record<string, unknown>[] {
+function linesCopied(
+  lines: unknown,
+  opts: { keepProject?: boolean } = {},
+): Record<string, unknown>[] {
   return (Array.isArray(lines) ? lines : [])
     .filter((l): l is Record<string, unknown> => isRecord(l) && !isLateFeeLine(l))
-    .map(lineCopied);
+    .map((l) => lineCopied(l, opts));
 }
 
 /** A document's payment schedule, as fields for a duplicate issued on `toDate` (see copiedSchedule). */
@@ -860,7 +926,7 @@ function projectBudgetSeconds(body: Body): number | null {
 /**
  * The sales taxes on an other-income entry, from a request body: a list of `{ name, percent,
  * amount }` (FreshBooks' shape). The amount is the tax included in the entry's amount. Entries
- * with no tax amount are dropped; anything else that isn't a list is refused.
+ * with no tax amount are dropped unless named (a 0% tax); anything else that isn't a list is refused.
  */
 function otherIncomeTaxesFromBody(
   value: unknown,
@@ -877,7 +943,8 @@ function otherIncomeTaxesFromBody(
     if (!Number.isFinite(amount) || amount < 0)
       throw httpError(400, "A tax amount must be zero or more");
     assertCentsAmount(rawAmount, currency);
-    if (minorOf(amount, currency) === 0) continue;
+    // A named tax at 0% is kept (zero-rated sales count in the Sales Tax Summary, #970).
+    if (minorOf(amount, currency) === 0 && str(t.name ?? t.taxName) === null) continue;
     const rate = str(t.percent ?? t.rate ?? t.taxPercent);
     if (rate !== null && !(Number.isFinite(Number(rate)) && Number(rate) >= 0))
       throw httpError(400, "A tax rate must be a number of percent, zero or more");
@@ -907,6 +974,58 @@ function otherIncomeClientFromBody(db: DatabaseClient, body: Body): string | nul
     .get();
   if (!client || client.vis === 1) throw httpError(400, "That client doesn't exist");
   return id;
+}
+
+/**
+ * Refuses a tax name another active tax already has, without regard to case or spaces (#970):
+ * reports, tax payments and account mapping find a tax by its name, so two active taxes with one
+ * name would be mixed up. Soft-archived/deleted taxes free their name for reuse (#998).
+ */
+function assertUniqueTaxName(db: DatabaseClient, name: string | null, exceptSourceId?: string) {
+  const key = (name ?? "").trim().toLowerCase();
+  if (!key) return;
+  const clash = db
+    .select({ sourceId: taxes.sourceId, name: taxes.name, visibilityState: taxes.visibilityState })
+    .from(taxes)
+    .all()
+    .find(
+      (t) =>
+        isActiveTax(t) &&
+        t.sourceId !== exceptSourceId &&
+        (t.name ?? "").trim().toLowerCase() === key,
+    );
+  if (clash) throw httpError(400, `A tax named "${clash.name?.trim()}" already exists`);
+}
+
+/**
+ * Finds or creates a liability sub-account named after a new tax under Sales Taxes Payable (#998),
+ * returning its `sub:<id>` mapping key (or null when the chart has no active Sales Tax parent).
+ */
+function ensureTaxSubAccount(
+  db: DatabaseClient,
+  name: string,
+  currencyCode: string,
+): string | null {
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  ensureDefaultChartOfAccounts(db, currencyCode);
+  const chart = loadChart(db);
+  const parentId = resolveRoleAccounts(chart).salesTax.accountSourceId;
+  if (!parentId) return null;
+  const parent = chart.find((a) => a.sourceId === parentId && !a.archived);
+  if (!parent) return null;
+  const key = trimmed.toLowerCase();
+  const existingSub = chart.find(
+    (a) =>
+      a.parentSourceId === parent.sourceId && !a.archived && a.name.trim().toLowerCase() === key,
+  );
+  if (existingSub) return existingSub.sourceId;
+  const created = createTypedResource(db, "journalEntrySubAccounts", {
+    parentAccountSourceId: parent.sourceId,
+    name: trimmed,
+    currencyCode,
+  }) as { sourceId?: string } | undefined;
+  return created?.sourceId ? `${SUB_ACCOUNT_PREFIX}${created.sourceId}` : null;
 }
 
 /** Refuses sales tax larger than the amount it is part of (which would book negative income). */
@@ -1079,41 +1198,214 @@ function assertInvoiceProject(
   }
 }
 
+/** Raw JSON stored on a credit note line: keeps `project_id` like invoice lines for Profitability (#1006). */
+function creditNoteLineRaw(l: NormalizedLineItem): Record<string, unknown> {
+  return {
+    ...l,
+    ...(l.projectSourceId ? { project_id: l.projectSourceId } : {}),
+  };
+}
+
+/**
+ * Refuses (400) assigning a credit note line to a missing/deleted project, another client's
+ * project, or a project whose billing currency differs from the credit note's currency (#1006).
+ * Projects already on the credit note's lines stay valid during edits.
+ */
+function assertCreditNoteLineProjects(
+  db: DatabaseClient,
+  lines: ReadonlyArray<{ projectSourceId: string | null }>,
+  clientSourceId: string | null,
+  currency: string,
+  existingProjectIds?: ReadonlySet<string>,
+): void {
+  const wanted = new Set<string>();
+  for (const l of lines) {
+    if (!l.projectSourceId) continue;
+    if (existingProjectIds?.has(l.projectSourceId)) continue;
+    wanted.add(l.projectSourceId);
+  }
+  if (wanted.size === 0) return;
+  const currencyOf = projectCurrencyResolver(db);
+  const targetCurrency = currency.toUpperCase();
+  for (const pid of wanted) {
+    const row = db
+      .select({
+        sourceId: projects.sourceId,
+        clientSourceId: projects.clientSourceId,
+        active: projects.active,
+        internal: projects.internal,
+        rawJson: projects.rawJson,
+      })
+      .from(projects)
+      .where(eq(projects.sourceId, pid))
+      .get();
+    if (!row || projectVisibility(row) === 1) {
+      throw httpError(400, "Project not found. Choose one of this client's projects.");
+    }
+    if (row.internal || !clientSourceId || row.clientSourceId !== clientSourceId) {
+      throw httpError(
+        400,
+        "That project belongs to another client. Choose one of this credit note's client's projects.",
+      );
+    }
+    const projCurrency = currencyOf(row).toUpperCase();
+    if (projCurrency !== targetCurrency) {
+      throw httpError(
+        400,
+        `That project bills in ${projCurrency}, not ${targetCurrency}. Choose a project in ${targetCurrency}.`,
+      );
+    }
+  }
+}
+
+function isValidProjectForCreditNote(
+  db: DatabaseClient,
+  projectSourceId: string | null,
+  clientSourceId: string | null,
+  currency: string,
+): boolean {
+  if (!projectSourceId || !clientSourceId) return false;
+  const row = db
+    .select({
+      clientSourceId: projects.clientSourceId,
+      active: projects.active,
+      internal: projects.internal,
+      rawJson: projects.rawJson,
+    })
+    .from(projects)
+    .where(eq(projects.sourceId, projectSourceId))
+    .get();
+  if (!row || row.internal || projectVisibility(row) === 1) return false;
+  if (row.clientSourceId !== clientSourceId) return false;
+  return projectCurrencyResolver(db)(row).toUpperCase() === currency.toUpperCase();
+}
+
 function fbTimestamp(date = new Date()): string {
   return date.toISOString().replace("T", " ").slice(0, 19);
 }
 
+/**
+ * A recurring template read from the API has its lines as `linesJson`: sent back that way, they are
+ * its lines, as `lines` are (#834). Before, they were ignored and an active 0.00 template saved.
+ */
+function linesJsonAlias(resource: ResourceName, body: Body): Body {
+  if (resource !== "recurringProfiles" || body.lines !== undefined) return body;
+  const sent = body.linesJson ?? body.lines_json;
+  if (sent === undefined || sent === null) return body;
+  let lines: unknown = sent;
+  if (typeof sent === "string") {
+    try {
+      lines = JSON.parse(sent);
+    } catch {
+      lines = null;
+    }
+  }
+  if (!Array.isArray(lines)) throw new Error("linesJson must be a list of lines");
+  return { ...body, lines };
+}
+
+const WRAPPER_KEYS = [
+  "client",
+  "invoice",
+  "estimate",
+  "payment",
+  "expense",
+  "category",
+  "item",
+  "tax",
+  "project",
+  "service",
+  "service_rate",
+  "task",
+  "time_entry",
+  "bill",
+  "billPayment",
+  "bill_payment",
+  "bill_vendor",
+  "vendor",
+  "credit_note",
+  "creditNote",
+  "otherIncome",
+  "other_income",
+  "profile",
+  "retainer",
+  "journal_entry_account",
+  "journal_entry_detail",
+  "manual_journal_entry",
+] as const;
+
+export const VISIBILITY_STATE_KEYS = ["visibilityState", "visibility_state", "vis_state"] as const;
+export type CanonicalVisibilityState = 0 | 1 | 2;
+
+const VISIBILITY_STATE_ERROR = "visibilityState must be 0, 1, or 2";
+
+/**
+ * Parses a visibility state from an update body: only canonical 0, 1, or 2 (or exact strings
+ * "0", "1", "2") are accepted. Booleans, padded or leading-zero strings, floats and out-of-range
+ * values are rejected with 400.
+ */
+export function parseVisibilityState(value: unknown): CanonicalVisibilityState {
+  if (value === 0 || value === "0") return 0;
+  if (value === 1 || value === "1") return 1;
+  if (value === 2 || value === "2") return 2;
+  throw httpError(400, VISIBILITY_STATE_ERROR);
+}
+
+/**
+ * Validates and normalizes `visibilityState`, `visibility_state`, and `vis_state` across a request
+ * body (and any nested resource wrapper object that `unwrapBody` flattens). Rejects non-canonical
+ * values or conflicting alias fields with 400, and canonicalizes to a single numeric
+ * `visibilityState` field when present.
+ */
+export function normalizeVisibilityFields(rawBody: Body): {
+  body: Body;
+  visibilityState: CanonicalVisibilityState | undefined;
+} {
+  let found: CanonicalVisibilityState | undefined;
+  let sawAny = false;
+  const readFrom = (obj: Body): boolean => {
+    let localFound = false;
+    for (const key of VISIBILITY_STATE_KEYS) {
+      if (obj[key] === undefined) continue;
+      localFound = true;
+      sawAny = true;
+      const parsed = parseVisibilityState(obj[key]);
+      if (found !== undefined && found !== parsed) {
+        throw httpError(400, "visibilityState, visibility_state, and vis_state must match");
+      }
+      found = parsed;
+    }
+    return localFound;
+  };
+
+  readFrom(rawBody);
+  const touchedWrappers: string[] = [];
+  for (const key of WRAPPER_KEYS) {
+    if (isRecord(rawBody[key]) && readFrom(rawBody[key] as Body)) {
+      touchedWrappers.push(key);
+    }
+  }
+
+  if (!sawAny || found === undefined) {
+    return { body: rawBody, visibilityState: undefined };
+  }
+
+  const next: Body = { ...rawBody };
+  delete next.visibility_state;
+  delete next.vis_state;
+  next.visibilityState = found;
+  for (const key of touchedWrappers) {
+    const inner: Body = { ...(rawBody[key] as Body) };
+    delete inner.visibility_state;
+    delete inner.vis_state;
+    inner.visibilityState = found;
+    next[key] = inner;
+  }
+  return { body: next, visibilityState: found };
+}
+
 function unwrapBody(body: Body): Body {
-  const wrapperKeys = [
-    "client",
-    "invoice",
-    "estimate",
-    "payment",
-    "expense",
-    "category",
-    "item",
-    "tax",
-    "project",
-    "service",
-    "service_rate",
-    "task",
-    "time_entry",
-    "bill",
-    "billPayment",
-    "bill_payment",
-    "bill_vendor",
-    "vendor",
-    "credit_note",
-    "creditNote",
-    "otherIncome",
-    "other_income",
-    "profile",
-    "retainer",
-    "journal_entry_account",
-    "journal_entry_detail",
-    "manual_journal_entry",
-  ];
-  for (const key of wrapperKeys) {
+  for (const key of WRAPPER_KEYS) {
     if (isRecord(body[key])) {
       return { ...body, ...(body[key] as Body) };
     }
@@ -1202,6 +1494,7 @@ export function projectTimeTotals(
   const seconds = sql`coalesce(${timeEntries.duration}, ${raw("$.duration")}, 0)`;
   const billed = sql`coalesce(${timeEntries.billed}, ${raw("$.billed")}, 0)`;
   const billable = sql`coalesce(${timeEntries.billable}, ${raw("$.billable")}, 1)`;
+  const notActiveTimer = sql`not (coalesce(${timeEntries.isLogged}, 1) = 0 and coalesce(${timeEntries.activeTimer}, 0) <> 0)`;
   const rows = db
     .select({
       project,
@@ -1213,8 +1506,8 @@ export function projectTimeTotals(
     .from(timeEntries)
     .where(
       projectSourceId
-        ? sql`${project} = ${projectSourceId}`
-        : sql`${project} is not null and ${project} != ''`,
+        ? sql`${project} = ${projectSourceId} and ${notActiveTimer}`
+        : sql`${project} is not null and ${project} != '' and ${notActiveTimer}`,
     )
     .groupBy(project)
     .all();
@@ -1270,61 +1563,137 @@ function ownerSql(
   return parts.length ? and(...parts) : undefined;
 }
 
-function matchesQuery(row: Record<string, unknown>, query?: string): boolean {
+const DOCUMENT_NUMBER_KEYS = new Set([
+  "invoiceNumber",
+  "estimateNumber",
+  "creditNumber",
+  "billNumber",
+  "profileNumber",
+  "sourceNumber",
+  "poNumber",
+  "accountNumber",
+  "subAccountNumber",
+]);
+
+const PRIMARY_NAME_KEYS = [
+  "organization",
+  "firstName",
+  "lastName",
+  "email",
+  "name",
+  "title",
+  "vendor",
+  "sourceName",
+  "accountName",
+];
+
+const SEARCHABLE_KEYS = [
+  "sourceId",
+  "organization",
+  "firstName",
+  "lastName",
+  "email",
+  "phone",
+  "busPhone",
+  "mobPhone",
+  "invoiceNumber",
+  "estimateNumber",
+  "creditNumber",
+  "billNumber",
+  "profileNumber",
+  "sourceNumber",
+  "description",
+  "notes",
+  "note",
+  "terms",
+  "poNumber",
+  "vendor",
+  "name",
+  "accountName",
+  "accountNumber",
+  "subAccountName",
+  "subAccountNumber",
+  "title",
+  "category",
+  "categoryName",
+  "sourceName",
+  "sku",
+  "type",
+  "status",
+  "displayStatus",
+  "v3Status",
+  "uiStatus",
+  "paymentStatus",
+  "amount",
+  "currencyCode",
+  "institutionName",
+  "merchant",
+  "originalFilename",
+  "toEmail",
+  "subject",
+];
+
+/** When a search starts with `#` (e.g. `#0000008`), return the trimmed text after `#` for document numbers (#1093). */
+export function stripLeadingHash(query: string): string {
+  const q = query.trim().toLowerCase();
+  if (!q.startsWith("#")) return "";
+  return q.slice(1).trim();
+}
+
+export function matchesQuery(row: Record<string, unknown>, query?: string): boolean {
   if (!query || !query.trim()) return true;
   const q = query.trim().toLowerCase();
-  const searchableKeys = [
-    "sourceId",
-    "organization",
-    "firstName",
-    "lastName",
-    "email",
-    "phone",
-    "busPhone",
-    "mobPhone",
-    "invoiceNumber",
-    "estimateNumber",
-    "creditNumber",
-    "billNumber",
-    "profileNumber",
-    "sourceNumber",
-    "description",
-    "notes",
-    "note",
-    "terms",
-    "poNumber",
-    "vendor",
-    "name",
-    "accountName",
-    "accountNumber",
-    "subAccountName",
-    "subAccountNumber",
-    "title",
-    "category",
-    "categoryName",
-    "sourceName",
-    "sku",
-    "type",
-    "status",
-    "displayStatus",
-    "v3Status",
-    "uiStatus",
-    "paymentStatus",
-    "amount",
-    "currencyCode",
-    "institutionName",
-    "merchant",
-    "originalFilename",
-    "toEmail",
-    "subject",
-  ];
-  for (const key of searchableKeys) {
+  const numQuery = stripLeadingHash(q);
+  for (const key of SEARCHABLE_KEYS) {
     const val = row[key];
-    if (val !== undefined && val !== null && String(val).toLowerCase().includes(q)) {
-      return true;
-    }
+    if (val === undefined || val === null) continue;
+    const text = String(val).toLowerCase();
+    if (text.includes(q)) return true;
+    if (numQuery && DOCUMENT_NUMBER_KEYS.has(key) && text.includes(numQuery)) return true;
   }
   return false;
+}
+
+/**
+ * Relevance tier for a search match (lower ranks first, preserving recency within each tier, #1093):
+ * 0 = exact document number or primary name/email match,
+ * 1 = prefix match on a document number or primary name/email,
+ * 2 = substring match elsewhere.
+ */
+export function rankSearchMatch(row: Record<string, unknown>, query: string): number {
+  const q = query.trim().toLowerCase();
+  if (!q) return 2;
+  const numQuery = stripLeadingHash(q);
+  const docTerms = numQuery ? [q, numQuery] : [q];
+  let best = 2;
+
+  const check = (val: unknown, terms: string[]) => {
+    if (val === undefined || val === null) return;
+    const text = String(val).trim().toLowerCase();
+    if (!text) return;
+    for (const t of terms) {
+      if (text === t) {
+        best = 0;
+        return;
+      }
+      if (best > 1 && text.startsWith(t)) best = 1;
+    }
+  };
+
+  for (const key of DOCUMENT_NUMBER_KEYS) {
+    check(row[key], docTerms);
+    if (best === 0) return 0;
+  }
+  for (const key of PRIMARY_NAME_KEYS) {
+    check(row[key], [q]);
+    if (best === 0) return 0;
+  }
+  const full = [row.firstName, row.lastName]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .map((v) => v.trim())
+    .join(" ");
+  if (full) check(full, [q]);
+  return best;
 }
 
 function applyCommonFilters<T extends Record<string, unknown>>(
@@ -1332,7 +1701,7 @@ function applyCommonFilters<T extends Record<string, unknown>>(
   query?: string,
   opts?: ListResourcesOptions,
 ): T[] {
-  return rows.filter((row) => {
+  const filtered = rows.filter((row) => {
     const vis = row.visibilityState as number | null | undefined;
     const active = row.active as boolean | null | undefined;
     if (!matchesVisibility(vis, opts, active)) return false;
@@ -1375,6 +1744,10 @@ function applyCommonFilters<T extends Record<string, unknown>>(
     }
     return matchesQuery(row, query);
   });
+  if (query && query.trim()) {
+    return [...filtered].sort((a, b) => rankSearchMatch(a, query) - rankSearchMatch(b, query));
+  }
+  return filtered;
 }
 
 function formatInvoiceRow(
@@ -1597,6 +1970,8 @@ function rowDate(row: Record<string, unknown>): string | null {
   for (const key of [
     "date",
     "createDate",
+    // A time entry's day: its start in the business timezone.
+    "localStartedAt",
     "startedAt",
     "startDate",
     "issueDate",
@@ -1683,6 +2058,8 @@ export type ListPageScope = {
 /** Rows read per statement while a filtered page is filled (doubling up to PAGE_CHUNK_MAX). */
 const PAGE_CHUNK = 250;
 const PAGE_CHUNK_MAX = 4000;
+/** Sent emails carry their bodies: read fewer at a time. */
+const SENT_EMAIL_CHUNK = 200;
 
 /**
  * Where the last filtered page stopped: `matched` rows of the list were found in its first `read`
@@ -1722,7 +2099,7 @@ export function listPageFromSql(
   scope?: ListPageScope,
 ): Array<Record<string, unknown>> | undefined {
   if (opts?.limit === undefined || opts.limit === null) return undefined;
-  if (opts.entitySourceId) return undefined;
+  if (opts.entitySourceId && resource !== "sentEmails") return undefined;
   const q = query?.trim() || undefined;
   const status = opts.status && opts.status !== "all" ? opts.status : undefined;
   const limit = Math.max(0, Math.floor(Number(opts.limit)) || 0);
@@ -1735,11 +2112,14 @@ export function listPageFromSql(
   };
   const baseCurrency = () => loadReportBusinessInfo(db).baseCurrency;
   // Read `limit` rows from `offset` in the list's order, and format them as the list does.
+  // `filter`: the list's own filters, run on every row read (instead of only the search and status).
   const page = <R>(
     read: (limit: number, offset: number) => R[],
     format: (rows: R[]) => Array<Record<string, unknown>>,
+    filter?: (rows: Array<Record<string, unknown>>) => Array<Record<string, unknown>>,
+    maxChunk = PAGE_CHUNK_MAX,
   ): Array<Record<string, unknown>> => {
-    if (!q && !status && !scope) return format(read(limit, offset));
+    if (!q && !status && !scope && !filter) return format(read(limit, offset));
     const want = offset + limit;
     // A whole list is read a page per call (src/server/rpc.ts callDbList): the next page goes on
     // from where the last one stopped, not from the start.
@@ -1765,12 +2145,13 @@ export function listPageFromSql(
     let matched = resume?.matched ?? 0;
     let at = resume?.read ?? 0;
     const out: Array<Record<string, unknown>> = [];
-    let chunk = PAGE_CHUNK;
+    let chunk = Math.min(PAGE_CHUNK, maxChunk);
     while (matched < want) {
       const rows = read(chunk, at);
       const formatted = format(rows);
       let kept = formatted;
-      if (q || status) kept = applyCommonFilters(kept, q, { visibilityState: "all", status });
+      if (filter) kept = filter(kept);
+      else if (q || status) kept = applyCommonFilters(kept, q, { visibilityState: "all", status });
       if (scope) kept = scope.keep(kept);
       const keep = new Set(kept);
       let used = 0;
@@ -1783,7 +2164,7 @@ export function listPageFromSql(
       }
       at += used;
       if (rows.length < chunk) break;
-      chunk = Math.min(chunk * 2, PAGE_CHUNK_MAX);
+      chunk = Math.min(chunk * 2, maxChunk);
     }
     scan.last = { key, changes, at: now, matched, read: at };
     return out;
@@ -1804,13 +2185,14 @@ export function listPageFromSql(
         status ? invoiceStatusSql(status) : null,
         scope?.clientAccess ? clientAccessSql(invoices.clientSourceId, scope.clientAccess) : null,
       ]);
+      const rank = invoiceSearchRankSql(q);
       return page(
         (n, skip) =>
           db
             .select()
             .from(invoices)
             .where(filter)
-            .orderBy(desc(invoices.createDate), desc(invoices.id))
+            .orderBy(...(rank ? [rank] : []), desc(invoices.createDate), desc(invoices.id))
             .limit(n)
             .offset(skip)
             .all(),
@@ -1861,7 +2243,12 @@ export function listPageFromSql(
           : null,
         opts.projectSourceId ? eq(timeEntries.projectSourceId, opts.projectSourceId) : null,
         opts.invoiceSourceId ? eq(timeEntries.invoiceSourceId, opts.invoiceSourceId) : null,
-        ...dateRangeSql(timeEntries.startedAt, from, to),
+        // The entry's day is its local start, as rowDate reads it.
+        ...dateRangeSql(
+          sql`coalesce(nullif(${timeEntries.localStartedAt}, ''), ${timeEntries.startedAt})`,
+          from,
+          to,
+        ),
         timeEntrySearchSql(q),
         // The status is worked out from the entry's flags (formatTimeEntryRow).
         status ? timeEntryStatusSql(status) : null,
@@ -1885,6 +2272,28 @@ export function listPageFromSql(
             .offset(skip)
             .all(),
         (rows) => rows.map((r) => formatTimeEntryRow(r, names)),
+      );
+    }
+    case "sentEmails": {
+      // A long mail history (bodies included) is read a chunk at a time, never whole (#899). The
+      // client, document and project narrow in SQL; the list's own filters decide (listResources).
+      const filter = ownerSql(opts, {
+        client: sentEmails.clientSourceId,
+        entity: sentEmails.entitySourceId,
+      });
+      return page(
+        (n, skip) =>
+          db
+            .select()
+            .from(sentEmails)
+            .where(filter)
+            .orderBy(desc(sentEmails.sentAt), desc(sentEmails.id))
+            .limit(n)
+            .offset(skip)
+            .all(),
+        (rows) => rows as Array<Record<string, unknown>>,
+        (rows) => applyCommonFilters(rows, q, { ...opts, visibilityState: "all" }),
+        SENT_EMAIL_CHUNK,
       );
     }
     default:
@@ -1965,10 +2374,47 @@ function invoiceStatusSql(status: string): SQL {
  * when the search could match a value the list works out (a default status or the base
  * currency) or isn't plain ASCII (SQLite's lower() only folds ASCII).
  */
+function invoiceSearchRankSql(query: string | undefined): SQL | null {
+  const q = query?.trim().toLowerCase();
+  if (!q || !/^[ -~]+$/.test(q)) return null;
+  const numQ = stripLeadingHash(q);
+  const docCols = [invoices.invoiceNumber, invoices.poNumber];
+  const nameCols = [
+    invoices.organization,
+    invoices.firstName,
+    invoices.lastName,
+    sql`trim(coalesce(${invoices.firstName}, '') || ' ' || coalesce(${invoices.lastName}, ''))`,
+  ];
+  const exactDoc = docCols.flatMap((c) =>
+    numQ
+      ? [
+          sql`lower(trim(coalesce(${c}, ''))) = ${q}`,
+          sql`lower(trim(coalesce(${c}, ''))) = ${numQ}`,
+        ]
+      : [sql`lower(trim(coalesce(${c}, ''))) = ${q}`],
+  );
+  const prefixDoc = docCols.flatMap((c) =>
+    numQ
+      ? [
+          sql`instr(lower(trim(coalesce(${c}, ''))), ${q}) = 1`,
+          sql`instr(lower(trim(coalesce(${c}, ''))), ${numQ}) = 1`,
+        ]
+      : [sql`instr(lower(trim(coalesce(${c}, ''))), ${q}) = 1`],
+  );
+  const exactName = nameCols.map((c) => sql`lower(trim(coalesce(${c}, ''))) = ${q}`);
+  const prefixName = nameCols.map((c) => sql`instr(lower(trim(coalesce(${c}, ''))), ${q}) = 1`);
+  return sql`case
+    when ${sql.join([...exactDoc, ...exactName], sql` or `)} then 0
+    when ${sql.join([...prefixDoc, ...prefixName], sql` or `)} then 1
+    else 2
+  end`;
+}
+
 function invoiceSearchSql(query: string | undefined, baseCurrency: string): SQL | null {
   const q = query?.trim().toLowerCase();
   if (!q) return null;
   if (!/^[ -~]+$/.test(q)) return null;
+  const numQ = stripLeadingHash(q);
   const derived = ["draft", "sent", "paid", "partial", "unpaid", baseCurrency.toLowerCase()];
   if (derived.some((v) => v.includes(q))) return null;
   const columns = [
@@ -1991,6 +2437,12 @@ function invoiceSearchSql(query: string | undefined, baseCurrency: string): SQL 
   const any = sql.join(
     [
       ...columns.map((c) => sql`instr(lower(coalesce(${c}, '')), ${q}) > 0`),
+      ...(numQ
+        ? [
+            sql`instr(lower(coalesce(${invoices.invoiceNumber}, '')), ${numQ}) > 0`,
+            sql`instr(lower(coalesce(${invoices.poNumber}, '')), ${numQ}) > 0`,
+          ]
+        : []),
       // The list shows the amount with two decimals.
       sql`instr(printf('%.2f', coalesce(${invoices.amount}, 0)), ${q}) > 0`,
     ],
@@ -2038,18 +2490,33 @@ function formatInvoicesForList(
   });
 }
 
-/** These time entries as the time entry list shows them, in the order of `ids`. */
+/**
+ * These time entries as the time entry list shows them, in the order of `ids`. Their invoices'
+ * numbers are only for members who can open Invoices.
+ */
 export function timeEntryListRowsByIds(
   db: DatabaseClient,
   ids: string[],
+  showInvoiceNumbers: boolean,
 ): Array<Record<string, unknown>> {
   if (ids.length === 0) return [];
   const found = db.select().from(timeEntries).where(inJsonArray(timeEntries.sourceId, ids)).all();
   const byId = new Map(found.map((r) => [r.sourceId, r]));
   const names = timeEntryNames(db);
+  const invoiceIds = showInvoiceNumbers ? found.flatMap((r) => r.invoiceSourceId ?? []) : [];
+  const invoiceNumbers = new Map(
+    db
+      .select({ sourceId: invoices.sourceId, number: invoices.invoiceNumber })
+      .from(invoices)
+      .where(inJsonArray(invoices.sourceId, invoiceIds))
+      .all()
+      .map((i) => [i.sourceId, i.number]),
+  );
   return ids.flatMap((id) => {
     const r = byId.get(id);
-    return r ? [formatTimeEntryRow(r, names)] : [];
+    if (!r) return [];
+    const invoiceNumber = invoiceNumbers.get(r.invoiceSourceId ?? "") ?? null;
+    return [{ ...formatTimeEntryRow(r, names), invoiceNumber }];
   });
 }
 
@@ -2086,7 +2553,7 @@ function formatTimeEntryRow(
     clientSourceId,
     ...names({ ...r, clientSourceId }),
     title: r.note || "Time Entry",
-    issueDate: r.startedAt ? r.startedAt.slice(0, 10) : null,
+    issueDate: (r.localStartedAt || r.startedAt)?.slice(0, 10) ?? null,
     startDate: r.startedAt,
     status: r.billed
       ? "billed"
@@ -2422,9 +2889,12 @@ function listResourcesUnpaged(
     case "taxes": {
       const rows = db.select().from(taxes).orderBy(asc(taxes.name), asc(taxes.id)).all();
       const recoverableDefault = loadReportBusinessInfo(db).expenseTaxRecoverable;
+      // Deleted/archived taxes (visibilityState 1) stay hidden from pickers unless asked for (#998).
+      const taxOpts = opts?.includeArchived ? { ...opts, includeDeleted: true } : opts;
       return applyCommonFilters(
         rows.map((r) => ({
           ...r,
+          visibilityState: r.visibilityState ?? 0,
           title: r.name,
           sourceNumber: r.number,
           rate: r.amount,
@@ -2432,7 +2902,7 @@ function listResourcesUnpaged(
           recoverableDefault,
         })),
         query,
-        { ...opts, visibilityState: "all" },
+        taxOpts,
       );
     }
 
@@ -2806,6 +3276,18 @@ function listResourcesUnpaged(
           .all()
           .map((r) => [r.profile, r.last] as const),
       );
+      // Invoices it issued with an AutoPay retry still to run: pausing doesn't stop those (#842).
+      const pendingRetries = new Map<string, number>();
+      for (const r of db
+        .select({ profile: recurringRuns.profileSourceId })
+        .from(recurringRuns)
+        .innerJoin(
+          autobillRetries,
+          eq(autobillRetries.invoiceSourceId, recurringRuns.invoiceSourceId),
+        )
+        .where(inArray(autobillRetries.status, ["scheduled", "running"]))
+        .all())
+        pendingRetries.set(r.profile, (pendingRetries.get(r.profile) ?? 0) + 1);
       return applyCommonFilters(
         rows.map((r) => ({
           ...r,
@@ -2814,6 +3296,7 @@ function listResourcesUnpaged(
           issueDate: r.createDate,
           dueDate: r.nextDate,
           lastIssueDate: lastIssued.get(r.sourceId) ?? null,
+          pendingAutoPayRetries: pendingRetries.get(r.sourceId) ?? 0,
         })),
         query,
         opts,
@@ -2843,7 +3326,7 @@ function listResourcesUnpaged(
     case "bankConnections": {
       const rows = db.select().from(bankConnections).orderBy(asc(bankConnections.id)).all();
       return applyCommonFilters(
-        rows.map(withSafeRaw).map((r) => ({
+        rows.map(bankConnectionRow).map((r) => ({
           ...r,
           title: r.accountName || r.institutionName,
           amount: r.balance,
@@ -2860,17 +3343,7 @@ function listResourcesUnpaged(
         .orderBy(desc(bankTransactions.date), desc(bankTransactions.id))
         .all();
       return applyCommonFilters(
-        rows.map((r) => ({
-          ...r,
-          title: r.merchant || r.description,
-          issueDate: r.date,
-          // How a line matched to something other than an expense is accounted for, by name
-          // ("Transfer to Savings · Example Bank", "Owner's equity"), for Banking's Matched cell.
-          matchLabel:
-            r.status === "matched" && !r.matchedExpenseSourceId
-              ? (transactionMatch(db, r)?.label ?? null)
-              : null,
-        })),
+        rows.map((r) => bankTransactionListRow(db, r)),
         query,
         { ...opts, visibilityState: "all" },
       );
@@ -3324,14 +3797,16 @@ export function getResource(db: DatabaseClient, resource: ResourceName, sourceId
         .from(bankConnections)
         .where(eq(bankConnections.sourceId, sourceId))
         .get();
-      return row ? withSafeRaw(row) : undefined;
+      return row ? bankConnectionRow(row) : undefined;
     }
-    case "bankTransactions":
-      return db
+    case "bankTransactions": {
+      const row = db
         .select()
         .from(bankTransactions)
         .where(eq(bankTransactions.sourceId, sourceId))
         .get();
+      return row ? bankTransactionListRow(db, row) : undefined;
+    }
     // Never fall back to some other record when the ID is not found: callers use
     // getResource as an existence check before writing.
     case "users": {
@@ -3395,7 +3870,23 @@ export type DashboardOptions = {
   year?: number;
   /** Client Access: only records of clients this allows are counted (records with no client pass). */
   allowClient?: ((clientSourceId: string | null) => boolean) | null;
+  /**
+   * Which figures the member may see (the routes their permissions open); a figure left out is
+   * empty. Default: all of them.
+   */
+  sees?: Partial<Record<DashboardSource, boolean>>;
 };
+
+export type DashboardSource =
+  | "clients"
+  | "invoices"
+  | "estimates"
+  | "payments"
+  | "expenses"
+  | "profitAndLoss"
+  | "unbilledTime"
+  | "bankConnections"
+  | "resources";
 
 /**
  * Every dashboard widget in one call, in one currency: counts and totals, outstanding/overdue with
@@ -3410,6 +3901,9 @@ export function summarizeDashboard(
   const baseCurrency = biz.baseCurrency;
   const currency = (requestedCurrency?.trim() || baseCurrency).toUpperCase();
   const today = businessToday(biz);
+  const sees = (source: DashboardSource) => options.sees?.[source] !== false;
+  /** The rows of a source the member may see, or none. */
+  const ifSees = <T>(source: DashboardSource, rows: () => T[]): T[] => (sees(source) ? rows() : []);
   const selectedYear = options.year && Number.isInteger(options.year) ? options.year : undefined;
   // Years are fiscal years (identified by the year they start in), so the widgets follow Settings → fiscal year end.
   // The same fiscal year as the reports, its start day included (shared/fiscal-year.ts).
@@ -3424,36 +3918,40 @@ export function summarizeDashboard(
 
   // Only the columns the widgets use: whole rows (their raw and settings JSON) cost seconds in
   // large books.
-  const activeClients = db
-    .select({ sourceId: clients.sourceId })
-    .from(clients)
-    .where(sql`coalesce(${clients.visibilityState}, 0) not in (1, 2)`)
-    .all()
-    .filter((c) => !options.allowClient || options.allowClient(c.sourceId));
+  const activeClients = ifSees("clients", () =>
+    db
+      .select({ sourceId: clients.sourceId })
+      .from(clients)
+      .where(sql`coalesce(${clients.visibilityState}, 0) not in (1, 2)`)
+      .all()
+      .filter((c) => !options.allowClient || options.allowClient(c.sourceId)),
+  );
 
   // Every invoice that isn't deleted, read once: the active ones (not archived) for the counts, and
   // for what clients owe, and what was invoiced and paid, archived ones too
   // (src/shared/receivables.ts): archiving only tidies the list.
-  const undeletedInvoices = db
-    .select({
-      sourceId: invoices.sourceId,
-      clientSourceId: invoices.clientSourceId,
-      visibilityState: invoices.visibilityState,
-      status: invoices.status,
-      v3Status: invoices.v3Status,
-      displayStatus: invoices.displayStatus,
-      paymentStatus: invoices.paymentStatus,
-      outstanding: invoices.outstanding,
-      amount: invoices.amount,
-      paidAmount: invoices.paidAmount,
-      currencyCode: invoices.currencyCode,
-      dueDate: invoices.dueDate,
-      createDate: invoices.createDate,
-    })
-    .from(invoices)
-    .where(sql`coalesce(${invoices.visibilityState}, 0) <> 1`)
-    .all()
-    .filter((r) => !options.allowClient || options.allowClient(r.clientSourceId ?? null));
+  const undeletedInvoices = ifSees("invoices", () =>
+    db
+      .select({
+        sourceId: invoices.sourceId,
+        clientSourceId: invoices.clientSourceId,
+        visibilityState: invoices.visibilityState,
+        status: invoices.status,
+        v3Status: invoices.v3Status,
+        displayStatus: invoices.displayStatus,
+        paymentStatus: invoices.paymentStatus,
+        outstanding: invoices.outstanding,
+        amount: invoices.amount,
+        paidAmount: invoices.paidAmount,
+        currencyCode: invoices.currencyCode,
+        dueDate: invoices.dueDate,
+        createDate: invoices.createDate,
+      })
+      .from(invoices)
+      .where(sql`coalesce(${invoices.visibilityState}, 0) <> 1`)
+      .all()
+      .filter((r) => !options.allowClient || options.allowClient(r.clientSourceId ?? null)),
+  );
   const activeInvoices = undeletedInvoices.filter((r) => (r.visibilityState ?? 0) !== 2);
   const issuedInvoices = undeletedInvoices.filter((r) => isReceivableInvoice(r));
   const owedInvoices = issuedInvoices.filter((r) => receivableBalance(r) > 0);
@@ -3464,27 +3962,31 @@ export function summarizeDashboard(
       defaultCurrency: baseCurrency,
     });
 
-  const activeEstimates = db
-    .select({
-      clientSourceId: estimates.clientSourceId,
-      currencyCode: estimates.currencyCode,
-      amount: estimates.amount,
-    })
-    .from(estimates)
-    .where(sql`coalesce(${estimates.visibilityState}, 0) not in (1, 2)`)
-    .all()
-    .filter((r) => !options.allowClient || options.allowClient(r.clientSourceId ?? null));
+  const activeEstimates = ifSees("estimates", () =>
+    db
+      .select({
+        clientSourceId: estimates.clientSourceId,
+        currencyCode: estimates.currencyCode,
+        amount: estimates.amount,
+      })
+      .from(estimates)
+      .where(sql`coalesce(${estimates.visibilityState}, 0) not in (1, 2)`)
+      .all()
+      .filter((r) => !options.allowClient || options.allowClient(r.clientSourceId ?? null)),
+  );
 
-  const activePayments = db
-    .select({
-      clientSourceId: payments.clientSourceId,
-      currencyCode: payments.currencyCode,
-      amount: payments.amount,
-    })
-    .from(payments)
-    .where(sql`coalesce(${payments.visibilityState}, 0) not in (1, 2)`)
-    .all()
-    .filter((r) => !options.allowClient || options.allowClient(r.clientSourceId ?? null));
+  const activePayments = ifSees("payments", () =>
+    db
+      .select({
+        clientSourceId: payments.clientSourceId,
+        currencyCode: payments.currencyCode,
+        amount: payments.amount,
+      })
+      .from(payments)
+      .where(sql`coalesce(${payments.visibilityState}, 0) not in (1, 2)`)
+      .all()
+      .filter((r) => !options.allowClient || options.allowClient(r.clientSourceId ?? null)),
+  );
 
   // Expenses: one rule for every expense figure here (expenses.total, byCurrency.expensesTotal and
   // Spending, #660), the Spending widget's: archived ones still count, as in the Expense Report and
@@ -3493,19 +3995,27 @@ export function summarizeDashboard(
   // Loss widget's Total Expenses.
   const curOf = (c: string | null | undefined) => (c || baseCurrency).toUpperCase();
   const recoverableTaxMinor = loadRecoverableExpenseTaxMinor(db, biz.expenseTaxRecoverable);
-  const undeletedExpenses = db
-    .select({
-      sourceId: expenses.sourceId,
-      clientSourceId: expenses.clientSourceId,
-      currencyCode: expenses.currencyCode,
-      amount: expenses.amount,
-      date: expenses.date,
-      categorySourceId: expenses.categorySourceId,
-    })
-    .from(expenses)
-    .where(sql`coalesce(${expenses.visibilityState}, 0) <> 1`)
-    .all()
-    .filter((r) => !options.allowClient || options.allowClient(r.clientSourceId ?? null));
+  // Personal expenses tracked on a mixed card or account are excluded from Dashboard Spending,
+  // matching FreshBooks and Profit & Loss (#1008).
+  const undeletedExpenses = ifSees("expenses", () =>
+    db
+      .select({
+        sourceId: expenses.sourceId,
+        clientSourceId: expenses.clientSourceId,
+        currencyCode: expenses.currencyCode,
+        amount: expenses.amount,
+        date: expenses.date,
+        categorySourceId: expenses.categorySourceId,
+        isPersonal: expenses.isPersonal,
+      })
+      .from(expenses)
+      .where(sql`coalesce(${expenses.visibilityState}, 0) <> 1`)
+      .all()
+      .filter(
+        (r) =>
+          !r.isPersonal && (!options.allowClient || options.allowClient(r.clientSourceId ?? null)),
+      ),
+  );
   const periodExpensesAll = undeletedExpenses
     .filter((e) => inSelectedYear(e.date))
     .map((e) => ({
@@ -3615,8 +4125,10 @@ export function summarizeDashboard(
   // the cash side includes refunds of sales credit notes at their net (#213) and leaves out
   // overpayments. It sums the whole business's books, so it's empty for a member whose Client
   // Access hides clients (as the Profit and Loss report is refused for them).
-  const pnlThisYear = options.allowClient ? [] : monthlyProfitLoss(db, thisYear, currency);
-  const pnlLastYear = options.allowClient ? [] : monthlyProfitLoss(db, thisYear - 1, currency);
+  // Empty too for a member who can't run the Profit and Loss report.
+  const showPnl = !options.allowClient && sees("profitAndLoss");
+  const pnlThisYear = showPnl ? monthlyProfitLoss(db, thisYear, currency) : [];
+  const pnlLastYear = showPnl ? monthlyProfitLoss(db, thisYear - 1, currency) : [];
 
   // Top Spending Categories in selected currency
   const categories = db.select().from(expenseCategories).all();
@@ -3655,14 +4167,18 @@ export function summarizeDashboard(
     }));
 
   // Unbilled Time: the same figure (and rate rule) as the dashboard card and the reports.
-  const unbilledTime = summarizeUnbilledTime(
-    db,
-    options.allowClient
-      ? { year: selectedYear, currency, allowClient: options.allowClient }
-      : { year: selectedYear, currency },
-  );
+  const unbilledTime = sees("unbilledTime")
+    ? summarizeUnbilledTime(
+        db,
+        options.allowClient
+          ? { year: selectedYear, currency, allowClient: options.allowClient }
+          : { year: selectedYear, currency },
+      )
+    : emptyUnbilledTime(db, currency);
 
-  const bankConnectionsRows = db.select().from(bankConnections).all().map(withSafeRaw);
+  const bankConnectionsRows = ifSees("bankConnections", () =>
+    db.select().from(bankConnections).all().map(bankConnectionRow),
+  );
 
   return {
     currency,
@@ -3697,14 +4213,16 @@ export function summarizeDashboard(
     spendingByCategory,
     unbilledTime,
     bankConnections: bankConnectionsRows,
-    resources: db
-      .select({
-        endpointId: sourceRecords.endpointId,
-        count: sql<number>`count(*)`,
-      })
-      .from(sourceRecords)
-      .groupBy(sourceRecords.endpointId)
-      .all(),
+    resources: ifSees("resources", () =>
+      db
+        .select({
+          endpointId: sourceRecords.endpointId,
+          count: sql<number>`count(*)`,
+        })
+        .from(sourceRecords)
+        .groupBy(sourceRecords.endpointId)
+        .all(),
+    ),
   };
 }
 
@@ -3725,7 +4243,7 @@ function randomSlugSuffix(): string {
  * record for good and its audit history never mixes two records. The highest id handed out is kept
  * in app_meta (`source_id_high_water:<table>`); ids already in use are unchanged.
  */
-function nextNumericSourceId(db: DatabaseClient, table: { sourceId: unknown }): string {
+export function nextNumericSourceId(db: DatabaseClient, table: { sourceId: unknown }): string {
   const row = db
     .select({ max: sql<number>`max(cast(${table.sourceId as never} as integer))` })
     .from(table as never)
@@ -4067,7 +4585,17 @@ const DISCOUNT_KEYS = [
  */
 function compoundTaxes(db: DatabaseClient): (taxName: string) => boolean {
   return compoundTaxLookup(
-    db.select({ name: taxes.name, compound: taxes.compound }).from(taxes).all(),
+    uniqueTaxesByName(
+      db
+        .select({
+          id: taxes.id,
+          name: taxes.name,
+          compound: taxes.compound,
+          visibilityState: taxes.visibilityState,
+        })
+        .from(taxes)
+        .all(),
+    ),
   );
 }
 
@@ -4564,7 +5092,7 @@ function linkedOverpaymentCredit(db: DatabaseClient, invoiceSourceId: string) {
 }
 
 /** How much of a credit was applied to invoices (per invoice) and refunded, in minor units. */
-function creditUsage(db: DatabaseClient, cn: typeof creditNotes.$inferSelect) {
+export function creditUsage(db: DatabaseClient, cn: typeof creditNotes.$inferSelect) {
   const pays = db
     .select({ invoiceSourceId: payments.invoiceSourceId, amount: payments.amount })
     .from(payments)
@@ -4584,7 +5112,9 @@ function creditUsage(db: DatabaseClient, cn: typeof creditNotes.$inferSelect) {
     (s, r) => s + toMinor(num(r.amount), 3),
     0,
   );
-  return { appliedMinor, refundedMinor, usedMinor: appliedMinor + refundedMinor, appliedByInvoice };
+  const usedMinor = appliedMinor + refundedMinor;
+  const remainingMinor = Math.max(0, toThousandths(cn.amount) - usedMinor);
+  return { appliedMinor, refundedMinor, usedMinor, remainingMinor, appliedByInvoice };
 }
 
 /**
@@ -4913,10 +5443,13 @@ export function recomputeClientBalances(db: DatabaseClient, clientSourceId: stri
  * A flat-rate project billed in full, recorded on the project (#660): the currency it was billed in,
  * the price it was billed at, and when. Set once flat-rate billing in the project's currency (its
  * client's) brings what it billed to the price; kept when the project moves or its client's
- * currency changes (the earlier billing still billed the work); cleared when the price changes
- * (Edit Project), when Bill it again bills it (then set again by that invoice), and when the
- * invoices that billed it no longer add up to it (deleted). A project recomputed for the first time
- * since #660 is worked out once from what it billed (flatProjectBilling's earlier rule).
+ * currency changes (the earlier billing still billed the work); cleared when the price changes and
+ * it was billed in the project's current currency (then set again if that billing reaches the new
+ * price), and when Bill it again bills it (then set again by that invoice). Billed in full in another
+ * currency, a new price keeps it. It only counts while the invoices in its currency still add up to
+ * its price (flatProjectBilling), so deleting them takes it off and restoring them puts it back. A
+ * project recomputed for the first time since #660 is worked out once from what it billed
+ * (flatProjectBilling's earlier rule).
  */
 function billedInFullMark(
   db: DatabaseClient,
@@ -4939,8 +5472,12 @@ function billedInFullMark(
   const billedIn = (code: string) => billedByCurrency.get(code.toUpperCase()) ?? 0;
   const now = new Date().toISOString();
   let mark = isBilledInFullMark(raw.billed_in_full) ? raw.billed_in_full : null;
-  // Its invoices were deleted: no longer billed in full.
-  if (mark && billedIn(mark.currency) < toThousandths(mark.price)) mark = null;
+  // Its invoices were deleted: it doesn't count (flatProjectBilling) until they're restored, unless
+  // billing in the project's currency now reaches the price.
+  const active = (m: { currency: string; price: string }) =>
+    billedIn(m.currency) >= toThousandths(m.price);
+  if (mark && !active(mark) && billedIn(currency) >= price)
+    mark = { currency, price: fromThousandths(price), at: now };
   if (!mark && raw.billed_in_full === undefined) {
     // First recompute since #660: what the earlier rule said.
     const was = flatProjectBilling(
@@ -5053,7 +5590,9 @@ export function recomputeProjectTotals(db: DatabaseClient, projectSourceId: stri
   }
   const billedAmount = fromThousandths(billedMinor);
 
-  const billableEntries = entries.filter((e) => e.billable !== false);
+  const billableEntries = entries.filter(
+    (e) => e.billable !== false && !(e.activeTimer && e.isLogged === false),
+  );
   const billedEntries = billableEntries.filter((e) => e.billed);
   const flat = isFlatRateProject(proj);
   const billedStatus = flat
@@ -5208,6 +5747,18 @@ function linkTimeEntriesToInvoice(
     if (te.projectSourceId) touched.add(te.projectSourceId);
   }
   return touched;
+}
+
+/**
+ * Refuses (409) to archive a deleted invoice: an archived one counts in the books, so archiving
+ * would bring it back without restore's checks (its time, expenses and estimate billed elsewhere).
+ */
+function assertInvoiceNotDeleted(existing: Record<string, unknown>): void {
+  if (Number(existing.visibilityState ?? 0) === 1)
+    throw httpError(
+      409,
+      `Invoice ${String(existing.invoiceNumber || existing.sourceId)} was deleted, so it can't be archived. Restore it first.`,
+    );
 }
 
 /**
@@ -5666,14 +6217,30 @@ function billMoneyFromBody(
   const billScale = moneyScale(currency);
   const toMinor = (v: number) => toMinorAt(v, billScale);
   const fromMinor = (m: number) => fromMinorAt(m, billScale);
-  const configured = db.select({ name: taxes.name, amount: taxes.amount }).from(taxes).all();
+  const allConfigured = uniqueTaxesByName(
+    db
+      .select({
+        id: taxes.id,
+        name: taxes.name,
+        amount: taxes.amount,
+        visibilityState: taxes.visibilityState,
+      })
+      .from(taxes)
+      .all(),
+  );
+  const configured = allConfigured.filter(isActiveTax);
   const taxFields = (
     subtotalMinor: number,
     taxMinor: number,
     requested: { name: string | null; percent: string | null },
   ): Record<string, unknown> => {
     if (taxMinor <= 0) return {};
-    const picked = pickBillTax(configured, subtotalMinor, taxMinor, requested);
+    const picked = pickBillTax(
+      requested.name ? allConfigured : configured,
+      subtotalMinor,
+      taxMinor,
+      requested,
+    );
     if ("choices" in picked)
       throw Object.assign(
         httpError(400, `Choose which tax this is: ${picked.choices.join(", ")}`),
@@ -5694,7 +6261,7 @@ function billMoneyFromBody(
   const who = (label: string) => (label === "The" ? "The line" : label);
   const configuredRate = (name: string | null) =>
     name
-      ? (configured.find((t) => t.name?.trim().toLowerCase() === name.toLowerCase())?.amount ??
+      ? (allConfigured.find((t) => t.name?.trim().toLowerCase() === name.toLowerCase())?.amount ??
         null)
       : null;
   type LineTax = {
@@ -5764,9 +6331,10 @@ function billMoneyFromBody(
     let first: string | null = null;
     charged.forEach((t, i) => {
       // An unnamed second tax is matched among the taxes other than the first.
+      const pool = t.name ? allConfigured : configured;
       const choices = first
-        ? configured.filter((c) => c.name?.trim().toLowerCase() !== first!.toLowerCase())
-        : configured;
+        ? pool.filter((c) => c.name?.trim().toLowerCase() !== first!.toLowerCase())
+        : pool;
       const picked = pickBillTax(choices, t.baseMinor, t.minor, {
         name: t.name,
         percent: t.percent,
@@ -6239,6 +6807,9 @@ function assertOnlinePaymentEdit(
   if (invoice && invoice !== str(existing.invoiceSourceId)) changed.push("invoice");
   const client = str(body.clientSourceId ?? body.clientid);
   if (client && client !== str(existing.clientSourceId)) changed.push("client");
+  const { visibilityState: requestedVis } = normalizeVisibilityFields(body);
+  if (requestedVis !== undefined && requestedVis !== Number(existing.visibilityState ?? 0))
+    changed.push("visibility state");
   if (changed.length === 0) return;
   const list =
     changed.length === 1
@@ -6425,7 +6996,9 @@ function expenseAmounts(
         ? toMinor(entered) - (compoundAt !== i ? otherMinor : 0)
         : toMinor(entered) + (compoundAt === i ? otherMinor : 0);
       amount = fromMinor(
-        Math.round(taxInclusive ? (baseMinor * rate) / (100 + rate) : (baseMinor * rate) / 100),
+        taxInclusive
+          ? Math.round((baseMinor * rate) / (100 + rate))
+          : percentOfMinor(baseMinor, rate),
       );
     } else {
       amount = 0;
@@ -6939,8 +7512,7 @@ function proposalFromBody(
   db: DatabaseClient,
   body: Body,
 ): { isProposal: boolean; sections: ProposalSection[] } | undefined {
-  const sectionsInput =
-    body.proposalSections ?? body.proposal_sections ?? body.proposalSectionsJson;
+  const sectionsInput = proposalSectionsInput(body);
   const typeGiven =
     body.documentType !== undefined ||
     body.isProposal !== undefined ||
@@ -6998,7 +7570,7 @@ function createTypedResourceImpl(
   rawBody: Body,
   options: ResourceWriteOptions,
 ) {
-  let body = unwrapBody(rawBody);
+  let body = linesJsonAlias(resource, unwrapBody(rawBody));
   const actor = options.actor ?? null;
   const nowIso = new Date().toISOString();
   const nowFb = fbTimestamp();
@@ -7721,7 +8293,7 @@ function createTypedResourceImpl(
           { details: { code: "balance_changed", outstanding: fmt2(invOutstanding, currency) } },
         );
       }
-      const creditRemaining = cn ? round2(num(cn.remainingAmount ?? cn.amount), currency) : null;
+      const creditRemaining = cn ? fromMinor(creditUsage(db, cn).remainingMinor, 3) : null;
       if (defaultFromCredit && !cn) checkedPaymentAmount(body.amount, currency);
       if (cn && creditRemaining !== null && defaultFromCredit) {
         const owed = invOutstanding ?? creditRemaining;
@@ -7755,7 +8327,7 @@ function createTypedResourceImpl(
       }
       if (cn) {
         assertCreditDatedBy(cn, dateVal, "applied");
-        const remaining = round2(num(cn.remainingAmount ?? cn.amount), currency);
+        const remaining = creditRemaining ?? 0;
         if (amountVal > remaining)
           throw httpError(400, `The credit only has ${fmt2(remaining, currency)} remaining`);
         if (invOutstanding !== null && amountVal > invOutstanding) {
@@ -7900,6 +8472,7 @@ function createTypedResourceImpl(
       const taxAmt1 = amounts.taxes[0].amount;
       const taxAmt2 = amounts.taxes[1].amount;
 
+      const isPersonal = Boolean(body.isPersonal ?? body.is_personal ?? false);
       const rawJson = {
         id: numId,
         expenseid: numId,
@@ -7917,6 +8490,7 @@ function createTypedResourceImpl(
         billable,
         is_cogs: Boolean(catRow?.isCogs),
         isduplicate: false,
+        is_personal: isPersonal,
         from_bulk_import: fromBulkImport,
         has_receipt: false,
         include_receipt: false,
@@ -7959,6 +8533,7 @@ function createTypedResourceImpl(
           hasReceipt: false,
           isCogs: Boolean(catRow?.isCogs),
           isDuplicate: Boolean(body.isDuplicate ?? body.isduplicate ?? false),
+          isPersonal,
           fromBulkImport,
           updatedAt: nowFb,
           visibilityState: 0,
@@ -8031,6 +8606,8 @@ function createTypedResourceImpl(
       );
       const tax1 = str(body.tax1SourceId ?? body.tax1) ?? "0";
       const tax2 = str(body.tax2SourceId ?? body.tax2) ?? "0";
+      if (tax1 !== "0" && tax2 !== "0" && tax1 === tax2)
+        throw httpError(400, "Second default tax must be different from the first");
       const inventory = itemStockFromBody(body) ?? null;
       const rawJson = {
         id: numId,
@@ -8043,8 +8620,8 @@ function createTypedResourceImpl(
         inventory,
         low_stock_threshold: itemThresholdFromBody(body) ?? "0",
         sku: str(body.sku),
-        tax1: Number(tax1) || 0,
-        tax2: Number(tax2) || 0,
+        tax1: Number(tax1) || (tax1 === "0" ? 0 : tax1),
+        tax2: Number(tax2) || (tax2 === "0" ? 0 : tax2),
         updated: nowFb,
         vis_state: 0,
       };
@@ -8073,6 +8650,7 @@ function createTypedResourceImpl(
       const sourceId = nextNumericSourceId(db, taxes);
       const numId = Number(sourceId) || 0;
       const name = str(body.name ?? body.title) ?? "Tax";
+      assertUniqueTaxName(db, name);
       const amount = str(body.amount ?? body.rate ?? "0") ?? "0";
       const number = str(body.number ?? body.taxNumber);
       const compound = Boolean(body.compound ?? false);
@@ -8084,12 +8662,16 @@ function createTypedResourceImpl(
         amount,
         number,
         compound,
+        vis_state: 0,
         updated: nowFb,
       };
-      // Without a mapping, a new tax maps to the liability account with exactly its name.
+      // Without an explicit account, map to a same-name liability account if one exists, else
+      // create a liability sub-account under Sales Taxes Payable (#998).
       const requestedAccount = mappedAccountFromBody(db, body, "liability");
       const accountSourceId =
-        requestedAccount !== undefined ? requestedAccount : sameNameAccount(db, name, "liability");
+        requestedAccount !== undefined
+          ? requestedAccount
+          : (sameNameAccount(db, name, "liability") ?? ensureTaxSubAccount(db, name, baseCurrency));
       const recoverable = recoverableFromBody(body);
       db.insert(taxes)
         .values({
@@ -8101,6 +8683,7 @@ function createTypedResourceImpl(
           compound,
           accountSourceId: accountSourceId ?? null,
           recoverable: recoverable ?? null,
+          visibilityState: 0,
           updatedAt: nowFb,
           rawJson,
         })
@@ -8203,12 +8786,17 @@ function createTypedResourceImpl(
       const billable = Boolean(body.billable ?? true);
       const currency = str(body.currencyCode ?? body.currency_code) ?? baseCurrency;
       const rateVal = checkedFmt2(body.rate ?? body.amount ?? 0, currency);
+      const tax1 = str(body.tax1 ?? body.tax1SourceId ?? body.taxSourceId ?? body.tax_id);
+      const tax2 = str(body.tax2 ?? body.tax2SourceId ?? body.tax_2_source_id);
+      if (tax1 && tax2 && tax1 !== "0" && tax2 !== "0" && tax1 === tax2)
+        throw httpError(400, "Second default tax must be different from the first");
       const rawJson = {
         id: numId,
         business_id: businessSourceId,
         name,
         description: str(body.description) ?? "",
-        tax1: str(body.tax1 ?? body.taxSourceId ?? body.tax_id),
+        tax1: tax1 && tax1 !== "0" ? tax1 : null,
+        tax2: tax2 && tax2 !== "0" ? tax2 : null,
         billable,
         project_default: false,
         vis_state: 0,
@@ -8310,7 +8898,9 @@ function createTypedResourceImpl(
         projectClientOf(db, projectSourceId) ?? str(body.clientSourceId ?? body.client_id);
       const serviceSourceId = str(body.serviceSourceId ?? body.service_id);
       const taskSourceId = str(body.taskSourceId ?? body.task_id);
-      const duration = Math.round(num(body.duration ?? (body.hours ? num(body.hours) * 3600 : 0)));
+      const duration = savedDuration(
+        num(body.duration ?? (body.hours ? num(body.hours) * 3600 : 0)),
+      );
       const isLogged =
         body.isLogged !== undefined
           ? Boolean(body.isLogged)
@@ -8319,6 +8909,8 @@ function createTypedResourceImpl(
             : true;
       const activeTimer = Boolean(body.activeTimer ?? body.active_timer ?? !isLogged);
       const startedAt = str(body.startedAt ?? body.started_at ?? body.date) ?? nowIso;
+      assertEntryStart(startedAt);
+      const localStartedAt = entryLocalStart(startedAt, biz.timezone);
       const billable = Boolean(body.billable ?? true);
       const billed = Boolean(body.billed ?? false);
       const note = str(body.note ?? body.notes ?? body.description) ?? "";
@@ -8331,7 +8923,7 @@ function createTypedResourceImpl(
         is_logged: isLogged,
         started_at: startedAt,
         created_at: nowIso,
-        local_started_at: startedAt.replace(/Z$/, ""),
+        local_started_at: localStartedAt,
         local_timezone: biz.timezone,
         client_id: clientSourceId ? Number(clientSourceId) || clientSourceId : null,
         project_id: projectSourceId ? Number(projectSourceId) || projectSourceId : null,
@@ -8359,7 +8951,7 @@ function createTypedResourceImpl(
           taskSourceId,
           invoiceSourceId: str(body.invoiceSourceId ?? body.invoice_id),
           startedAt,
-          localStartedAt: startedAt.replace(/Z$/, ""),
+          localStartedAt,
           createdAt: nowIso,
           duration,
           note,
@@ -8524,6 +9116,14 @@ function createTypedResourceImpl(
       if (!name) throw httpError(400, "Enter the vendor name");
       const email = str(body.email ?? body.primary_contact_email);
       const phone = str(body.phone);
+      const defaultTax1 = str(body.defaultTax1 ?? body.default_tax1);
+      const defaultTax2 = str(body.defaultTax2 ?? body.default_tax2);
+      if (
+        defaultTax1 &&
+        defaultTax2 &&
+        defaultTax1.trim().toLowerCase() === defaultTax2.trim().toLowerCase()
+      )
+        throw httpError(400, "Second default tax must be different from the first");
       const rawJson = {
         id: Number(sourceId) || sourceId,
         vendorid: Number(sourceId) || sourceId,
@@ -8531,6 +9131,8 @@ function createTypedResourceImpl(
         name,
         primary_contact_email: email,
         phone,
+        default_tax1: defaultTax1,
+        default_tax2: defaultTax2,
         ...vendorDetails(body, {}),
         vis_state: 0,
       };
@@ -8540,6 +9142,8 @@ function createTypedResourceImpl(
           name,
           email,
           phone,
+          defaultTax1,
+          defaultTax2,
           visibilityState: 0,
           rawJson,
         })
@@ -8551,20 +9155,98 @@ function createTypedResourceImpl(
       // IDs are always generated server-side; client-supplied IDs are ignored.
       const sourceId = nextNumericSourceId(db, creditNotes);
       const numId = Number(sourceId) || 0;
-      const clientSourceId = str(body.clientSourceId ?? body.clientid ?? body.customerid);
+      const fromInvoiceId = str(
+        body.invoiceSourceId ?? body.invoice_source_id ?? body.fromInvoiceSourceId,
+      );
+      const sourceInvoice = fromInvoiceId
+        ? db.select().from(invoices).where(eq(invoices.sourceId, fromInvoiceId)).get()
+        : undefined;
+      if (fromInvoiceId && (!sourceInvoice || Number(sourceInvoice.visibilityState ?? 0) === 1)) {
+        throw httpError(404, "Invoice not found");
+      }
+      const requestedClient = str(body.clientSourceId ?? body.clientid ?? body.customerid);
+      if (
+        sourceInvoice &&
+        requestedClient &&
+        sourceInvoice.clientSourceId &&
+        requestedClient !== sourceInvoice.clientSourceId
+      ) {
+        throw httpError(400, "That invoice belongs to another client.");
+      }
+      const clientSourceId = requestedClient ?? sourceInvoice?.clientSourceId ?? null;
       const creditNumber = str(body.creditNumber ?? body.credit_number) ?? nextCreditNumber(db);
       const creditType = str(body.creditType ?? body.credit_type) ?? "goodwill";
-      const currency = str(body.currencyCode ?? body.currency_code) ?? baseCurrency;
+      const currency =
+        str(body.currencyCode ?? body.currency_code) ?? sourceInvoice?.currencyCode ?? baseCurrency;
+
+      // Creating a credit note from an invoice defaults each line's project from the source
+      // invoice line (or invoice-level project) when that project is valid for the client/currency.
+      let lineInputBody: Body = body;
+      if (sourceInvoice) {
+        const invRaw = isRecord(sourceInvoice.rawJson) ? sourceInvoice.rawJson : {};
+        const invProject = str(invRaw.project_id ?? invRaw.projectSourceId);
+        const srcLines = db
+          .select()
+          .from(invoiceLines)
+          .where(eq(invoiceLines.invoiceSourceId, sourceInvoice.sourceId))
+          .orderBy(asc(invoiceLines.position), asc(invoiceLines.id))
+          .all()
+          .filter((l) => !isLateFeeLine(l as unknown as Record<string, unknown>));
+        const defaultProjectFor = (
+          invLine: (typeof srcLines)[number] | undefined,
+        ): string | null => {
+          const lr = invLine && isRecord(invLine.rawJson) ? invLine.rawJson : {};
+          const candidate = str(lr.project_id ?? lr.projectSourceId) ?? invProject;
+          return isValidProjectForCreditNote(db, candidate, clientSourceId, currency)
+            ? candidate
+            : null;
+        };
+        if (!Array.isArray(body.lines) && body.amount === undefined && srcLines.length > 0) {
+          lineInputBody = {
+            ...body,
+            lines: srcLines.map((il) => {
+              const pid = defaultProjectFor(il);
+              const base = lineCopied(il as unknown as Record<string, unknown>);
+              return pid ? { ...base, projectSourceId: pid, project_id: pid } : base;
+            }),
+          };
+        } else if (Array.isArray(body.lines) && srcLines.length > 0) {
+          const byId = new Map(srcLines.map((il) => [il.sourceId, il]));
+          lineInputBody = {
+            ...body,
+            lines: (body.lines as Array<Record<string, unknown>>).map((l, idx) => {
+              if (!isRecord(l)) return l;
+              const explicit =
+                "projectSourceId" in l ||
+                "project_id" in l ||
+                (isRecord(l.rawJson) &&
+                  ("project_id" in l.rawJson || "projectSourceId" in l.rawJson));
+              if (explicit) return l;
+              const srcId = str(l.sourceLineId ?? l.invoiceLineSourceId);
+              const matched = (srcId ? byId.get(srcId) : undefined) ?? srcLines[idx];
+              const pid = defaultProjectFor(matched);
+              return pid ? { ...l, projectSourceId: pid, project_id: pid } : l;
+            }),
+          };
+        }
+      }
+
       const math = computeDocumentLinesAndTotals(
-        body,
+        lineInputBody,
         body.amount,
         compoundTaxes(db),
         true,
         currency,
       );
+      assertCreditNoteLineProjects(db, math.lines, clientSourceId, currency);
+      const storedLines = math.lines.map(creditNoteLineRaw);
       const amountVal = fmt2(math.totalAmount, currency);
       const dateVal = str(body.date ?? body.create_date ?? body.createDate) ?? today;
-      const description = str(body.description ?? body.notes) ?? "Credit Note";
+      const description =
+        str(body.description ?? body.notes) ??
+        (sourceInvoice
+          ? `Credit for Invoice #${sourceInvoice.invoiceNumber || sourceInvoice.sourceId}`
+          : "Credit Note");
 
       const rawJson = {
         id: numId,
@@ -8605,13 +9287,14 @@ function createTypedResourceImpl(
           displayStatus: "created",
           v3Status: "created",
           extArchive: 0,
-          linesJson: math.lines,
+          linesJson: storedLines,
           visibilityState: 0,
           rawJson,
         })
         .run();
 
-      for (const l of math.lines) {
+      for (let i = 0; i < math.lines.length; i++) {
+        const l = math.lines[i];
         db.insert(creditNoteLines)
           .values({
             creditNoteSourceId: sourceId,
@@ -8626,7 +9309,7 @@ function createTypedResourceImpl(
             taxAmount1: fmt2(l.taxAmount1, currency),
             taxName2: l.taxName2,
             taxAmount2: fmt2(l.taxAmount2, currency),
-            rawJson: l,
+            rawJson: storedLines[i],
           })
           .run();
       }
@@ -8784,6 +9467,7 @@ function createTypedResourceImpl(
                 Math.max(0, Math.round(num(body.dueOffsetDays ?? body.due_offset_days))),
               )
             : paymentTermsDaysFor(db, clientSourceId),
+        ...documentStyleFields(body),
         // Invoices from this template take online payments unless this is false (recurring.ts).
         ...onlinePaymentsRaw(body),
         ...templateOptionsRaw(body),
@@ -8932,13 +9616,18 @@ function createTypedResourceImpl(
       if (!parent) throw new Error("Parent account not found");
       const name = str(body.name ?? body.account_sub_name ?? body.title);
       if (!name) throw new Error("Sub-account name is required");
-      const siblingCount = db
-        .select({ id: journalEntrySubAccounts.id })
+      const siblingNumbers = db
+        .select({ number: journalEntrySubAccounts.subAccountNumber })
         .from(journalEntrySubAccounts)
         .where(eq(journalEntrySubAccounts.parentAccountSourceId, parent.sourceId))
-        .all().length;
+        .all()
+        .map((r) => r.number);
+      // Without a number of its own, the next one no sibling has: after a sub-account is removed
+      // the count is lower than the highest number, and count + 1 can be taken.
+      let nextNumber = siblingNumbers.length + 1;
+      while (siblingNumbers.some((n) => sameAccountNumber(n, String(nextNumber)))) nextNumber++;
       const subAccountNumber =
-        str(body.subAccountNumber ?? body.account_sub_number) ?? String(siblingCount + 1);
+        str(body.subAccountNumber ?? body.account_sub_number) ?? String(nextNumber);
       assertSubAccountNumberFree(db, parent.sourceId, subAccountNumber);
       const accountType =
         normalizeAccountType(parent.accountType) ??
@@ -9117,7 +9806,9 @@ function updateTypedResourceImpl(
   const existing = getResource(db, resource, sourceId) as Record<string, unknown> | undefined;
   if (!existing) return null;
 
-  let body = unwrapBody(rawBody);
+  const { body: normalizedBody, visibilityState: requestedVis } =
+    normalizeVisibilityFields(rawBody);
+  let body = linesJsonAlias(resource, unwrapBody(normalizedBody));
   assertRecordUpdatable(db, resource, sourceId, existing, body);
   const nowFb = fbTimestamp();
   const nowIso = new Date().toISOString();
@@ -9184,9 +9875,7 @@ function updateTypedResourceImpl(
           ? (clientLanguage(body.language) ?? (existing.language as string | null))
           : (existing.language as string | null);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       if (!organization && !firstName && !lastName && !email) {
         throw httpError(400, "A client needs a name, a company name or an email address.");
       }
@@ -9332,14 +10021,25 @@ function updateTypedResourceImpl(
       const discountAmount = math ? math.discountAmount : Math.abs(num(existing.discountTotal));
 
       const reqStatus = str(body.status ?? body.v3Status ?? body.displayStatus);
-      let displayStatus = (existing.displayStatus as string | null) ?? "draft";
+      // A deleted invoice reads "deleted" from formatInvoiceRow (#763); keep the stored status so
+      // restoring a deleted draft (or viewed invoice) by update doesn't turn it into sent.
+      const storedDisplayStatus =
+        Number(existing.visibilityState ?? 0) === 1
+          ? db
+              .select({ displayStatus: invoices.displayStatus })
+              .from(invoices)
+              .where(eq(invoices.sourceId, sourceId))
+              .get()?.displayStatus
+          : (existing.displayStatus as string | null);
+      // An import can leave it empty: then v3Status says whether it was a draft, as formatInvoiceRow reads it.
+      let displayStatus = storedDisplayStatus || (existing.v3Status === "draft" ? "draft" : "sent");
       if (reqStatus === "draft" || reqStatus === "1") displayStatus = "draft";
       else if (reqStatus === "sent" || reqStatus === "2") displayStatus = "sent";
       else if (reqStatus === "viewed" || reqStatus === "3") displayStatus = "viewed";
 
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
+        requestedVis !== undefined
+          ? requestedVis
           : ((existing.visibilityState as number | null) ?? 0);
 
       const style = documentStyleFields(body);
@@ -9399,7 +10099,7 @@ function updateTypedResourceImpl(
       const nextReminders = remindersFromBody(body);
       const nextLateFee = lateFeeFromBody(body, writingStoredAmounts() ? false : currency);
       const nextRaw: Record<string, unknown> = {
-        ...prevRaw,
+        ...documentStyleForUpdate(prevRaw, style),
         ...depositRaw(deposit),
         ...(nextReminders !== undefined ? { late_reminders: nextReminders } : {}),
         ...(nextLateFee !== undefined ? { late_fee: nextLateFee } : {}),
@@ -9435,7 +10135,6 @@ function updateTypedResourceImpl(
         display_status: displayStatus,
         vis_state: visibilityState,
         updated: nowFb,
-        ...style,
         ...(hasStyle ? { presentation } : {}),
         // When a draft is marked as sent (not emailed), so the invoice history can show it.
         ...(existing.displayStatus === "draft" && displayStatus !== "draft"
@@ -9586,11 +10285,13 @@ function updateTypedResourceImpl(
           if (!linkedBefore.has(id)) markExpenseInvoiced(db, id, sourceId);
       }
 
-      // Un-deleting by setting visibilityState bills its time and expenses again, as restore does.
-      const relinked =
-        Number(existing.visibilityState ?? 0) === 1 && visibilityState !== 1
-          ? relinkRestoredInvoice(db, sourceId)
-          : new Set<string>();
+      if (visibilityState === 2) assertInvoiceNotDeleted(existing);
+      // Un-deleting by setting visibilityState bills its estimate, time and expenses again, as
+      // restore does.
+      const restoringDeleted = Number(existing.visibilityState ?? 0) === 1 && visibilityState !== 1;
+      if (restoringDeleted && existing.estimateSourceId)
+        relinkConvertedEstimate(db, String(existing.estimateSourceId), sourceId);
+      const relinked = restoringDeleted ? relinkRestoredInvoice(db, sourceId) : new Set<string>();
       db.update(invoices)
         .set({
           clientSourceId,
@@ -9733,15 +10434,15 @@ function updateTypedResourceImpl(
         style,
       );
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
+        requestedVis !== undefined
+          ? requestedVis
           : ((existing.visibilityState as number | null) ?? 0);
 
       const deposit =
         depositFromBody(body, totalAmount, prevRaw, currency) ??
         depositKept(prevRaw, totalAmount, currency);
       const nextRaw: Record<string, unknown> = {
-        ...prevRaw,
+        ...documentStyleForUpdate(prevRaw, style),
         ...depositRaw(deposit),
         estimate_number: estimateNumber,
         customerid: clientSourceId ? Number(clientSourceId) || clientSourceId : prevRaw.customerid,
@@ -9762,7 +10463,6 @@ function updateTypedResourceImpl(
           body.description !== undefined ? (str(body.description) ?? "") : prevRaw.description,
         vis_state: visibilityState,
         updated: nowFb,
-        ...style,
         ...(hasStyle ? { presentation } : {}),
       };
       if (validUntil !== undefined) {
@@ -9954,6 +10654,10 @@ function updateTypedResourceImpl(
           },
           baseCurrency,
         ).clientSourceId;
+        // A payment can't be moved onto a draft invoice (#1018).
+        if (invoiceSourceId && invoiceSourceId !== previousInvoiceSourceId) {
+          assertInvoiceTakesPayments(db, { invoiceSourceId });
+        }
       } else if (invoiceSourceId) {
         const target = db
           .select()
@@ -9975,20 +10679,20 @@ function updateTypedResourceImpl(
           .where(eq(creditNotes.sourceId, String(existing.creditNoteSourceId)))
           .get();
         if (cn) assertCreditDatedBy(cn, dateVal, "applied");
-        const oldAmount = round2(num(existing.amount), currency);
-        const newAmount = round2(num(amountVal), currency);
-        if (cn && newAmount > oldAmount) {
-          const remaining = round2(num(cn.remainingAmount ?? cn.amount), currency);
-          if (newAmount - oldAmount > remaining)
-            throw httpError(400, `The credit only has ${fmt2(remaining, currency)} remaining`);
+        const increase = toThousandths(amountVal) - toThousandths(existing.amount as string);
+        if (cn && increase > 0) {
+          const { remainingMinor } = creditUsage(db, cn);
+          if (increase > remainingMinor)
+            throw httpError(
+              400,
+              `The credit only has ${fmt2(fromMinor(remainingMinor, 3), currency)} remaining`,
+            );
           const inv = invoiceSourceId
             ? db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get()
             : null;
           if (inv) {
-            const outstanding = round2(
-              num(formatInvoiceRow(inv, [], undefined, baseCurrency).outstanding),
-            );
-            if (newAmount - oldAmount > outstanding)
+            const outstanding = formatInvoiceRow(inv, [], undefined, baseCurrency).outstanding;
+            if (increase > toThousandths(outstanding))
               throw httpError(
                 400,
                 `The invoice only has ${fmt2(outstanding, currency)} outstanding`,
@@ -10005,8 +10709,8 @@ function updateTypedResourceImpl(
           excludePaymentSourceId: sourceId,
         });
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
+        requestedVis !== undefined
+          ? requestedVis
           : ((existing.visibilityState as number | null) ?? 0);
       if (Number(existing.visibilityState ?? 0) === 1 && visibilityState !== 1)
         assertPaymentRestorable(db, {
@@ -10119,9 +10823,13 @@ function updateTypedResourceImpl(
         (body.isDuplicate ?? body.isduplicate) !== undefined
           ? Boolean(body.isDuplicate ?? body.isduplicate)
           : Boolean(existing.isDuplicate);
+      const isPersonal =
+        (body.isPersonal ?? body.is_personal) !== undefined
+          ? Boolean(body.isPersonal ?? body.is_personal)
+          : Boolean(existing.isPersonal);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
+        requestedVis !== undefined
+          ? requestedVis
           : ((existing.visibilityState as number | null) ?? 0);
       if (Number(existing.visibilityState ?? 0) === 1 && visibilityState !== 1) {
         const problem = expensePaidAsBillProblem(db, existing);
@@ -10285,6 +10993,7 @@ function updateTypedResourceImpl(
         status,
         markup_percent: markupPercent,
         isduplicate: isDuplicate,
+        is_personal: isPersonal,
         vis_state: visibilityState,
         updated: nowFb,
       };
@@ -10312,6 +11021,7 @@ function updateTypedResourceImpl(
           status,
           markupPercent,
           isDuplicate,
+          isPersonal,
           visibilityState,
           ...(compounded !== undefined ? { compoundedTax: compounded } : {}),
           updatedAt: nowFb,
@@ -10342,8 +11052,8 @@ function updateTypedResourceImpl(
           ? checkedCategoryName(db, body.category ?? body.name ?? body.title, sourceId)
           : (existing.category as string | null);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
+        requestedVis !== undefined
+          ? requestedVis
           : ((existing.visibilityState as number | null) ?? 0);
       if (![0, 2].includes(visibilityState))
         throw httpError(400, "visibilityState must be 0 (shown) or 2 (hidden)");
@@ -10394,6 +11104,8 @@ function updateTypedResourceImpl(
         tax2In !== undefined
           ? (str(tax2In) ?? "0")
           : ((existing.tax2SourceId as string | null) ?? "0");
+      if (tax1 !== "0" && tax2 !== "0" && tax1 === tax2)
+        throw httpError(400, "Second default tax must be different from the first");
       const quantity =
         (body.quantity ?? body.qty) !== undefined
           ? str(body.quantity ?? body.qty)
@@ -10411,9 +11123,7 @@ function updateTypedResourceImpl(
             )
           : (existing.unitCostAmount as string | null);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
 
       const stockIn = itemStockFromBody(body);
       const inventory =
@@ -10459,6 +11169,20 @@ function updateTypedResourceImpl(
         (body.name ?? body.title) !== undefined
           ? str(body.name ?? body.title)
           : (existing.name as string | null);
+      const prevVis = Number(existing.visibilityState ?? 0);
+      const visibilityState = requestedVis !== undefined ? requestedVis : prevVis;
+      const restoring = prevVis !== 0 && visibilityState === 0;
+      // Only a new name (or restoring an archived tax) is checked: an install that already has two
+      // taxes of one name can still edit their rates (and rename one of them to tell them apart).
+      if (
+        (visibilityState === 0 &&
+          (name ?? "").trim().toLowerCase() !==
+            String(existing.name ?? "")
+              .trim()
+              .toLowerCase()) ||
+        restoring
+      )
+        assertUniqueTaxName(db, name, sourceId);
       const amount =
         (body.amount ?? body.rate) !== undefined
           ? str(body.amount ?? body.rate)
@@ -10469,7 +11193,15 @@ function updateTypedResourceImpl(
           : (existing.number as string | null);
       const compound =
         body.compound !== undefined ? Boolean(body.compound) : Boolean(existing.compound);
-      const nextRaw = { ...prevRaw, name, amount, number, compound, updated: nowFb };
+      const nextRaw = {
+        ...prevRaw,
+        name,
+        amount,
+        number,
+        compound,
+        vis_state: visibilityState,
+        updated: nowFb,
+      };
       const accountSourceId = mappedAccountFromBody(db, body, "liability");
       const recoverable = recoverableFromBody(body);
       db.update(taxes)
@@ -10478,6 +11210,7 @@ function updateTypedResourceImpl(
           amount,
           number,
           compound,
+          visibilityState,
           ...(accountSourceId !== undefined ? { accountSourceId } : {}),
           ...(recoverable !== undefined ? { recoverable } : {}),
           updatedAt: nowFb,
@@ -10542,24 +11275,20 @@ function updateTypedResourceImpl(
           : (existing.projectManagerId as string | null);
       const complete =
         body.complete !== undefined ? Boolean(body.complete) : Boolean(existing.complete);
-      const visIn = body.visibilityState ?? body.vis_state;
+      const visIn = requestedVis;
       // Archive = visibilityState 2 (or active: false); restore = visibilityState 0 (or active: true).
       const active =
         body.active !== undefined
           ? Boolean(body.active)
-          : visIn !== undefined && visIn !== null
-            ? Number(visIn) === 0
+          : visIn !== undefined
+            ? visIn === 0
             : Boolean(existing.active ?? true);
 
       const nextRaw = {
         ...prevRaw,
         ...checkedProjectSettings(db, body),
         vis_state:
-          visIn !== undefined && visIn !== null
-            ? Number(visIn)
-            : body.active === true
-              ? 0
-              : (prevRaw.vis_state ?? 0),
+          visIn !== undefined ? visIn : body.active === true ? 0 : (prevRaw.vis_state ?? 0),
         title,
         description,
         client_id: clientSourceId ? Number(clientSourceId) || clientSourceId : null,
@@ -10572,10 +11301,13 @@ function updateTypedResourceImpl(
         complete,
         active,
         updated_at: nowIso.slice(0, 19),
-        // A new flat price isn't billed in full yet: recomputeProjectTotals sets the mark again when
-        // what was billed in the project's currency reaches it (#660).
+        // A new flat price, when it was billed in full in the project's currency: not billed in full
+        // until billing in that currency reaches it (recomputeProjectTotals sets the mark again).
+        // Billed in full in another currency, it stays billed in full (#660).
         ...(toThousandths(fixedPriceAmount ?? 0) !==
-        toThousandths((existing.fixedPriceAmount as string | null) ?? 0)
+          toThousandths((existing.fixedPriceAmount as string | null) ?? 0) &&
+        isBilledInFullMark(prevRaw.billed_in_full) &&
+        prevRaw.billed_in_full.currency.toUpperCase() === currency.toUpperCase()
           ? { billed_in_full: null }
           : {}),
       };
@@ -10677,9 +11409,7 @@ function updateTypedResourceImpl(
       const billable =
         body.billable !== undefined ? Boolean(body.billable) : Boolean(existing.billable);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       const nextRaw: Record<string, unknown> = {
         ...prevRaw,
         name,
@@ -10687,8 +11417,20 @@ function updateTypedResourceImpl(
         vis_state: visibilityState ?? 0,
       };
       if (body.description !== undefined) nextRaw.description = str(body.description) ?? "";
-      if ((body.tax1 ?? body.taxSourceId ?? body.tax_id) !== undefined)
-        nextRaw.tax1 = str(body.tax1 ?? body.taxSourceId ?? body.tax_id);
+      const tax1In = body.tax1 ?? body.tax1SourceId ?? body.taxSourceId ?? body.tax_id;
+      const tax2In = body.tax2 ?? body.tax2SourceId ?? body.tax_2_source_id;
+      if (tax1In !== undefined) {
+        const v = str(tax1In);
+        nextRaw.tax1 = v && v !== "0" ? v : null;
+      }
+      if (tax2In !== undefined) {
+        const v = str(tax2In);
+        nextRaw.tax2 = v && v !== "0" ? v : null;
+      }
+      const nextTax1 = str(nextRaw.tax1);
+      const nextTax2 = str(nextRaw.tax2);
+      if (nextTax1 && nextTax2 && nextTax1 === nextTax2)
+        throw httpError(400, "Second default tax must be different from the first");
       db.update(services)
         .set({ name, billable, visibilityState, rawJson: nextRaw })
         .where(eq(services.sourceId, sourceId))
@@ -10733,9 +11475,7 @@ function updateTypedResourceImpl(
           ? checkedFmt2(body.rateAmount ?? body.rate ?? body.amount, taskCurrency)
           : (existing.rateAmount as string | null);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       const nextRaw = {
         ...prevRaw,
         name,
@@ -10757,11 +11497,11 @@ function updateTypedResourceImpl(
     case "timeEntries": {
       body = withStartEndTimes(
         body,
-        String(existing.localStartedAt ?? existing.startedAt ?? "").slice(0, 10),
+        String(existing.localStartedAt || existing.startedAt || "").slice(0, 10),
       );
       const duration =
         body.duration !== undefined
-          ? Math.round(num(body.duration))
+          ? savedDuration(num(body.duration), existing.duration as number | null)
           : (existing.duration as number | null);
       if (body.duration !== undefined && (!Number.isFinite(duration) || (duration ?? 0) < 0))
         throw httpError(400, "Duration can't be negative");
@@ -10780,30 +11520,30 @@ function updateTypedResourceImpl(
         (body.activeTimer ?? body.active_timer) !== undefined
           ? Boolean(body.activeTimer ?? body.active_timer)
           : Boolean(existing.activeTimer);
+      const projectSent = sentId(body, "projectSourceId", "project_id");
       const projectSourceId =
-        (body.projectSourceId ?? body.project_id) !== undefined
-          ? str(body.projectSourceId ?? body.project_id)
-          : (existing.projectSourceId as string | null);
+        projectSent !== undefined ? projectSent : (existing.projectSourceId as string | null);
       // Moving the entry to another project moves it to that project's client, unless the
       // change names a client too.
       const projectChanged =
-        (body.projectSourceId ?? body.project_id) !== undefined &&
-        projectSourceId !== (existing.projectSourceId ?? null);
+        projectSent !== undefined && projectSourceId !== (existing.projectSourceId ?? null);
       if (projectChanged) assertProjectTakesTime(db, projectSourceId);
+      let clientSent = sentId(body, "clientSourceId", "client_id");
+      // Time on a client's project stays that client's, as when creating it: "no client" alone, from
+      // a timer started while the project was internal, counts as not naming one (#682).
+      if (clientSent === null && projectClientOf(db, projectSourceId)) clientSent = undefined;
       const clientSourceId =
-        (body.clientSourceId ?? body.client_id) !== undefined
-          ? str(body.clientSourceId ?? body.client_id)
+        clientSent !== undefined
+          ? clientSent
           : projectChanged && projectSourceId
             ? (projectClientOf(db, projectSourceId) ?? (existing.clientSourceId as string | null))
             : (existing.clientSourceId as string | null);
+      const serviceSent = sentId(body, "serviceSourceId", "service_id");
       const serviceSourceId =
-        (body.serviceSourceId ?? body.service_id) !== undefined
-          ? str(body.serviceSourceId ?? body.service_id)
-          : (existing.serviceSourceId as string | null);
+        serviceSent !== undefined ? serviceSent : (existing.serviceSourceId as string | null);
+      const taskSent = sentId(body, "taskSourceId", "task_id");
       const taskSourceId =
-        (body.taskSourceId ?? body.task_id) !== undefined
-          ? str(body.taskSourceId ?? body.task_id)
-          : (existing.taskSourceId as string | null);
+        taskSent !== undefined ? taskSent : (existing.taskSourceId as string | null);
       const invoiceSourceId =
         (body.invoiceSourceId ?? body.invoice_id) !== undefined
           ? str(body.invoiceSourceId ?? body.invoice_id)
@@ -10815,23 +11555,38 @@ function updateTypedResourceImpl(
         (existing.identitySourceId as string | null);
 
       // The date: a full timestamp, or a YYYY-MM-DD that keeps the entry's time of day.
+      const timeZone = loadReportBusinessInfo(db).timezone;
       const prevStarted = (existing.startedAt as string | null) ?? null;
-      const prevLocal =
-        (existing.localStartedAt as string | null) ?? prevStarted?.replace(/Z$/, "") ?? null;
+      const prevLocal = (existing.localStartedAt as string | null) ?? null;
       const dateIn = str(body.startedAt ?? body.started_at ?? body.date ?? body.localStartedAt);
       let startedAt = prevStarted;
       let localStartedAt = prevLocal;
       if (dateIn) {
+        // The stored start sent back is no change, so an older entry with a bad one can still be edited.
+        const changed = dateIn !== prevStarted && dateIn !== prevLocal;
+        if (changed) assertEntryStart(dateIn);
         if (/^\d{4}-\d{2}-\d{2}$/.test(dateIn)) {
-          if (!isRealIsoDate(dateIn)) throw httpError(400, invalidDateMessage(dateIn));
-          const keepTime = (v: string | null) => (v && v.length > 10 ? v.slice(10) : "T12:00:00");
-          startedAt = `${dateIn}${keepTime(prevStarted)}`;
-          localStartedAt = `${dateIn}${keepTime(prevLocal)}`.replace(/Z$/, "");
-        } else if (!Number.isNaN(Date.parse(dateIn))) {
+          // Saving the entry's current day keeps both timestamps as stored, so an older row
+          // (or one in a fall-back hour) isn't shifted or rejected as a date change.
+          if (dateIn !== (prevLocal || prevStarted || "").slice(0, 10)) {
+            // A local start that is only the UTC one with its "Z" cut (older rows) isn't the local time.
+            const localBase =
+              prevStarted && (!prevLocal || prevLocal === prevStarted.replace(/Z$/, ""))
+                ? entryLocalStart(prevStarted, timeZone)
+                : prevLocal;
+            const keepTime = (v: string | null) => (v && v.length > 10 ? v.slice(10) : "T12:00:00");
+            localStartedAt = `${dateIn}${keepTime(localBase)}`.replace(/Z$/, "");
+            // A UTC start moves with the local one: 8:30 PM Eastern is 01:30 UTC the next day.
+            startedAt =
+              prevStarted && isInstant(prevStarted)
+                ? new Date(entryStartMs(localStartedAt, timeZone))
+                    .toISOString()
+                    .replace(".000Z", "Z")
+                : `${dateIn}${keepTime(prevStarted)}`;
+          }
+        } else if (changed) {
           startedAt = dateIn;
-          localStartedAt = dateIn.replace(/Z$/, "");
-        } else {
-          throw httpError(400, "Date must be YYYY-MM-DD or an ISO timestamp");
+          localStartedAt = entryLocalStart(dateIn, timeZone);
         }
       }
 
@@ -10880,7 +11635,8 @@ function updateTypedResourceImpl(
           changed.push("date");
         if (billable !== Boolean(existing.billable)) changed.push("billable flag");
         if (projectSourceId !== (existing.projectSourceId ?? null)) changed.push("project");
-        if (serviceSourceId !== (existing.serviceSourceId ?? null)) changed.push("service");
+        if (!liveInvoice && serviceSourceId !== (existing.serviceSourceId ?? null))
+          changed.push("service");
         if (taskSourceId !== (existing.taskSourceId ?? null)) changed.push("task");
         if (clientSourceId !== (existing.clientSourceId ?? null)) changed.push("client");
         if (identitySourceId !== (existing.identitySourceId ?? null)) changed.push("team member");
@@ -10898,7 +11654,7 @@ function updateTypedResourceImpl(
         }
       }
 
-      const nextRaw = {
+      const nextRaw: Record<string, unknown> = {
         ...prevRaw,
         invoice_id: invoiceSourceId ? Number(invoiceSourceId) || invoiceSourceId : null,
         duration,
@@ -10917,6 +11673,8 @@ function updateTypedResourceImpl(
           ? { apply_to_retainer: Boolean(body.applyToRetainer) }
           : {}),
       };
+      // Drop any cached timer/import service label when the service changes so lists show the new one.
+      if (serviceSourceId !== (existing.serviceSourceId ?? null)) delete nextRaw.service_name;
 
       db.update(timeEntries)
         .set({
@@ -10962,16 +11720,16 @@ function updateTypedResourceImpl(
 
     case "billPayments": {
       // Only restoring (or archiving) a deleted payment: a bill payment isn't edited in place.
-      const vis = body.visibilityState ?? body.vis_state;
+      const vis = requestedVis;
       const others = Object.keys(body).filter(
-        (k) => !["visibilityState", "vis_state", "sourceId", "id"].includes(k),
+        (k) => !["visibilityState", "visibility_state", "vis_state", "sourceId", "id"].includes(k),
       );
       if (vis === undefined || others.length > 0)
         throw httpError(
           400,
           "A bill payment can't be edited. Delete it and record the payment again.",
         );
-      const target = Number(vis);
+      const target = vis;
       if (Number(existing.visibilityState ?? 0) === target) return existing;
       if (target === 1) {
         deleteTypedResource(db, "billPayments", sourceId);
@@ -11016,9 +11774,7 @@ function updateTypedResourceImpl(
       // again. The Lock Date check (the bill's date before and after) is in the update op.
       const sent = (...keys: string[]) => keys.find((k) => body[k] !== undefined);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       const deleting = visibilityState === 1 && existing.visibilityState !== 1;
 
       let vendorSourceId = (existing.vendorSourceId as string | null) ?? null;
@@ -11147,13 +11903,30 @@ function updateTypedResourceImpl(
         (body.name ?? body.vendor_name ?? body.organization) !== undefined
           ? str(body.name ?? body.vendor_name ?? body.organization)
           : (existing.name as string | null);
-      const email = body.email !== undefined ? str(body.email) : (existing.email as string | null);
+      const email =
+        body.email !== undefined
+          ? str(body.email)
+          : body.primary_contact_email !== undefined
+            ? str(body.primary_contact_email)
+            : (existing.email as string | null);
       const phone = body.phone !== undefined ? str(body.phone) : (existing.phone as string | null);
       if (!name || !name.trim()) throw httpError(400, "Enter the vendor name");
+      const defaultTax1Key = ["defaultTax1", "default_tax1"].find((k) => body[k] !== undefined);
+      const defaultTax2Key = ["defaultTax2", "default_tax2"].find((k) => body[k] !== undefined);
+      const defaultTax1 = defaultTax1Key
+        ? str(body[defaultTax1Key])
+        : ((existing.defaultTax1 as string | null) ?? str(prevRaw.default_tax1));
+      const defaultTax2 = defaultTax2Key
+        ? str(body[defaultTax2Key])
+        : ((existing.defaultTax2 as string | null) ?? str(prevRaw.default_tax2));
+      if (
+        defaultTax1 &&
+        defaultTax2 &&
+        defaultTax1.trim().toLowerCase() === defaultTax2.trim().toLowerCase()
+      )
+        throw httpError(400, "Second default tax must be different from the first");
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       const nextRaw = {
         ...prevRaw,
         name,
@@ -11161,11 +11934,13 @@ function updateTypedResourceImpl(
         email,
         primary_contact_email: email,
         phone,
+        default_tax1: defaultTax1,
+        default_tax2: defaultTax2,
         ...vendorDetails(body, prevRaw),
         vis_state: visibilityState ?? 0,
       };
       db.update(billVendors)
-        .set({ name, email, phone, visibilityState, rawJson: nextRaw })
+        .set({ name, email, phone, defaultTax1, defaultTax2, visibilityState, rawJson: nextRaw })
         .where(eq(billVendors.sourceId, sourceId))
         .run();
       return getResource(db, "billVendors", sourceId);
@@ -11181,8 +11956,7 @@ function updateTypedResourceImpl(
           (body.amount !== undefined &&
             toMinor(num(body.amount)) !== toMinor(num(existing.amount)));
         const visChanged =
-          (body.visibilityState ?? body.vis_state) !== undefined &&
-          Number(body.visibilityState ?? body.vis_state) !== Number(existing.visibilityState ?? 0);
+          requestedVis !== undefined && requestedVis !== Number(existing.visibilityState ?? 0);
         if (amountChanged || visChanged) {
           throw httpError(
             409,
@@ -11253,11 +12027,12 @@ function updateTypedResourceImpl(
       // Like an invoice, a credit note's total is its lines' total (taxes included), so its lines
       // and sales tax always agree with it. New lines recompute it; a bare amount that differs is
       // refused when the note has lines. A note without lines (some imports) keeps a plain amount.
-      const lineCount = db
-        .select({ id: creditNoteLines.id })
+      const existingLines = db
+        .select({ id: creditNoteLines.id, rawJson: creditNoteLines.rawJson })
         .from(creditNoteLines)
         .where(eq(creditNoteLines.creditNoteSourceId, sourceId))
-        .all().length;
+        .all();
+      const lineCount = existingLines.length;
       const cnCurrency = (existing.currencyCode as string | null) || baseCurrency;
       const math = Array.isArray(body.lines)
         ? computeDocumentLinesAndTotals(
@@ -11269,6 +12044,22 @@ function updateTypedResourceImpl(
           )
         : null;
       if (math && math.lines.length === 0) throw httpError(400, "Add at least one line");
+      if (math) {
+        const existingProjectIds = new Set<string>();
+        for (const el of existingLines) {
+          const lr = isRecord(el.rawJson) ? el.rawJson : {};
+          const pid = str(lr.project_id ?? lr.projectSourceId);
+          if (pid) existingProjectIds.add(pid);
+        }
+        assertCreditNoteLineProjects(
+          db,
+          math.lines,
+          (existing.clientSourceId as string | null) ?? null,
+          cnCurrency,
+          existingProjectIds,
+        );
+      }
+      const storedLines = math ? math.lines.map(creditNoteLineRaw) : null;
       if (
         !math &&
         body.amount !== undefined &&
@@ -11289,9 +12080,7 @@ function updateTypedResourceImpl(
           ? fmt2(checkedAmount(body.amount, "Amount", { allowZero: true }, cnCurrency), cnCurrency)
           : (existing.amount as string | null);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       // A used credit keeps at least what was applied and refunded (#232), checked before writing.
       const cnRow = db.select().from(creditNotes).where(eq(creditNotes.sourceId, sourceId)).get();
       if (cnRow) {
@@ -11317,15 +12106,16 @@ function updateTypedResourceImpl(
           date,
           amount,
           visibilityState,
-          ...(math ? { linesJson: math.lines } : {}),
+          ...(storedLines ? { linesJson: storedLines } : {}),
           rawJson: nextRaw,
         })
         .where(eq(creditNotes.sourceId, sourceId))
         .run();
-      if (math) {
+      if (math && storedLines) {
         const currency = (cnRow?.currencyCode || baseCurrency).toUpperCase();
         db.delete(creditNoteLines).where(eq(creditNoteLines.creditNoteSourceId, sourceId)).run();
-        for (const l of math.lines) {
+        for (let i = 0; i < math.lines.length; i++) {
+          const l = math.lines[i];
           db.insert(creditNoteLines)
             .values({
               creditNoteSourceId: sourceId,
@@ -11340,7 +12130,7 @@ function updateTypedResourceImpl(
               taxAmount1: fmt2(l.taxAmount1, currency),
               taxName2: l.taxName2,
               taxAmount2: fmt2(l.taxAmount2, currency),
-              rawJson: l,
+              rawJson: storedLines[i],
             })
             .run();
         }
@@ -11351,7 +12141,7 @@ function updateTypedResourceImpl(
 
     case "otherIncome":
     case "otherIncomes": {
-      const visibilitySent = (body.visibilityState ?? body.vis_state) !== undefined;
+      const visibilitySent = requestedVis !== undefined;
       // A deleted entry is restored first (Restore), not edited where no list shows it (#362).
       if (Number(existing.visibilityState ?? 0) === 1 && !visibilitySent)
         throw httpError(409, "This income entry was deleted. Restore it before editing it.");
@@ -11399,7 +12189,7 @@ function updateTypedResourceImpl(
       if (
         amountSent &&
         !taxesSent &&
-        previousTaxes.length > 0 &&
+        previousTaxes.some((t) => t.amountMinor !== 0) &&
         minorOf(amount, incomeCurrency) !== minorOf(existing.amount, incomeCurrency)
       )
         throw httpError(
@@ -11415,7 +12205,7 @@ function updateTypedResourceImpl(
           ? str(body.note ?? body.notes)
           : (existing.note as string | null);
       const visibilityState = visibilitySent
-        ? Number(body.visibilityState ?? body.vis_state)
+        ? requestedVis
         : (existing.visibilityState as number | null);
       const sentClient = otherIncomeClientFromBody(db, body);
       const clientSourceId =
@@ -11476,9 +12266,7 @@ function updateTypedResourceImpl(
           : (existing.amount as string | null);
       const active = body.active !== undefined ? Boolean(body.active) : Boolean(existing.active);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       const nextRaw = { ...prevRaw, name, description, active, vis_state: visibilityState ?? 0 };
       db.update(checkoutLinks)
         .set({ name, description, amount, active, visibilityState, rawJson: nextRaw })
@@ -11509,9 +12297,7 @@ function updateTypedResourceImpl(
       const terms = pick(["terms"], existing.terms);
       const poNumber = pick(["poNumber", "po_number"], existing.poNumber);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       // FreshBooks template options: email each invoice automatically (or leave drafts), attach the
       // PDF, stop after N invoices (0 = until stopped) and the payment terms in days.
       const sendEmail =
@@ -11540,7 +12326,7 @@ function updateTypedResourceImpl(
       const amount = math ? math.amount : (existing.amount as string | null);
 
       const nextRaw: Record<string, unknown> = {
-        ...prevRaw,
+        ...documentStyleForUpdate(prevRaw, documentStyleFields(body)),
         customerid: clientSourceId,
         create_date: createDate,
         next_date: nextDate,
@@ -11607,9 +12393,7 @@ function updateTypedResourceImpl(
           ? fmt2(body.amount, retainerCurrency)
           : (existing.amount as string | null);
       const visibilityState =
-        (body.visibilityState ?? body.vis_state) !== undefined
-          ? Number(body.visibilityState ?? body.vis_state)
-          : (existing.visibilityState as number | null);
+        requestedVis !== undefined ? requestedVis : (existing.visibilityState as number | null);
       const pick = (keys: string[], fallback: unknown) => {
         const k = keys.find((key) => body[key] !== undefined);
         return k ? str(body[k]) : ((fallback as string | null) ?? null);
@@ -11937,6 +12721,8 @@ function rematchRestoredRecord(db: DatabaseClient, matchType: string, sourceId: 
   for (const tx of txs) {
     const raw = isRecord(tx.rawJson) ? { ...tx.rawJson } : {};
     delete raw.deletedMatch;
+    // A dead one-way transfer link isn't a match to leave alone.
+    dropOneWayTransfer(db, tx.sourceId);
     const other = db
       .select({ id: bankTransactionMatches.bankTransactionSourceId })
       .from(bankTransactionMatches)
@@ -11988,6 +12774,7 @@ function rematchRestoredExpense(db: DatabaseClient, expenseSourceId: string) {
     )
     .all();
   for (const tx of txs) {
+    dropOneWayTransfer(db, tx.sourceId);
     const other = db
       .select({ id: bankTransactionMatches.bankTransactionSourceId })
       .from(bankTransactionMatches)
@@ -12143,8 +12930,20 @@ function deleteTypedResourceImpl(db: DatabaseClient, resource: ResourceName, sou
         .set({ visibilityState: 1, updatedAt: nowFb })
         .where(eq(items.sourceId, sourceId))
         .run();
-    case "taxes":
-      return db.delete(taxes).where(eq(taxes.sourceId, sourceId)).run();
+    case "taxes": {
+      // Soft-archive so Sales Tax Summary and account mapping keep the tax's registration number
+      // and rate for historical transactions (#998).
+      const row = db.select().from(taxes).where(eq(taxes.sourceId, sourceId)).get();
+      if (!row) return { changes: 0 };
+      const raw = isRecord(row.rawJson)
+        ? { ...row.rawJson, vis_state: 1, updated: nowFb }
+        : { vis_state: 1, updated: nowFb };
+      return db
+        .update(taxes)
+        .set({ visibilityState: 1, updatedAt: nowFb, rawJson: raw })
+        .where(eq(taxes.sourceId, sourceId))
+        .run();
+    }
     case "projects": {
       // Soft delete: it shows in the deleted view and can be restored (visibilityState 0).
       const row = db.select().from(projects).where(eq(projects.sourceId, sourceId)).get();
@@ -12339,6 +13138,26 @@ function withStartEndTimes(body: Body, fallbackDate: string): Body {
     ...rest
   } = body;
   return { ...rest, startedAt: out.startedAt, duration: out.duration };
+}
+
+/** Refuses a time entry's new start that isn't a date: no day, month or date range would list the entry. */
+function assertEntryStart(value: string): void {
+  if (isEntryStart(value)) return;
+  throw httpError(
+    400,
+    /^\d{4}-\d{2}-\d{2}/.test(value) && !isRealIsoDay(value)
+      ? invalidDateMessage(value)
+      : "Date must be YYYY-MM-DD or an ISO timestamp",
+  );
+}
+
+/**
+ * A time entry's seconds as they're saved: whole minutes, so entries add up to their totals and
+ * invoices. Seconds already stored (an import, or older time) stay until the time changes.
+ */
+function savedDuration(seconds: number, stored: number | null = null): number {
+  const s = Math.round(seconds);
+  return s > 0 && s !== stored ? timerMinuteSeconds(s) : s;
 }
 
 // ----------------------------------------------------------------------------
@@ -12831,7 +13650,8 @@ function moveProjectToClient(
       toInternal &&
       (te.clientSourceId ?? null) === fromClient &&
       !te.billed &&
-      te.billable !== false
+      te.billable !== false &&
+      !(te.activeTimer && te.isLogged === false)
     ) {
       keptTime.push({ sourceId: te.sourceId, seconds: Number(te.duration ?? 0) });
       continue;
@@ -13038,6 +13858,17 @@ function assertInvoiceNotArchived(db: DatabaseClient, sourceId: string): void {
     );
 }
 
+/** Actions that read and write one table whatever the URL's resource: only that resource runs them. */
+const ACTION_TABLES: Record<string, ResourceName> = {
+  start_timer: "timeEntries",
+  stop_timer: "timeEntries",
+  mark_billed: "timeEntries",
+  mark_unbilled: "timeEntries",
+  resolve_duplicate: "expenses",
+  link_bill: "billPayments",
+  keep_supplier_credit: "billPayments",
+};
+
 export async function executeResourceAction(
   db: DatabaseClient,
   resource: ResourceName,
@@ -13046,6 +13877,10 @@ export async function executeResourceAction(
   body: Body = {},
   options: ResourceWriteOptions = {},
 ) {
+  // These look the id up in their own table: never through another resource's record.
+  const ownTable = ACTION_TABLES[action];
+  if (ownTable && ownTable !== resource)
+    throw httpError(400, `The ${action} action isn't available for ${resource}`);
   if (resource === "invoices" && ARCHIVED_REFUSES.has(action))
     assertInvoiceNotArchived(db, sourceId);
   if (action === "send_by_email" || action === "share_link") {
@@ -13172,7 +14007,7 @@ async function executeAsyncResourceAction(
         ccEmail: str(body.ccEmail ?? body.cc),
         subject: str(body.subject),
         body: str(body.body ?? body.message),
-        attachPdf: Boolean(body.attachPdf ?? true),
+        attachPdf: body.attachPdf != null ? Boolean(body.attachPdf) : resource !== "creditNotes",
         fileAttachments: options.emailAttachments?.map((a) => ({
           filename: a.filename,
           mediaType: a.mediaType,
@@ -13307,6 +14142,38 @@ function assertCreditDatedBy(
  * invoice's. A payment from credit names its credit note, which must be active, the same client's
  * and in the payment's currency. Refusals are 4xx and come before anything is written.
  */
+/**
+ * A draft invoice takes no payments (#1018): FreshBooks' draft has no Add a Payment, Mark as Paid or
+ * Apply Credit, and a payment on a draft was usually a mistake (#360). Deposits are requested on
+ * sent invoices. Checked for payments recorded by hand (the app, the API and MCP); money that
+ * really came in through Stripe or PayPal is still recorded whatever the invoice's state.
+ */
+export function assertInvoiceTakesPayments(db: DatabaseClient, rawBody: Body): void {
+  const body = unwrapBody(rawBody);
+  const invoiceSourceId = str(body.invoiceSourceId ?? body.invoiceid);
+  if (!invoiceSourceId) return;
+  const inv = db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get();
+  if (!inv || (inv.visibilityState ?? 0) === 1) return;
+  if (isDraftInvoice(inv))
+    throw Object.assign(
+      httpError(
+        409,
+        `Invoice #${invoiceLabel(db, inv.sourceId)} is a draft. Send or mark the invoice as sent first, then record the payment.`,
+      ),
+      { details: { code: "invoice_draft" } },
+    );
+}
+
+/** Still a draft: never sent, and not shown as sent by a payment recorded on it before #1018. */
+export function isDraftInvoice(inv: {
+  displayStatus: string | null;
+  status: string | null;
+  v3Status: string | null;
+}): boolean {
+  const is = (v: string | null) => (v ?? "").toLowerCase() === "draft";
+  return inv.displayStatus ? is(inv.displayStatus) : is(inv.status) || is(inv.v3Status);
+}
+
 function resolvePaymentLinks(
   db: DatabaseClient,
   input: {
@@ -13404,7 +14271,7 @@ function assertPaymentRestorable(
   if (cn) {
     if (p.date) assertCreditDatedBy(cn, p.date, "applied");
     // The payment is deleted, so the credit's remaining amount doesn't count it.
-    const remaining = round2(num(cn.remainingAmount ?? cn.amount), p.currency);
+    const remaining = fromMinor(creditUsage(db, cn).remainingMinor, 3);
     if (amount > remaining)
       throw refuse(
         `the credit it was applied from only has ${fmt2(remaining, p.currency)} left. It may have been applied to another invoice.`,
@@ -13806,6 +14673,7 @@ function executeSyncResourceAction(
           poNumber: orig.poNumber,
           ...discountCopied(orig),
           ...depositCopied(orig.rawJson),
+          ...documentStyleFields(isRecord(orig.rawJson) ? orig.rawJson : {}),
           // The payment schedule, its dates moved as far as the issue date moved.
           ...scheduleCopied(orig.rawJson, orig.createDate, today),
           createDate: today,
@@ -13827,10 +14695,26 @@ function executeSyncResourceAction(
           poNumber: orig.poNumber,
           ...discountCopied(orig),
           ...depositCopied(orig.rawJson),
+          ...documentStyleFields(isRecord(orig.rawJson) ? orig.rawJson : {}),
           createDate: today,
           status: "draft",
           uiStatus: "draft",
           lines: linesCopied(orig.lines),
+        }) as Record<string, unknown>;
+        return { ok: true, data: dup, sourceId: String(dup.sourceId) };
+      }
+
+      if (resource === "creditNotes") {
+        const origLines = linesCopied(orig.lines, { keepProject: true });
+        const dup = createTypedResource(db, "creditNotes", {
+          clientSourceId: orig.clientSourceId,
+          creditType: orig.creditType,
+          currencyCode: orig.currencyCode,
+          description: orig.description,
+          notes: orig.notes,
+          terms: orig.terms,
+          date: today,
+          ...(origLines.length > 0 ? { lines: origLines } : { amount: orig.amount }),
         }) as Record<string, unknown>;
         return { ok: true, data: dup, sourceId: String(dup.sourceId) };
       }
@@ -13882,6 +14766,7 @@ function executeSyncResourceAction(
         raw.ext_archive = targetVis === 2 ? 1 : 0;
 
         if (resource === "invoices") {
+          if (action === "archive") assertInvoiceNotDeleted(existing);
           // Restoring a deleted invoice bills its time and expenses again, or is refused (#242).
           const restoringDeleted = targetVis === 0 && Number(existing.visibilityState ?? 0) === 1;
           // Its estimate is converted again, unless it has been converted to another invoice since.
@@ -13948,6 +14833,9 @@ function executeSyncResourceAction(
       const inv = db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get();
       if (!inv || (inv.visibilityState ?? 0) === 1)
         return { ok: false, error: "Invoice not found" };
+      // A draft takes no payments or credit applications (#1018), except internal recurring delivery
+      // right before the invoice is emailed and marked sent.
+      if (!options.allowDraftInvoice) assertInvoiceTakesPayments(db, { invoiceSourceId });
 
       // A request id makes a double click (or a retried request) apply the credit once: a request
       // whose id is already on a credit payment gets that payment back, flagged as a replay.
@@ -14036,10 +14924,7 @@ function executeSyncResourceAction(
       // what's still owed: in cents, read inside this transaction, so applying twice in a row can
       // never use more than the credit has.
       const applyCurrency = inv.currencyCode || cn.currencyCode || baseCurrency;
-      const maxCreditMinor = Math.max(
-        0,
-        toMinor(num(cn.amount), 3) - creditUsage(db, cn).usedMinor,
-      );
+      const maxCreditMinor = creditUsage(db, cn).remainingMinor;
       const maxInvoiceMinor = Math.max(0, toMinor(num(inv.outstanding), 3));
       const requested = body.amount !== undefined && body.amount !== null && body.amount !== "";
       // A pre-#459 fraction in a whole-unit currency must close, not move to the other side (#508):
@@ -14123,10 +15008,7 @@ function executeSyncResourceAction(
       const cn = db.select().from(creditNotes).where(eq(creditNotes.sourceId, sourceId)).get();
       if (!cn || (cn.visibilityState ?? 0) === 1) throw httpError(404, "Credit not found");
       const currency = (cn.currencyCode || baseCurrency).toUpperCase();
-      const remainingMinor = Math.max(
-        0,
-        toMinor(num(cn.amount), 3) - creditUsage(db, cn).usedMinor,
-      );
+      const remainingMinor = creditUsage(db, cn).remainingMinor;
       const requested = body.amount !== undefined ? num(body.amount) : fromMinor(remainingMinor, 3);
       // The exact remaining residue of a whole-unit credit saved before #459 can be refunded (#508).
       if (body.amount !== undefined) {
@@ -14204,18 +15086,17 @@ function executeSyncResourceAction(
       // stop_timer, not a blank timer started in its place.
       if (sourceId !== "new" && !existing) return { ok: false, error: "Time entry not found" };
       if (existing) {
-        // Billed time is locked: a timer on it would change its duration and date (#275).
+        // Billed time is locked: a timer on it would change its duration (#275).
         assertTimerOnUnbilledTime(db, existing);
         assertProjectTakesTime(db, existing.projectSourceId);
         const raw = isRecord(existing.rawJson) ? { ...existing.rawJson } : {};
         raw.is_logged = false;
-        raw.started_at = nowIso;
-        raw.timer = { id: Number(sourceId) || 1, is_running: true };
+        // The entry stays on its day, as the Timer's resume keeps it; stop_timer counts from here.
+        raw.timer = { id: Number(sourceId) || 1, is_running: true, started_at: nowIso };
         db.update(timeEntries)
           .set({
             isLogged: false,
             activeTimer: true,
-            startedAt: nowIso,
             rawJson: raw,
           })
           .where(eq(timeEntries.sourceId, sourceId))
@@ -14234,6 +15115,26 @@ function executeSyncResourceAction(
         },
         options,
       );
+      if (created && isRecord(created)) {
+        const createdId = String((created as Record<string, unknown>).sourceId ?? "");
+        const row = createdId
+          ? db.select().from(timeEntries).where(eq(timeEntries.sourceId, createdId)).get()
+          : undefined;
+        if (row) {
+          const raw = isRecord(row.rawJson) ? { ...row.rawJson } : {};
+          const timer: Record<string, unknown> = isRecord(raw.timer)
+            ? { ...raw.timer }
+            : { id: Number(createdId) || 1 };
+          timer.is_running = true;
+          timer.started_at = nowIso;
+          raw.timer = timer;
+          db.update(timeEntries)
+            .set({ rawJson: raw })
+            .where(eq(timeEntries.sourceId, createdId))
+            .run();
+          return { ok: true, data: getResource(db, "timeEntries", createdId) };
+        }
+      }
       return { ok: true, data: created };
     }
 
@@ -14256,14 +15157,91 @@ function executeSyncResourceAction(
       if (!te) return { ok: false, error: "Active timer not found" };
       assertTimerOnUnbilledTime(db, te);
 
-      const startedMs = te.startedAt ? Date.parse(te.startedAt) : Date.now() - 60_000;
+      const raw = isRecord(te.rawJson) ? { ...te.rawJson } : {};
+      const syncTimer = isRecord(raw.timer) && raw.timer.sync === true ? raw.timer : null;
+      if (syncTimer) {
+        const baseElapsed = Math.max(0, Math.floor(num(syncTimer.elapsed_sec)));
+        const isRunning = Boolean(syncTimer.is_running);
+        const timerStart = str(syncTimer.started_at) || te.startedAt;
+        const startedMs = isRunning
+          ? typeof syncTimer.started_at_ms === "number"
+            ? syncTimer.started_at_ms
+            : timerStart
+              ? entryStartMs(timerStart, loadReportBusinessInfo(db).timezone)
+              : Date.now()
+          : null;
+        const runningElapsed = startedMs
+          ? Math.max(0, Math.round((Date.now() - startedMs) / 1000))
+          : 0;
+        const tracked =
+          body.duration !== undefined
+            ? Math.round(num(body.duration))
+            : Math.max(60, baseElapsed + runningElapsed);
+        const resumeId = str(syncTimer.resume_entry_id);
+        const target = resumeId
+          ? db.select().from(timeEntries).where(eq(timeEntries.sourceId, resumeId)).get()
+          : undefined;
+        if (target) {
+          assertTimerOnUnbilledTime(db, target);
+          const nextDuration = savedDuration(
+            body.duration !== undefined
+              ? (target.duration && target.duration > 0 ? target.duration : 0) + tracked
+              : tracked,
+            target.duration,
+          );
+          const targetRaw = isRecord(target.rawJson) ? { ...target.rawJson } : {};
+          targetRaw.is_logged = true;
+          targetRaw.duration = nextDuration;
+          targetRaw.timer = null;
+          db.update(timeEntries)
+            .set({
+              duration: nextDuration,
+              isLogged: true,
+              activeTimer: false,
+              note: body.note !== undefined ? str(body.note) : target.note,
+              rawJson: targetRaw,
+            })
+            .where(eq(timeEntries.sourceId, target.sourceId))
+            .run();
+          db.delete(timeEntries).where(eq(timeEntries.sourceId, te.sourceId)).run();
+          syncTimeEntryRetainer(db, target.sourceId);
+          if (target.projectSourceId) recomputeProjectTotals(db, target.projectSourceId);
+          return { ok: true, data: getResource(db, "timeEntries", target.sourceId) };
+        }
+        const nextDuration = savedDuration(tracked, te.duration);
+        raw.is_logged = true;
+        raw.duration = nextDuration;
+        raw.timer = null;
+        db.update(timeEntries)
+          .set({
+            duration: nextDuration,
+            isLogged: true,
+            activeTimer: false,
+            note: body.note !== undefined ? str(body.note) : te.note,
+            rawJson: raw,
+          })
+          .where(eq(timeEntries.sourceId, te.sourceId))
+          .run();
+        syncTimeEntryRetainer(db, te.sourceId);
+        if (te.projectSourceId) recomputeProjectTotals(db, te.projectSourceId);
+        return { ok: true, data: getResource(db, "timeEntries", te.sourceId) };
+      }
+
+      // A timer resumed on an entry started at raw.timer.started_at; a new one at the entry's start,
+      // which a local time gives in the business timezone.
+      const timerStart = (isRecord(raw.timer) && str(raw.timer.started_at)) || te.startedAt;
+      const startedMs = timerStart
+        ? entryStartMs(timerStart, loadReportBusinessInfo(db).timezone)
+        : Date.now() - 60_000;
       const elapsed =
         body.duration !== undefined
           ? Math.round(num(body.duration))
           : Math.max(60, Math.round((Date.now() - startedMs) / 1000));
-      const nextDuration = (te.duration && te.duration > 0 ? te.duration : 0) + elapsed;
+      const nextDuration = savedDuration(
+        (te.duration && te.duration > 0 ? te.duration : 0) + elapsed,
+        te.duration,
+      );
 
-      const raw = isRecord(te.rawJson) ? { ...te.rawJson } : {};
       raw.is_logged = true;
       raw.duration = nextDuration;
       raw.timer = null;

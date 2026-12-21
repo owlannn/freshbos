@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { query, queryFlag, queryInt } from "../../../server/ops/domain-http";
-import { apiHandlers, callDb } from "../../../server/rpc";
+import { apiHandlers, callDbPage } from "../../../server/rpc";
 
 /**
  * GET /api/estimates/list?view=&q=&status=&client=&currency=&docType=&sort=&dir=&offset=&limit=&all=1:
@@ -11,7 +11,7 @@ export const Route = createFileRoute("/api/estimates/list")({
   server: {
     handlers: apiHandlers({
       GET: ({ request }) =>
-        callDb(request, "estimates.listPage", {
+        callDbPage(request, "estimates.listPage", {
           view: query(request, "view") as "active" | "archived" | "deleted" | undefined,
           q: query(request, "q"),
           status: query(request, "status"),

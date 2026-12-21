@@ -135,7 +135,11 @@ describe("online payment refunds", () => {
           amount_total: 10000,
           currency: "usd",
           payment_intent: "pi_1",
-          metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceSourceId },
+          metadata: {
+            freshbos_kind: "invoice",
+            freshbos_business: "primary",
+            invoice_source_id: invoiceSourceId,
+          },
         },
       },
     };
@@ -169,7 +173,11 @@ describe("online payment refunds", () => {
       "fetch",
       vi.fn(async (url: string | URL, init?: RequestInit) => {
         const params = new URLSearchParams(String(init?.body ?? ""));
-        if (new URL(String(url)).pathname === "/v1/refunds" && init?.method === "POST")
+        const { pathname } = new URL(String(url));
+        // Asked before a refund is made: none yet.
+        if (pathname === "/v1/refunds" && init?.method !== "POST")
+          return Response.json({ object: "list", has_more: false, data: [] });
+        if (pathname === "/v1/refunds")
           return Response.json({
             id: "re_1",
             object: "refund",

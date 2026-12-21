@@ -16,8 +16,15 @@
  */
 import { eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { bankConnections, bankTransactions, expenses } from "../../db/schema";
+import {
+  bankConnections,
+  bankTransactions,
+  expenses,
+  journalEntryAccounts,
+  journalEntrySubAccounts,
+} from "../../db/schema";
 import { parseMinor } from "../../shared/money";
+import { SUB_ACCOUNT_PREFIX } from "../repositories/account-mapping";
 import { unmatchFromOthers } from "../repositories/bank-match-records";
 import { bankTransactionPosts, isDateLocked } from "../repositories/lock-date";
 import { openingBalanceMinor, openingBalanceOf } from "../repositories/opening-balance";
@@ -26,6 +33,7 @@ import {
   isBankTransactionReconciled,
   nonExpenseMatchedTransactionIds,
   prepareBankConnectionDelete,
+  transferCounterpart,
 } from "../repositories/reconciliation-lock";
 import { inTransaction } from "../repositories/resources";
 import {
@@ -35,6 +43,7 @@ import {
 } from "../services/banking-service";
 import type { CredentialRevocation } from "../services/banking-service";
 import { isLiveConnection } from "./bank-refresh";
+import { removeBankLedgerAccount, replaceableBankLedgerAccount } from "./ledger-account";
 
 type Connection = typeof bankConnections.$inferSelect;
 type Expense = typeof expenses.$inferSelect;
@@ -113,6 +122,12 @@ export type RemovalPlan = {
    * Remove don't revoke the login at Plaid; the last account to go revokes it.
    */
   otherAccountsOnLogin: number;
+  /** True when the account's unused Chart of Accounts sub-account will be / was removed too (#1077). */
+  ledgerAccountRemoved: boolean;
+  /** True when its Chart of Accounts account has postings or is used elsewhere and stays (#1077). */
+  ledgerAccountKept: boolean;
+  /** Display name of the linked Chart of Accounts account/sub-account, when one exists. */
+  ledgerAccountName: string | null;
 };
 
 function plan(db: DatabaseClient, conn: Connection) {
@@ -132,7 +147,20 @@ function plan(db: DatabaseClient, conn: Connection) {
     // Lock Date (#211): a line that posts (owner's equity, a loan, or any match in an account with
     // its own ledger account) can't go from a locked period.
     if (isDateLocked(db, tx.date) && bankTransactionPosts(db, tx.sourceId)) locked++;
-    if (otherMatches.has(tx.sourceId)) matchesRemoved++;
+    if (otherMatches.has(tx.sourceId)) {
+      matchesRemoved++;
+      // Removing this account also releases paired transfers in other accounts.
+      const other = transferCounterpart(db, tx.sourceId);
+      if (other) {
+        if (isBankTransactionReconciled(db, other)) reconciled++;
+        const otherDate = db
+          .select({ date: bankTransactions.date })
+          .from(bankTransactions)
+          .where(eq(bankTransactions.sourceId, other))
+          .get()?.date;
+        if (isDateLocked(db, otherDate) && bankTransactionPosts(db, other)) locked++;
+      }
+    }
     if (!tx.matchedExpenseSourceId) continue;
     const exp = db
       .select()
@@ -156,6 +184,43 @@ function plan(db: DatabaseClient, conn: Connection) {
       : openingLocked
         ? "Its opening balance is dated in the locked period. Move the lock date in Settings → Accounting first, or disconnect the account instead to keep its history."
         : null;
+  let ledgerAccountRemoved = false;
+  let ledgerAccountKept = false;
+  let ledgerAccountName: string | null = null;
+  let removableSubSourceId: string | null = null;
+  if (conn.accountSourceId) {
+    if (conn.accountSourceId.startsWith(SUB_ACCOUNT_PREFIX)) {
+      const subId = conn.accountSourceId.slice(SUB_ACCOUNT_PREFIX.length);
+      const sub = db
+        .select({ sourceId: journalEntrySubAccounts.sourceId, name: journalEntrySubAccounts.name })
+        .from(journalEntrySubAccounts)
+        .where(eq(journalEntrySubAccounts.sourceId, subId))
+        .get();
+      if (sub) {
+        ledgerAccountName = sub.name ?? null;
+        const replaceable = replaceableBankLedgerAccount(db, conn.sourceId, conn.accountSourceId);
+        if (replaceable) {
+          removableSubSourceId = replaceable;
+          ledgerAccountRemoved = true;
+        } else {
+          ledgerAccountKept = true;
+        }
+      }
+    } else {
+      const acct = db
+        .select({
+          sourceId: journalEntryAccounts.sourceId,
+          accountName: journalEntryAccounts.accountName,
+        })
+        .from(journalEntryAccounts)
+        .where(eq(journalEntryAccounts.sourceId, conn.accountSourceId))
+        .get();
+      if (acct) {
+        ledgerAccountName = acct.accountName ?? null;
+        ledgerAccountKept = true;
+      }
+    }
+  }
   const summary: RemovalPlan = {
     connectionSourceId: conn.sourceId,
     feed: isFeedConnection(conn),
@@ -166,8 +231,11 @@ function plan(db: DatabaseClient, conn: Connection) {
     expensesKept: keepExpenses.length,
     matchesRemoved,
     blockedReason,
+    ledgerAccountRemoved,
+    ledgerAccountKept,
+    ledgerAccountName,
   };
-  return { summary, txs, deleteExpenses, keepExpenses };
+  return { summary, txs, deleteExpenses, keepExpenses, removableSubSourceId };
 }
 
 /** What Remove would delete and keep, for the confirmation. */
@@ -210,7 +278,7 @@ export async function removeBankConnection(
   const revocation = first.summary.feed ? await revokeBankCredentials(db, sourceId) : null;
   const summary = inTransaction(db, () => {
     const conn = loadConnection(db, sourceId);
-    const { summary, txs, deleteExpenses, keepExpenses } = plan(db, conn);
+    const { summary, txs, deleteExpenses, keepExpenses, removableSubSourceId } = plan(db, conn);
     if (summary.blockedReason) throw fail(409, summary.blockedReason);
     prepareBankConnectionDelete(db, sourceId);
     const now = new Date().toISOString();
@@ -241,6 +309,7 @@ export async function removeBankConnection(
       db.delete(bankTransactions).where(eq(bankTransactions.sourceId, tx.sourceId)).run();
     }
     db.delete(bankConnections).where(eq(bankConnections.sourceId, sourceId)).run();
+    if (removableSubSourceId) removeBankLedgerAccount(db, removableSubSourceId);
     return summary;
   });
   return { ...summary, revocation };

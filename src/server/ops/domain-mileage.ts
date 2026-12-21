@@ -26,6 +26,7 @@ import {
 } from "../../shared/mileage";
 import type { MileageCalculation, MileageSettings, MileageUnit } from "../../shared/mileage";
 import { ROLE_DEFINITIONS } from "../../shared/roles";
+import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { auditSnapshot, recordAudit } from "../audit/record-changes";
 import { assertTransactionUnlocked } from "../repositories/lock-date";
 import {
@@ -257,8 +258,8 @@ function assertNotInvoiced(row: Record<string, unknown>) {
 }
 
 export const ListTripsInput = z.object({
-  start: z.string().max(10).optional(),
-  end: z.string().max(10).optional(),
+  start: isoDateField("start must be YYYY-MM-DD").optional(),
+  end: isoDateField("end must be YYYY-MM-DD").optional(),
 });
 
 export const list = defineOp({
@@ -511,8 +512,10 @@ export const preview = defineOp({
 export const rates = defineOp({
   access: "session",
   run: (ctx) => {
-    const level = sessionOf(ctx).member.permissions.level;
-    return { data: mileageSettings(ctx), canEdit: level >= ROLE_DEFINITIONS.admin.level };
+    // The same rule as PUT /api/expenses/mileage/rates (admin level and the Expenses module).
+    const perms = sessionOf(ctx).member.permissions;
+    const canEdit = checkApiEndpointPermission("PUT", "/api/expenses/mileage/rates", perms).allowed;
+    return { data: mileageSettings(ctx), canEdit };
   },
 });
 

@@ -42,6 +42,7 @@ import type { LockedSkip } from "./locked-skips";
 import {
   createTypedResource,
   discountCopied,
+  documentStyleFields,
   executeResourceAction,
   getResource,
   unbilledTimeLinesForClient,
@@ -411,6 +412,7 @@ export function autoApplyCreditsEnabled(db: DatabaseClient): boolean {
 export async function applyClientCredits(
   db: DatabaseClient,
   invoiceSourceId: string,
+  opts: { allowDraftInvoice?: boolean } = {},
 ): Promise<number> {
   let appliedMinor = 0;
   // Each pass uses one credit (or what's left of it); a client rarely has more than a few.
@@ -423,6 +425,7 @@ export async function applyClientCredits(
       invoiceSourceId,
       "apply_credit",
       {},
+      opts.allowDraftInvoice ? { allowDraftInvoice: true } : {},
     )) as { ok: boolean; payment?: Record<string, unknown> };
     if (!res.ok) break;
     // In thousandths: exact for a three-decimal currency's fils too.
@@ -674,6 +677,7 @@ function createIssuedInvoice(
       poNumber: fill(profile.poNumber),
       description: fill(profile.description),
       presentation: profile.presentationJson ?? undefined,
+      ...documentStyleFields(isRecord(profile.rawJson) ? profile.rawJson : {}),
       recurringProfileSourceId: profile.sourceId,
       // A template with online payments turned off makes invoices without them (and without AutoPay).
       ...(isRecord(profile.rawJson) && profile.rawJson.onlinePaymentsEnabled === false
@@ -714,8 +718,10 @@ export async function deliverIssuedInvoice(
     ? { retainerSourceId: opts.retainerSourceId }
     : { profileSourceId: opts.recurringProfileSourceId };
 
-  if (opts.clientSourceId && autoApplyCreditsEnabled(deps.db)) {
-    const applied = await applyClientCredits(deps.db, invoiceSourceId);
+  // Skip client credits when the invoice stays a draft (#1018): a draft takes no payments.
+  // When it is being sent, apply credits first so the emailed invoice reflects the reduced balance.
+  if (opts.send && opts.clientSourceId && autoApplyCreditsEnabled(deps.db)) {
+    const applied = await applyClientCredits(deps.db, invoiceSourceId, { allowDraftInvoice: true });
     if (applied > 0) {
       // To the fils for KWD (#460).
       result.creditApplied = fromThousandths(toThousandths(applied));
@@ -917,6 +923,8 @@ export async function runRecurringStep(
     } catch (err) {
       deps.recordEvent("recurring.error", "recurring", {
         profileSourceId: profile.sourceId,
+        // Its client, so the bell keeps it from members whose Client Access hides the client.
+        clientSourceId: profile.clientSourceId ?? null,
         label: profileLabel(deps, profile),
         message: errorText(err),
       });

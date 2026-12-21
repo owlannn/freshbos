@@ -545,15 +545,13 @@ export function acceptSuggestion(
   if (!row) return false;
   const chosen = categorySourceId || row.category_source_id;
   if (!chosen) return false;
-  // Accepting the model's pick needs that category to still be offered (not hidden since).
-  if (!categorySourceId) {
-    const category = deps.db
-      .select({ visibilityState: expenseCategories.visibilityState })
-      .from(expenseCategories)
-      .where(eq(expenseCategories.sourceId, chosen))
-      .get();
-    if (!category || !isActiveCategory(category)) return false;
-  }
+  // The review page can send an explicit ID for a category hidden since the page loaded.
+  const category = deps.db
+    .select({ visibilityState: expenseCategories.visibilityState })
+    .from(expenseCategories)
+    .where(eq(expenseCategories.sourceId, chosen))
+    .get();
+  if (!category || !isActiveCategory(category)) return false;
   const changed = chosen !== row.category_source_id;
   const ok = applyExpenseCategory(
     deps.db,

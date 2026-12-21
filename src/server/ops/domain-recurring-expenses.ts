@@ -9,12 +9,12 @@ import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { expenseCategories, recurringExpenses } from "../../db/schema";
 import { parseFrequency } from "../recurring/recurring";
-import { resumeNextDate } from "../recurring/recurring-expenses";
+import { deleteRecurringExpenses, resumeNextDate } from "../recurring/recurring-expenses";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
 import { actorOf, isoDateField, PathId } from "./domain-shared";
 import { hasDuplicateTax } from "../repositories/validation";
 import { ExpenseWriteSchema } from "./domain-expenses";
-import { ownExpensesSql } from "./record-scope";
+import { assertClientRefsVisible, ownExpensesSql } from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 import { moneyAmountProblem } from "../../shared/money";
@@ -82,6 +82,8 @@ type Template = z.infer<typeof RecurringExpenseTemplateSchema>;
 
 /** Checks the expense a template will create, so problems show now rather than on the run date. */
 function checkTemplate(ctx: OpContext, template: Template): void {
+  // Each expense it makes carries the template's client and project.
+  assertClientRefsVisible(ctx, template as Record<string, unknown>);
   const amount = Number(template.amount);
   if (template.amount === undefined || template.amount === "" || !Number.isFinite(amount))
     throw new OpError(400, "Enter the expense amount");
@@ -195,11 +197,16 @@ export const get = defineOp({
   run: (ctx, { sourceId }) => ({ data: findTemplate(ctx, sourceId) }),
 });
 
+function checkDates(next: string | null, end: string | null | undefined) {
+  if (next && end && end < next) throw new OpError(400, "End date cannot be before the next date");
+}
+
 export const create = defineOp({
   access: "session",
   input: CreateRecurringExpenseInput,
   run: (ctx, input) => {
     checkTemplate(ctx, input.template);
+    checkDates(input.nextDate, input.endDate);
     const now = new Date().toISOString();
     const sourceId = `rexp-${crypto.randomUUID()}`;
     ctx.db
@@ -268,14 +275,21 @@ export const update = defineOp({
           .where(eq(recurringExpenses.sourceId, sourceId))
           .get();
         const resumed = resumeNextDate(
-          { ...current, anchorDay: row?.anchorDay ?? null },
+          {
+            nextDate: current.nextDate,
+            frequency: set.frequency ?? current.frequency,
+            anchorDay: row?.anchorDay,
+          },
           businessToday(loadReportBusinessInfo(ctx.db)),
         );
-        if (resumed) set.nextDate = resumed;
+        if (resumed) Object.assign(set, resumed);
       }
     }
-    // A completed template that's given more to do (a new date, more expenses, a later end) runs again.
     const next = set.nextDate ?? current.nextDate;
+    // A legacy schedule with inverted dates can still be paused without editing it.
+    const pauseOnly = body.status === "paused" && Object.keys(body).length === 1;
+    if (!pauseOnly) checkDates(next, body.endDate === undefined ? current.endDate : body.endDate);
+    // A completed template that's given more to do (a new date, more expenses, a later end) runs again.
     const total = set.totalOccurrences ?? current.totalOccurrences;
     const reopened =
       current.status === "completed" &&
@@ -299,10 +313,7 @@ export const remove = defineOp({
   input: RecurringExpenseRefInput,
   run: (ctx, { sourceId }) => {
     findTemplate(ctx, sourceId);
-    ctx.db.delete(recurringExpenses).where(eq(recurringExpenses.sourceId, sourceId)).run();
-    ctx.sqlite
-      .prepare("DELETE FROM recurring_expense_runs WHERE profile_source_id = ?")
-      .run(sourceId);
+    deleteRecurringExpenses(ctx.db, [sourceId]);
     ctx.services.recordEvent("recurring_expenses.delete", "domain-api", {
       userSourceId: ctx.session?.userSourceId ?? null,
       sourceId,

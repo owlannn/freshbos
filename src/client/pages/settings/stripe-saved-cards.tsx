@@ -244,13 +244,21 @@ export function StripeSavedCardsLink() {
 
   return (
     <div
-      style={{ border: "1px solid #d5dbe1", borderRadius: 8, padding: 20 }}
+      style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 20 }}
       data-testid="stripe-saved-cards-link"
     >
-      <div style={{ fontSize: 15, fontWeight: 700, color: "#18294a" }}>
+      <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text)" }}>
         Link saved cards from Stripe
       </div>
-      <div style={{ fontSize: 13, color: "#556b82", marginTop: 4, lineHeight: 1.5, maxWidth: 680 }}>
+      <div
+        style={{
+          fontSize: 13,
+          color: "var(--text-muted)",
+          marginTop: 4,
+          lineHeight: 1.5,
+          maxWidth: 680,
+        }}
+      >
         Moving from FreshBooks Payments or another Stripe account? Once Stripe has copied your
         customers and their saved cards into this Stripe account, this finds them and saves each
         card on the matching client (by the client id in the customer's metadata, else by email), so
@@ -294,12 +302,12 @@ export function StripeSavedCardsLink() {
         ) : null}
       </div>
       {error ? (
-        <div role="alert" style={{ fontSize: 12.5, color: "#b42318", marginTop: 8 }}>
+        <div role="alert" style={{ fontSize: 12.5, color: "var(--danger-text)", marginTop: 8 }}>
           {error}
         </div>
       ) : null}
       {rows ? (
-        <div style={{ fontSize: 12.5, color: "#415364", marginTop: 10 }}>
+        <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 10 }}>
           {loading ? "Read" : "Found"} {rows.length} Stripe{" "}
           {rows.length === 1 ? "customer" : "customers"}: {ready} ready to link.
         </div>
@@ -341,7 +349,7 @@ export function StripeSavedCardsLink() {
                     </td>
                     <td>
                       <div>{r.name || r.email || "(no name)"}</div>
-                      <div style={{ color: "#556b82", fontSize: 12 }}>
+                      <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
                         {r.name && r.email ? `${r.email} · ` : ""}
                         <code>{r.customerId}</code>
                       </div>
@@ -349,10 +357,10 @@ export function StripeSavedCardsLink() {
                     <td>
                       {r.method ? r.method.label : "—"}
                       {r.method?.expired ? (
-                        <span style={{ color: "#b45309" }}> (expired)</span>
+                        <span style={{ color: "var(--amber)" }}> (expired)</span>
                       ) : null}
                       {r.otherMethods ? (
-                        <div style={{ color: "#556b82", fontSize: 12 }}>
+                        <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
                           +{r.otherMethods} more in Stripe
                         </div>
                       ) : null}
@@ -376,7 +384,7 @@ export function StripeSavedCardsLink() {
                       ) : r.candidates.length === 1 ? (
                         <>
                           {r.candidates[0].name}
-                          <div style={{ color: "#556b82", fontSize: 12 }}>
+                          <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
                             {r.matchedBy === "metadata" ? "by client id" : "by email"}
                           </div>
                         </>
@@ -395,25 +403,27 @@ export function StripeSavedCardsLink() {
                     <td>
                       {result ? (
                         result.status === "linked" ? (
-                          <span style={{ color: "#067647" }}>Linked</span>
+                          <span style={{ color: "var(--green)" }}>Linked</span>
                         ) : (
-                          <span style={{ color: "#b45309" }}>Skipped: {result.reason}</span>
+                          <span style={{ color: "var(--amber)" }}>Skipped: {result.reason}</span>
                         )
                       ) : (
                         <>
                           {statusText(r, handPick)}
                           {handPick && handPick.label === undefined ? (
-                            <div style={{ color: "#556b82", fontSize: 12 }}>
+                            <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
                               Checking the client's saved card…
                             </div>
                           ) : replaces ? (
-                            <div style={{ color: "#b45309", fontSize: 12 }}>
+                            <div style={{ color: "var(--amber)", fontSize: 12 }}>
                               Replaces the client's {replaces}
                               {checked.has(r.customerId) ? "" : ". Tick to replace it."}
                             </div>
                           ) : null}
                           {currencyNote ? (
-                            <div style={{ color: "#556b82", fontSize: 12 }}>{currencyNote}</div>
+                            <div style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                              {currencyNote}
+                            </div>
                           ) : null}
                         </>
                       )}

@@ -10,7 +10,7 @@ import { currencyMinor, formatCurrencyMinor, moneyAmountProblem } from "../../sh
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CreditCard } from "lucide-react";
-import { apiGet, apiSend, errorMessage } from "../lib/api";
+import { apiGet, apiSend, errorMessage, FINANCIAL_VIEW_QUERY_KEYS } from "../lib/api";
 import { useCanRequest } from "../lib/can";
 import { money } from "../lib/format";
 import {
@@ -208,6 +208,7 @@ export function queriesChangedByCharge(invoiceSourceId: string): ReadonlyArray<r
     ["resources", "clients"],
     ["saved-card"],
     ["autopay", invoiceSourceId],
+    ...FINANCIAL_VIEW_QUERY_KEYS,
   ];
 }
 
@@ -409,7 +410,9 @@ export function ChargeCardModal({
     setBusy(true);
     try {
       const res = await apiSend<SavedChargeResponse>(path, "POST", {
-        amount: amount.trim() || null,
+        // The amount on the button, never "whatever is due now": a balance that changed since the
+        // dialog opened is refused, not charged instead (#829).
+        amount: amount.trim() || info.outstanding,
         useSavedMethod: true,
         requestId,
       });
@@ -433,6 +436,8 @@ export function ChargeCardModal({
       setError(`${r.card} was declined: ${r.message ?? "the payment failed"}`);
     } catch (err) {
       setError(errorMessage(err, "The payment method wasn't charged"));
+      // What's due may have changed (another tab, the client): the dialog shows it now (#829).
+      void q.refetch();
       void q.refetch();
     } finally {
       setBusy(false);
@@ -507,7 +512,7 @@ export function ChargeCardModal({
       const res = await apiSend<{ data: { clientSecret: string; paymentIntentId: string } }>(
         path,
         "POST",
-        { amount: amount.trim() || null, saveCard, requestId },
+        { amount: amount.trim() || info.outstanding, saveCard, requestId },
       );
       // Stripe.js can report an error (or throw) for a charge that went through: the PaymentIntent is
       // read back from Freshbos before any error is shown, so it's never charged again (#659).
@@ -577,6 +582,7 @@ export function ChargeCardModal({
       throw new Error(`The charge is ${status.replaceAll("_", " ")}.`);
     } catch (err) {
       setError(errorMessage(err, "The card wasn't charged"));
+      void q.refetch();
       // The next click is a new charge: Stripe would hand a canceled PaymentIntent back for this
       // request's idempotency key (#659). The server cancels this one when it makes the next. Not
       // when it's unknown whether this one went through: the same request gets it back instead.
@@ -639,7 +645,7 @@ export function ChargeCardModal({
             </div>
           ) : null}
           {info.lastFailure ? (
-            <div role="status" style={{ color: "#b42318", marginBottom: 10 }}>
+            <div role="status" style={{ color: "var(--danger-text)", marginBottom: 10 }}>
               The {money(Number(info.lastFailure.amount), currency)} debit from{" "}
               {info.lastFailure.card} failed
               {info.lastFailure.message ? `: ${info.lastFailure.message}` : "."}
@@ -655,7 +661,7 @@ export function ChargeCardModal({
               onRefusedChange={setAmountRefused}
             />
             {amount.trim() && amountError ? (
-              <div role="status" style={{ color: "#b42318", marginTop: 6 }}>
+              <div role="status" style={{ color: "var(--danger-text)", marginTop: 6 }}>
                 {amountError}
               </div>
             ) : null}
@@ -664,7 +670,8 @@ export function ChargeCardModal({
             <div
               role="radiogroup"
               aria-label="Payment method"
-              style={{ display: "grid", gap: 6, margin: "10px 0", fontSize: 13.5 }}
+              // Far enough apart that each radio has a 24px target (WCAG 2.5.8).
+              style={{ display: "grid", gap: 12, margin: "10px 0", fontSize: 13.5 }}
             >
               <label style={{ display: "flex", gap: 8, alignItems: "center" }}>
                 <input
@@ -710,7 +717,7 @@ export function ChargeCardModal({
             </p>
           ) : null}
           {needsClient ? (
-            <div role="alert" style={{ color: "#b42318", marginTop: 10 }}>
+            <div role="alert" style={{ color: "var(--danger-text)", marginTop: 10 }}>
               {needsClient}
               {onSendInvoice ? (
                 <div style={{ marginTop: 8 }}>
@@ -739,7 +746,7 @@ export function ChargeCardModal({
             </label>
           ) : null}
           {error ? (
-            <div role="alert" style={{ color: "#b42318", marginTop: 10 }}>
+            <div role="alert" style={{ color: "var(--danger-text)", marginTop: 10 }}>
               {error}
             </div>
           ) : null}

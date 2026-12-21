@@ -6,6 +6,8 @@
  * - Responses are minimal DTOs: no raw rows, no client records, no internal ids.
  * - Online payment only exists when Stripe is configured, and only goes through Stripe Checkout.
  */
+import { PRIMARY_DO_NAME } from "../directory/identity";
+import { writeSettingsSection } from "../settings-store";
 import { eq } from "drizzle-orm";
 import { documentAddress } from "../../shared/address";
 import { todayISO } from "../../shared/business";
@@ -32,6 +34,7 @@ import { isRecord, stringOrNull } from "../app-helpers";
 import { isSavedChargePending, paypalCaptureUnknown } from "../payments/saved-cards";
 import { rateLimit, resolvePublicToken } from "../services/auth-store";
 import { getBusinessProfile, readSettings } from "../settings-store";
+import { uniqueTaxesByName } from "../repositories/account-mapping";
 import { documentBrandFrom, taxRegistrationNumbers } from "../../shared/document-style";
 import type { PayPalConfig } from "../paypal";
 import { STRIPE_API_BASE, stripeApiBase } from "../stripe";
@@ -43,6 +46,7 @@ import {
   stripeCanCharge,
 } from "../payments/stripe-currencies";
 import type { OpContext } from "./types";
+import { rateLimitIp } from "../client-ip";
 
 export type InvoiceRow = typeof invoices.$inferSelect;
 type ClientRow = typeof clients.$inferSelect;
@@ -84,7 +88,24 @@ export function settingsOf(services: Pick<AppServices, "db">): Record<string, an
 }
 
 /** Stripe is configured through Worker secrets, or the Payments section in Settings. */
-export function getStripeConfig(services: Pick<AppServices, "db" | "env">): StripeConfig | null {
+/**
+ * The business this database is (its Durable Object name: "primary" for business #1): put on every
+ * Stripe object and PayPal order Freshbos makes, so two businesses sharing one Stripe or PayPal
+ * account never record each other's payments (#826).
+ */
+export function businessTagOf(services: {
+  businessDoName?: string;
+  services?: { businessDoName?: string };
+}): string {
+  return services.businessDoName ?? services.services?.businessDoName ?? PRIMARY_DO_NAME;
+}
+
+export function getStripeConfig(
+  services: Pick<AppServices, "db" | "env"> & {
+    businessDoName?: string;
+    services?: { businessDoName?: string };
+  },
+): StripeConfig | null {
   const settings = settingsOf(services);
   const secretKey =
     services.env.stripeSecretKey ?? stringOrNull(settings.payments?.stripeSecretKey);
@@ -93,7 +114,13 @@ export function getStripeConfig(services: Pick<AppServices, "db" | "env">): Stri
     services.env.stripeWebhookSecret ?? stringOrNull(settings.payments?.stripeWebhookSecret);
   // A development server may talk to a fake Stripe (STRIPE_API_BASE_URL); production never does.
   const apiBase = stripeApiBase(services.env);
-  return { secretKey, webhookSecret, ...(apiBase !== STRIPE_API_BASE ? { apiBase } : {}) };
+  return {
+    secretKey,
+    webhookSecret,
+    ...(apiBase !== STRIPE_API_BASE ? { apiBase } : {}),
+    // Named on every Stripe object it makes, and checked on every event (#826).
+    business: businessTagOf(services),
+  };
 }
 
 const PUBLISHABLE_KEY = /^pk_(live|test)_[A-Za-z0-9]+$/;
@@ -286,7 +313,14 @@ export function publicRateLimit(
   bucket: string,
   limit = 120,
 ): void {
-  if (!rateLimit(ctx.sqlite, `public:${bucket}:${ctx.request.clientIp}`, limit, 60 * 1000))
+  if (
+    !rateLimit(
+      ctx.sqlite,
+      `public:${bucket}:${rateLimitIp(ctx.request.clientIp)}`,
+      limit,
+      60 * 1000,
+    )
+  )
     throw new OpError(429, "Too many requests");
 }
 
@@ -308,7 +342,17 @@ export function publicBusiness(services: Pick<AppServices, "db">) {
     taxNumber: brand.showTaxNumber ? p.taxNumber : "",
     // Each tax's registration number, printed beside the tax (FreshBooks); empty when hidden.
     taxNumbers: taxRegistrationNumbers(
-      services.db.select({ name: taxes.name, number: taxes.number }).from(taxes).all(),
+      uniqueTaxesByName(
+        services.db
+          .select({
+            id: taxes.id,
+            name: taxes.name,
+            number: taxes.number,
+            visibilityState: taxes.visibilityState,
+          })
+          .from(taxes)
+          .all(),
+      ),
       brand.showTaxNumber,
     ),
     logoUrl: brand.showLogo ? p.logoUrl : "",
@@ -608,11 +652,44 @@ export function prefillEmail(value: unknown): string | null {
 }
 
 /**
+ * The smallest charge learned from Stripe's refusals per currency, in minor units (moneyScale):
+ * Stripe's own minimum is in the account's settlement currency, so a ¥50 charge on a CAD account
+ * is refused (#828). Kept in Settings → Payments, never lowered.
+ */
+export function learnedStripeMinimumMinor(ctx: Pick<OpContext, "db">, currency: string): number {
+  const learned = settingsOf(ctx).payments?.stripeLearnedMinimums;
+  const value = isRecord(learned) ? Number(learned[currency.toUpperCase()]) : 0;
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** Reads "¥50 converts to approximately $0.45" with "at least 50 cents" and keeps the least that works. */
+function learnStripeMinimum(ctx: Pick<OpContext, "db">, currency: string, message: string) {
+  const converted = /(\d+(?:[.,]\d+)*) converts to approximately \D*(\d+(?:[.,]\d+)*)/i.exec(
+    message,
+  );
+  const atLeast = /at least (\d+) cents/i.exec(message);
+  if (!converted || !atLeast) return;
+  const attempted = Number(converted[1].replaceAll(",", ""));
+  const worth = Number(converted[2].replaceAll(",", ""));
+  const needed = Number(atLeast[1]) / 100;
+  if (!(attempted > 0 && worth > 0 && needed > 0)) return;
+  // A little above what converts to the minimum, rounded up to a whole unit of the currency.
+  const least = Math.ceil((attempted * needed) / worth + 1e-9);
+  const minor = currencyMinor(least, currency);
+  const code = currency.toUpperCase();
+  if (minor <= learnedStripeMinimumMinor(ctx, code)) return;
+  const prev = settingsOf(ctx).payments?.stripeLearnedMinimums;
+  writeSettingsSection(ctx.db, "payments", {
+    stripeLearnedMinimums: { ...(isRecord(prev) ? prev : {}), [code]: minor },
+  });
+}
+
+/**
  * A Stripe failure while starting a Checkout. The client gets a plain, translatable answer
  * (`code: "payment_unavailable"`); Stripe's own message goes to the event log for the owner.
  */
 export function checkoutFailure(
-  ctx: Pick<OpContext, "services">,
+  ctx: Pick<OpContext, "services" | "db">,
   err: unknown,
   where: Record<string, unknown> = {},
 ): OpError {
@@ -621,12 +698,17 @@ export function checkoutFailure(
   console.warn("[Freshbos] Stripe Checkout couldn't be started:", message);
   // Below Stripe's smallest charge (in the currency, or once converted to the account's): a larger
   // amount works, trying again later never will (#764).
-  if (isRecord(err) && (err as { code?: unknown }).code === "amount_too_small")
+  if (isRecord(err) && (err as { code?: unknown }).code === "amount_too_small") {
+    // Stripe says what the amount converted to: the smallest one that works is learned, so the pay
+    // page offers it from then on (#828: ¥50 is about CAD 0.45, so ¥56 is the least).
+    const currency = typeof where.currencyCode === "string" ? where.currencyCode : null;
+    if (currency) learnStripeMinimum(ctx, currency, message);
     return new OpError(
       400,
       "This amount is below the smallest amount that can be paid online by card. Please pay a larger amount.",
       { code: "amount_too_small" },
     );
+  }
   return new OpError(502, "Online payment couldn't be started. Please try again later.", {
     code: "payment_unavailable",
   });

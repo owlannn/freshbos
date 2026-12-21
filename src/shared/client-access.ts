@@ -81,3 +81,28 @@ export function defaultClientAccess(settings: Record<string, unknown>): ClientAc
       : null,
   );
 }
+
+/** Whether every client `inner` shows is also shown by `outer` (FreshBooks: no one grants more than they see). */
+export function clientAccessWithin(inner: ClientAccess, outer: ClientAccess): boolean {
+  if (outer.mode === "all") {
+    // Every client outer hides must be hidden by inner too.
+    return inner.mode === "all"
+      ? outer.clientIds.every((id) => inner.clientIds.includes(id))
+      : inner.clientIds.every((id) => !outer.clientIds.includes(id));
+  }
+  // outer shows only its list: inner must be a list within it ("all" shows clients outer doesn't).
+  return inner.mode === "specific" && inner.clientIds.every((id) => outer.clientIds.includes(id));
+}
+
+/** The clients both `a` and `b` show. */
+export function intersectClientAccess(a: ClientAccess, b: ClientAccess): ClientAccess {
+  if (a.mode === "all" && b.mode === "all")
+    return { mode: "all", clientIds: [...new Set([...a.clientIds, ...b.clientIds])] };
+  if (a.mode === "specific" && b.mode === "specific")
+    return { mode: "specific", clientIds: a.clientIds.filter((id) => b.clientIds.includes(id)) };
+  const [list, all] = a.mode === "specific" ? [a, b] : [b, a];
+  return {
+    mode: "specific",
+    clientIds: list.clientIds.filter((id) => !all.clientIds.includes(id)),
+  };
+}

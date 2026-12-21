@@ -25,7 +25,7 @@ import { eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { bankConnections } from "../../db/schema";
 import { UNLINKED_STATUS } from "../services/banking-service";
-import { markConnectionBroken, needsReconnect } from "./bank-refresh";
+import { markConnectionBroken, needsReconnect, recordConnectionRestored } from "./bank-refresh";
 
 type RecordEvent = (type: string, source: string, payload: Record<string, unknown>) => void;
 type Connection = typeof bankConnections.$inferSelect;
@@ -267,6 +267,7 @@ export function handlePlaidWebhookEvent(
           ...rest
         } = isRecord(conn.rawJson) ? conn.rawJson : {};
         setRaw(db, conn, { ...rest, syncRequestedAt: at }, "connected");
+        if (isRecord(_e)) recordConnectionRestored(deps, conn, SOURCE);
       }
       return { ok: true, action: "repaired", accounts: conns.length };
     }

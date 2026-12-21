@@ -4,7 +4,7 @@
  * file picker is enough.
  */
 import { Camera } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { isTouchDevice } from "../lib/pwa";
 
 export function CameraCaptureButton({
@@ -17,23 +17,32 @@ export function CameraCaptureButton({
   label?: string;
 }) {
   const [touch, setTouch] = useState(false);
+  const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => setTouch(isTouchDevice()), []);
   if (!touch) return null;
   return (
-    <label className={`btn primary camera-capture${disabled ? " disabled" : ""}`}>
-      <Camera size={18} /> {label}
+    <>
       <input
+        ref={inputRef}
         type="file"
         accept="image/*"
         capture="environment"
         disabled={disabled}
-        style={{ display: "none" }}
+        hidden
         onChange={(e) => {
           const file = e.target.files?.[0];
           e.target.value = "";
           if (file) onFile(file);
         }}
       />
-    </label>
+      <button
+        type="button"
+        className="btn primary camera-capture"
+        disabled={disabled}
+        onClick={() => inputRef.current?.click()}
+      >
+        <Camera size={18} /> {label}
+      </button>
+    </>
   );
 }

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { profitabilityFigures } from "./project-reports";
+import { profitabilityFigures, profitabilityReportSearch } from "./project-reports";
+import { periodFromSearch } from "../reporting/report-period";
+import { reportFilters } from "../reporting/report-filters";
 import { projectBilledByCurrency } from "./projects";
 
 describe("a project's figures across currencies (#682)", () => {
@@ -30,5 +32,17 @@ describe("a project's figures across currencies (#682)", () => {
       }),
     ).toEqual({ revenue: 0, expenses: 0, labour: 80, profit: -80 });
     expect(profitabilityFigures(undefined)).toBeNull();
+  });
+});
+
+describe("the Project Profitability link (#971)", () => {
+  it("opens the report as of the same all-time end the card uses", () => {
+    const period = periodFromSearch(
+      profitabilityReportSearch("p-1"),
+      reportFilters("project-profitability"),
+      "2026-12-20",
+      {},
+    );
+    expect(period.end).toBe("9999-12-31");
   });
 });

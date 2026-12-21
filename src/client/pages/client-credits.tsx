@@ -5,7 +5,7 @@
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { apiSend } from "../lib/api";
+import { apiSend, invalidateFinancialViews } from "../lib/api";
 import type { GenericRow, InvoiceRow } from "../lib/api";
 import {
   creditLabel,
@@ -60,7 +60,7 @@ export function useInvalidateCredits() {
       qc.invalidateQueries({ queryKey: ["resources", r] });
       qc.invalidateQueries({ queryKey: ["resource", r] });
     }
-    qc.invalidateQueries({ queryKey: ["report"] });
+    void invalidateFinancialViews(qc);
   };
 }
 
@@ -134,7 +134,12 @@ export function ClientCreditsPanel({
   }
 
   const deleteRefund = async (c: GenericRow, refundId: string) => {
-    if (!window.confirm("Delete this refund? The amount goes back on the client's credit.")) return;
+    if (
+      !window.confirm(
+        "Delete this refund? The amount goes back on the client's credit. This cannot be undone.",
+      )
+    )
+      return;
     try {
       await apiSend(`/api/resources/creditNotes/${c.sourceId}/actions/delete_refund`, "POST", {
         refundId,

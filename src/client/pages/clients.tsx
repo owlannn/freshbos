@@ -1,8 +1,8 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useEstimateWording } from "../lib/estimate-wording";
 import { LinkedAgreements } from "../components/linked-agreements";
-import { useQuery } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import {
   Archive,
   ChevronLeft,
@@ -43,6 +43,7 @@ import {
 } from "../lib/api";
 import type { ClientRow, EstimateRow, ExpenseRow, GenericRow, InvoiceRow, Raw } from "../lib/api";
 import { Dropdown, Loading, PageHeader, StatusBadge } from "../components/ui";
+import { isSyncedTimerRow } from "../../shared/timer";
 import {
   AmountStatusCell,
   FolderSubTabs,
@@ -56,12 +57,13 @@ import {
   StackedCell,
 } from "../components/kit";
 import type { ListColumn, ListServerQuery, PaperDocumentData } from "../components/kit";
+import type { ListUrlState } from "../components/kit/list-url-state";
 import { exportCsv, parseCsv, readFileText } from "../lib/csv";
 import {
+  STATEMENT_CSV_COLUMNS,
   endSentence,
-  statementLabelsFor,
-  statementRowDescription,
-  statementRowLabel,
+  statementCsvRows,
+  statementPeriodProblem,
 } from "../../shared/client-statement";
 import type { ClientStatement } from "../../shared/client-statement";
 import { documentTranslator } from "../../shared/document-i18n";
@@ -73,11 +75,17 @@ import {
 } from "../../shared/money";
 import { invoiceBadgeLabel } from "./invoices";
 import { clientCsvRowToBody, unknownClientCsvHeaders } from "../lib/client-csv";
-import { fetchClientsNamed } from "../lib/client-picker";
+import { fetchClientsNamed, useClientsByIds } from "../lib/client-picker";
 import { clientCsvRow } from "../lib/client-csv";
 import { ClientCreditBar, ClientCreditsPanel } from "./client-credits";
 import { SavedCardBar } from "./saved-card";
-import { MergeClientsModal, PortalTeamPanel, useCanMergeClients } from "./client-merge";
+import {
+  dismissDuplicatesPath,
+  MergeClientsModal,
+  PortalTeamPanel,
+  useCanDismissDuplicates,
+  useCanMergeClients,
+} from "./client-merge";
 import { useToast } from "../components/toast";
 import { useCanRequest } from "../lib/can";
 import { emailGreetingName, errorMessage } from "../lib/api";
@@ -92,7 +100,11 @@ import {
   money,
   moneyCompact,
 } from "../lib/format";
-import { useToday } from "../lib/business";
+import { useBusinessProfile, useToday } from "../lib/business";
+import { ReportPeriodField } from "./reporting/report-filters";
+import type { ReportPeriod } from "./reporting/report-period";
+import { rangePresetOptions } from "../../shared/report-presets";
+import type { RangePresetKey } from "../../shared/report-presets";
 import {
   currencyOptions,
   memberDisplayName,
@@ -112,6 +124,7 @@ import {
   thousandthsToAmount,
 } from "./ops/clients";
 import type { ClientBalances } from "./ops/clients";
+import { entryDate, entryIsBillable, entryIsBilled, entrySeconds } from "./ops/projects";
 import { balancesFromJson } from "../../shared/client-list";
 import type { ClientBalancesJson, SentEmailListRow } from "../../shared/client-list";
 import { expenseBilledAmount, isUnbilledBillableExpense } from "../../shared/project-expenses";
@@ -194,7 +207,10 @@ function useClientsPage(params: ClientListParams, table: ListServerQuery | null)
     enabled: table !== null,
     queryFn: () =>
       apiGet<{ data: ClientsPageData }>(clientsListUrl(params, table)).then((r) => r.data),
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, previousQuery) => {
+      const prevTable = previousQuery?.queryKey?.[4] as ListServerQuery | null | undefined;
+      return prevTable?.view === table?.view ? previous : undefined;
+    },
   });
 }
 
@@ -290,6 +306,14 @@ type SentEmailItem = {
 export function ClientsPage() {
   const w = useEstimateWording();
   const navigate = useNavigate();
+  const urlSearch = useSearch({ from: "/clients" });
+  const setUrlSearch = (next: ListUrlState) =>
+    navigate({
+      to: "/clients",
+      search: next,
+      replace: true,
+    });
+  const qc = useQueryClient();
   const toast = useToast();
   const baseCurrency = useBaseCurrency();
 
@@ -301,10 +325,15 @@ export function ClientsPage() {
   // Balances come from invoices and credit notes: members without Invoices don't see them (#681).
   const seesBalances = useCanRequest()("GET", "/api/resources/invoices");
   const seesSentEmails = useCanRequest()("GET", "/api/emails");
+  // A statement lists invoices (and their payments): it needs Invoices, as the server checks (#968).
+  const canSeeStatements = seesBalances;
   const canMerge = useCanMergeClients();
   const [mergePair, setMergePair] = useState<[string, string] | null>(null);
 
   const [tab, setTab] = useState<"clients" | "emails">("clients");
+  useEffect(() => {
+    if (urlSearch.q) setTab("clients");
+  }, [urlSearch.q]);
   const [kpiCurrencyChoice, setKpiCurrency] = useState<CurrencyCode>("");
   const kpiCurrency = kpiCurrencyChoice || baseCurrency;
 
@@ -364,8 +393,9 @@ export function ClientsPage() {
     );
   }, [pageData?.balanceCurrencies, baseCurrency]);
 
-  // Currency-scoped KPI totals (never mixing currencies)
-  const kpiTotals = pageData?.kpis ?? { overdue: 0, outstanding: 0, draft: 0 };
+  // Currency-scoped KPI totals (never mixing currencies). Keep null until loaded so the strip
+  // shows a dash instead of $0 while loading or on error (#1076).
+  const kpiTotals = pageData?.kpis ?? null;
 
   // Recently active clients
   const recentClients = pageData?.recent ?? [];
@@ -696,11 +726,21 @@ export function ClientsPage() {
                       balanceStatus: prev.balanceStatus === "overdue" ? "" : "overdue",
                     }))
                   }
-                  title={`Filter overdue clients in ${kpiCurrency} (${money(kpiTotals.overdue, kpiCurrency)})`}
+                  title={
+                    kpiTotals
+                      ? `Filter overdue clients in ${kpiCurrency} (${money(kpiTotals.overdue, kpiCurrency)})`
+                      : `Filter overdue clients in ${kpiCurrency}`
+                  }
                 >
                   <span className="amt">
-                    {moneyWhole(kpiTotals.overdue, kpiCurrency)}
-                    <span className="cur-sub">{kpiCurrency}</span>
+                    {kpiTotals ? (
+                      <>
+                        {moneyWhole(kpiTotals.overdue, kpiCurrency)}
+                        <span className="cur-sub">{kpiCurrency}</span>
+                      </>
+                    ) : (
+                      "—"
+                    )}
                   </span>
                   <span className="cap">overdue</span>
                 </button>
@@ -716,11 +756,21 @@ export function ClientsPage() {
                       balanceStatus: prev.balanceStatus === "outstanding" ? "" : "outstanding",
                     }))
                   }
-                  title={`Filter total outstanding clients in ${kpiCurrency} (${money(kpiTotals.outstanding, kpiCurrency)})`}
+                  title={
+                    kpiTotals
+                      ? `Filter total outstanding clients in ${kpiCurrency} (${money(kpiTotals.outstanding, kpiCurrency)})`
+                      : `Filter total outstanding clients in ${kpiCurrency}`
+                  }
                 >
                   <span className="amt">
-                    {moneyWhole(kpiTotals.outstanding, kpiCurrency)}
-                    <span className="cur-sub">{kpiCurrency}</span>
+                    {kpiTotals ? (
+                      <>
+                        {moneyWhole(kpiTotals.outstanding, kpiCurrency)}
+                        <span className="cur-sub">{kpiCurrency}</span>
+                      </>
+                    ) : (
+                      "—"
+                    )}
                   </span>
                   <span className="cap">total outstanding</span>
                 </button>
@@ -739,8 +789,14 @@ export function ClientsPage() {
                   title={`Filter draft balances in ${kpiCurrency}`}
                 >
                   <span className="amt">
-                    {moneyWhole(kpiTotals.draft, kpiCurrency)}
-                    <span className="cur-sub">{kpiCurrency}</span>
+                    {kpiTotals ? (
+                      <>
+                        {moneyWhole(kpiTotals.draft, kpiCurrency)}
+                        <span className="cur-sub">{kpiCurrency}</span>
+                      </>
+                    ) : (
+                      "—"
+                    )}
                   </span>
                   <span className="cap">in draft</span>
                 </button>
@@ -758,7 +814,7 @@ export function ClientsPage() {
                   style={{
                     border: "1px solid var(--border-strong)",
                     borderRadius: 6,
-                    background: "#fff",
+                    background: "var(--surface)",
                     color: "var(--accent)",
                     fontWeight: 700,
                     fontSize: 12.5,
@@ -833,7 +889,7 @@ export function ClientsPage() {
           rows={sentEmails}
           columns={emailColumns}
           rowKey={(e) => e.id}
-          loading={emailsPage.isLoading}
+          loading={emailQuery === null || emailsPage.isLoading}
           server={{ total: emailsPage.data?.total ?? 0, onQueryChange: setEmailQuery }}
           searchPlaceholder="Search sent emails..."
           selectable={false}
@@ -875,7 +931,7 @@ export function ClientsPage() {
                       gap: 6,
                       background: "var(--accent-soft)",
                       color: "var(--accent)",
-                      border: "1px solid #9ec5fe",
+                      border: "1px solid var(--accent-border)",
                       borderRadius: 999,
                       padding: "3px 10px",
                       fontSize: 12.5,
@@ -935,7 +991,7 @@ export function ClientsPage() {
             rows={pageData?.rows ?? []}
             columns={columns}
             rowKey={(c) => c.sourceId}
-            loading={clientsPage.isLoading}
+            loading={tableQuery === null || clientsPage.isLoading}
             loadError={clientsPage.data ? undefined : clientsPage.error}
             onRetry={() => void clientsPage.refetch()}
             server={{
@@ -943,6 +999,10 @@ export function ClientsPage() {
               onQueryChange: setTableQuery,
               selectAll: () => allMatching(),
               filters: appliedAdv,
+            }}
+            urlState={{
+              values: urlSearch,
+              onChange: (next) => void setUrlSearch(next),
             }}
             onQuickAdd={canAddClient ? () => navigate({ to: "/clients/new" }) : undefined}
             quickAddTitle="New Client"
@@ -984,7 +1044,7 @@ export function ClientsPage() {
               {
                 label: "Generate Statement",
                 icon: <FileSpreadsheet size={14} />,
-                isVisible: (c) => tableVisibility(c) !== 2,
+                isVisible: (c) => canSeeStatements && tableVisibility(c) !== 2,
                 onClick: (c) => setStatementClient(c),
               },
               {
@@ -1020,14 +1080,21 @@ export function ClientsPage() {
                   clear();
                 },
               },
-              {
-                label: "Generate Statement",
-                icon: <FileSpreadsheet size={13} />,
-                onClick: (rows, clear) => {
-                  if (rows[0]) setStatementClient(rows[0]);
-                  clear();
-                },
-              },
+              // One client's statement at a time: with more selected, the action would open only
+              // the first one's (#968).
+              ...(canSeeStatements
+                ? [
+                    {
+                      label: "Generate Statement",
+                      icon: <FileSpreadsheet size={13} />,
+                      isVisible: (rows: ClientRow[]) => rows.length === 1,
+                      onClick: (rows: ClientRow[], clear: () => void) => {
+                        if (rows.length === 1) setStatementClient(rows[0]);
+                        clear();
+                      },
+                    },
+                  ]
+                : []),
               ...(canMerge
                 ? [
                     {
@@ -1223,7 +1290,7 @@ export function ClientsPage() {
             <div className="modal-body">
               <div
                 style={{
-                  background: "#f8fafc",
+                  background: "var(--surface-subtle)",
                   border: "1px solid var(--border)",
                   borderRadius: 6,
                   padding: "12px 16px",
@@ -1257,7 +1324,7 @@ export function ClientsPage() {
                   border: "1px solid var(--border)",
                   borderRadius: 6,
                   padding: 18,
-                  background: "#fff",
+                  background: "var(--surface)",
                   whiteSpace: "pre-line",
                   fontSize: 13.5,
                   lineHeight: 1.6,
@@ -1276,8 +1343,8 @@ export function ClientsPage() {
                   className="btn"
                   style={{
                     color: "var(--accent)",
-                    borderColor: "#93c5fd",
-                    background: "#eff6ff",
+                    borderColor: "var(--accent-border)",
+                    background: "var(--info-bg)",
                     fontWeight: 700,
                     textDecoration: "none",
                   }}
@@ -1340,6 +1407,7 @@ export function ClientDetailPage() {
   const w = useEstimateWording();
   const { clientId } = useParams({ from: "/clients/$clientId" });
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const toast = useToast();
   const can = useCanRequest();
   // Employees see the clients they work with, read-only: no edits to the client or its contacts.
@@ -1348,9 +1416,13 @@ export function ClientDetailPage() {
   const canSeeAgreements = can("GET", "/api/agreements");
   // Outstanding Revenue comes from invoices: members without Invoices don't see it (#681, #728).
   const canSeeRevenue = can("GET", "/api/resources/invoices");
+  // A statement lists invoices (and their payments): it needs Invoices, as the server checks (#968).
+  const canSeeStatements = canSeeRevenue;
   const [invitingToPortal, setInvitingToPortal] = useState(false);
   const canMerge = useCanMergeClients();
+  const canDismissDuplicates = useCanDismissDuplicates();
   const [mergeOpen, setMergeOpen] = useState(false);
+  const [dismissingDuplicates, setDismissingDuplicates] = useState(false);
 
   const { data, isLoading } = useResource<ClientRow>("clients", clientId);
   // Only this client's records, never every record of large books (#488).
@@ -1428,6 +1500,18 @@ export function ClientDetailPage() {
     "clients",
     typeof raw.merged_into === "string" && raw.merged_into ? raw.merged_into : undefined,
   );
+  // A client a checkout-link sale made, and live clients with the same (unverified) email.
+  const possibleDuplicateIds = useMemo(
+    () =>
+      Array.isArray(raw.possible_duplicates) && !raw.merged_into
+        ? raw.possible_duplicates.map(String)
+        : [],
+    [raw.possible_duplicates, raw.merged_into],
+  );
+  const possibleDuplicates = (useClientsByIds(possibleDuplicateIds).data ?? []).filter(
+    (c) => possibleDuplicateIds.includes(c.sourceId) && c.visibilityState !== 1,
+  );
+  const [mergeIntoId, setMergeIntoId] = useState<string | null>(null);
 
   // Relationship form state
   const [relNote, setRelNote] = useState<string | null>(null);
@@ -1459,10 +1543,12 @@ export function ClientDetailPage() {
   const defaultCur = clientCurrency(client);
   const activeCurrency = revenueCurrency || defaultCur;
 
+  // Active and archived invoices (excluding deleted): archived invoices still count in the
+  // client's totals, so list them here with an Archived badge (#1075).
   const clientInvoices = (invoicesQuery.data ?? []).filter(
     (i) =>
       i.clientSourceId === effectiveClientId &&
-      (i.visibilityState ?? 0) === 0 &&
+      Number(i.visibilityState ?? 0) !== 1 &&
       (i.status ?? "") !== "deleted",
   );
   // Issued (not draft, not deleted) invoices, archived included: what the client was billed and owes.
@@ -1482,8 +1568,9 @@ export function ClientDetailPage() {
   );
   const clientTimeEntries = (timeEntriesQuery.data ?? []).filter(
     (t) =>
-      t.clientSourceId === effectiveClientId ||
-      String(t.rawJson?.client_id ?? "") === effectiveClientId,
+      !isSyncedTimerRow(t.rawJson) &&
+      (t.clientSourceId === effectiveClientId ||
+        String(t.rawJson?.client_id ?? "") === effectiveClientId),
   );
   const clientRecurring = (recurringQuery.data ?? []).filter(
     (r) => r.clientSourceId === effectiveClientId,
@@ -1553,17 +1640,19 @@ export function ClientDetailPage() {
       .reduce((acc, i) => acc + invoiceOutstandingThousandths(i), 0),
   );
   const draftAmount = thousandthsToAmount(
-    inActive.filter(invoiceIsDraft).reduce((acc, i) => acc + toThousandths(i.amount), 0),
+    inActive
+      .filter((i) => Number(i.visibilityState ?? 0) === 0 && invoiceIsDraft(i))
+      .reduce((acc, i) => acc + toThousandths(i.amount), 0),
   );
   const lifetimeBilled = thousandthsToAmount(
     issuedInActive.reduce((acc, i) => acc + toThousandths(i.amount), 0),
   );
 
+  // Billable time not billed yet and not still running, as invoicing counts it.
   const unbilledTimeSeconds = clientTimeEntries.reduce((acc, t) => {
-    const cols = t as unknown as { duration?: number | null; billed?: boolean | number | null };
-    const tr = (t.rawJson ?? {}) as { duration?: number; billed?: boolean };
-    if (cols.billed ?? tr.billed) return acc;
-    return acc + Number(cols.duration ?? tr.duration ?? 0);
+    const { activeTimer } = t as unknown as { activeTimer?: boolean | number | null };
+    if (entryIsBilled(t) || !entryIsBillable(t) || activeTimer) return acc;
+    return acc + entrySeconds(t);
   }, 0);
 
   const unbilledExpensesAmount = thousandthsToAmount(
@@ -1584,7 +1673,21 @@ export function ClientDetailPage() {
       subHeader: "Invoice Number",
       sortable: true,
       sortValue: (i) => i.invoiceNumber ?? i.sourceId,
-      render: (i) => <StackedCell primary={name} secondary={i.invoiceNumber ?? i.sourceId} />,
+      render: (i) => (
+        <StackedCell
+          primary={name}
+          secondary={
+            <>
+              {i.invoiceNumber ?? i.sourceId}
+              {Number(i.visibilityState ?? 0) === 2 && (
+                <span style={{ marginLeft: 6 }}>
+                  <StatusBadge status="Archived" />
+                </span>
+              )}
+            </>
+          }
+        />
+      ),
     },
     {
       key: "description",
@@ -1681,6 +1784,21 @@ export function ClientDetailPage() {
       );
     }
   };
+  const dismissPossibleDuplicates = async () => {
+    setDismissingDuplicates(true);
+    try {
+      await apiSend(dismissDuplicatesPath(effectiveClientId), "POST");
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["resource", "clients"] }),
+        qc.invalidateQueries({ queryKey: ["resources", "clients"] }),
+      ]);
+      toast("Dismissed possible duplicate notice", "success");
+    } catch (err) {
+      toast(errorMessage(err, "Couldn't dismiss the notice"), "error");
+    } finally {
+      setDismissingDuplicates(false);
+    }
+  };
 
   return (
     <>
@@ -1714,6 +1832,55 @@ export function ClientDetailPage() {
           </div>
         ) : null}
 
+        {!clientDeleted && possibleDuplicates.length > 0 ? (
+          <div className="notice warn" role="status" style={{ margin: "8px 0" }}>
+            A checkout link payment created this client. Its email matches{" "}
+            {possibleDuplicates.map((c, i) => (
+              <span key={c.sourceId}>
+                {i > 0 ? ", " : null}
+                <Link to="/clients/$clientId" params={{ clientId: c.sourceId }}>
+                  {clientDisplayName(c)}
+                </Link>
+              </span>
+            ))}
+            , but payers' emails aren't verified. If they're the same client, merge this one into
+            it.{" "}
+            {canMerge || canDismissDuplicates ? (
+              <span
+                style={{
+                  display: "inline-flex",
+                  flexWrap: "wrap",
+                  gap: 6,
+                  verticalAlign: "middle",
+                }}
+              >
+                {canMerge
+                  ? possibleDuplicates.map((c) => (
+                      <button
+                        key={c.sourceId}
+                        type="button"
+                        className="btn sm"
+                        onClick={() => setMergeIntoId(c.sourceId)}
+                      >
+                        Merge into {clientDisplayName(c)}
+                      </button>
+                    ))
+                  : null}
+                {canDismissDuplicates ? (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={dismissingDuplicates}
+                    onClick={() => void dismissPossibleDuplicates()}
+                  >
+                    {dismissingDuplicates ? "Dismissing…" : "Not a duplicate"}
+                  </button>
+                ) : null}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="page-head" style={{ borderBottom: 0, marginBottom: 6, paddingBottom: 4 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <h1>{name}</h1>
@@ -1732,9 +1899,11 @@ export function ClientDetailPage() {
               <Dropdown label="More Actions">
                 {clientDeleted ? null : (
                   <>
-                    <button type="button" onClick={() => setStatementOpen(true)}>
-                      <FileSpreadsheet size={15} /> Generate Statement
-                    </button>
+                    {canSeeStatements ? (
+                      <button type="button" onClick={() => setStatementOpen(true)}>
+                        <FileSpreadsheet size={15} /> Generate Statement
+                      </button>
+                    ) : null}
                     <Link to="/invoices/new" search={{ clientId: effectiveClientId }}>
                       <FileText size={15} /> New Invoice
                     </Link>
@@ -2090,7 +2259,7 @@ export function ClientDetailPage() {
                 style={{
                   border: "1px solid var(--border)",
                   borderRadius: 6,
-                  background: "#f8fafc",
+                  background: "var(--surface-subtle)",
                   padding: "12px 16px",
                   display: "flex",
                   flexDirection: "column",
@@ -2228,7 +2397,7 @@ export function ClientDetailPage() {
                       style={{
                         border: "1px solid var(--border)",
                         borderRadius: 5,
-                        background: "#fff",
+                        background: "var(--surface)",
                         color: "var(--text-muted)",
                         fontSize: 12.5,
                         fontWeight: 600,
@@ -2267,7 +2436,7 @@ export function ClientDetailPage() {
                 <div
                   style={{
                     height: 26,
-                    background: "#edf1f7",
+                    background: "var(--surface-muted)",
                     borderRadius: 3,
                     overflow: "hidden",
                     marginBottom: 14,
@@ -2338,7 +2507,7 @@ export function ClientDetailPage() {
                   gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
                   padding: "16px 12px",
                   textAlign: "center",
-                  background: "#fff",
+                  background: "var(--surface)",
                 }}
               >
                 <div
@@ -2357,8 +2526,8 @@ export function ClientDetailPage() {
                     flexDirection: "column",
                     alignItems: "center",
                     gap: 3,
-                    borderLeft: "1px solid #eef2f6",
-                    borderRight: "1px solid #eef2f6",
+                    borderLeft: "1px solid var(--border-subtle)",
+                    borderRight: "1px solid var(--border-subtle)",
                   }}
                 >
                   <Clock size={16} style={{ color: "var(--text-muted)", marginBottom: 2 }} />
@@ -2403,6 +2572,9 @@ export function ClientDetailPage() {
           rows={clientInvoices}
           columns={invoiceColumns}
           rowKey={(i) => i.sourceId}
+          loading={invoicesQuery.isLoading}
+          // List active and archived invoices together here (deleted are already excluded, #1075).
+          getVisibilityState={() => 0}
           onQuickAdd={() =>
             navigate({ to: "/invoices/new", search: { clientId: effectiveClientId } })
           }
@@ -2469,6 +2641,7 @@ export function ClientDetailPage() {
             },
           ]}
           rowKey={(r) => r.sourceId}
+          loading={recurringQuery.isLoading}
           onRowClick={(r) =>
             navigate({
               to: "/recurring-templates/$templateId/edit",
@@ -2697,6 +2870,7 @@ export function ClientDetailPage() {
             },
           ]}
           rowKey={(r) => r.sourceId}
+          loading={checkoutLinksQuery.isLoading}
           onQuickAdd={() => navigate({ to: "/checkout-links" })}
           showSearch={false}
           showArchivedToggle={false}
@@ -2736,6 +2910,7 @@ export function ClientDetailPage() {
             },
           ]}
           rowKey={(e) => e.sourceId}
+          loading={estimatesQuery.isLoading}
           onQuickAdd={() =>
             navigate({ to: "/estimates/new", search: { clientId: effectiveClientId } })
           }
@@ -2780,6 +2955,7 @@ export function ClientDetailPage() {
             },
           ]}
           rowKey={(e, idx) => e.source_id || e.sourceId || String(idx)}
+          loading={expensesQuery.isLoading}
           onQuickAdd={() =>
             navigate({ to: "/expenses/new", search: { clientId: effectiveClientId } })
           }
@@ -2813,6 +2989,7 @@ export function ClientDetailPage() {
             },
           ]}
           rowKey={(p) => p.sourceId}
+          loading={projectsQuery.isLoading}
           onQuickAdd={() =>
             navigate({ to: "/projects/new", search: { clientId: effectiveClientId } })
           }
@@ -2862,41 +3039,46 @@ export function ClientDetailPage() {
                 const memberId = String(cols.identitySourceId ?? tr.identity_id ?? "");
                 const member = memberDisplayName(userNames, currentUser, memberId, t.memberName);
                 return (
-                  <StackedCell primary={member} secondary={cols.note || tr.note || "Time entry"} />
+                  <StackedCell
+                    primary={member}
+                    secondary={
+                      <span className="tt-note">{cols.note || tr.note || "Time entry"}</span>
+                    }
+                  />
                 );
               },
             },
             {
               key: "date",
               header: "Date",
-              render: (t) => {
-                const tr = (t.rawJson ?? {}) as { started_at?: string };
-                return formatDateShort(tr.started_at || t.issueDate);
-              },
+              // The business's day (local start), as Time Tracking and Projects show it.
+              render: (t) => formatDateShort(entryDate(t) || t.issueDate),
             },
             {
               key: "duration",
               header: "Duration / Status",
               num: true,
-              render: (t) => {
-                const tr = (t.rawJson ?? {}) as { duration?: number; billed?: boolean };
-                return (
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      alignItems: "flex-end",
-                      gap: 4,
-                    }}
-                  >
-                    <strong>{formatDuration(Number(tr.duration ?? 0))}</strong>
-                    <StatusBadge status={tr.billed ? "Billed" : "Unbilled"} />
-                  </div>
-                );
-              },
+              render: (t) => (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: "flex-end",
+                    gap: 4,
+                  }}
+                >
+                  <strong>{formatDuration(entrySeconds(t))}</strong>
+                  <StatusBadge
+                    status={
+                      entryIsBilled(t) ? "Billed" : entryIsBillable(t) ? "Unbilled" : "Non-Billable"
+                    }
+                  />
+                </div>
+              ),
             },
           ]}
           rowKey={(t) => t.sourceId}
+          loading={timeEntriesQuery.isLoading}
           onQuickAdd={() =>
             navigate({ to: "/time-tracking", search: { clientId: effectiveClientId } })
           }
@@ -2912,6 +3094,17 @@ export function ClientDetailPage() {
           lockKeep
           onClose={() => setMergeOpen(false)}
           onMerged={() => setMergeOpen(false)}
+        />
+      )}
+      {mergeIntoId && (
+        <MergeClientsModal
+          keepId={mergeIntoId}
+          duplicateId={effectiveClientId}
+          onClose={() => setMergeIntoId(null)}
+          onMerged={(kept) => {
+            setMergeIntoId(null);
+            void navigate({ to: "/clients/$clientId", params: { clientId: kept } });
+          }}
         />
       )}
 
@@ -3193,11 +3386,11 @@ function ImportClientsModal({
 
           <div
             style={{
-              border: "2px dashed #94a3b8",
+              border: "2px dashed var(--control-border)",
               borderRadius: 8,
               padding: "18px 16px",
               textAlign: "center",
-              background: "#f8fafc",
+              background: "var(--surface-subtle)",
             }}
           >
             <div style={{ fontWeight: 600, color: "var(--ui-navy)", marginBottom: 6 }}>
@@ -3234,7 +3427,7 @@ function ImportClientsModal({
               style={{
                 margin: "8px 0 0",
                 paddingLeft: 18,
-                color: "var(--danger, #b91c1c)",
+                color: "var(--danger)",
                 fontSize: 12.5,
               }}
             >
@@ -3264,53 +3457,91 @@ function ImportClientsModal({
   );
 }
 
+/** The Date Range presets a statement offers, in FreshBooks' order (Custom comes last). */
+const STATEMENT_PRESETS: readonly RangePresetKey[] = [
+  "thisMonth",
+  "thisQuarter",
+  "lastQuarter",
+  "thisYear",
+  "lastYear",
+];
+
+function reportPeriodError(period: ReportPeriod): string | null {
+  return statementPeriodProblem(period.start, period.end);
+}
+
 function ClientStatementModal({ client, onClose }: { client: ClientRow; onClose: () => void }) {
   const [sendEmailOpen, setSendEmailOpen] = useState(false);
   const today = useToday();
   const name = clientDisplayName(client);
   const currency = clientCurrency(client);
   const raw = (client.rawJson ?? {}) as Raw;
-  // Statement period chosen by the user; defaults to year-to-date.
-  const [periodFrom, setPeriodFrom] = useState("");
-  const [periodTo, setPeriodTo] = useState("");
-  const from = periodFrom || `${today.slice(0, 4)}-01-01`;
-  const to = periodTo || today;
+  // The Date Range (FreshBooks: This Month, This Quarter, Last Quarter, This Year, Last Year or
+  // Custom, #968), This Year to start with, and the one Currency shown.
+  const profile = useBusinessProfile();
+  const presetOptions = useMemo(
+    () =>
+      rangePresetOptions(STATEMENT_PRESETS, today, {
+        fiscalStartMonth: profile.fiscalYearStartMonth,
+        fiscalStartDay: profile.fiscalYearStartDay,
+      }).filter((o) => (STATEMENT_PRESETS as readonly string[]).includes(o.value)),
+    [today, profile.fiscalYearStartMonth, profile.fiscalYearStartDay],
+  );
+  const defaultPeriod = (): ReportPeriod => {
+    const year = presetOptions.find((o) => o.value === "thisYear");
+    return year
+      ? { preset: "thisYear", start: year.start, end: year.end }
+      : { preset: "custom", start: `${today.slice(0, 4)}-01-01`, end: today };
+  };
+  const [chosenPeriod, setChosenPeriod] = useState<ReportPeriod | null>(null);
+  const period = chosenPeriod ?? defaultPeriod();
+  const periodError = reportPeriodError(period);
+  const [chosenCurrency, setChosenCurrency] = useState("");
+  const from = period.start;
+  const to = period.end;
 
+  // The server computes the statement (src/shared/client-statement.ts), so this view, the printable
+  // page, the PDF, the emailed PDF and the CSV all show the same rows and totals. Without a chosen
+  // currency it answers in the client's own, and lists the others in `currencies`.
+  const statementQuery = useQuery({
+    queryKey: ["client-statement", client.sourceId, from, to, chosenCurrency],
+    enabled: !periodError,
+    queryFn: () =>
+      apiGet<{ data: ClientStatement & { currencies?: string[] } }>(
+        `/api/clients/${encodeURIComponent(client.sourceId)}/statement?${new URLSearchParams({
+          start: from,
+          end: to,
+          format: "json",
+          ...(chosenCurrency ? { currency: chosenCurrency } : {}),
+        })}`,
+      ).then((r) => r.data),
+  });
+  const statement = statementQuery.data;
+  const statementCurrency = chosenCurrency || statement?.currency || currency;
+  const currencyChoices = statement?.currencies ?? [statementCurrency];
   const statementUrl = (params: Record<string, string>) =>
     `/api/clients/${encodeURIComponent(client.sourceId)}/statement?${new URLSearchParams({
       start: from,
       end: to,
+      currency: statementCurrency,
       ...params,
     })}`;
-  // The server computes the statement (src/shared/client-statement.ts), so this view, the printable
-  // page, the PDF, the emailed PDF and the CSV all show the same rows and totals.
-  const statementQuery = useQuery({
-    queryKey: ["client-statement", client.sourceId, from, to],
-    queryFn: () =>
-      apiGet<{ data: ClientStatement & { otherCurrencies?: ClientStatement[] } }>(
-        statementUrl({ format: "json" }),
-      ).then((r) => r.data),
-  });
-  const statement = statementQuery.data;
-  // Invoices, payments or credits in other currencies than the client's: a section for each.
-  const otherStatements = statement?.otherCurrencies ?? [];
+  const resetAll = () => {
+    setChosenPeriod(null);
+    setChosenCurrency("");
+  };
+  const isDefault = chosenPeriod === null && !chosenCurrency;
   const amountDueNow = statement
     ? Number(formatCurrencyMinor(statement.closingMinor, statement.currency))
     : 0;
 
-  const sheetFor = (st: ClientStatement | undefined, sheetCurrency: string): PaperDocumentData => ({
-    ...statementData,
-    currencyCode: sheetCurrency,
-    statement: st,
-    amountDue: st ? Number(formatCurrencyMinor(st.closingMinor, st.currency)) : 0,
-  });
   const statementData = useMemo<PaperDocumentData>(
     () => ({
       type: "statement",
       documentNumber: `STMT-${client.sourceId}`,
       issueDate: today,
       dueDate: `${formatDate(from)} – ${formatDate(to)}`,
-      currencyCode: currency,
+      currencyCode: statementCurrency,
       client: {
         id: client.sourceId,
         organization: client.organization ?? name,
@@ -3328,54 +3559,23 @@ function ClientStatementModal({ client, onClose }: { client: ClientRow; onClose:
       statement,
       amountDue: amountDueNow,
       notes: `${endSentence(`Statement of Account for ${name}`)} Please remit any overdue balance at your earliest convenience.`,
+      // Invoice # opens the invoice (FreshBooks links it, #968).
+      statementInvoiceLink: (invoiceId, children) => (
+        <Link to="/invoices/$invoiceId" params={{ invoiceId }} onClick={onClose}>
+          {children}
+        </Link>
+      ),
     }),
-    [client, statement, amountDueNow, name, currency, raw, from, to, today],
+    [client, statement, amountDueNow, name, statementCurrency, raw, from, to, today, onClose],
   );
 
   const exportStatementCsv = () => {
     if (!statement) return;
-    const L = statementLabelsFor(documentTranslator("en"));
-    const rows: Array<Record<string, unknown>> = [];
-    for (const st of [statement, ...otherStatements]) {
-      // Minor units of this section's currency: cents, or fils for KWD (#481).
-      const amount = (minor: number) => formatCurrencyMinor(minor, st.currency);
-      if (st !== statement) rows.push({ Document: `Statement (${st.currency})` });
-      if (st.start)
-        rows.push({
-          Date: st.start,
-          Document: "Opening Balance",
-          Balance: amount(st.openingMinor),
-        });
-      for (const r of st.rows) {
-        rows.push({
-          Date: r.date,
-          Document: statementRowLabel(r, L),
-          Description: statementRowDescription(r, L),
-          Amount: r.chargeMinor > 0 ? amount(r.chargeMinor) : "",
-          // An Overpayment credit is shown in brackets, as on the statement: it doesn't move the balance.
-          "Payment / Credit":
-            r.creditMinor > 0
-              ? amount(r.creditMinor)
-              : r.infoMinor > 0
-                ? `(${amount(r.infoMinor)})`
-                : "",
-          Balance: amount(r.balanceMinor),
-        });
-      }
-      rows.push({
-        Date: st.end ?? today,
-        Document: `Balance Due (${st.currency})`,
-        Balance: amount(st.closingMinor),
-      });
-    }
-    exportCsv(`Statement-${name}-${from}-to-${to}`.replaceAll(/[^\w.-]+/g, "_"), rows, [
-      "Date",
-      "Document",
-      "Description",
-      "Amount",
-      "Payment / Credit",
-      "Balance",
-    ]);
+    exportCsv(
+      `Statement-${name}-${statement.currency}-${from}-to-${to}`.replaceAll(/[^\w.-]+/g, "_"),
+      statementCsvRows(statement, documentTranslator("en"), today),
+      STATEMENT_CSV_COLUMNS,
+    );
   };
 
   return (
@@ -3423,35 +3623,64 @@ function ClientStatementModal({ client, onClose }: { client: ClientRow; onClose:
 
         <div
           className="modal-body"
-          style={{ overflowY: "auto", background: "#f1f5f9", padding: 24 }}
+          style={{ overflowY: "auto", background: "var(--surface-muted)", padding: 24 }}
         >
-          <div style={{ display: "flex", gap: 12, alignItems: "end", marginBottom: 14 }}>
-            <div className="field">
-              <label>Period from</label>
-              <DatePicker
-                aria-label="Period from"
-                value={from}
-                onChange={(v) => setPeriodFrom(v)}
-              />
+          <div
+            role="group"
+            aria-label="Statement filters"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "minmax(0, 2fr) minmax(0, 1fr) auto",
+              gap: 16,
+              alignItems: "start",
+              marginBottom: 14,
+            }}
+          >
+            <ReportPeriodField
+              mode={{ asOf: false, presets: STATEMENT_PRESETS }}
+              options={presetOptions}
+              value={period}
+              onChange={setChosenPeriod}
+              error={periodError}
+            />
+            <div>
+              <label
+                htmlFor="statement-currency"
+                style={{ display: "block", fontSize: 13, fontWeight: 700, marginBottom: 6 }}
+              >
+                Currency
+              </label>
+              <select
+                id="statement-currency"
+                className="input"
+                value={statementCurrency}
+                onChange={(e) => setChosenCurrency(e.target.value)}
+                style={{ width: "100%" }}
+              >
+                {currencyChoices.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
             </div>
-            <div className="field">
-              <label>to</label>
-              <DatePicker aria-label="Period to" value={to} onChange={(v) => setPeriodTo(v)} />
-            </div>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={resetAll}
+              disabled={isDefault}
+              style={{ marginTop: 22 }}
+            >
+              Reset all
+            </button>
           </div>
           {statementQuery.isError ? (
-            <div className="form-error" role="alert" style={{ color: "#b42318" }}>
+            <div className="form-error" role="alert" style={{ color: "var(--danger-text)" }}>
               {errorMessage(statementQuery.error)}
             </div>
           ) : statement ? (
             <>
               <PaperDocumentSheet data={statementData} />
-              {otherStatements.map((o) => (
-                <div key={o.currency} style={{ marginTop: 20 }}>
-                  <h4 style={{ margin: "0 0 8px" }}>In {o.currency}</h4>
-                  <PaperDocumentSheet data={sheetFor(o, o.currency)} />
-                </div>
-              ))}
             </>
           ) : (
             <Loading />
@@ -3466,9 +3695,9 @@ function ClientStatementModal({ client, onClose }: { client: ClientRow; onClose:
         recipientEmail={client.email ?? ""}
         recipientName={emailGreetingName(client)}
         language={client.language}
-        amountFormatted={money(amountDueNow, currency)}
+        amountFormatted={money(amountDueNow, statementCurrency)}
         amount={amountDueNow}
-        currencyCode={currency}
+        currencyCode={statementCurrency}
         onSent={({ to: toEmail, cc, subject, message, attachPdf }) =>
           apiSend("/api/emails/send", "POST", {
             entityType: "client_statement",
@@ -3481,6 +3710,7 @@ function ClientStatementModal({ client, onClose }: { client: ClientRow; onClose:
             attachPdf,
             periodStart: from,
             periodEnd: to,
+            statementCurrency,
           })
         }
       />
@@ -3724,7 +3954,7 @@ function NewCreditModal({
               <div
                 id="new-credit-amount-error"
                 role="alert"
-                style={{ color: "var(--danger, #b91c1c)", fontSize: 12.5, marginTop: 8 }}
+                style={{ color: "var(--danger)", fontSize: 12.5, marginTop: 8 }}
               >
                 {error}
               </div>

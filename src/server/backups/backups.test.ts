@@ -58,13 +58,8 @@ function app(options: Parameters<typeof createTestApp>[1] = {}, env = {}) {
   return t;
 }
 
-async function setUp(t: TestApp) {
-  const res = await t.request(
-    "POST",
-    "/api/setup",
-    { business: TEST_BUSINESS, owner: TEST_OWNER },
-    ip(),
-  );
+async function setUp(t: TestApp, business = TEST_BUSINESS) {
+  const res = await t.request("POST", "/api/setup", { business, owner: TEST_OWNER }, ip());
   expect(res.status).toBe(200);
 }
 
@@ -862,6 +857,64 @@ describe("Settings → Backups: restoring into a copy in use", { timeout: 30_000
       const clients = await target.request("GET", "/api/resources/clients");
       expect(clients.status).toBe(200);
       expect(JSON.stringify(clients.json)).toContain("Moved Co");
+    });
+
+    it(`migrates a backup from before migration 58 as it restores it (${via} restore)`, async () => {
+      // A HUF business's backup made before 58: a tax payment of 1000 HUF kept in whole units, as
+      // the runtime's Intl read HUF then, and schema_migrations without 58.
+      const huf = { ...TEST_BUSINESS, currency: "HUF" };
+      const source = app();
+      await setUp(source, huf);
+      source.sqlite
+        .prepare(
+          `INSERT INTO tax_payments (source_id, tax_name, date, amount_minor, currency_code, created_at, updated_at)
+           VALUES ('tp-old', 'VAT', '2026-01-15', 1000, 'HUF', 'x', 'x')`,
+        )
+        .run();
+      source.sqlite.prepare("DELETE FROM schema_migrations WHERE id = 58").run();
+      const backup = await download(source);
+
+      const target = app({ adminToken: TOKEN });
+      await setUp(target, huf);
+      await upload(target, backup, via);
+      // Migrated in the restore, before any other request.
+      expect(schemaStatus(target.sqlite).pending).toEqual([]);
+
+      const login = await target.request(
+        "POST",
+        "/api/auth/login",
+        { identifier: TEST_OWNER.email, password: TEST_OWNER.password },
+        ip(),
+      );
+      expect(login.status).toBe(200);
+      // Saved straight after the restore, in the decimals invoices keep (2 for HUF).
+      const created = await target.request("POST", "/api/tax-payments", {
+        taxName: "VAT",
+        date: "2026-02-15",
+        amount: "100.04",
+      });
+      expect(created.status, JSON.stringify(created.json)).toBe(201);
+      const amounts = async () =>
+        Object.fromEntries(
+          (
+            (await target.request("GET", "/api/tax-payments")).json.taxPayments as Array<{
+              sourceId: string;
+              amount: string;
+            }>
+          ).map((p) => [p.sourceId === "tp-old" ? "old" : "new", p.amount]),
+        );
+      expect(await amounts()).toEqual({ old: "1000.00", new: "100.04" });
+      expect(
+        target.sqlite
+          .prepare("SELECT source_id, amount_minor FROM tax_payments ORDER BY date")
+          .all(),
+      ).toEqual([
+        { source_id: "tp-old", amount_minor: 100000 },
+        { source_id: created.json.sourceId, amount_minor: 10004 },
+      ]);
+      // A later start-up has nothing left to run: neither amount is rescaled a second time.
+      expect(migrateDatabase(target.sqlite)).toEqual([]);
+      expect(await amounts()).toEqual({ old: "1000.00", new: "100.04" });
     });
   }
 });

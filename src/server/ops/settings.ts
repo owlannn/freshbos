@@ -14,6 +14,7 @@ import { lateFeeProblem, normalizeRemindersSettings } from "../../shared/late-pa
 import { isValidFiscalYearEnd, parseFiscalYearEndMonth } from "../../shared/fiscal-year";
 import {
   emailSetupProblem,
+  emailTransportNeedsOwnerReview,
   parseAddress,
   resolveEmailTransportConfig,
 } from "../services/email-service";
@@ -26,6 +27,7 @@ import {
 import type { EmailTemplateId, SavedEmailTemplate } from "../../shared/email-templates";
 import {
   isEditableSection,
+  isSecretKey,
   isValidCurrency,
   isValidTimezone,
   fiscalYearFrom,
@@ -47,6 +49,7 @@ import { TIME_ENTRY_FORMATS } from "../../shared/time-entry-times";
 import { nonPrimaryBusinessId } from "../business-context";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
+import { FreshAuthInput, requireFreshOwnerAuth } from "./fresh-auth";
 import { eq } from "drizzle-orm";
 import { files } from "../../db/schema";
 import { deleteDocumentLogoCopy } from "../services/document-logo";
@@ -117,6 +120,8 @@ export const getAll = defineOp({
       problem: emailProblem,
       /** The provider mail goes through: EMAIL_PROVIDER (Worker variable) or the saved setting. */
       activeProvider: resolveEmailTransportConfig(db).provider,
+      /** True when a business sending setup wasn't saved/confirmed by an owner yet (#953). */
+      transportNeedsOwnerReview: emailTransportNeedsOwnerReview(db),
     };
     const stripe = getStripeStatus({ db, env });
     const paypal = getPayPalStatus({ db });
@@ -184,6 +189,13 @@ export const getSection = defineOp({
     const all = readSettings(db) as Record<string, unknown>;
     if (section === "reminders") return normalizeRemindersSettings(all.reminders);
     if (section === "time-tracking") return withDefaultHourlyRate(db, all[section]);
+    if (section === "emails") {
+      const redacted = redactSettings(Object.hasOwn(all, section) ? all[section] : {});
+      return {
+        ...(isRecord(redacted) ? redacted : {}),
+        transportNeedsOwnerReview: emailTransportNeedsOwnerReview(db),
+      };
+    }
     return redactSettings(Object.hasOwn(all, section) ? all[section] : {});
   },
 });
@@ -227,6 +239,70 @@ function validateEmailTemplates(value: unknown): Record<string, SavedEmailTempla
     out[id] = { subject, body, signature, replyTo };
   }
   return out;
+}
+
+/** Settings → Email fields that decide where mail goes and whose account sends it. */
+const EMAIL_TRANSPORT_FIELDS = [
+  "provider",
+  "smtpHost",
+  "smtpPort",
+  "smtpSecure",
+  "smtpUser",
+  "smtpPass",
+  "smtpFrom",
+  "apiKey",
+] as const;
+const EMAIL_SECRET_FIELDS = new Set<string>(["smtpPass", "apiKey"]);
+
+/** The transport fields `body` would change (a secret: any value but empty, which keeps it). */
+function changedEmailTransportFields(db: OpContext["db"], body: Record<string, unknown>): string[] {
+  const current = (readSettings(db) as Record<string, any>).emails ?? {};
+  const norm = (field: string, value: unknown) => {
+    const text = value === null || value === undefined ? "" : String(value).trim();
+    if (field === "provider") return text.toLowerCase() || "smtp";
+    if (field === "smtpSecure") return String(value === true || text === "true");
+    return field === "smtpFrom" ? text.toLowerCase() : text;
+  };
+  return EMAIL_TRANSPORT_FIELDS.filter((field) => {
+    if (!(field in body)) return false;
+    const next = body[field];
+    if (EMAIL_SECRET_FIELDS.has(field)) return next === null || (next !== undefined && next !== "");
+    return norm(field, next) !== norm(field, current[field]);
+  });
+}
+
+/**
+ * Settings → Payments fields that decide where clients' payments go: the Stripe and PayPal keys,
+ * webhook secrets and PayPal's sandbox switch. Only the owner changes them, with their password
+ * again (and the two-factor code, when it's on), like off-site backups. Admins still see the page
+ * (secrets masked) and turn payment methods on or off.
+ */
+export const PAYMENT_GATEWAY_FIELDS = [
+  "stripeSecretKey",
+  "stripeWebhookSecret",
+  "stripePublishableKey",
+  "paypalClientId",
+  "paypalClientSecret",
+  "paypalWebhookId",
+  "paypalSandbox",
+] as const;
+
+/** The gateway fields this update changes. A blank secret is "unchanged"; `null` clears it. */
+function changedGatewayFields(
+  current: Record<string, unknown>,
+  body: Record<string, unknown>,
+): string[] {
+  const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  return PAYMENT_GATEWAY_FIELDS.filter((key) => {
+    if (!Object.hasOwn(body, key)) return false;
+    const next = body[key];
+    if (key === "paypalSandbox") return Boolean(next) !== (current[key] === true);
+    if (isSecretKey(key)) {
+      if (next === null) return text(current[key]) !== "";
+      return text(next) !== "" && text(next) !== text(current[key]);
+    }
+    return text(next) !== text(current[key]);
+  });
 }
 
 /** PUT /api/settings/:section. An empty or missing secret means "unchanged"; `null` clears it. */
@@ -275,6 +351,24 @@ export const updateSection = defineOp({
             400,
             "That isn't a Stripe webhook signing secret. It starts with whsec_ and is shown on the webhook endpoint in the Stripe Dashboard → Developers → Webhooks.",
           );
+        }
+        // The owner's password (and code) confirm a key change: never stored with the settings.
+        const { password, code, ...fields } = body;
+        body = fields;
+        const current = (readSettings(ctx.db) as Record<string, unknown>).payments;
+        const changed = changedGatewayFields(isRecord(current) ? current : {}, body);
+        if (changed.length > 0) {
+          const reauth = FreshAuthInput.safeParse({
+            password: password ?? "",
+            code: code || undefined,
+          });
+          if (!reauth.success) throw new OpError(400, "Enter your password");
+          await requireFreshOwnerAuth(ctx, reauth.data, {
+            what: "change payment gateway keys",
+            feature: "Payment gateway keys",
+            failedEvent: "settings.payments.password_check_failed",
+            source: "settings-api",
+          });
         }
       }
       if (section === "payment-options" && body.feeExpensesFrom !== undefined) {
@@ -375,6 +469,42 @@ export const updateSection = defineOp({
           );
       }
     }
+    // Where the business's email goes (provider, server, sign-in, key, From address) is the Owner's
+    // to change: that mail also carries sign-in links for the business's people, so whoever
+    // controls it could read them (src/server/services/account-mail.ts). Admins still edit the
+    // templates, reply-to and signature. The page saves the whole section: unchanged values pass.
+    if (section === "emails" && !Array.isArray(body)) {
+      // Server-managed / computed fields: clients can't spoof who last changed the transport.
+      const {
+        transportChangedByRole: _ignoredRole,
+        transportChangedByUserId: _ignoredUserId,
+        transportNeedsOwnerReview: _ignoredReview,
+        configured: _ignoredConfigured,
+        problem: _ignoredProblem,
+        activeProvider: _ignoredActiveProvider,
+        ...clean
+      } = body;
+      body = clean;
+      const changed = changedEmailTransportFields(ctx.db, body);
+      if (auth.member.role !== "owner" && changed.length)
+        throw new OpError(
+          403,
+          "Only an owner can change how this business sends email (provider, server, API key and From address).",
+          { fields: changed },
+        );
+      // Record which role and user saved the sending setup whenever sending fields change, or when
+      // an Owner saves Settings → Email to confirm a pre-existing / non-owner setup (#953).
+      if (
+        changed.length > 0 ||
+        (auth.member.role === "owner" && emailTransportNeedsOwnerReview(ctx.db))
+      ) {
+        body = {
+          ...body,
+          transportChangedByRole: auth.member.role,
+          transportChangedByUserId: auth.userSourceId,
+        };
+      }
+    }
     // Email templates (Settings → Email → Email templates): only known types, checked, trimmed.
     if (section === "emails" && !Array.isArray(body) && body.templates !== undefined) {
       body = { ...body, templates: validateEmailTemplates(body.templates) };
@@ -471,7 +601,14 @@ export const updateSection = defineOp({
       data:
         section === "time-tracking"
           ? withDefaultHourlyRate(ctx.db, redactSettings(data))
-          : redactSettings(data),
+          : section === "emails"
+            ? {
+                ...(isRecord(redactSettings(data))
+                  ? (redactSettings(data) as Record<string, unknown>)
+                  : {}),
+                transportNeedsOwnerReview: emailTransportNeedsOwnerReview(ctx.db),
+              }
+            : redactSettings(data),
     };
   },
 });

@@ -135,8 +135,26 @@ export function installTabBusiness(): void {
       response = await original(input, { ...init, headers });
     }
     await followBusinessChange(response, business);
+    if (!business && !moving && url.pathname === "/api/auth/session" && response.ok)
+      rememberSessionBusiness(
+        await response
+          .clone()
+          .json()
+          .catch(() => null),
+      );
     return response;
   };
+}
+
+/**
+ * A tab that opened without a business of its own (business #1, before anyone switched) keeps the
+ * one its session answered from (#860). Otherwise its requests would follow the cookie, and a
+ * switch in another tab would move this tab's saves to that business.
+ */
+export function rememberSessionBusiness(session: unknown): void {
+  const id = (session as { businessId?: unknown } | null)?.businessId;
+  if (typeof id !== "string" || !ID.test(id) || tabBusiness()) return;
+  setTabBusiness(id);
 }
 
 /**

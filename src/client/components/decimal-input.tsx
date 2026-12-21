@@ -13,11 +13,12 @@
  * "1,234.50" is 1234.50, never 1.2345. When the field is left it shows the number that is stored
  * ("1,234.50" → "1234.50"), and a key or paste it can't take is said, not silently dropped.
  *
- * A refused key stops the typing (R5 bug 1): the field turns red with the reason, and every key
- * after it is refused too until the person deletes something or replaces the text. Otherwise the
- * digits after a dropped key would still go in ("1,00.00" → "1,000", "-5" → "5", "12.345" → ...),
- * and the amount saved would differ from the one typed by orders of magnitude. The field always
- * shows exactly the number it reports.
+ * Nothing typed or pasted is dropped or changed into another number (R5 bug 1, #827): the field
+ * keeps exactly what the person entered, and text that isn't a number the field takes ("abc",
+ * "12.345" in a 2-decimal field, "1.234" on its way to "1.234,56") is red with the reason under it
+ * and marked `data-refused`, so Save, Send and Charge stop there (src/client/lib/refused-amount.ts)
+ * until it is corrected. A dropped key would make a different number ("1.234,56" typed as "1.23"),
+ * and that number would be saved.
  *
  * A money field (`currency` given, #663) shows the amount formatted in that currency when it isn't
  * focused, the way FreshBooks does: "$10.00", "10,00 €" for a comma-decimal locale, "KWD 10.000",
@@ -28,7 +29,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { InputHTMLAttributes } from "react";
 import { flushSync } from "react-dom";
 import { defaultLocale } from "../lib/format";
-import { moneyDecimals } from "../../shared/money";
+import { moneyDecimals, shownQty } from "../../shared/money";
 
 // useLayoutEffect warns during SSR; the attributes it sets only matter in the browser.
 const useIsoLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -197,14 +198,11 @@ export function withoutTypedCurrency(text: string): string {
 }
 
 export type DecimalChange = {
-  /** What the field shows now: the new text, or the old one when the change was refused. */
+  /** What the field shows now: what was typed, or pasted text cleaned up when it is a number. */
   text: string;
-  /** Why a paste or a key was refused, to tell the person. While set, further keys are refused. */
+  /** Why the text isn't a number the field takes, to tell the person. Saving stops while it's set. */
   refused?: string;
-  /**
-   * A pasted number refused only for its rules ("75.555" where 2 decimals are allowed), as plain
-   * text: a field with `keepRefusedPaste` shows it, so the person sees what is wrong (#701).
-   */
+  /** A pasted number refused only for its rules ("75.555" where 2 decimals are allowed), as plain text. */
   pastedNumber?: string;
 };
 
@@ -214,18 +212,34 @@ function example(sep: DecimalSeparator): string {
 }
 
 /**
- * The field after a change: `next` when it is (or can become) a number under the rules, pasted text
- * cleaned up when that makes it one, else `prev` with the reason.
- *
- * `blocked` is the reason an earlier key was refused: until the person deletes something or
- * replaces the text, every added key is refused too, so the digits typed after a refused key never
- * make a different number ("12.345" stays "12.34" and says why; it never becomes "12.35" or "1234").
+ * Why `text` isn't a number the field takes, or null when it is (or is empty). `typing` allows the
+ * last thousands group to be partly typed ("1,23" on its way to "1,234").
+ */
+export function decimalTextProblem(
+  text: string,
+  rules: DecimalRules = {},
+  typing = false,
+): string | null {
+  const sep = rules.decimalSeparator ?? ".";
+  const r = readDecimal(text.trim(), sep, typing, rules.maxDecimals === 0);
+  if (!r) return `Enter a number, like ${example(sep)}.`;
+  const problem = ruleProblem(r, rules);
+  if (problem) return problem;
+  if (!r.grouped) return `Check the separators: thousands go in groups of 3, like ${example(sep)}.`;
+  return null;
+}
+
+/**
+ * The field after a change. The text is always what the person typed (a currency symbol typed
+ * around it dropped), or pasted text cleaned up ("$1,234.50" → "1234.50") when it is a number:
+ * never a different number. `refused` says why it can't be saved as it is.
  */
 export function decimalChange(
   next: string,
   prev: string,
   rules: DecimalRules = {},
-  blocked: string | null = null,
+  /** Unused: kept for callers of the earlier signature. */
+  _blocked: string | null = null,
   /** The browser said this change is a paste (a paste can add a single character: 75.55 → 75.555). */
   pastedNow = false,
 ): DecimalChange {
@@ -240,34 +254,16 @@ export function decimalChange(
       if (bare === prev) return { text: prev };
       next = bare;
     }
-    const deleting = next.length < prev.length;
-    // A key typed after a refused one (not a deletion, not a replacement of the text) is refused.
-    if (blocked && next.length > prev.length) return { text: prev, refused: blocked };
-    const r = readDecimal(next, sep, true, whole);
-    // A key that isn't a digit, separator or leading minus (letters, "e", a second "-").
-    if (!r)
-      return deleting
-        ? { text: next }
-        : { text: prev, refused: `Type digits only, like ${example(sep)}.` };
-    const problem = ruleProblem(r, rules);
-    if (problem) {
-      // Deleting from text that already broke the rules (a stored 12.345 in a 2-decimal field) is fine.
-      const before = readDecimal(prev, sep, true, whole);
-      if (deleting && before && ruleProblem(before, rules)) return { text: next };
-      return { text: prev, refused: problem };
-    }
-    // A separator that can't be a thousands separator there ("1.2.", "1,00."); deleting is fine.
-    if (!r.grouped && !deleting)
-      return {
-        text: prev,
-        refused: `Check the separators: thousands go in groups of 3, like ${example(sep)}.`,
-      };
-    return { text: next };
+    const refused = decimalTextProblem(next, rules, true);
+    return refused ? { text: next, refused } : { text: next };
   }
   const r = readPasted(next, sep, whole);
-  if (!r) return { text: prev, refused: "Paste a number, like 1234.50." };
+  // Not a number: kept as pasted, refused, so it can't be saved as some other number (#827).
+  if (!r) return { text: next, refused: `Enter a number, like ${example(sep)}.` };
   const problem = ruleProblem(r, rules);
-  return problem ? { text: prev, refused: problem, pastedNumber: plain(r) } : { text: plain(r) };
+  return problem
+    ? { text: plain(r), refused: problem, pastedNumber: plain(r) }
+    : { text: plain(r) };
 }
 
 /** What the field shows after a change (decimalChange without the reason). */
@@ -411,6 +407,11 @@ export type DecimalInputProps = InputProps &
     currency?: string | null;
     /** Leave the currency symbol out of the formatted amount ("1,234.50"): the symbol is shown beside it. */
     hideCurrencySymbol?: boolean;
+    /**
+     * A document line's quantity: when it isn't focused it shows at most four decimals (shownQty).
+     * The value, and the text it edits, keep them all.
+     */
+    quantity?: boolean;
   };
 
 export function DecimalInput({
@@ -420,10 +421,11 @@ export function DecimalInput({
   maxDecimals: maxDecimalsProp,
   maxIntegerDigits,
   blankZero,
-  keepRefusedPaste = true,
+  keepRefusedPaste: _keepRefusedPaste,
   onRefusedChange,
   currency,
   hideCurrencySymbol,
+  quantity,
   onBlur,
   onKeyDown,
   onFocus,
@@ -439,60 +441,52 @@ export function DecimalInput({
   const [text, setText] = useState(() =>
     decimalTextOf(value, maxDecimals, blankZero, decimalSeparator),
   );
-  // Why the last key was refused: the field is red and takes no more keys until corrected.
-  const [blocked, setBlocked] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
+  // A money field is formatted while it isn't focused (#663); the text it edits stays plain.
+  const [focused, setFocused] = useState(false);
+  // Why the field's text can't be saved (#827): it isn't a number, breaks the rules ("77.777" in a
+  // 2-decimal field) or has misplaced separators. Worked out from the text, so it can't go stale.
+  const invalid = decimalTextProblem(text, rules, focused);
   // Tells the parent when the refusal starts or ends (a Pay button stays off while it is set).
   const reportRefused = useRef(onRefusedChange);
   useEffect(() => {
     reportRefused.current = onRefusedChange;
   }, [onRefusedChange]);
   useEffect(() => {
-    reportRefused.current?.(blocked);
-  }, [blocked]);
+    reportRefused.current?.(invalid);
+  }, [invalid]);
   // A new value from outside (an item picked, a mode switched) replaces the text; the value this
-  // field just reported (the same number) doesn't, so "-", "0." and "030" stay as typed.
+  // field just reported (the same number) doesn't, so "-", "0." and "030" stay as typed, and
+  // neither does text that isn't a number yet.
   useEffect(() => {
     const outside = typeof value === "string" ? parseDecimalText(value, ".") : (value ?? 0);
     setText((current) => {
       if (parseDecimalText(current, decimalSeparator, whole) === outside) return current;
-      setBlocked(null);
-      input.current?.setCustomValidity("");
       return decimalTextOf(value, maxDecimals, blankZero, decimalSeparator);
     });
   }, [value, maxDecimals, blankZero, decimalSeparator]);
-  // A refused paste or digit is said once, in the message under the field (role="alert"), which
-  // also describes it; the custom validity keeps a form from submitting until it is corrected.
-  const tell = (message: string) => {
-    input.current?.setCustomValidity(message);
-  };
   const refusedId = useId();
-  // Why the field's own text breaks the rules (a kept refused paste, "77.777" in a 2-decimal field).
-  const textProblem = (t: string): string | null => {
-    const r = readDecimal(t.trim(), decimalSeparator, false, whole);
-    return r ? ruleProblem(r, rules) : null;
-  };
-  // Why the field can't be saved: a refused key or paste, or text that breaks the rules (#717).
-  const invalid = blocked ?? textProblem(text);
-  // A money field is formatted while it isn't focused (#663); the text it edits stays plain.
-  const [focused, setFocused] = useState(false);
+  const exactQty = parseDecimalText(text, decimalSeparator, whole);
   const shownText =
-    currency && !focused && !blocked
+    currency && !focused && !invalid
       ? formatMoneyText(text, currency, {
           locale,
           maxDecimals,
           symbol: !hideCurrencySymbol,
           decimalSeparator,
         })
-      : text;
-  // After every render: describe the field by the refusal while there is one, and keep an
-  // aria-invalid that a surrounding Field set (React would drop it when `blocked` clears).
+      : quantity && !focused && !invalid && shownQty(exactQty) !== exactQty
+        ? shown(String(shownQty(exactQty)), decimalSeparator)
+        : text;
+  // After every render: describe the field by the refusal while there is one, keep its custom
+  // validity (a form won't submit), and keep an aria-invalid that a surrounding Field set.
   useIsoLayoutEffect(() => {
     const el = input.current;
     if (!el) return;
-    const described = withDescription(el.getAttribute("aria-describedby"), refusedId, !!blocked);
+    const described = withDescription(el.getAttribute("aria-describedby"), refusedId, !!invalid);
     if (described) el.setAttribute("aria-describedby", described);
     else el.removeAttribute("aria-describedby");
+    el.setCustomValidity(invalid ?? "");
     if (el.dataset.fieldInvalid) el.setAttribute("aria-invalid", "true");
   });
   return (
@@ -505,49 +499,35 @@ export function DecimalInput({
         autoComplete="off"
         value={shownText}
         aria-invalid={invalid ? true : rest["aria-invalid"]}
-        title={blocked ?? rest.title}
+        title={invalid ?? rest.title}
         // Why the field can't be saved as it is: Save, Send and Charge stop here (lib/refused-amount).
         data-refused={invalid ?? undefined}
-        onKeyDown={(e) => {
-          // Backspace, Delete or Escape starts the correction, even in an empty field ("-" refused).
-          if (blocked && ["Backspace", "Delete", "Escape"].includes(e.key)) {
-            setBlocked(null);
-            e.currentTarget.setCustomValidity("");
-          }
-          onKeyDown?.(e);
-        }}
+        onKeyDown={onKeyDown}
         onFocus={(e) => {
-          // Coming back to the field to fix it: it takes keys again (the text is the number reported).
-          // A kept refused paste stays refused until it is corrected (#717).
-          if (blocked && !textProblem(text)) {
-            setBlocked(null);
-            e.currentTarget.setCustomValidity("");
-          }
           // A money field shows the plain number to edit: "$1,234.50" → "1234.50", "$10" → "10.00".
           // It changes now, inside the focus event, and the whole amount is selected, ready to type
           // over: Tab or a script's select-all made before the focus isn't lost to the new text, and a
-          // click still puts the caret where it lands.
-          if (currency) {
+          // click still puts the caret where it lands. A rounded quantity shows its own number the
+          // same way: "0.0167" → "0.016667".
+          if (currency || shownText !== text) {
             const el = e.currentTarget;
-            const edit = moneyEditText(text, currency, maxDecimals, decimalSeparator);
+            const edit =
+              invalid || !currency
+                ? text
+                : moneyEditText(text, currency, maxDecimals, decimalSeparator);
             flushSync(() => {
               setFocused(true);
               if (edit !== text) setText(edit);
             });
             if (el.value !== shownText) el.select();
-          }
+          } else setFocused(true);
           onFocus?.(e);
         }}
         onChange={(e) => {
-          e.currentTarget.setCustomValidity("");
           const pastedNow = (e.nativeEvent as Partial<InputEvent>).inputType === "insertFromPaste";
-          const change = decimalChange(e.target.value, text, rules, blocked, pastedNow);
-          // A refused key keeps the field invalid (a form won't submit) until it is corrected.
-          setBlocked(change.refused ?? null);
-          if (change.refused) tell(change.refused);
-          // A refused paste that is a number stays in the field, still refused (#701).
+          const change = decimalChange(e.target.value, text, rules, null, pastedNow);
           const next =
-            keepRefusedPaste && change.pastedNumber !== undefined
+            change.pastedNumber !== undefined
               ? shown(change.pastedNumber, decimalSeparator)
               : change.text;
           if (next === text) return;
@@ -556,27 +536,23 @@ export function DecimalInput({
           onValueChange(parseDecimalText(next, decimalSeparator, whole), tidy || next);
         }}
         onBlur={(e) => {
-          // Shows the number that is stored: "1,234.50" → "1234.50", "030" → "30".
-          const tidy = tidyDecimalText(text, decimalSeparator, whole);
-          const display = shown(tidy, decimalSeparator);
-          if (display !== text) {
-            setText(display);
-            onValueChange(parseDecimalText(display, decimalSeparator, whole), tidy);
-          }
           setFocused(false);
-          // Text that still breaks the rules (a refused paste kept, then Backspace pressed and the
-          // field left unchanged) is said again, so it never looks like a good amount (#717).
-          const problem = textProblem(display);
-          if (problem && !blocked) {
-            setBlocked(problem);
-            tell(problem);
+          // Shows the number that is stored: "1,234.50" → "1234.50", "030" → "30". Text that isn't
+          // a number the field takes stays as it is, refused.
+          if (!decimalTextProblem(text, rules, false)) {
+            const tidy = tidyDecimalText(text, decimalSeparator, whole);
+            const display = shown(tidy, decimalSeparator);
+            if (display !== text) {
+              setText(display);
+              onValueChange(parseDecimalText(display, decimalSeparator, whole), tidy);
+            }
           }
           onBlur?.(e);
         }}
       />
-      {blocked ? (
+      {invalid ? (
         <span className="decimal-refused" id={refusedId} role="alert">
-          {blocked}
+          {invalid}
         </span>
       ) : null}
     </>

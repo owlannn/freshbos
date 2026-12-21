@@ -492,6 +492,167 @@ describe("agreements", () => {
   });
 });
 
+describe("a signed PDF that fails (#897)", () => {
+  const deps = (): AgreementDeps => ({
+    db: t.db,
+    sqlite: t.sqlite,
+    storage: t.storage,
+    recordEvent: t.services.recordEvent,
+    linkBase: "https://books.example.com",
+  });
+  const agreementRow = (sourceId: string) =>
+    t.db.select().from(schema.agreements).where(eq(schema.agreements.sourceId, sourceId)).get()!;
+
+  it("keeps the signature, then the alarm makes the PDF, emails it and runs the action, once", async () => {
+    const invoice = any(
+      createTypedResource(t.db, "invoices", {
+        clientSourceId: clientId,
+        lines: [{ name: "First month", qty: 1, unitCost: 1500 }],
+      }),
+    );
+    const a = await draft({
+      signers: [{ name: "Sam Client", email: "sam@example.com" }],
+      invoiceSourceId: invoice.sourceId,
+      onSignedSendInvoice: true,
+    });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    const token = tokenFor("sam@example.com");
+
+    // R2 fails while the last signature completes the agreement.
+    const put = t.storage.put.bind(t.storage);
+    const failing = vi.spyOn(t.storage, "put").mockImplementation(async (key, ...rest) => {
+      if (String(key).endsWith("signed.pdf")) throw new Error("R2 is down");
+      return put(key, ...rest);
+    });
+    const before = sends.length;
+    t.setCookie("");
+    const res = await sign(token, { type: "typed", text: "Sam Client" });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    let row = agreementRow(a.sourceId);
+    expect(row.status).toBe("completed");
+    expect(row.signedPdfKey).toBeNull();
+    expect(row.onSignedResult).toBeNull();
+    expect(sends.length).toBe(before);
+    // Signing again is still refused: the signature is kept, not asked for twice.
+    expect((await sign(token, { type: "typed", text: "Sam Client" })).status).toBe(409);
+    // The alarm is due now, and while storage is still down it waits before trying again.
+    const now = Date.now();
+    expect(agreementsPendingAt(t.db, now)).toBe(now);
+    const retryAt = await runAgreementsStep(deps());
+    expect(retryAt! - Date.now()).toBeGreaterThan(AGREEMENTS_RETRY_MS - 5000);
+    expect(agreementRow(a.sourceId).signedPdfKey).toBeNull();
+    // The download says it's on its way rather than "not signed yet".
+    const pending = await t.app.request(
+      `https://books.example.com/api/agreements/${a.sourceId}/pdf`,
+      { headers: { Cookie: owner } },
+    );
+    expect(pending.status).toBe(503);
+
+    // Storage is back: the alarm finishes the agreement.
+    failing.mockRestore();
+    await runAgreementsStep(deps());
+    row = agreementRow(a.sourceId);
+    expect(row.signedPdfKey).toMatch(/signed\.pdf$/);
+    expect(row.signedPdfHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.onSignedResult).toMatchObject({ invoice: { ok: true } });
+    const mail = sends.slice(before);
+    expect(mail.filter((m) => m.attachments.some((f) => f.endsWith("-signed.pdf")))).toHaveLength(
+      1,
+    );
+    expect(mail.filter((m) => /invoice/i.test(m.subject))).toHaveLength(1);
+    expect(agreementsPendingAt(t.db)).toBeNull();
+
+    // Nothing runs twice.
+    const after = sends.length;
+    await runAgreementsStep(deps());
+    expect(sends.length).toBe(after);
+  });
+
+  it("a retried finish doesn't email anyone the signed copy twice (#910)", async () => {
+    const a = await draft();
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    t.setCookie("");
+    expect(
+      (await sign(tokenFor("sam@example.com"), { type: "typed", text: "Sam Client" })).status,
+    ).toBe(200);
+    expect(
+      (await sign(tokenFor("pat@example.com"), { type: "typed", text: "Pat Partner" })).status,
+    ).toBe(200);
+    const signed = () => sends.filter((m) => m.subject.startsWith("Signed:")).map((m) => m.to[0]);
+    expect(signed().sort()).toEqual(["pat@example.com", "sam@example.com"]);
+    // The Worker stopped after the emails went out but before the finish was recorded.
+    t.db
+      .update(schema.agreements)
+      .set({ onSignedResult: null })
+      .where(eq(schema.agreements.sourceId, a.sourceId))
+      .run();
+    expect(agreementsPendingAt(t.db)).not.toBeNull();
+    await runAgreementsStep(deps());
+    expect(agreementRow(a.sourceId).onSignedResult).not.toBeNull();
+    expect(signed().sort()).toEqual(["pat@example.com", "sam@example.com"]);
+    const history = t.db
+      .select()
+      .from(schema.sentEmails)
+      .where(eq(schema.sentEmails.entitySourceId, a.sourceId))
+      .all()
+      .filter((e) => any(e.rawJson).kind === "completed");
+    expect(history.map((e) => `${e.toEmail} ${e.status}`).sort()).toEqual([
+      "pat@example.com sent",
+      "sam@example.com sent",
+    ]);
+  });
+
+  it("a completion email whose send was cut off isn't sent again (#910)", async () => {
+    const a = await draft({ signers: [{ name: "Sam Client", email: "sam@example.com" }] });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    const token = tokenFor("sam@example.com");
+    // The Worker stops while the completion email is being handed to the provider: it may have
+    // gone out, so a retry must not send it again.
+    class WorkerStopped extends Error {}
+    const binding: EmailBinding = {
+      send: vi.fn(async (m) => {
+        if (String(m.subject).startsWith("Signed:")) throw new WorkerStopped();
+        return { messageId: "<x@example.com>" };
+      }),
+    };
+    configureEmailBinding(binding);
+    t.setCookie("");
+    expect((await sign(token, { type: "typed", text: "Sam Client" })).status).toBe(200);
+    t.db
+      .update(schema.agreements)
+      .set({ onSignedResult: null })
+      .where(eq(schema.agreements.sourceId, a.sourceId))
+      .run();
+    const calls = (binding.send as ReturnType<typeof vi.fn>).mock.calls.length;
+    await runAgreementsStep(deps());
+    expect((binding.send as ReturnType<typeof vi.fn>).mock.calls.length).toBe(calls);
+    expect(agreementRow(a.sourceId).onSignedResult).not.toBeNull();
+  });
+
+  it("a download finishes an agreement whose PDF wasn't stored", async () => {
+    const a = await draft({ signers: [{ name: "Sam Client", email: "sam@example.com" }] });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    const token = tokenFor("sam@example.com");
+    const put = t.storage.put.bind(t.storage);
+    const failing = vi.spyOn(t.storage, "put").mockImplementation(async (key, ...rest) => {
+      if (String(key).endsWith("signed.pdf")) throw new Error("R2 is down");
+      return put(key, ...rest);
+    });
+    t.setCookie("");
+    expect((await sign(token, { type: "typed", text: "Sam Client" })).status).toBe(200);
+    failing.mockRestore();
+    const before = sends.length;
+    const pdf = await t.app.request(`https://books.example.com/api/agreements/${a.sourceId}/pdf`, {
+      headers: { Cookie: owner },
+    });
+    expect(pdf.status).toBe(200);
+    const row = agreementRow(a.sourceId);
+    expect(row.signedPdfHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.onSignedResult).not.toBeNull();
+    expect(sends.slice(before).filter((m) => m.attachments.length > 0)).toHaveLength(1);
+  });
+});
+
 describe("agreement QA fixes (R5)", () => {
   const deps = (): AgreementDeps => ({
     db: t.db,
@@ -692,6 +853,24 @@ describe("agreement QA fixes (R5)", () => {
     expect(signerRows(a.sourceId)[0].reminderCount).toBe(0);
   });
 
+  it("records a signature once when the same signer submits twice at the same moment", async () => {
+    const a = await draft({ signers: [{ name: "Sam Client", email: "sam@example.com" }] });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    t.setCookie("");
+    const token = tokenFor("sam@example.com");
+    const results = await Promise.all([
+      sign(token, { type: "drawn", text: "Sam Client", image: PNG }),
+      sign(token, { type: "typed", text: "Sam Client" }),
+    ]);
+    expect(results.map((r) => r.status).sort((x, y) => x - y)).toEqual([200, 409]);
+    const signed = t.sqlite
+      .prepare(
+        "SELECT COUNT(*) AS n FROM agreement_events WHERE agreement_source_id = ? AND action = 'signed'",
+      )
+      .get(a.sourceId) as { n: number };
+    expect(signed.n).toBe(1);
+  });
+
   it("refuses a blank or tiny drawn signature", async () => {
     expect(await drawnSignatureHasInk(PNG)).toBe(true);
     expect(await drawnSignatureHasInk(BLANK_PNG)).toBe(false);
@@ -783,12 +962,22 @@ describe("agreement permissions", () => {
     expect(check("manager", "GET", "/api/agreements")).toBe(true);
     expect(check("manager", "POST", "/api/agreements")).toBe(true);
     expect(check("manager", "POST", "/api/agreements/agr-1/send")).toBe(true);
+    expect(check("manager", "POST", "/api/agreements/agr-1/resend-completion")).toBe(true);
     expect(check("manager", "POST", "/api/agreements/agr-1/countersign")).toBe(false);
     expect(check("admin", "POST", "/api/agreements/agr-1/countersign")).toBe(true);
     for (const role of ["accountant", "employee", "contractor"] as const) {
       expect(check(role, "GET", "/api/agreements")).toBe(false);
       expect(check(role, "POST", "/api/agreements")).toBe(false);
+      expect(check(role, "POST", "/api/agreements/agr-1/resend-completion")).toBe(false);
     }
+    const readOnly = {
+      ...perms("manager"),
+      capabilities: { ...perms("manager").capabilities, canCreateInvoices: false },
+    };
+    expect(
+      checkApiEndpointPermission("POST", "/api/agreements/agr-1/resend-completion", readOnly)
+        .allowed,
+    ).toBe(false);
   });
 
   it("is enforced on the API", async () => {
@@ -838,5 +1027,618 @@ describe("agreement PDF file names", () => {
     expect(pdfFilename(row(null), true)).toBe("Agreement-AGR-0047-signed.pdf");
     // No Latin letters: English.
     expect(pdfFilename(row("ru"), true)).toBe("Agreement-AGR-0047-signed.pdf");
+  });
+});
+
+describe("resending failed completion emails (#934)", () => {
+  const deps = (): AgreementDeps => ({
+    db: t.db,
+    sqlite: t.sqlite,
+    storage: t.storage,
+    recordEvent: t.services.recordEvent,
+    linkBase: "https://books.example.com",
+  });
+  const agreementRow = (sourceId: string) =>
+    t.db.select().from(schema.agreements).where(eq(schema.agreements.sourceId, sourceId)).get()!;
+
+  it("resends a failed completion email, updates email history and activity log, and keeps the alarm from auto-retrying", async () => {
+    let failSam = true;
+    configureEmailBinding({
+      send: vi.fn(async (m) => {
+        if (String(m.subject).startsWith("Signed:") && m.to.includes("sam@example.com") && failSam)
+          throw new Error("Temporary provider outage");
+        sends.push({
+          to: m.to,
+          subject: m.subject,
+          text: String(m.text ?? ""),
+          attachments: (m.attachments ?? []).map((a: { filename: string }) => a.filename),
+        });
+        return { messageId: `<m${sends.length}@example.com>` };
+      }),
+    });
+
+    const a = await draft();
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    t.setCookie("");
+    expect(
+      (await sign(tokenFor("sam@example.com"), { type: "typed", text: "Sam Client" })).status,
+    ).toBe(200);
+    expect(
+      (await sign(tokenFor("pat@example.com"), { type: "typed", text: "Pat Partner" })).status,
+    ).toBe(200);
+
+    const before = (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data;
+    const sam = before.signers.find((s: any) => s.email === "sam@example.com");
+    const pat = before.signers.find((s: any) => s.email === "pat@example.com");
+    expect(sam.completionEmail).toMatchObject({
+      status: "failed",
+      detail: expect.stringContaining("Temporary provider outage"),
+    });
+    expect(pat.completionEmail).toMatchObject({ status: "sent" });
+
+    // Even when the alarm retries an unfinished agreement, failed completion emails are never
+    // retried automatically (#928).
+    failSam = false;
+    t.db
+      .update(schema.agreements)
+      .set({ onSignedResult: null })
+      .where(eq(schema.agreements.sourceId, a.sourceId))
+      .run();
+    const sentBeforeAlarm = sends.length;
+    await runAgreementsStep(deps());
+    expect(sends.length).toBe(sentBeforeAlarm);
+
+    // Refuses to resend for a signer who already received the signed copy.
+    const alreadySent = await as(owner).request(
+      "POST",
+      `/api/agreements/${a.sourceId}/resend-completion`,
+      { signerSourceId: pat.sourceId },
+    );
+    expect(alreadySent.status).toBe(409);
+    expect(alreadySent.json.code).toBe("completion_already_sent");
+
+    // Staff manually resends Sam's failed completion email.
+    const resent = await as(owner).request(
+      "POST",
+      `/api/agreements/${a.sourceId}/resend-completion`,
+      { signerSourceId: sam.sourceId },
+    );
+    expect(resent.status, JSON.stringify(resent.json)).toBe(200);
+    expect(resent.json.delivered).toBe(true);
+    const updatedSam = resent.json.data.signers.find((s: any) => s.sourceId === sam.sourceId);
+    expect(updatedSam.completionEmail).toMatchObject({ status: "sent" });
+
+    // Signed copy email with PDF attachment went out to Sam.
+    const samSigned = sends.filter(
+      (m) => m.to.includes("sam@example.com") && m.subject.startsWith("Signed:"),
+    );
+    expect(samSigned).toHaveLength(1);
+    expect(samSigned[0].attachments.some((f) => f.endsWith("-signed.pdf"))).toBe(true);
+
+    // Email history keeps the original failed row AND records the manual resend row.
+    const history = t.db
+      .select()
+      .from(schema.sentEmails)
+      .where(eq(schema.sentEmails.entitySourceId, a.sourceId))
+      .all()
+      .filter((e) => any(e.rawJson).kind === "completed" && e.toEmail === "sam@example.com");
+    expect(history.map((e) => e.status)).toEqual(["failed", "sent"]);
+    expect(history[0].sourceId).toBe(`email-agreement-completed-${a.sourceId}-${sam.sourceId}`);
+    expect(any(history[1].rawJson).manual_resend).toBe(true);
+    expect(any(history[1].rawJson).signer_source_id).toBe(sam.sourceId);
+
+    // Agreement events and activity log record the manual resend.
+    const agEvents = t.db
+      .select()
+      .from(schema.agreementEvents)
+      .where(eq(schema.agreementEvents.agreementSourceId, a.sourceId))
+      .all();
+    expect(
+      agEvents.some((e) => e.action === "completion_resent" && e.signerSourceId === sam.sourceId),
+    ).toBe(true);
+    const appEvents = t.db
+      .select()
+      .from(schema.appEvents)
+      .all()
+      .filter((e) => e.type === "agreements.completion_resent");
+    expect(appEvents).toHaveLength(1);
+    expect(any(appEvents[0].payloadJson)).toMatchObject({
+      sourceId: a.sourceId,
+      signerSourceId: sam.sourceId,
+      email: "sam@example.com",
+      delivered: true,
+    });
+
+    // Once resent successfully, another resend is refused.
+    const second = await as(owner).request(
+      "POST",
+      `/api/agreements/${a.sourceId}/resend-completion`,
+      { signerSourceId: sam.sourceId },
+    );
+    expect(second.status).toBe(409);
+    expect(second.json.code).toBe("completion_already_sent");
+
+    // Alarm still never resends automatically.
+    t.db
+      .update(schema.agreements)
+      .set({ onSignedResult: null })
+      .where(eq(schema.agreements.sourceId, a.sourceId))
+      .run();
+    const afterResend = sends.length;
+    await runAgreementsStep(deps());
+    expect(sends.length).toBe(afterResend);
+  });
+
+  it("lets staff resend a completion email that was interrupted mid-send", async () => {
+    const a = await draft({ signers: [{ name: "Sam Client", email: "sam@example.com" }] });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    t.setCookie("");
+    expect(
+      (await sign(tokenFor("sam@example.com"), { type: "typed", text: "Sam Client" })).status,
+    ).toBe(200);
+    const sam = (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data
+      .signers[0];
+    // Simulate a Worker cut off mid-send: the row was left in "sending" and finish hasn't run again.
+    t.db
+      .update(schema.sentEmails)
+      .set({ status: "sending" })
+      .where(
+        eq(schema.sentEmails.sourceId, `email-agreement-completed-${a.sourceId}-${sam.sourceId}`),
+      )
+      .run();
+    t.db
+      .update(schema.agreements)
+      .set({ onSignedResult: null })
+      .where(eq(schema.agreements.sourceId, a.sourceId))
+      .run();
+
+    const before = (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data;
+    expect(before.signers[0].completionEmail).toMatchObject({
+      status: "failed",
+      detail: expect.stringMatching(/interrupted while sending/i),
+    });
+
+    const resent = await as(owner).request(
+      "POST",
+      `/api/agreements/${a.sourceId}/resend-completion`,
+      { signerSourceId: sam.sourceId },
+    );
+    expect(resent.status, JSON.stringify(resent.json)).toBe(200);
+    expect(resent.json.data.signers[0].completionEmail).toMatchObject({ status: "sent" });
+
+    // Running the alarm afterwards finishes onSignedResult without sending another email.
+    const countBeforeAlarm = sends.length;
+    await runAgreementsStep(deps());
+    expect(sends.length).toBe(countBeforeAlarm);
+    expect(agreementRow(a.sourceId).onSignedResult).not.toBeNull();
+  });
+
+  it("returns 502 and keeps failed status when a manual resend fails again", async () => {
+    let failCompletion = true;
+    configureEmailBinding({
+      send: vi.fn(async (m) => {
+        if (String(m.subject).startsWith("Signed:") && failCompletion)
+          throw new Error("Provider rejected message");
+        sends.push({
+          to: m.to,
+          subject: m.subject,
+          text: String(m.text ?? ""),
+          attachments: (m.attachments ?? []).map((a: { filename: string }) => a.filename),
+        });
+        return { messageId: `<m${sends.length}@example.com>` };
+      }),
+    });
+
+    const a = await draft({ signers: [{ name: "Sam Client", email: "sam@example.com" }] });
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    t.setCookie("");
+    expect(
+      (await sign(tokenFor("sam@example.com"), { type: "typed", text: "Sam Client" })).status,
+    ).toBe(200);
+    const sam = (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data
+      .signers[0];
+
+    const failedAgain = await as(owner).request(
+      "POST",
+      `/api/agreements/${a.sourceId}/resend-completion`,
+      { signerSourceId: sam.sourceId },
+    );
+    expect(failedAgain.status).toBe(502);
+    expect(failedAgain.json.code).toBe("email_delivery_failed");
+
+    const afterFail = (await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data;
+    expect(afterFail.signers[0].completionEmail).toMatchObject({
+      status: "failed",
+      detail: expect.stringContaining("Provider rejected message"),
+    });
+
+    // Once the provider recovers, staff can resend successfully.
+    failCompletion = false;
+    const recovered = await as(owner).request(
+      "POST",
+      `/api/agreements/${a.sourceId}/resend-completion`,
+      { signerSourceId: sam.sourceId },
+    );
+    expect(recovered.status).toBe(200);
+    expect(recovered.json.data.signers[0].completionEmail).toMatchObject({ status: "sent" });
+  });
+
+  it("refuses resend for non-completed agreements, unknown signers, and callers without permission or Client Access", async () => {
+    const a = await draft({ signers: [{ name: "Sam Client", email: "sam@example.com" }] });
+    const draftSigner = a.signers[0];
+
+    // Draft -> 409
+    expect(
+      (
+        await as(owner).request("POST", `/api/agreements/${a.sourceId}/resend-completion`, {
+          signerSourceId: draftSigner.sourceId,
+        })
+      ).status,
+    ).toBe(409);
+
+    // Sent (not completed yet) -> 409
+    await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    expect(
+      (
+        await as(owner).request("POST", `/api/agreements/${a.sourceId}/resend-completion`, {
+          signerSourceId: draftSigner.sourceId,
+        })
+      ).status,
+    ).toBe(409);
+
+    // Complete with a failed completion email.
+    let failCompletion = true;
+    configureEmailBinding({
+      send: vi.fn(async (m) => {
+        if (String(m.subject).startsWith("Signed:") && failCompletion)
+          throw new Error("Temporary bounce");
+        sends.push({
+          to: m.to,
+          subject: m.subject,
+          text: String(m.text ?? ""),
+          attachments: (m.attachments ?? []).map((att: { filename: string }) => att.filename),
+        });
+        return { messageId: `<m${sends.length}@example.com>` };
+      }),
+    });
+    t.setCookie("");
+    expect(
+      (await sign(tokenFor("sam@example.com"), { type: "typed", text: "Sam Client" })).status,
+    ).toBe(200);
+    failCompletion = false;
+
+    // Signer not on this agreement -> 404
+    expect(
+      (
+        await as(owner).request("POST", `/api/agreements/${a.sourceId}/resend-completion`, {
+          signerSourceId: "ags-does-not-exist",
+        })
+      ).status,
+    ).toBe(404);
+
+    // Employee / Accountant -> 403
+    const employee = createTeamMemberRecord(
+      t.db,
+      { email: "emp-resend@example.com", firstName: "Eli", role: "employee" },
+      { status: "Active" },
+    );
+    expect(
+      (
+        await as(t.sessionCookie(employee.userSourceId)).request(
+          "POST",
+          `/api/agreements/${a.sourceId}/resend-completion`,
+          { signerSourceId: draftSigner.sourceId },
+        )
+      ).status,
+    ).toBe(403);
+
+    // Manager restricted via Client Access to a different client -> 404
+    const otherClient = String(
+      (
+        createTypedResource(t.db, "clients", {
+          organization: "Initech Corp",
+          firstName: "Lee",
+          email: "lee@example.com",
+        }) as Record<string, unknown>
+      ).sourceId,
+    );
+    const manager = createTeamMemberRecord(
+      t.db,
+      { email: "mgr-resend@example.com", firstName: "Morgan", role: "manager" },
+      { status: "Active" },
+    );
+    const restrictedRes = await as(owner).request("PUT", `/api/team-members/${manager.sourceId}`, {
+      clientAccess: { mode: "specific", clientIds: [otherClient] },
+    });
+    expect(restrictedRes.status).toBe(200);
+    expect(
+      (
+        await as(t.sessionCookie(manager.userSourceId)).request(
+          "POST",
+          `/api/agreements/${a.sourceId}/resend-completion`,
+          { signerSourceId: draftSigner.sourceId },
+        )
+      ).status,
+    ).toBe(404);
+
+    // Granting Client Access to this agreement's client lets the manager resend -> 200
+    const grantedRes = await as(owner).request("PUT", `/api/team-members/${manager.sourceId}`, {
+      clientAccess: { mode: "specific", clientIds: [clientId] },
+    });
+    expect(grantedRes.status).toBe(200);
+    expect(
+      (
+        await as(t.sessionCookie(manager.userSourceId)).request(
+          "POST",
+          `/api/agreements/${a.sourceId}/resend-completion`,
+          { signerSourceId: draftSigner.sourceId },
+        )
+      ).status,
+    ).toBe(200);
+  });
+
+  it("refuses blank or whitespace-only template names and agreement titles (#1074)", async () => {
+    // Blank template name on create is refused (never defaults to "Untitled template").
+    for (const body of [{}, { name: "" }, { name: "   " }]) {
+      const res = await as(owner).request("POST", "/api/agreements/templates", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.json.error).toMatch(/template name/i);
+    }
+    expect((await as(owner).request("GET", "/api/agreements/templates")).json.data).toHaveLength(0);
+
+    // Editing a template to blank name is refused and keeps its existing name.
+    const tpl = await as(owner).request("POST", "/api/agreements/templates", {
+      name: "MSA Template",
+      bodyHtml: "<p>Standard terms.</p>",
+    });
+    expect(tpl.status).toBe(201);
+    expect(tpl.json.data.title).toBe("MSA Template");
+    const badEdit = await as(owner).request(
+      "PUT",
+      `/api/agreements/templates/${tpl.json.data.sourceId}`,
+      { name: "   ", title: "MSA", bodyHtml: "<p>Updated.</p>" },
+    );
+    expect(badEdit.status).toBe(400);
+    expect(badEdit.json.error).toMatch(/template name/i);
+    expect((await as(owner).request("GET", "/api/agreements/templates")).json.data[0].name).toBe(
+      "MSA Template",
+    );
+
+    // Blank agreement title on create is refused (never defaults to "Agreement").
+    for (const body of [
+      {},
+      { title: "" },
+      { title: "   " },
+      { templateSourceId: tpl.json.data.sourceId, title: "   " },
+    ]) {
+      const res = await as(owner).request("POST", "/api/agreements", body);
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(res.json.error).toMatch(/agreement title/i);
+    }
+    expect((await as(owner).request("GET", "/api/agreements")).json.data).toHaveLength(0);
+
+    // Updating a draft's title to blank is refused and keeps its existing title.
+    const a = await draft({ title: "Design contract" });
+    const badUpdate = await as(owner).request("PUT", `/api/agreements/${a.sourceId}`, {
+      title: "   ",
+    });
+    expect(badUpdate.status).toBe(400);
+    expect(badUpdate.json.error).toMatch(/agreement title/i);
+    expect((await as(owner).request("GET", `/api/agreements/${a.sourceId}`)).json.data.title).toBe(
+      "Design contract",
+    );
+
+    // A legacy draft stored with a blank title cannot be sent.
+    t.db
+      .update(schema.agreements)
+      .set({ title: "   " })
+      .where(eq(schema.agreements.sourceId, a.sourceId))
+      .run();
+    const badSend = await as(owner).request("POST", `/api/agreements/${a.sourceId}/send`, {});
+    expect(badSend.status).toBe(400);
+    expect(badSend.json.error).toMatch(/agreement title/i);
+  });
+
+  it("lists and restores soft-deleted agreements and templates, keeping revoked links dead (#1089)", async () => {
+    // 1. Draft agreement: delete -> appears in deleted list -> restore -> send -> sign.
+    const d = await draft({
+      title: "Restorable draft",
+      signers: [{ name: "Sam Client", email: "sam@example.com" }],
+    });
+    expect((await as(owner).request("DELETE", `/api/agreements/${d.sourceId}`)).status).toBe(200);
+    expect((await as(owner).request("GET", "/api/agreements")).json.data).toHaveLength(0);
+    const deletedList = await as(owner).request("GET", "/api/agreements?deleted=1");
+    expect(deletedList.status).toBe(200);
+    expect(deletedList.json.data).toHaveLength(1);
+    expect(deletedList.json.data[0].sourceId).toBe(d.sourceId);
+    expect(deletedList.json.data[0].deletedAt).toBeTruthy();
+
+    const restoredDraft = await as(owner).request(
+      "POST",
+      `/api/agreements/${d.sourceId}/restore`,
+      {},
+    );
+    expect(restoredDraft.status).toBe(200);
+    expect(restoredDraft.json.data.deletedAt).toBeNull();
+    expect(restoredDraft.json.data.status).toBe("draft");
+    expect((await as(owner).request("GET", "/api/agreements?deleted=1")).json.data).toHaveLength(0);
+    expect((await as(owner).request("GET", "/api/agreements")).json.data).toHaveLength(1);
+
+    // Restored draft can be sent with a fresh signing link and completed.
+    expect((await as(owner).request("POST", `/api/agreements/${d.sourceId}/send`, {})).status).toBe(
+      200,
+    );
+    const freshToken = tokenFor("sam@example.com");
+    t.setCookie("");
+    expect((await sign(freshToken, { type: "typed", text: "Sam Client" })).status).toBe(200);
+
+    // 2. Voided agreement: delete revokes signer link; restore brings back record without re-enabling old link.
+    const v = await draft({
+      title: "Voided contract",
+      signers: [{ name: "Pat Partner", email: "pat@example.com" }],
+    });
+    expect((await as(owner).request("POST", `/api/agreements/${v.sourceId}/send`, {})).status).toBe(
+      200,
+    );
+    const oldToken = tokenFor("pat@example.com");
+    expect(
+      (
+        await as(owner).request("POST", `/api/agreements/${v.sourceId}/void`, {
+          reason: "Superseded",
+        })
+      ).status,
+    ).toBe(200);
+    expect((await as(owner).request("DELETE", `/api/agreements/${v.sourceId}`)).status).toBe(200);
+    const restoredVoided = await as(owner).request(
+      "POST",
+      `/api/agreements/${v.sourceId}/restore`,
+      {},
+    );
+    expect(restoredVoided.status).toBe(200);
+    expect(restoredVoided.json.data.status).toBe("voided");
+    expect(restoredVoided.json.data.deletedAt).toBeNull();
+    // Old revoked signing link stays dead even after restore.
+    t.setCookie("");
+    expect((await t.request("GET", `/api/public/agreements/${oldToken}`)).status).toBe(404);
+    // Restored voided agreement can still be duplicated into a fresh draft.
+    const dup = await as(owner).request("POST", `/api/agreements/${v.sourceId}/duplicate`, {});
+    expect(dup.status).toBe(201);
+    expect(dup.json.data.status).toBe("draft");
+
+    // 3. Templates: delete -> appears in deleted templates -> restore -> back in active templates.
+    const tpl = await as(owner).request("POST", "/api/agreements/templates", {
+      name: "NDA Template",
+      title: "Mutual NDA",
+      bodyHtml: "<p>Confidentiality terms.</p>",
+    });
+    expect(tpl.status).toBe(201);
+    const tplId = tpl.json.data.sourceId;
+    expect((await as(owner).request("DELETE", `/api/agreements/templates/${tplId}`)).status).toBe(
+      200,
+    );
+    expect((await as(owner).request("GET", "/api/agreements/templates")).json.data).toHaveLength(0);
+    const deletedTpls = await as(owner).request("GET", "/api/agreements/templates?deleted=1");
+    expect(deletedTpls.status).toBe(200);
+    expect(deletedTpls.json.data).toHaveLength(1);
+    expect(deletedTpls.json.data[0].sourceId).toBe(tplId);
+
+    const restoredTpl = await as(owner).request(
+      "POST",
+      `/api/agreements/templates/${tplId}/restore`,
+      {},
+    );
+    expect(restoredTpl.status).toBe(200);
+    expect(restoredTpl.json.data.deletedAt).toBeNull();
+    expect((await as(owner).request("GET", "/api/agreements/templates")).json.data).toHaveLength(1);
+    expect(
+      (await as(owner).request("GET", "/api/agreements/templates?deleted=1")).json.data,
+    ).toHaveLength(0);
+  });
+
+  it("enforces role permissions and client access scope when listing or restoring deleted agreements (#1089)", async () => {
+    const a = await draft({ title: "Scoped draft" });
+    expect((await as(owner).request("DELETE", `/api/agreements/${a.sourceId}`)).status).toBe(200);
+    const tpl = await as(owner).request("POST", "/api/agreements/templates", {
+      name: "Scoped template",
+      bodyHtml: "<p>Terms.</p>",
+    });
+    expect(
+      (await as(owner).request("DELETE", `/api/agreements/templates/${tpl.json.data.sourceId}`))
+        .status,
+    ).toBe(200);
+
+    // Employee without Estimates module -> 403 on restore and deleted list.
+    const employee = createTeamMemberRecord(
+      t.db,
+      { email: "emp-restore@example.com", firstName: "Eli", role: "employee" },
+      { status: "Active" },
+    );
+    expect(
+      (await as(t.sessionCookie(employee.userSourceId)).request("GET", "/api/agreements?deleted=1"))
+        .status,
+    ).toBe(403);
+    expect(
+      (
+        await as(t.sessionCookie(employee.userSourceId)).request(
+          "POST",
+          `/api/agreements/${a.sourceId}/restore`,
+          {},
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await as(t.sessionCookie(employee.userSourceId)).request(
+          "POST",
+          `/api/agreements/templates/${tpl.json.data.sourceId}/restore`,
+          {},
+        )
+      ).status,
+    ).toBe(403);
+
+    // Manager restricted to another client cannot see or restore this client's deleted agreement.
+    const otherClient = String(
+      (
+        createTypedResource(t.db, "clients", {
+          organization: "Initech Corp",
+          firstName: "Lee",
+          email: "lee@example.com",
+        }) as Record<string, unknown>
+      ).sourceId,
+    );
+    const manager = createTeamMemberRecord(
+      t.db,
+      { email: "mgr-restore@example.com", firstName: "Morgan", role: "manager" },
+      { status: "Active" },
+    );
+    expect(
+      (
+        await as(owner).request("PUT", `/api/team-members/${manager.sourceId}`, {
+          clientAccess: { mode: "specific", clientIds: [otherClient] },
+        })
+      ).status,
+    ).toBe(200);
+    const mgrDeleted = await as(t.sessionCookie(manager.userSourceId)).request(
+      "GET",
+      "/api/agreements?deleted=1",
+    );
+    expect(mgrDeleted.status).toBe(200);
+    expect(mgrDeleted.json.data).toHaveLength(0);
+    expect(
+      (
+        await as(t.sessionCookie(manager.userSourceId)).request(
+          "POST",
+          `/api/agreements/${a.sourceId}/restore`,
+          {},
+        )
+      ).status,
+    ).toBe(404);
+
+    // Granting access to the client lets the manager list and restore it (and restore templates).
+    expect(
+      (
+        await as(owner).request("PUT", `/api/team-members/${manager.sourceId}`, {
+          clientAccess: { mode: "specific", clientIds: [clientId] },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await as(t.sessionCookie(manager.userSourceId)).request(
+          "POST",
+          `/api/agreements/${a.sourceId}/restore`,
+          {},
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await as(t.sessionCookie(manager.userSourceId)).request(
+          "POST",
+          `/api/agreements/templates/${tpl.json.data.sourceId}/restore`,
+          {},
+        )
+      ).status,
+    ).toBe(200);
   });
 });

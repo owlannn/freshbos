@@ -3,7 +3,8 @@ import { describe, expect, it } from "vite-plus/test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { PaperDocumentSheet } from "../../components/kit/PaperDocument";
-import { documentClient } from "./portal-data";
+import { clientPayError, documentClient } from "./portal-data";
+import { documentTranslator } from "../../../shared/document-i18n";
 
 // The bill-to fields the portal payload carries (src/server/ops/public-shared.ts billTo).
 const portalInvoice = {
@@ -48,5 +49,14 @@ describe("documentClient", () => {
     );
     for (const line of ["100 Example St", "Suite 200", "Springfield, ON 00000", "Canada"])
       expect(html).toContain(`<div>${line}</div>`);
+  });
+});
+
+describe("clientPayError (#828)", () => {
+  it("says the amount is below the smallest that can be paid online, not 'try again later'", () => {
+    const t = documentTranslator("en");
+    const msg = clientPayError(t, { status: 400, data: { code: "amount_too_small" } });
+    expect(msg).toMatch(/below the smallest amount/);
+    expect(msg).not.toMatch(/try again later/i);
   });
 });

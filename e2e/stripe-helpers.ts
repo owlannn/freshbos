@@ -1,5 +1,5 @@
 import type { Browser, Page } from "@playwright/test";
-import { api, expect, simulatedEmailsSince } from "./helpers";
+import { api, expect } from "./helpers";
 
 /**
  * Helpers for the online payment specs (stripe*.spec.ts), which run against the fake Stripe in
@@ -106,26 +106,8 @@ export async function payOnline(
   await client.context.close();
 }
 
-/** Signs the client in to the client portal with the emailed one-time link. */
-export async function signInToPortal(clientPage: Page, email: string) {
-  const since = Date.now() - 1000;
-  await clientPage.goto("/portal");
-  await clientPage.getByLabel("Email").fill(email);
-  await clientPage.getByRole("button", { name: "Email me a sign-in link" }).click();
-  await expect(clientPage.getByRole("main")).toContainText(/emailed a sign-in link/);
-  let link: string | undefined;
-  await expect
-    .poll(() => {
-      link = simulatedEmailsSince(since)
-        .map((text) => /https?:\/\/\S+\/portal#token=\S+/.exec(text)?.[0])
-        .find(Boolean);
-      return link;
-    })
-    .toBeTruthy();
-  await clientPage.goto(link!);
-  // The link asks for a click first, so an email scanner opening it doesn't use it up.
-  await clientPage.getByRole("button", { name: "Continue" }).click();
-}
+/** Signs the client in to the client portal with the emailed one-time link (helpers.ts). */
+export { signInToPortal } from "./helpers";
 
 /**
  * Serves a stand-in for Stripe.js (https://js.stripe.com/v3/) to the page: its card field is a

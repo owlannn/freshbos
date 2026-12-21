@@ -68,3 +68,14 @@ export function openSecret(stored: string): string | null {
     return null;
   }
 }
+
+/**
+ * Like openSecret, for secrets this app only ever stores sealed (off-site backup credentials, the
+ * Web Push signing key) in tables a backup leaves out. With a key configured, a value that isn't
+ * sealed wasn't written by this install, so it reads as unreadable (null), not as plaintext.
+ * Without a key, nothing is sealed, so the stored value is the secret.
+ */
+export function openSealedSecret(stored: string): string | null {
+  if (isEncryptedValue(stored)) return openSecret(stored);
+  return isEncryptionEnabled() ? null : stored;
+}

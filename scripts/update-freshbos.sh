@@ -58,13 +58,19 @@ elif ! git merge-base HEAD "$UPSTREAM" > /dev/null 2>&1; then
 fi
 
 if [ -z "$BASE" ]; then
-  # Shared history: a plain merge.
-  if git merge --no-edit -m "Update Freshbos to $SHORT" "$UPSTREAM"; then
+  # Shared history: always create a merge commit so HEAD carries the update subject.
+  if git merge --no-ff --no-edit -m "Update Freshbos to $SHORT" "$UPSTREAM"; then
     echo "Updated to Freshbos $SHORT."
     exit 0
   fi
+  # Failing without conflicts (an untracked file in the way, say) is an error, not a conflict.
+  CONFLICTS=$(git diff --name-only --diff-filter=U)
+  if [ -z "$CONFLICTS" ]; then
+    echo "Could not merge Freshbos $SHORT." >&2
+    exit 1
+  fi
   echo "The update conflicts with your changes in:" >&2
-  git diff --name-only --diff-filter=U >&2
+  printf '%s\n' "$CONFLICTS" >&2
   exit 2
 fi
 
@@ -74,17 +80,32 @@ if [ "$BASE" = "$UPSTREAM" ]; then
 fi
 
 echo "Applying Freshbos changes $(git rev-parse --short "$BASE")..$SHORT"
+PATCH=$(mktemp)
+trap 'rm -f "$PATCH"' EXIT
+if ! git diff --binary "$BASE" "$UPSTREAM" -- . ":(exclude)$STATE_FILE" > "$PATCH"; then
+  echo "Could not compute Freshbos changes." >&2
+  exit 1
+fi
 STATUS=0
-git diff --binary "$BASE" "$UPSTREAM" -- . ":(exclude)$STATE_FILE" | git apply --3way --index --whitespace=nowarn || STATUS=$?
+if [ -s "$PATCH" ]; then
+  git apply --3way --index --whitespace=nowarn "$PATCH" || STATUS=$?
+fi
+if [ "$STATUS" -ne 0 ]; then
+  CONFLICTS=$(git diff --name-only --diff-filter=U)
+  if [ -z "$CONFLICTS" ]; then
+    echo "Could not apply Freshbos changes." >&2
+    exit 1
+  fi
+  mkdir -p "$(dirname "$STATE_FILE")"
+  echo "$UPSTREAM" > "$STATE_FILE"
+  git add "$STATE_FILE"
+  echo "The update conflicts with your changes in:" >&2
+  printf '%s\n' "$CONFLICTS" >&2
+  exit 2
+fi
 mkdir -p "$(dirname "$STATE_FILE")"
 echo "$UPSTREAM" > "$STATE_FILE"
 git add "$STATE_FILE"
-
-if [ "$STATUS" -ne 0 ]; then
-  echo "The update conflicts with your changes in:" >&2
-  git diff --name-only --diff-filter=U >&2
-  exit 2
-fi
 
 git commit --quiet -m "Update Freshbos to $SHORT"
 echo "Updated to Freshbos $SHORT."

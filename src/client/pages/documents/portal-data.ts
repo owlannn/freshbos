@@ -54,36 +54,17 @@ export class PublicFetchError extends Error {
   }
 }
 
-const PAGE_BUSINESS_KEY = "freshbos.pageBusiness";
-
-/**
- * The business a client-facing page (the client portal, a checkout link) was opened for: a link to
- * a business other than #1 carries `?business=<id>` (#290). Kept for the tab, so the page's later
- * requests go to the same business. Null: business #1.
- */
-export function pageBusiness(): string | null {
-  if (typeof window === "undefined") return null;
-  const fromUrl = new URLSearchParams(window.location.search).get("business");
-  try {
-    if (fromUrl && /^biz_[a-f0-9]{10}$/.test(fromUrl)) {
-      window.sessionStorage.setItem(PAGE_BUSINESS_KEY, fromUrl);
-      return fromUrl;
-    }
-    return window.sessionStorage.getItem(PAGE_BUSINESS_KEY);
-  } catch {
-    return fromUrl;
-  }
-}
-
-/**
- * The business of the page being shown (#751). A public document link (`/view/invoice/<token>`,
- * `/view/estimate/<token>`, `/sign/<token>`) names it in its token, `<businessId>.<random>`, and a
- * token without that prefix is business #1's (whatever an earlier page of the tab was for). Other
- * client pages use pageBusiness.
- */
-export function shownBusiness(pathname = window.location.pathname): string | null {
+/** A public document names its business in its token. Portal and checkout links use the
+ * query string. A bare link always belongs to the primary business, even in a reused tab. */
+export function shownBusiness(
+  pathname = typeof window === "undefined" ? "" : window.location.pathname,
+): string | null {
   const tokenPage = /^\/(?:view\/(?:invoice|estimate)|sign)\/([^/?#]+)/.exec(pathname);
-  if (!tokenPage) return pageBusiness();
+  if (!tokenPage) {
+    if (typeof window === "undefined") return null;
+    const id = new URLSearchParams(window.location.search).get("business");
+    return id && /^biz_[a-f0-9]{10}$/.test(id) ? id : null;
+  }
   let token = tokenPage[1]!;
   try {
     token = decodeURIComponent(token);
@@ -96,15 +77,13 @@ export function shownBusiness(pathname = window.location.pathname): string | nul
 
 /** The client portal of the page's business: `/portal`, or `/portal?business=<id>` (#751). */
 export function clientPortalHref(): string {
-  if (typeof window === "undefined") return "/portal";
-  const business = shownBusiness();
-  return business ? `/portal?business=${encodeURIComponent(business)}` : "/portal";
+  return withPageBusiness("/portal");
 }
 
-/** `url` with `?business=` for a page of a business other than #1 (see pageBusiness). */
+/** Add the current page's business to a client-facing link or request. */
 export function withPageBusiness(url: string): string {
-  const business = pageBusiness();
-  if (!business) return url;
+  const business = shownBusiness();
+  if (!business || /[?&]business=/.test(url)) return url;
   return `${url}${url.includes("?") ? "&" : "?"}business=${encodeURIComponent(business)}`;
 }
 
@@ -310,6 +289,8 @@ const CLIENT_ERROR_KEYS: Record<string, DocumentStringKey> = {
   invalid_tip: "enterValidTip",
   mixed_currency: "portalOneCurrency",
   payment_unavailable: "payError",
+  // Below Stripe's smallest charge: a larger amount works, trying later never will (#828).
+  amount_too_small: "amountTooSmallOnline",
   rate_limited: "tooManyAttempts",
   no_saved_method: "payError",
 };

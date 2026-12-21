@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { query, queryFlag, queryInt } from "../../../server/ops/domain-http";
 import type { ClientsPageInput } from "../../../server/ops/domain-list-pages-clients";
-import { apiHandlers, callDb } from "../../../server/rpc";
+import { apiHandlers, callDbPage } from "../../../server/rpc";
 import type { z } from "zod";
 
 type Input = z.infer<typeof ClientsPageInput>;
@@ -15,7 +15,7 @@ export const Route = createFileRoute("/api/clients/list")({
   server: {
     handlers: apiHandlers({
       GET: ({ request }) =>
-        callDb(request, "clients.listPage", {
+        callDbPage(request, "clients.listPage", {
           tab: query(request, "tab") as Input["tab"],
           view: query(request, "view") as Input["view"],
           q: query(request, "q"),

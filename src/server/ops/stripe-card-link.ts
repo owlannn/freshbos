@@ -22,9 +22,10 @@
  *
  * Owners and admins only.
  */
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { clientContacts, clientPaymentMethods, clients } from "../../db/schema";
+import { inJsonArray } from "../../db/sql-lists";
 import { cardLabel, getSavedCard, storeSavedCard } from "../payments/saved-cards";
 import { inTransaction } from "../repositories/resources";
 import { clientDisplayName } from "../repositories/record-labels";
@@ -188,7 +189,7 @@ function loadCandidates(ctx: OpContext, customers: Record<string, any>[]) {
     for (const row of ctx.db
       .select()
       .from(clients)
-      .where(and(inArray(clients.sourceId, [...ids]), notDeleted))
+      .where(and(inJsonArray(clients.sourceId, [...ids]), notDeleted))
       .all())
       byId.set(row.sourceId, row);
   const byEmail = new Map<string, Map<string, ClientRow>>();
@@ -204,13 +205,13 @@ function loadCandidates(ctx: OpContext, customers: Record<string, any>[]) {
     for (const row of ctx.db
       .select()
       .from(clients)
-      .where(and(inArray(sql`lower(trim(${clients.email}))`, list), notDeleted))
+      .where(and(inJsonArray(sql`lower(trim(${clients.email}))`, list), notDeleted))
       .all())
       add(row.email, row);
     const contacts = ctx.db
       .select({ clientSourceId: clientContacts.clientSourceId, email: clientContacts.email })
       .from(clientContacts)
-      .where(inArray(sql`lower(trim(${clientContacts.email}))`, list))
+      .where(inJsonArray(sql`lower(trim(${clientContacts.email}))`, list))
       .all();
     const missing = [...new Set(contacts.map((c) => c.clientSourceId))];
     const owners = new Map(
@@ -218,7 +219,7 @@ function loadCandidates(ctx: OpContext, customers: Record<string, any>[]) {
         ? ctx.db
             .select()
             .from(clients)
-            .where(and(inArray(clients.sourceId, missing), notDeleted))
+            .where(and(inJsonArray(clients.sourceId, missing), notDeleted))
             .all()
             .map((r) => [r.sourceId, r] as const)
         : [],

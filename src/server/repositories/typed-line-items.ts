@@ -18,6 +18,7 @@
 import { eq, ne, or, isNull } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { estimateLines, invoiceLines, items, services, taxes } from "../../db/schema";
+import { isActiveTax } from "./account-mapping";
 import { createTypedResource, withStoredAmounts } from "./resources";
 
 /** Name matching ignores case and runs of spaces. */
@@ -89,7 +90,11 @@ export function addTypedLinesToItems(
     known.add(itemNameKey(row.name));
 
   const taxIds = new Map<string, string>();
-  for (const t of db.select({ sourceId: taxes.sourceId, name: taxes.name }).from(taxes).all()) {
+  for (const t of db
+    .select({ sourceId: taxes.sourceId, name: taxes.name, visibilityState: taxes.visibilityState })
+    .from(taxes)
+    .all()) {
+    if (!isActiveTax(t)) continue;
     const key = itemNameKey(t.name);
     if (key && !taxIds.has(key)) taxIds.set(key, t.sourceId);
   }

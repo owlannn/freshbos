@@ -104,6 +104,20 @@ describe("PaperDocumentEditor late-payment settings", () => {
     expect(html).toContain("Client&#x27;s settings: ");
     expect(html).not.toContain(">Off<");
   });
+
+  it("offers the template, a custom color and the font in the style panel", () => {
+    const html = renderEditor({ organization: "Client Co" });
+    expect(html).toContain("Template Style");
+    expect(html).toContain(">Modern<");
+    expect(html).toContain(">Classic<");
+    expect(html).toContain(">Simple<");
+    expect(html).toContain('aria-label="Custom accent color"');
+    expect(html).toContain('aria-label="Accent color hex value"');
+    expect(html).toContain("Sans (Helvetica / System)");
+    expect(html).toContain("Serif (Georgia / Times)");
+    expect(html).toContain("Trebuchet MS (Sans)");
+    expect(html).toContain("Monospace (Courier / System)");
+  });
 });
 
 describe("PaperDocumentEditor lines", () => {
@@ -243,5 +257,137 @@ describe("trackSave (unsaved changes, follow-up on #540)", () => {
       }),
     ).rejects.toThrow("500");
     expect(saved.current).toBeNull();
+  });
+});
+
+describe("PaperDocumentSheet statement payment links (#968)", () => {
+  it("links the payment Document label when the payment has a note, while keeping the note as text", () => {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <PaperDocumentSheet
+          data={{
+            type: "statement",
+            documentNumber: "Acme Inc.",
+            issueDate: "2026-03-31",
+            currencyCode: "USD",
+            company: { name: "Acme Inc.", street: "", cityProvincePostal: "", country: "" },
+            lines: [],
+            statementInvoiceLink: (id, children) => <a href={`/invoices/${id}`}>{children}</a>,
+            statement: {
+              currency: "USD",
+              start: null,
+              end: null,
+              openingMinor: 0,
+              invoicedMinor: 10000,
+              paidMinor: 10000,
+              creditedMinor: 0,
+              closingMinor: 0,
+              creditBalanceMinor: 0,
+              rows: [
+                {
+                  date: "2026-03-01",
+                  kind: "invoice",
+                  number: "0001",
+                  invoiceSourceId: "inv-1",
+                  dueDate: "2026-03-31",
+                  method: null,
+                  description: "",
+                  chargeMinor: 10000,
+                  creditMinor: 0,
+                  infoMinor: 0,
+                  balanceMinor: 10000,
+                },
+                {
+                  date: "2026-03-05",
+                  kind: "payment",
+                  number: "0001",
+                  invoiceSourceId: "inv-1",
+                  dueDate: null,
+                  method: "Bank Transfer",
+                  description: "Marked as paid",
+                  chargeMinor: 0,
+                  creditMinor: 6000,
+                  infoMinor: 0,
+                  balanceMinor: 4000,
+                },
+                {
+                  date: "2026-03-06",
+                  kind: "payment",
+                  number: "0001",
+                  invoiceSourceId: "inv-1",
+                  dueDate: null,
+                  method: "Check",
+                  description: "",
+                  chargeMinor: 0,
+                  creditMinor: 4000,
+                  infoMinor: 0,
+                  balanceMinor: 0,
+                },
+                {
+                  date: "2026-03-07",
+                  kind: "payment",
+                  number: "0002",
+                  invoiceSourceId: null,
+                  dueDate: null,
+                  method: "Cash",
+                  description: "Deleted invoice payment",
+                  chargeMinor: 0,
+                  creditMinor: 0,
+                  infoMinor: 0,
+                  balanceMinor: 0,
+                },
+              ],
+            },
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    // Invoice row links its Document label.
+    expect(html).toContain('<a href="/invoices/inv-1">Invoice #0001</a>');
+    // Payment with a note ("Marked as paid") links its Document label and keeps the note as text.
+    expect(html).toContain('<a href="/invoices/inv-1">Payment (Bank Transfer)</a>');
+    expect(html).toContain('<div class="ui-paper-line-desc">Marked as paid</div>');
+    // Payment without a note links "Applied to invoice #0001" in Description.
+    expect(html).toContain('<div class="ui-paper-line-title">Payment (Check)</div>');
+    expect(html).toContain('<a href="/invoices/inv-1">Applied to invoice #0001</a>');
+    // Payment without a live invoiceSourceId is not linked.
+    expect(html).toContain('<div class="ui-paper-line-title">Payment (Cash)</div>');
+    expect(html).toContain('<div class="ui-paper-line-desc">Deleted invoice payment</div>');
+    // Zero credit balance is omitted from the summary.
+    expect(html).not.toContain("Credit Balance");
+  });
+
+  it("shows Credits Issued (Net) and standalone Credit Balance in the statement summary (#1022)", () => {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <PaperDocumentSheet
+          data={{
+            type: "statement",
+            documentNumber: "Acme Inc.",
+            issueDate: "2026-03-31",
+            currencyCode: "USD",
+            company: { name: "Acme Inc.", street: "", cityProvincePostal: "", country: "" },
+            lines: [],
+            statement: {
+              currency: "USD",
+              start: "2026-01-01",
+              end: "2026-03-31",
+              openingMinor: 0,
+              invoicedMinor: 20000,
+              paidMinor: 10000,
+              creditedMinor: 4500,
+              closingMinor: 5500,
+              creditBalanceMinor: 4500,
+              rows: [],
+            },
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    expect(html).toContain("Credits Issued (Net)");
+    expect(html).toContain("Credit Balance (USD)");
+    expect(html).toContain("$45.00");
+    expect(html).toContain("Balance Due (USD)");
+    expect(html).toContain("$55.00");
   });
 });

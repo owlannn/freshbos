@@ -11,7 +11,7 @@ type ToastCtx = (msg: string, kind?: ToastKind) => void;
 const Ctx = createContext<ToastCtx>(() => {});
 export const useToast = () => useContext(Ctx);
 
-/** Errors stay up longer so they can be read; hovering or focusing a toast pauses its timer. */
+/** Errors stay up longer so they can be read; moving the pointer over a toast or focusing it pauses its timer. */
 const DURATION_MS: Record<ToastKind, number> = { default: 4000, success: 4000, error: 8000 };
 
 let counter = 0;
@@ -45,8 +45,12 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: number)
   return (
     <div
       className={`toast ${toast.kind}`}
-      onMouseEnter={pause}
-      onMouseLeave={start}
+      // Paused only by a pointer that moves over it: a toast that appears under a resting cursor
+      // (over the button just clicked, #842) still goes away by itself.
+      onPointerMove={(e) => {
+        if (e.movementX !== 0 || e.movementY !== 0) pause();
+      }}
+      onPointerLeave={start}
       onFocus={pause}
       onBlur={start}
     >

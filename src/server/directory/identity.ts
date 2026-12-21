@@ -21,8 +21,10 @@ import { sha256Hex } from "../security/passwords";
 import {
   getPrimaryBusiness,
   getTeamMemberByUserId,
+  listTeamMembers,
   touchLastLogin,
 } from "../services/auth-service";
+import { INACTIVE_STATUSES } from "../ops/session";
 import type { AppServices } from "../app-context";
 import type { SerializedRequest, SerializedResponse } from "../auth/handler";
 import { getMeta } from "../services/auth-store";
@@ -31,6 +33,7 @@ import type { IdentityProfile, TokenPurpose } from "../services/auth-store";
 import { setBusinessContext } from "../business-context";
 import { IDENTITY_TABLES } from "./schema";
 import type { IdentityTable } from "./schema";
+import { parseRefreshTokenRequest } from "./service";
 import type {
   AuthenticateResult,
   CredentialMeta,
@@ -62,6 +65,24 @@ function memberIds(db: DatabaseClient): string[] {
       return raw.status !== "Deleted";
     })
     .map((u) => u.id);
+}
+
+/**
+ * The business's people who can't sign in to it: suspended, archived or deleted. The team list
+ * leaves out some deleted people, so this is everyone it doesn't show as active or invited.
+ */
+function inactiveMemberIds(db: DatabaseClient): string[] {
+  const allowed = new Set(
+    listTeamMembers(db)
+      .filter((m) => !INACTIVE_STATUSES.has(m.status))
+      .map((m) => m.userSourceId),
+  );
+  return db
+    .select({ id: users.sourceId })
+    .from(users)
+    .all()
+    .map((u) => u.id)
+    .filter((id) => !allowed.has(id));
 }
 
 /** A member's name and email for the directory, from the business's `users` table. */
@@ -128,12 +149,14 @@ export async function registerWithDirectory(deps: Deps): Promise<Registration> {
     // A database that can't say yet (no settings): the name is filled in on a later start.
   }
   const reg = await deps.directory.registerBusiness(deps.doName ?? PRIMARY_DO_NAME, name);
-  if (reg.identityImportedAt)
+  if (reg.identityImportedAt) {
+    if (!reg.membersChecked) await cutInactiveMembers(deps, reg.businessId);
     return {
       businessId: reg.businessId,
       identityImportedAt: reg.identityImportedAt,
       imported: null,
     };
+  }
   const imported = { added: 0, skipped: 0 };
   for (const page of legacyPages(deps.sqlite)) {
     const result = await deps.directory.importIdentity(reg.businessId, page);
@@ -146,11 +169,27 @@ export async function registerWithDirectory(deps: Deps): Promise<Registration> {
       ? getMeta(deps.sqlite, "better_auth_secret")
       : null,
   });
+  await cutInactiveMembers(deps, reg.businessId);
   if (imported.added || imported.skipped)
     console.log(
       `[${APP_NAME}] Copied sign-in data to the directory: ${imported.added} rows${imported.skipped ? `, ${imported.skipped} already there or skipped` : ""}.`,
     );
   return { businessId: reg.businessId, identityImportedAt: done.identityImportedAt, imported };
+}
+
+/**
+ * Takes away what the business's inactive people still have in the directory, once. Never keeps the
+ * business from starting: the business refuses them itself, and its next start tries again.
+ */
+async function cutInactiveMembers(deps: Deps, businessId: string): Promise<void> {
+  try {
+    await deps.directory.cutInactiveMembers(businessId, inactiveMemberIds(deps.db));
+  } catch (err) {
+    console.warn(
+      `[${APP_NAME}] Couldn't update inactive members in the directory:`,
+      err instanceof Error ? err.message : err,
+    );
+  }
 }
 
 /** The old tables' rows for one person: user, password, two-factor. */
@@ -240,15 +279,21 @@ export async function pushRestoredIdentity(deps: Deps & { businessId: string }):
     tableExists(sqlite, table)
       ? (sqlite.prepare(`SELECT * FROM "${table}"`).all() as Array<Record<string, unknown>>)
       : [];
+  const rows = {
+    auth_user: all("auth_user"),
+    auth_account: all("auth_account"),
+    auth_two_factor: all("auth_two_factor"),
+    auth_api_tokens: all("auth_api_tokens"),
+  };
+  // The directory decides whose restored tokens count: the rows left here would otherwise come in
+  // later as credentials made after the copy (authenticate), for anyone the file lists.
+  for (const table of ["auth_session", "auth_api_tokens"])
+    if (tableExists(sqlite, table)) sqlite.prepare(`DELETE FROM "${table}"`).run();
   await deps.directory.replaceMembers(
     deps.businessId,
-    {
-      auth_user: all("auth_user"),
-      auth_account: all("auth_account"),
-      auth_two_factor: all("auth_two_factor"),
-      auth_api_tokens: all("auth_api_tokens"),
-    },
+    rows,
     memberIds(deps.db),
+    inactiveMemberIds(deps.db),
   );
 }
 
@@ -294,8 +339,9 @@ export function createIdentity(deps: Deps) {
       if (Date.now() - Date.parse(reg.identityImportedAt) > LATE_CREDENTIAL_WINDOW_MS) return first;
       const late = lateCredentialRows(deps.sqlite, first.unknown);
       if (!late) return first;
-      const ids = memberIds(deps.db).filter((id) => id === late.userId);
-      await dir.importLateCredential(reg.businessId, late.rows, ids);
+      const status = getTeamMemberByUserId(deps.db, late.userId)?.status;
+      if (!status || INACTIVE_STATUSES.has(status)) return first;
+      await dir.importLateCredential(reg.businessId, late.rows, [late.userId]);
       return dir.authenticate(reg.businessId, meta);
     },
     async startSession(userId: string, userAgent: string | null) {
@@ -312,15 +358,24 @@ export function createIdentity(deps: Deps) {
     async setPassword(
       userId: string,
       password: string,
-      opts: { revokeSessions: boolean; keepToken?: string | null },
+      opts: { revokeSessions: boolean; keepToken?: string | null; join?: boolean },
     ) {
       return dir.setPassword(await businessId(), userId, profile(userId), password, opts);
     },
     revokeSessions: (userId: string, exceptToken: string | null = null) =>
       dir.revokeSessions(userId, exceptToken),
-    createUserToken: (userId: string, purpose: TokenPurpose) =>
-      dir.createUserToken(userId, purpose),
+    async createUserToken(userId: string, purpose: TokenPurpose, sentBy: string | null = null) {
+      return dir.createUserToken(
+        userId,
+        purpose,
+        sentBy,
+        purpose === "invite" ? await businessId() : null,
+      );
+    },
     peekUserToken: (token: string) => dir.peekUserToken(token),
+    async revokeUserTokens(userId: string) {
+      return dir.revokeUserTokens(userId, await businessId());
+    },
     consumeUserToken: (token: string) => dir.consumeUserToken(token),
     async createApiToken(
       userId: string,
@@ -349,21 +404,37 @@ export function createIdentity(deps: Deps) {
     async disconnectAllApps(userId: string) {
       return dir.disconnectAllApps(await businessId(), userId);
     },
+    accessEverywhere: (userId: string) => dir.accessEverywhere(userId),
+    revokeAccessEverywhere: (userId: string) => dir.revokeAccessEverywhere(userId),
+    markAccessReview: (userId: string) => dir.markAccessReview(userId),
+    accessReviewSince: (userId: string) => dir.accessReviewSince(userId),
+    clearAccessReview: (userId: string) => dir.clearAccessReview(userId),
+    async accountMailFacts(userId: string) {
+      return dir.accountMailFacts(await businessId(), userId);
+    },
     async removeMember(userId: string) {
       return dir.removeMember(await businessId(), userId);
     },
     verifyTwoFactorCode: (request: RequestInfo, code: string) =>
       dir.verifyTwoFactorCode(request, code),
-    authRequest: (request: Parameters<DirectoryClient["authRequest"]>[0]) =>
-      dir.authRequest(request),
+    authRequest: (
+      request: Parameters<DirectoryClient["authRequest"]>[0],
+      opts?: Parameters<DirectoryClient["authRequest"]>[1],
+    ) => dir.authRequest(request, opts),
     // One login, several businesses (#290 stage 4).
     findUserByEmail: (email: string) => dir.findUserByEmail(email),
     listBusinessesOf: (userId: string) => dir.listBusinessesOf(userId),
+    nameOf: (userId: string) => dir.nameOf(userId),
+    noteInviteEmailed: (token: string, email: string, sentBy: string) =>
+      dir.noteInviteEmailed(token, email, sentBy),
+    async confirmEmailedInvite(userId: string, token: string) {
+      return dir.confirmEmailedInvite(await businessId(), userId, token);
+    },
     async inviteMember(userId: string, roleLabel: string | null) {
       return dir.inviteMember(await businessId(), userId, roleLabel);
     },
-    async setMembershipRole(userId: string, roleLabel: string | null) {
-      return dir.setMembershipRole(await businessId(), userId, roleLabel);
+    async setMembershipRole(userId: string, roleLabel: string | null, reactivate = false) {
+      return dir.setMembershipRole(await businessId(), userId, roleLabel, reactivate);
     },
     async acceptInvitation(userId: string) {
       return dir.acceptInvitation(await businessId(), userId);
@@ -375,9 +446,20 @@ export function createIdentity(deps: Deps) {
       return dir.touchMembership(await businessId(), userId, roleLabel);
     },
     whoIs: (meta: CredentialMeta) => dir.whoIs(meta),
-    isEmailVerified: (userId: string) => dir.isEmailVerified(userId),
-    startEmailVerification: (userId: string) => dir.startEmailVerification(userId),
+    /** Confirmed through this business's mail or the install's: what joining this business needs. */
+    async isEmailVerified(userId: string) {
+      return dir.isEmailVerified(userId, await businessId());
+    },
+    rateLimit: (key: string, limit: number, windowMs: number) =>
+      dir.rateLimit(key, limit, windowMs),
+    rateLimitReached: (key: string, limit: number) => dir.rateLimitReached(key, limit),
+    resetRateLimit: (key: string) => dir.resetRateLimit(key),
+    startEmailVerification: (userId: string, sentBy: string) =>
+      dir.startEmailVerification(userId, sentBy),
     confirmEmailVerification: (token: string) => dir.confirmEmailVerification(token),
+    startEmailChange: (userId: string, newEmail: string, sentBy: string) =>
+      dir.startEmailChange(userId, newEmail, sentBy),
+    confirmEmailChange: (token: string) => dir.confirmEmailChange(token),
     loginEmailOf: (userId: string) => dir.loginEmailOf(userId),
     async hasEstablishedLogin(userId: string) {
       return dir.hasEstablishedLogin(await businessId(), userId);
@@ -385,6 +467,15 @@ export function createIdentity(deps: Deps) {
     profileOf: (userId: string) => dir.profileOf(userId),
     updateProfile: (userId: string, profile: Parameters<DirectoryClient["updateProfile"]>[1]) =>
       dir.updateProfile(userId, profile),
+    /**
+     * Tells the directory this business's name (#861), for the business menu in the person's
+     * other businesses. The name is also sent on each start, but that can be before setup names it.
+     */
+    async setBusinessName(name: string) {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      await dir.registerBusiness(deps.doName ?? PRIMARY_DO_NAME, trimmed);
+    },
     async otherBusinessesOf(userId: string) {
       return dir.otherBusinessesOf(userId, await businessId());
     },
@@ -410,6 +501,26 @@ export function createIdentity(deps: Deps) {
     async afterRestore() {
       return pushRestoredIdentity({ ...deps, businessId: await businessId() });
     },
+    getOidcConfig: () => dir.getOidcConfig(),
+    getOidcPublicStatus: () => dir.getOidcPublicStatus(),
+    saveOidcConfig: (input: Parameters<DirectoryClient["saveOidcConfig"]>[0]) =>
+      dir.saveOidcConfig(input),
+    testOidcConnection: (input: Parameters<DirectoryClient["testOidcConnection"]>[0]) =>
+      dir.testOidcConnection(input),
+    startOidcAuth: (input: Parameters<DirectoryClient["startOidcAuth"]>[0]) =>
+      dir.startOidcAuth(input),
+    consumeOidcFinalize: (token: string) => dir.consumeOidcFinalize(token),
+    async finishOidcProvision(
+      userId: string,
+      link: { issuer: string; subject: string; email: string },
+      userAgent: string | null,
+    ) {
+      return dir.finishOidcProvision(await businessId(), userId, profile(userId), link, userAgent);
+    },
+    startTwoFactorChallenge: (userId: string, origin: string) =>
+      dir.startTwoFactorChallenge(userId, origin),
+    getOidcLinkForUser: (userId: string) => dir.getOidcLinkForUser(userId),
+    unlinkOidcForUser: (userId: string) => dir.unlinkOidcForUser(userId),
   };
 }
 
@@ -424,10 +535,22 @@ export async function forwardAuthRequest(
   services: Pick<AppServices, "identity" | "recordEvent" | "db">,
   request: SerializedRequest,
 ): Promise<SerializedResponse> {
-  const { response, events } = await services.identity.authRequest(request);
+  let opts: { businessId: string; inactiveUserIds: string[] } | undefined;
+  if (parseRefreshTokenRequest(request)) {
+    const inactiveUserIds = inactiveMemberIds(services.db);
+    if (inactiveUserIds.length)
+      opts = { businessId: await services.identity.businessId(), inactiveUserIds };
+  }
+  const { response, events } = await services.identity.authRequest(request, opts);
   for (const event of events) {
-    services.recordEvent(event.type, event.source, event.payload);
     const userId = event.payload.userSourceId;
+    // The request may name any business (a header, ?business=, the cookie): a person's events go
+    // only into the audit log of a business they're on the team of.
+    if (typeof userId === "string") {
+      const member = getTeamMemberByUserId(services.db, userId);
+      if (!member || member.status === "Deleted") continue;
+    }
+    services.recordEvent(event.type, event.source, event.payload);
     if (event.type === "auth.login" && typeof userId === "string")
       touchLastLogin(services.db, userId);
   }

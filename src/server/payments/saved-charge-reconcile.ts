@@ -28,6 +28,7 @@ import {
   cancelStripePaymentIntent,
   getStripePaymentIntentFull,
   listStripePaymentIntents,
+  replayStripeCharge,
 } from "../stripe";
 import type { StripeConfig } from "../stripe";
 import {
@@ -49,6 +50,9 @@ export const SAVED_CHARGE_GIVE_UP_MS = 60 * 60 * 1000;
 export const SAVED_CHARGE_CHECK_WINDOW_MS = 10 * 60 * 1000;
 /** The window a lost charge is looked for in, around when it started. */
 const LOOK_BEFORE_MS = 15 * 60 * 1000;
+const LOOK_AFTER_MS = 5 * 60 * 1000;
+/** Stripe keeps an idempotency key's answer this long; a replay after that would charge anew. */
+const REPLAY_WITHIN_MS = 23 * 60 * 60 * 1000;
 /** A charge still processing (a bank debit) is looked at again this often. */
 const RECHECK_MS = 6 * 60 * 60 * 1000;
 const BATCH = 10;
@@ -64,6 +68,8 @@ type Pending = {
   customerId: string | null;
   /** Stripe said it was still making the charge: never cleared for not being found. */
   stripeHasIt: boolean;
+  /** The charge request as sent, to ask again with its key (Stripe replays its answer). */
+  replay: { key: string; body: string } | null;
 };
 
 function pendingOf(inv: { rawJson: unknown }): Pending | null {
@@ -78,6 +84,7 @@ function pendingOf(inv: { rawJson: unknown }): Pending | null {
       paymentIntentId: card.paymentIntentId,
       customerId: card.customerId ?? null,
       stripeHasIt: card.stripeHasIt === true,
+      replay: card.replay ?? null,
     };
   }
   const auto = autoBillStateOf(inv);
@@ -91,6 +98,7 @@ function pendingOf(inv: { rawJson: unknown }): Pending | null {
       paymentIntentId: auto.paymentIntentId ?? null,
       customerId: auto.customerId ?? null,
       stripeHasIt: auto.stripeHasIt === true,
+      replay: auto.replay ?? null,
     };
   }
   return null;
@@ -181,7 +189,9 @@ export async function reconcileSavedCharge(
       ? await listStripePaymentIntents(stripe, {
           customerId,
           createdFrom: pending.startedAt - LOOK_BEFORE_MS,
-          createdTo: Math.max(now, pending.startedAt) + 60_000,
+          // Ends soon after it started, not now: newer charges of the customer can't crowd it out
+          // of the list (#659).
+          createdTo: pending.startedAt + LOOK_AFTER_MS,
         })
       : [];
     // The most advanced attempt: one that took money wins over one that didn't.
@@ -195,12 +205,34 @@ export async function reconcileSavedCharge(
       intent = (await getStripePaymentIntentFull(stripe, String(intent.id))) ?? intent;
   }
 
+  // Not found by listing, but the request is known: asked again with the same key, Stripe answers
+  // with what it did with it (its stored answer, an error included) (#659).
+  if (!intent && pending.replay && now - pending.startedAt < REPLAY_WITHIN_MS) {
+    const answer = await replayStripeCharge(stripe, pending.replay);
+    if (answer.kind === "intent")
+      intent = await getStripePaymentIntentFull(stripe, answer.paymentIntentId);
+    else if (answer.kind === "no_charge") {
+      // The key's answer was an error with no PaymentIntent: nothing was charged.
+      release(
+        deps,
+        inv.sourceId,
+        pending,
+        "Stripe didn't make this charge, so nothing was charged.",
+      );
+      return "cleared";
+    } else {
+      later(db, invoiceSourceId, now + SAVED_CHARGE_FIRST_CHECK_MS);
+      return "waiting";
+    }
+  }
+
   if (!intent) {
     // Not found is only "never made" once Stripe can't still be making it (#659): never when
-    // Stripe said it was (409), never in its first minutes, and for the alarm only after an hour.
+    // Stripe said it was (409; a day later its key has expired, and the list shows anything it
+    // made), never in its first minutes, and for the alarm only after an hour.
     const age = now - pending.startedAt;
     if (
-      pending.stripeHasIt ||
+      (pending.stripeHasIt && age < 24 * 60 * 60 * 1000) ||
       age < SAVED_CHARGE_CHECK_WINDOW_MS ||
       (!opts.force && age < SAVED_CHARGE_GIVE_UP_MS)
     ) {
@@ -270,7 +302,13 @@ function isThisCharge(
   const meta = isRecord(pi.metadata) ? pi.metadata : {};
   if (pending.kind === "card_charge") {
     const state = cardChargeStateOf(inv)!;
-    return meta.request_id === state.requestId;
+    if (meta.request_id !== state.requestId) return false;
+    // This invoice's charge, not another's with the same request id (#659): named in its metadata,
+    // or listed among a portal charge's invoices ("amount:sourceId").
+    if (meta.invoice_source_id === inv.sourceId) return true;
+    return Object.entries(meta).some(
+      ([k, v]) => /^inv_\d+$/.test(k) && String(v).split(":").pop() === inv.sourceId,
+    );
   }
   const attempt = Math.max(1, autoBillStateOf(inv)?.attempt ?? 1);
   return (
@@ -313,6 +351,13 @@ function release(
   pending: Pending,
   message: string | null,
 ) {
+  const inv = deps.db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get();
+  const method =
+    (inv &&
+      (pending.kind === "card_charge"
+        ? cardChargeStateOf(inv)?.method
+        : autoBillStateOf(inv)?.method)) ||
+    "card";
   if (pending.kind === "card_charge") setCardChargeState(deps.db, invoiceSourceId, null);
   else
     setAutoBillState(deps.db, invoiceSourceId, {
@@ -324,6 +369,10 @@ function release(
     deps.services.recordEvent("invoice.saved_charge_cleared", "stripe-reconcile", {
       invoiceSourceId,
       kind: pending.kind,
+      method,
+      invoiceNumber: inv?.invoiceNumber ?? null,
       message,
+      // One email per pending charge cleared.
+      at: new Date(pending.startedAt).toISOString(),
     });
 }

@@ -38,7 +38,7 @@ import {
   payments,
   taxPayments,
 } from "../../db/schema";
-import { currencyDecimals, formatMinor, moneyScale } from "../../shared/money";
+import { moneyDecimals, formatMinor, moneyScale } from "../../shared/money";
 import { fromMinor, toMinor } from "../../shared/business";
 import {
   creditRefunds,
@@ -56,6 +56,7 @@ import {
   ROLE_MATCHERS,
 } from "./account-mapping";
 import type { AccountType, CategorySetting, Role, RoleAccount } from "./account-mapping";
+import { validBankMatch } from "./lock-date";
 import { MULTIPLE_MATCH } from "./bank-match-records";
 import { billCostLines, billPaymentSettlement } from "./bill-tax";
 import { billPaymentLabels } from "./record-labels";
@@ -657,6 +658,7 @@ export function loadLedgerLines(db: DatabaseClient, opts: DerivedLedgerOptions):
       amount: expenses.amount,
       categorySourceId: expenses.categorySourceId,
       isCogs: expenses.isCogs,
+      isPersonal: expenses.isPersonal,
       vendor: expenses.vendor,
       notes: expenses.notes,
       currencyCode: expenses.currencyCode,
@@ -680,6 +682,28 @@ export function loadLedgerLines(db: DatabaseClient, opts: DerivedLedgerOptions):
       clientSourceId: e.clientSourceId,
       expenseSourceId: e.sourceId,
     };
+    if (e.isPersonal) {
+      // Personal expenses tracked on a mixed card or bank account (#1008): posted to Owner's
+      // Equity (draw) rather than operating expenses or recoverable sales tax, so Profit & Loss,
+      // Sales Tax Summary and Balance Sheet Current Year Earnings exclude personal spending while
+      // Cash / Card balances and Trial Balance stay balanced.
+      const personalLabel = `Personal expense${e.vendor ? ` — ${e.vendor}` : ""}`;
+      post({
+        ...common,
+        role: "equity",
+        description: e.notes ? `${personalLabel}: ${e.notes}` : personalLabel,
+        detailType: "expense",
+        debit: amount,
+      });
+      post({
+        ...common,
+        role: "cash",
+        description: personalLabel,
+        detailType: "expense",
+        credit: amount,
+      });
+      continue;
+    }
     post({
       ...common,
       role: isCogs ? "cogs" : "expense",
@@ -1020,7 +1044,7 @@ export function loadLedgerLines(db: DatabaseClient, opts: DerivedLedgerOptions):
   // agency (negative amount) is the reverse: Dr Cash / Cr Sales Taxes Payable. ----
   for (const tp of db.select().from(taxPayments).all()) {
     if (!tp.date || tp.amountMinor === 0) continue;
-    const amount = Number(formatMinor(Math.abs(tp.amountMinor), currencyDecimals(tp.currencyCode)));
+    const amount = Number(formatMinor(Math.abs(tp.amountMinor), moneyDecimals(tp.currencyCode)));
     const refund = tp.amountMinor < 0;
     const label = `${refund ? "Sales tax refund" : "Sales tax payment"} — ${tp.taxName}${
       tp.reference ? ` (${tp.reference})` : ""
@@ -1132,7 +1156,10 @@ export function loadLedgerLines(db: DatabaseClient, opts: DerivedLedgerOptions):
       .from(bankTransactions)
       .leftJoin(
         bankTransactionMatches,
-        eq(bankTransactions.sourceId, bankTransactionMatches.bankTransactionSourceId),
+        and(
+          eq(bankTransactions.sourceId, bankTransactionMatches.bankTransactionSourceId),
+          validBankMatch(db),
+        ),
       )
       .where(
         and(

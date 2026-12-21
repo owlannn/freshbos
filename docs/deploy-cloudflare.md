@@ -56,6 +56,12 @@ allowance. Without this, the first deploy stops with
    already exists, open the Worker → **Deployments** (Workers Builds) and retry
    the failed build. The deploy creates the `freshbos-receipts` bucket itself.
 
+**CLI deploy on an account that has never used Workers:** the first
+`pnpm run deploy` can stop with "You need to register a workers.dev subdomain
+before publishing to workers.dev". Open the link in the message (or the
+dashboard's **Workers & Pages** page), pick a `workers.dev` subdomain, then run
+`pnpm run deploy` again. The Deploy to Cloudflare button sets this up for you.
+
 **What it costs.** R2 includes 10 GB of storage, 1 million writes and
 10 million reads every month for free. Past that, storage is about $0.015 per
 GB per month ($0.0185 for new R2 subscriptions from January 2027), and
@@ -254,21 +260,23 @@ or one of your backup codes, which is then used up):
   streamed to your computer. It holds password hashes, bank credentials and
   Settings secrets: keep it private. Each table's rows are counted as it is
   exported: if any are missing, the download fails instead of finishing.
-- **Restore from backup.** Upload a `database.sql`. It replaces every record and
-  signs everyone out, the same staged restore as `pnpm run restore` below. A
-  restore point is saved first.
+- **Restore from backup.** Upload a `database.sql`. It replaces every record of
+  the business you're in, the same staged restore as `pnpm run restore` below. A
+  restore point is saved first. People who sign in to that business only are
+  signed out and get their passwords, two-factor and access tokens from the
+  backup. Anyone who also belongs to another business keeps their sign-in as it is (password, two-factor, sessions and access tokens).
 
 Every download and restore is written to the activity log. **Files in R2
-(receipts, logos, attachments) are not in `database.sql`**: copy them with the
-`download-files.sh` script `pnpm run backup` writes (below), or turn on
-versioning for the bucket.
+(receipts, logos, attachments) are not in `database.sql`**: `pnpm run backup`
+(below) downloads them too, or turn on versioning for the bucket.
 
 **From the command line:** take your own backups with the export endpoint. It
 takes either of two secrets on the Worker, with the same value in your shell:
 
-- `BACKUP_TOKEN` (16+ characters) works for `/api/admin/export` and nothing
-  else: it can read the database but not restore over it, seed it or set
-  passwords. Use it for anything that runs on a schedule.
+- `BACKUP_TOKEN` (16+ characters) works for `/api/admin/export` and
+  `/api/admin/export-file` and nothing else: it can read the database and the
+  stored files but not restore over them, seed them or set passwords. Use it for
+  anything that runs on a schedule.
 - `ADMIN_SEED_TOKEN` works for every `/api/admin/*` endpoint, including
   `pnpm run restore`.
 
@@ -293,13 +301,18 @@ If a table's exported rows don't add up to its row count, the backup stops with
 `The backup is incomplete` and writes nothing. Run it again (rows added or
 deleted while it ran can cause this too).
 
-- `download-files.sh`: one `npx cf r2 objects get` per file stored in R2
-  (receipts, logos, attachments). Run it from that directory, logged in with
-  `npx cf auth login`, to copy the files. Without an R2 bucket, files are
-  stored in the database and are already inside `database.sql`.
+- `files/`: every file stored in R2 (receipts, logos, attachments), saved under
+  its key, downloaded with the same token from `GET /api/admin/export-file?key=`.
+  It needs no Cloudflare login. Only keys the business's own file records name
+  are served. If any file can't be downloaded, the backup lists it in
+  `missing-files.txt` and exits with an error (the database part is complete).
+  Without an R2 bucket, files are stored in the database and are already inside
+  `database.sql`.
 
-To restore into the same or a new deployment (this replaces ALL its data and
-signs everyone out):
+To restore into the same or a new deployment (this replaces ALL of the
+business's data, business #1 unless you add `--business biz_...`, and signs out
+the people who sign in to that business only; anyone who also belongs to another
+business keeps their sign-in as it is):
 
 ```sh
 ADMIN_SEED_TOKEN=... pnpm run restore --url https://books.example.com --file backups/freshbos-<time>/database.sql --yes
@@ -320,7 +333,12 @@ R2 objects are durable but not versioned unless you turn that on.
 
 ### Scheduled backups
 
-Run `pnpm run backup` on a schedule with `BACKUP_TOKEN`, so the job can't
+The simplest way: **Settings → Backups → Off-site backups** copies the books and the files,
+encrypted, to an S3-compatible bucket outside your Cloudflare account (R2 in another account,
+Backblaze B2, AWS S3) every day or week, from Freshbos itself. See
+[offsite-backups.md](offsite-backups.md).
+
+Or run `pnpm run backup` on a schedule with `BACKUP_TOKEN`, so the job can't
 change your books if the token leaks. Keep the backups somewhere other than
 your Cloudflare account, and keep them private: `database.sql` holds password
 hashes, bank credentials and Settings secrets.
@@ -381,9 +399,7 @@ jobs:
 
 Decrypt a download with `gpg -d backup.tar.gz.gpg | tar -xz`. Artifacts expire;
 for longer history, copy the encrypted file to storage you control instead.
-Neither example copies the files in R2: run the `download-files.sh` each backup
-writes (it needs a Cloudflare login, not the backup token), or turn on
-versioning for the bucket.
+Both copy the files in R2 too (`files/`), with the same backup token.
 
 ## Local development
 

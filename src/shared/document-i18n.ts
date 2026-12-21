@@ -49,6 +49,9 @@ const EN = {
   preparedFor: "Prepared For",
   dateOfIssue: "Date of Issue",
   dueDate: "Due Date",
+  paymentTermsLabel: "Payment Terms",
+  paymentTermsDueOnReceipt: "Due on receipt",
+  paymentTermsNet: "Net {days}",
   validUntil: "Valid Until",
   invoiceNumber: "Invoice Number",
   estimateNumber: "Estimate Number",
@@ -104,11 +107,14 @@ const EN = {
   totalInvoiced: "Total Invoiced",
   totalPaid: "Total Paid",
   totalPaymentsReceived: "Total Payments Received",
+  creditsIssued: "Credits Issued (Net)",
   balanceDue: "Balance Due",
+  creditBalance: "Credit Balance",
   date: "Date",
   document: "Document",
   amount: "Amount",
   paymentCredit: "Payment / Credit",
+  invoiceDue: "Invoice Due",
   balance: "Balance",
   appliedToInvoice: "Applied to invoice #{number}",
   paymentReceived: "Payment received",
@@ -127,6 +133,8 @@ const EN = {
   payByCard: "Card or bank account",
   openingCheckout: "Opening secure checkout…",
   payError: "Online payment couldn't be started. Please try again later.",
+  amountTooSmallOnline:
+    "This amount is below the smallest amount that can be paid online by card. Please pay a larger amount.",
   paymentProcessing:
     "Thank you! Your payment is being processed. This page will show it as paid once the payment is confirmed.",
   paymentCancelled: "Payment cancelled. Nothing was charged.",
@@ -157,6 +165,7 @@ const EN = {
     "Deposit due: {amount} of {deposit}. Pay the rest of the deposit now, or the full {total}.",
   depositPaidBanner: "Deposit of {amount} paid. {remaining} remains due.",
   depositPaidThanks: "Deposit of {amount} paid. Thank you!",
+  depositContactToPay: "Deposit due: {amount}. To pay it, please contact {name}.",
   depositAfterAccept: "Deposit due: {amount}. You can pay it once you accept this document.",
   payDeposit: "Pay deposit {amount}",
   payInFull: "Pay in full {amount}",
@@ -261,6 +270,10 @@ const EN = {
     "See all your invoices, estimates and payments from {business} in your client account:",
   emailPayNowLink: "Pay now: view and pay invoice {number} online at",
   emailViewInvoiceLink: "View invoice {number} online at",
+  emailAutoBillCharging:
+    "Your saved card ({card}) is being charged automatically, so there's nothing to pay.",
+  emailAutoBillDebiting:
+    "Your saved bank account ({card}) is being debited automatically, so there's nothing to pay.",
   emailViewEstimateLink: "View and accept estimate {number} online at",
   portalInviteSubject: "Your client account with {business}",
   portalInviteIntro:
@@ -415,7 +428,8 @@ const EN = {
   teamMessageLabel: "Personal message (optional)",
   portalTeamInviteIntroDocuments:
     "{inviter} invited you to the {client} client account with {business}, where you can see invoices and estimates.",
-  portalTeamInviteMessage: "A message from {inviter}:",
+  portalTeamInviteMessage: "Message written by {inviter} (not sent by {business}):",
+  teamMessageNoLinks: "Personal messages cannot include links or web addresses.",
   portalLimitedAccessNote: "You can see this account's invoices and estimates.",
   portalTeamInviteSubject: "You're invited to the {client} account with {business}",
   portalTeamInviteIntro:
@@ -492,6 +506,8 @@ const EN = {
   refundSubject: "{business} has refunded {amount}",
   refundInvoiceLine:
     "{business} has refunded {amount} of your payment for invoice {number} on {date}.",
+  refundInvoicesLine:
+    "{business} has refunded {amount} of your payment for invoices {number} on {date}.",
   refundCreditLine: "{business} has refunded {amount} of your credit {number} on {date}.",
   refundTiming: "It can take a few business days for the money to reach your account.",
   accountLinkLine:
@@ -515,6 +531,9 @@ const FR: Dictionary = {
   preparedFor: "Préparé pour",
   dateOfIssue: "Date d'émission",
   dueDate: "Date d'échéance",
+  paymentTermsLabel: "Conditions de paiement",
+  paymentTermsDueOnReceipt: "Payable à réception",
+  paymentTermsNet: "À {days} jours",
   validUntil: "Valable jusqu'au",
   invoiceNumber: "Numéro de facture",
   estimateNumber: "Numéro de devis",
@@ -565,11 +584,14 @@ const FR: Dictionary = {
   totalInvoiced: "Total facturé",
   totalPaid: "Total payé",
   totalPaymentsReceived: "Total des paiements reçus",
+  creditsIssued: "Avoirs émis (net)",
   balanceDue: "Solde dû",
+  creditBalance: "Solde créditeur",
   date: "Date",
   document: "Document",
   amount: "Montant",
   paymentCredit: "Paiement / Crédit",
+  invoiceDue: "Échéance de la facture",
   balance: "Solde",
   appliedToInvoice: "Appliqué à la facture n° {number}",
   paymentReceived: "Paiement reçu",
@@ -586,6 +608,8 @@ const FR: Dictionary = {
   payByCard: "Carte ou compte bancaire",
   openingCheckout: "Ouverture du paiement sécurisé…",
   payError: "Le paiement en ligne n'a pas pu démarrer. Veuillez réessayer plus tard.",
+  amountTooSmallOnline:
+    "Ce montant est inférieur au plus petit montant payable en ligne par carte. Veuillez payer un montant plus élevé.",
   paymentProcessing:
     "Merci ! Votre paiement est en cours de traitement. Cette page l'affichera comme payé dès que le paiement sera confirmé.",
   paymentCancelled: "Paiement annulé. Aucun montant n'a été débité.",
@@ -615,6 +639,7 @@ const FR: Dictionary = {
     "Acompte dû : {amount} sur {deposit}. Payez le reste de l'acompte maintenant, ou la totalité de {total}.",
   depositPaidBanner: "Acompte de {amount} payé. Il reste {remaining} à payer.",
   depositPaidThanks: "Acompte de {amount} payé. Merci !",
+  depositContactToPay: "Acompte dû : {amount}. Pour le régler, veuillez contacter {name}.",
   depositAfterAccept:
     "Acompte dû : {amount}. Vous pourrez le payer après avoir accepté ce document.",
   payDeposit: "Payer l'acompte de {amount}",
@@ -720,6 +745,10 @@ const FR: Dictionary = {
     "Retrouvez toutes vos factures, devis et paiements de {business} dans votre espace client :",
   emailPayNowLink: "Payer maintenant : consultez et réglez la facture {number} en ligne sur",
   emailViewInvoiceLink: "Consultez la facture {number} en ligne sur",
+  emailAutoBillCharging:
+    "Votre carte enregistrée ({card}) est débitée automatiquement : vous n'avez rien à payer.",
+  emailAutoBillDebiting:
+    "Votre compte bancaire enregistré ({card}) est prélevé automatiquement : vous n'avez rien à payer.",
   emailViewEstimateLink: "Consultez et acceptez le devis {number} en ligne sur",
   portalInviteSubject: "Votre espace client chez {business}",
   portalInviteIntro:
@@ -880,7 +909,8 @@ const FR: Dictionary = {
   teamMessageLabel: "Message personnel (facultatif)",
   portalTeamInviteIntroDocuments:
     "{inviter} vous a invité sur le compte client {client} chez {business}, où vous pouvez consulter les factures et les devis.",
-  portalTeamInviteMessage: "Un message de {inviter} :",
+  portalTeamInviteMessage: "Message écrit par {inviter} (non envoyé par {business}) :",
+  teamMessageNoLinks: "Les messages personnels ne peuvent pas contenir de liens ni d'adresses Web.",
   portalLimitedAccessNote: "Vous pouvez consulter les factures et les devis de ce compte.",
   portalTeamInviteSubject: "Invitation à l'espace {client} chez {business}",
   portalTeamInviteIntro:
@@ -957,6 +987,8 @@ const FR: Dictionary = {
   refundSubject: "{business} vous a remboursé {amount}",
   refundInvoiceLine:
     "{business} vous a remboursé {amount} de votre paiement pour la facture {number} le {date}.",
+  refundInvoicesLine:
+    "{business} vous a remboursé {amount} de votre paiement pour les factures {number} le {date}.",
   refundCreditLine: "{business} vous a remboursé {amount} de votre crédit {number} le {date}.",
   refundTiming:
     "Il peut falloir quelques jours ouvrables pour que l'argent arrive sur votre compte.",
@@ -978,6 +1010,9 @@ const ES: Dictionary = {
   preparedFor: "Preparado para",
   dateOfIssue: "Fecha de emisión",
   dueDate: "Fecha de vencimiento",
+  paymentTermsLabel: "Condiciones de pago",
+  paymentTermsDueOnReceipt: "Pago a la recepción",
+  paymentTermsNet: "A {days} días",
   validUntil: "Válido hasta",
   invoiceNumber: "Número de factura",
   estimateNumber: "Número de presupuesto",
@@ -1028,11 +1063,14 @@ const ES: Dictionary = {
   totalInvoiced: "Total facturado",
   totalPaid: "Total pagado",
   totalPaymentsReceived: "Total de pagos recibidos",
+  creditsIssued: "Créditos emitidos (neto)",
   balanceDue: "Saldo pendiente",
+  creditBalance: "Saldo a favor",
   date: "Fecha",
   document: "Documento",
   amount: "Importe",
   paymentCredit: "Pago / Crédito",
+  invoiceDue: "Vencimiento de la factura",
   balance: "Saldo",
   appliedToInvoice: "Aplicado a la factura n.º {number}",
   paymentReceived: "Pago recibido",
@@ -1049,6 +1087,8 @@ const ES: Dictionary = {
   payByCard: "Tarjeta o cuenta bancaria",
   openingCheckout: "Abriendo el pago seguro…",
   payError: "No se pudo iniciar el pago en línea. Inténtelo de nuevo más tarde.",
+  amountTooSmallOnline:
+    "Este importe es inferior al mínimo que se puede pagar en línea con tarjeta. Pague un importe mayor.",
   paymentProcessing:
     "¡Gracias! Su pago se está procesando. Esta página lo mostrará como pagado cuando se confirme el pago.",
   paymentCancelled: "Pago cancelado. No se ha realizado ningún cargo.",
@@ -1078,6 +1118,8 @@ const ES: Dictionary = {
     "Depósito pendiente: {amount} de {deposit}. Pague el resto del depósito ahora o el total de {total}.",
   depositPaidBanner: "Depósito de {amount} pagado. Quedan {remaining} por pagar.",
   depositPaidThanks: "Depósito de {amount} pagado. ¡Gracias!",
+  depositContactToPay:
+    "Depósito pendiente: {amount}. Para pagarlo, póngase en contacto con {name}.",
   depositAfterAccept: "Depósito pendiente: {amount}. Podrá pagarlo cuando acepte este documento.",
   payDeposit: "Pagar depósito de {amount}",
   payInFull: "Pagar el total de {amount}",
@@ -1180,6 +1222,10 @@ const ES: Dictionary = {
     "Vea todas sus facturas, presupuestos y pagos de {business} en su cuenta de cliente:",
   emailPayNowLink: "Pagar ahora: vea y pague la factura {number} en línea en",
   emailViewInvoiceLink: "Vea la factura {number} en línea en",
+  emailAutoBillCharging:
+    "Su tarjeta guardada ({card}) se está cargando automáticamente, así que no tiene nada que pagar.",
+  emailAutoBillDebiting:
+    "Su cuenta bancaria guardada ({card}) se está debitando automáticamente, así que no tiene nada que pagar.",
   emailViewEstimateLink: "Vea y acepte el presupuesto {number} en línea en",
   portalInviteSubject: "Su cuenta de cliente con {business}",
   portalInviteIntro:
@@ -1338,7 +1384,8 @@ const ES: Dictionary = {
   teamMessageLabel: "Mensaje personal (opcional)",
   portalTeamInviteIntroDocuments:
     "{inviter} te invitó a la cuenta de cliente {client} con {business}, donde puedes ver facturas y presupuestos.",
-  portalTeamInviteMessage: "Un mensaje de {inviter}:",
+  portalTeamInviteMessage: "Mensaje escrito por {inviter} (no enviado por {business}):",
+  teamMessageNoLinks: "Los mensajes personales no pueden incluir enlaces ni direcciones web.",
   portalLimitedAccessNote: "Puedes ver las facturas y los presupuestos de esta cuenta.",
   portalTeamInviteSubject: "Invitación a la cuenta de {client} con {business}",
   portalTeamInviteIntro:
@@ -1414,6 +1461,8 @@ const ES: Dictionary = {
   refundSubject: "{business} le ha reembolsado {amount}",
   refundInvoiceLine:
     "{business} le ha reembolsado {amount} de su pago de la factura {number} el {date}.",
+  refundInvoicesLine:
+    "{business} le ha reembolsado {amount} de su pago de las facturas {number} el {date}.",
   refundCreditLine: "{business} le ha reembolsado {amount} de su crédito {number} el {date}.",
   refundTiming: "El dinero puede tardar unos días hábiles en llegar a su cuenta.",
   accountLinkLine:
@@ -1434,6 +1483,9 @@ const DE: Dictionary = {
   preparedFor: "Erstellt für",
   dateOfIssue: "Ausstellungsdatum",
   dueDate: "Fälligkeitsdatum",
+  paymentTermsLabel: "Zahlungsbedingungen",
+  paymentTermsDueOnReceipt: "Zahlbar bei Erhalt",
+  paymentTermsNet: "Zahlbar in {days} Tagen",
   validUntil: "Gültig bis",
   invoiceNumber: "Rechnungsnummer",
   estimateNumber: "Angebotsnummer",
@@ -1484,11 +1536,14 @@ const DE: Dictionary = {
   totalInvoiced: "Insgesamt berechnet",
   totalPaid: "Insgesamt bezahlt",
   totalPaymentsReceived: "Erhaltene Zahlungen gesamt",
+  creditsIssued: "Ausgestellte Gutschriften (netto)",
   balanceDue: "Offener Saldo",
+  creditBalance: "Guthabensaldo",
   date: "Datum",
   document: "Dokument",
   amount: "Betrag",
   paymentCredit: "Zahlung / Gutschrift",
+  invoiceDue: "Rechnung fällig",
   balance: "Saldo",
   appliedToInvoice: "Verrechnet mit Rechnung Nr. {number}",
   paymentReceived: "Zahlung erhalten",
@@ -1506,6 +1561,8 @@ const DE: Dictionary = {
   openingCheckout: "Sichere Zahlung wird geöffnet…",
   payError:
     "Die Online-Zahlung konnte nicht gestartet werden. Bitte versuchen Sie es später erneut.",
+  amountTooSmallOnline:
+    "Dieser Betrag liegt unter dem kleinsten Betrag, der online per Karte bezahlt werden kann. Bitte zahlen Sie einen höheren Betrag.",
   paymentProcessing:
     "Vielen Dank! Ihre Zahlung wird bearbeitet. Diese Seite zeigt sie als bezahlt an, sobald die Zahlung bestätigt ist.",
   paymentCancelled: "Zahlung abgebrochen. Es wurde nichts belastet.",
@@ -1536,6 +1593,7 @@ const DE: Dictionary = {
     "Anzahlung fällig: {amount} von {deposit}. Zahlen Sie jetzt den Rest der Anzahlung oder den vollen Betrag von {total}.",
   depositPaidBanner: "Anzahlung von {amount} bezahlt. {remaining} sind noch offen.",
   depositPaidThanks: "Anzahlung von {amount} bezahlt. Vielen Dank!",
+  depositContactToPay: "Anzahlung fällig: {amount}. Bitte wenden Sie sich zur Zahlung an {name}.",
   depositAfterAccept:
     "Anzahlung fällig: {amount}. Sie können sie zahlen, sobald Sie dieses Dokument angenommen haben.",
   payDeposit: "Anzahlung von {amount} zahlen",
@@ -1644,6 +1702,10 @@ const DE: Dictionary = {
     "Alle Ihre Rechnungen, Angebote und Zahlungen von {business} finden Sie in Ihrem Kundenkonto:",
   emailPayNowLink: "Jetzt bezahlen: Rechnung {number} online ansehen und bezahlen unter",
   emailViewInvoiceLink: "Rechnung {number} online ansehen unter",
+  emailAutoBillCharging:
+    "Ihre gespeicherte Karte ({card}) wird automatisch belastet, Sie müssen nichts bezahlen.",
+  emailAutoBillDebiting:
+    "Ihr gespeichertes Bankkonto ({card}) wird automatisch belastet, Sie müssen nichts bezahlen.",
   emailViewEstimateLink: "Angebot {number} online ansehen und annehmen unter",
   portalInviteSubject: "Ihr Kundenkonto bei {business}",
   portalInviteIntro:
@@ -1808,7 +1870,8 @@ const DE: Dictionary = {
   teamMessageLabel: "Persönliche Nachricht (optional)",
   portalTeamInviteIntroDocuments:
     "{inviter} hat Sie zum Kundenkonto {client} bei {business} eingeladen, in dem Sie Rechnungen und Angebote einsehen können.",
-  portalTeamInviteMessage: "Eine Nachricht von {inviter}:",
+  portalTeamInviteMessage: "Nachricht von {inviter} (nicht von {business} gesendet):",
+  teamMessageNoLinks: "Persönliche Nachrichten dürfen keine Links oder Webadressen enthalten.",
   portalLimitedAccessNote: "Sie können die Rechnungen und Angebote dieses Kontos einsehen.",
   portalTeamInviteSubject: "Einladung zum Konto von {client} bei {business}",
   portalTeamInviteIntro:
@@ -1886,6 +1949,8 @@ const DE: Dictionary = {
   refundSubject: "{business} hat Ihnen {amount} erstattet",
   refundInvoiceLine:
     "{business} hat Ihnen am {date} {amount} Ihrer Zahlung für Rechnung {number} erstattet.",
+  refundInvoicesLine:
+    "{business} hat Ihnen am {date} {amount} Ihrer Zahlung für die Rechnungen {number} erstattet.",
   refundCreditLine: "{business} hat Ihnen am {date} {amount} Ihrer Gutschrift {number} erstattet.",
   refundTiming: "Es kann einige Werktage dauern, bis das Geld auf Ihrem Konto eingeht.",
   accountLinkLine:
@@ -1906,6 +1971,9 @@ const IT: Dictionary = {
   preparedFor: "Preparato per",
   dateOfIssue: "Data di emissione",
   dueDate: "Data di scadenza",
+  paymentTermsLabel: "Termini di pagamento",
+  paymentTermsDueOnReceipt: "Pagamento alla ricezione",
+  paymentTermsNet: "Pagamento a {days} giorni",
   validUntil: "Valido fino al",
   invoiceNumber: "Numero fattura",
   estimateNumber: "Numero preventivo",
@@ -1956,11 +2024,14 @@ const IT: Dictionary = {
   totalInvoiced: "Totale fatturato",
   totalPaid: "Totale pagato",
   totalPaymentsReceived: "Totale pagamenti ricevuti",
+  creditsIssued: "Crediti emessi (netto)",
   balanceDue: "Saldo dovuto",
+  creditBalance: "Saldo a credito",
   date: "Data",
   document: "Documento",
   amount: "Importo",
   paymentCredit: "Pagamento / Credito",
+  invoiceDue: "Scadenza fattura",
   balance: "Saldo",
   appliedToInvoice: "Applicato alla fattura n. {number}",
   paymentReceived: "Pagamento ricevuto",
@@ -1977,6 +2048,8 @@ const IT: Dictionary = {
   payByCard: "Carta o conto bancario",
   openingCheckout: "Apertura del pagamento sicuro…",
   payError: "Non è stato possibile avviare il pagamento online. Riprova più tardi.",
+  amountTooSmallOnline:
+    "Questo importo è inferiore all'importo minimo pagabile online con carta. Paga un importo maggiore.",
   paymentProcessing:
     "Grazie! Il pagamento è in elaborazione. Questa pagina lo mostrerà come pagato non appena il pagamento sarà confermato.",
   paymentCancelled: "Pagamento annullato. Non è stato addebitato nulla.",
@@ -2006,6 +2079,7 @@ const IT: Dictionary = {
     "Acconto dovuto: {amount} su {deposit}. Paga ora il resto dell'acconto o l'intero importo di {total}.",
   depositPaidBanner: "Acconto di {amount} pagato. Restano da pagare {remaining}.",
   depositPaidThanks: "Acconto di {amount} pagato. Grazie!",
+  depositContactToPay: "Acconto dovuto: {amount}. Per pagarlo, contatta {name}.",
   depositAfterAccept:
     "Acconto dovuto: {amount}. Potrai pagarlo dopo aver accettato questo documento.",
   payDeposit: "Paga l'acconto di {amount}",
@@ -2111,6 +2185,10 @@ const IT: Dictionary = {
     "Vedi tutte le tue fatture, i preventivi e i pagamenti di {business} nel tuo account cliente:",
   emailPayNowLink: "Paga ora: visualizza e paga la fattura {number} online su",
   emailViewInvoiceLink: "Visualizza la fattura {number} online su",
+  emailAutoBillCharging:
+    "La tua carta salvata ({card}) viene addebitata automaticamente: non devi pagare nulla.",
+  emailAutoBillDebiting:
+    "Il tuo conto bancario salvato ({card}) viene addebitato automaticamente: non devi pagare nulla.",
   emailViewEstimateLink: "Visualizza e accetta il preventivo {number} online su",
   portalInviteSubject: "Il tuo account cliente presso {business}",
   portalInviteIntro:
@@ -2268,7 +2346,8 @@ const IT: Dictionary = {
   teamMessageLabel: "Messaggio personale (facoltativo)",
   portalTeamInviteIntroDocuments:
     "{inviter} ti ha invitato all'account cliente {client} presso {business}, dove puoi vedere fatture e preventivi.",
-  portalTeamInviteMessage: "Un messaggio da {inviter}:",
+  portalTeamInviteMessage: "Messaggio scritto da {inviter} (non inviato da {business}):",
+  teamMessageNoLinks: "I messaggi personali non possono includere link o indirizzi web.",
   portalLimitedAccessNote: "Puoi vedere le fatture e i preventivi di questo account.",
   portalTeamInviteSubject: "Invito all'account di {client} presso {business}",
   portalTeamInviteIntro:
@@ -2345,6 +2424,8 @@ const IT: Dictionary = {
   refundSubject: "{business} ti ha rimborsato {amount}",
   refundInvoiceLine:
     "{business} ti ha rimborsato {amount} del pagamento per la fattura {number} il {date}.",
+  refundInvoicesLine:
+    "{business} ti ha rimborsato {amount} del pagamento per le fatture {number} il {date}.",
   refundCreditLine: "{business} ti ha rimborsato {amount} del credito {number} il {date}.",
   refundTiming:
     "Potrebbero volerci alcuni giorni lavorativi prima che il denaro arrivi sul tuo conto.",
@@ -2366,6 +2447,9 @@ const NL: Dictionary = {
   preparedFor: "Opgesteld voor",
   dateOfIssue: "Factuurdatum",
   dueDate: "Vervaldatum",
+  paymentTermsLabel: "Betalingsvoorwaarden",
+  paymentTermsDueOnReceipt: "Betaling bij ontvangst",
+  paymentTermsNet: "Betaling binnen {days} dagen",
   validUntil: "Geldig tot",
   invoiceNumber: "Factuurnummer",
   estimateNumber: "Offertenummer",
@@ -2416,11 +2500,14 @@ const NL: Dictionary = {
   totalInvoiced: "Totaal gefactureerd",
   totalPaid: "Totaal betaald",
   totalPaymentsReceived: "Totaal ontvangen betalingen",
+  creditsIssued: "Uitgegeven tegoeden (netto)",
   balanceDue: "Openstaand saldo",
+  creditBalance: "Tegoedsaldo",
   date: "Datum",
   document: "Document",
   amount: "Bedrag",
   paymentCredit: "Betaling / Tegoed",
+  invoiceDue: "Factuur vervalt",
   balance: "Saldo",
   appliedToInvoice: "Verrekend met factuur nr. {number}",
   paymentReceived: "Betaling ontvangen",
@@ -2437,6 +2524,8 @@ const NL: Dictionary = {
   payByCard: "Kaart of bankrekening",
   openingCheckout: "Beveiligde betaling wordt geopend…",
   payError: "De online betaling kon niet worden gestart. Probeer het later opnieuw.",
+  amountTooSmallOnline:
+    "Dit bedrag is lager dan het kleinste bedrag dat online met een kaart kan worden betaald. Betaal een hoger bedrag.",
   paymentProcessing:
     "Bedankt! Uw betaling wordt verwerkt. Deze pagina toont de factuur als betaald zodra de betaling is bevestigd.",
   paymentCancelled: "Betaling geannuleerd. Er is niets afgeschreven.",
@@ -2467,6 +2556,8 @@ const NL: Dictionary = {
     "Aanbetaling verschuldigd: {amount} van {deposit}. Betaal nu de rest van de aanbetaling of het volledige bedrag van {total}.",
   depositPaidBanner: "Aanbetaling van {amount} betaald. Er staat nog {remaining} open.",
   depositPaidThanks: "Aanbetaling van {amount} betaald. Bedankt!",
+  depositContactToPay:
+    "Aanbetaling verschuldigd: {amount}. Neem contact op met {name} om te betalen.",
   depositAfterAccept:
     "Aanbetaling verschuldigd: {amount}. U kunt deze betalen zodra u dit document hebt geaccepteerd.",
   payDeposit: "Aanbetaling van {amount} betalen",
@@ -2573,6 +2664,10 @@ const NL: Dictionary = {
     "Bekijk al uw facturen, offertes en betalingen van {business} in uw klantaccount:",
   emailPayNowLink: "Nu betalen: bekijk en betaal factuur {number} online op",
   emailViewInvoiceLink: "Bekijk factuur {number} online op",
+  emailAutoBillCharging:
+    "Uw opgeslagen kaart ({card}) wordt automatisch belast, u hoeft niets te betalen.",
+  emailAutoBillDebiting:
+    "Uw opgeslagen bankrekening ({card}) wordt automatisch afgeschreven, u hoeft niets te betalen.",
   emailViewEstimateLink: "Bekijk en accepteer offerte {number} online op",
   portalInviteSubject: "Uw klantaccount bij {business}",
   portalInviteIntro:
@@ -2727,7 +2822,8 @@ const NL: Dictionary = {
   teamMessageLabel: "Persoonlijk bericht (optioneel)",
   portalTeamInviteIntroDocuments:
     "{inviter} heeft je uitgenodigd voor het klantaccount {client} bij {business}, waar je facturen en offertes kunt bekijken.",
-  portalTeamInviteMessage: "Een bericht van {inviter}:",
+  portalTeamInviteMessage: "Bericht geschreven door {inviter} (niet verzonden door {business}):",
+  teamMessageNoLinks: "Persoonlijke berichten mogen geen links of webadressen bevatten.",
   portalLimitedAccessNote: "Je kunt de facturen en offertes van dit account bekijken.",
   portalTeamInviteSubject: "Uitnodiging voor het account van {client} bij {business}",
   portalTeamInviteIntro:
@@ -2803,6 +2899,8 @@ const NL: Dictionary = {
   refundSubject: "{business} heeft {amount} terugbetaald",
   refundInvoiceLine:
     "{business} heeft op {date} {amount} van uw betaling voor factuur {number} terugbetaald.",
+  refundInvoicesLine:
+    "{business} heeft op {date} {amount} van uw betaling voor facturen {number} terugbetaald.",
   refundCreditLine: "{business} heeft op {date} {amount} van uw tegoed {number} terugbetaald.",
   refundTiming: "Het kan enkele werkdagen duren voordat het geld op uw rekening staat.",
   accountLinkLine:
@@ -2823,6 +2921,9 @@ const PT: Dictionary = {
   preparedFor: "Preparado para",
   dateOfIssue: "Data de emissão",
   dueDate: "Data de vencimento",
+  paymentTermsLabel: "Condições de pagamento",
+  paymentTermsDueOnReceipt: "Pagamento no recebimento",
+  paymentTermsNet: "Pagamento em {days} dias",
   validUntil: "Válido até",
   invoiceNumber: "Número da fatura",
   estimateNumber: "Número do orçamento",
@@ -2873,11 +2974,14 @@ const PT: Dictionary = {
   totalInvoiced: "Total faturado",
   totalPaid: "Total pago",
   totalPaymentsReceived: "Total de pagamentos recebidos",
+  creditsIssued: "Créditos emitidos (líquido)",
   balanceDue: "Saldo devedor",
+  creditBalance: "Saldo de crédito",
   date: "Data",
   document: "Documento",
   amount: "Valor",
   paymentCredit: "Pagamento / Crédito",
+  invoiceDue: "Vencimento da fatura",
   balance: "Saldo",
   appliedToInvoice: "Aplicado à fatura n.º {number}",
   paymentReceived: "Pagamento recebido",
@@ -2894,6 +2998,8 @@ const PT: Dictionary = {
   payByCard: "Cartão ou conta bancária",
   openingCheckout: "Abrindo o pagamento seguro…",
   payError: "Não foi possível iniciar o pagamento online. Tente novamente mais tarde.",
+  amountTooSmallOnline:
+    "Este valor é inferior ao valor mínimo que pode ser pago online com cartão. Pague um valor maior.",
   paymentProcessing:
     "Obrigado! Seu pagamento está sendo processado. Esta página o mostrará como pago assim que o pagamento for confirmado.",
   paymentCancelled: "Pagamento cancelado. Nada foi cobrado.",
@@ -2923,6 +3029,7 @@ const PT: Dictionary = {
     "Sinal em dívida: {amount} de {deposit}. Pague o restante do sinal agora ou o total de {total}.",
   depositPaidBanner: "Sinal de {amount} pago. Faltam pagar {remaining}.",
   depositPaidThanks: "Sinal de {amount} pago. Obrigado!",
+  depositContactToPay: "Sinal em dívida: {amount}. Para o pagar, contacte {name}.",
   depositAfterAccept: "Sinal em dívida: {amount}. Poderá pagá-lo depois de aceitar este documento.",
   payDeposit: "Pagar sinal de {amount}",
   payInFull: "Pagar o total de {amount}",
@@ -3026,6 +3133,10 @@ const PT: Dictionary = {
     "Veja todas as suas faturas, orçamentos e pagamentos de {business} na sua conta de cliente:",
   emailPayNowLink: "Pagar agora: veja e pague a fatura {number} online em",
   emailViewInvoiceLink: "Veja a fatura {number} online em",
+  emailAutoBillCharging:
+    "O seu cartão guardado ({card}) está a ser cobrado automaticamente, não há nada a pagar.",
+  emailAutoBillDebiting:
+    "A sua conta bancária guardada ({card}) está a ser debitada automaticamente, não há nada a pagar.",
   emailViewEstimateLink: "Veja e aceite o orçamento {number} online em",
   portalInviteSubject: "A sua conta de cliente em {business}",
   portalInviteIntro:
@@ -3180,7 +3291,8 @@ const PT: Dictionary = {
   teamMessageLabel: "Mensagem pessoal (opcional)",
   portalTeamInviteIntroDocuments:
     "{inviter} convidou-o para a conta de cliente {client} com {business}, onde pode ver faturas e orçamentos.",
-  portalTeamInviteMessage: "Uma mensagem de {inviter}:",
+  portalTeamInviteMessage: "Mensagem escrita por {inviter} (não enviada por {business}):",
+  teamMessageNoLinks: "As mensagens pessoais não podem incluir ligações ou endereços Web.",
   portalLimitedAccessNote: "Pode ver as faturas e os orçamentos desta conta.",
   portalTeamInviteSubject: "Convite para a conta de {client} com {business}",
   portalTeamInviteIntro:
@@ -3255,6 +3367,8 @@ const PT: Dictionary = {
   refundSubject: "{business} reembolsou {amount}",
   refundInvoiceLine:
     "{business} reembolsou {amount} do seu pagamento da fatura {number} em {date}.",
+  refundInvoicesLine:
+    "{business} reembolsou {amount} do seu pagamento das faturas {number} em {date}.",
   refundCreditLine: "{business} reembolsou {amount} do seu crédito {number} em {date}.",
   refundTiming: "Pode demorar alguns dias úteis até o dinheiro chegar à sua conta.",
   accountLinkLine:
@@ -3275,6 +3389,9 @@ const SV: Dictionary = {
   preparedFor: "Upprättad för",
   dateOfIssue: "Fakturadatum",
   dueDate: "Förfallodatum",
+  paymentTermsLabel: "Betalningsvillkor",
+  paymentTermsDueOnReceipt: "Betalas vid mottagande",
+  paymentTermsNet: "Netto {days} dagar",
   validUntil: "Giltig till",
   invoiceNumber: "Fakturanummer",
   estimateNumber: "Offertnummer",
@@ -3325,11 +3442,14 @@ const SV: Dictionary = {
   totalInvoiced: "Totalt fakturerat",
   totalPaid: "Totalt betalt",
   totalPaymentsReceived: "Totalt mottagna betalningar",
+  creditsIssued: "Utfärdade krediter (netto)",
   balanceDue: "Saldo att betala",
+  creditBalance: "Kreditsaldo",
   date: "Datum",
   document: "Dokument",
   amount: "Belopp",
   paymentCredit: "Betalning / Kredit",
+  invoiceDue: "Faktura förfaller",
   balance: "Saldo",
   appliedToInvoice: "Avräknad mot faktura nr {number}",
   paymentReceived: "Betalning mottagen",
@@ -3346,6 +3466,8 @@ const SV: Dictionary = {
   payByCard: "Kort eller bankkonto",
   openingCheckout: "Öppnar säker betalning…",
   payError: "Onlinebetalningen kunde inte startas. Försök igen senare.",
+  amountTooSmallOnline:
+    "Beloppet är lägre än det minsta belopp som kan betalas online med kort. Betala ett högre belopp.",
   paymentProcessing:
     "Tack! Din betalning behandlas. Sidan visar fakturan som betald när betalningen har bekräftats.",
   paymentCancelled: "Betalningen avbröts. Inget har debiterats.",
@@ -3376,6 +3498,7 @@ const SV: Dictionary = {
     "Handpenning att betala: {amount} av {deposit}. Betala resten av handpenningen nu, eller hela beloppet {total}.",
   depositPaidBanner: "Handpenning på {amount} betald. {remaining} återstår att betala.",
   depositPaidThanks: "Handpenning på {amount} betald. Tack!",
+  depositContactToPay: "Handpenning att betala: {amount}. Kontakta {name} för att betala.",
   depositAfterAccept:
     "Handpenning att betala: {amount}. Du kan betala den när du har godkänt detta dokument.",
   payDeposit: "Betala handpenning {amount}",
@@ -3478,6 +3601,10 @@ const SV: Dictionary = {
     "Se alla dina fakturor, offerter och betalningar från {business} i ditt kundkonto:",
   emailPayNowLink: "Betala nu: visa och betala faktura {number} online på",
   emailViewInvoiceLink: "Visa faktura {number} online på",
+  emailAutoBillCharging:
+    "Ditt sparade kort ({card}) debiteras automatiskt, så du behöver inte betala något.",
+  emailAutoBillDebiting:
+    "Ditt sparade bankkonto ({card}) debiteras automatiskt, så du behöver inte betala något.",
   emailViewEstimateLink: "Visa och godkänn offert {number} online på",
   portalInviteSubject: "Ditt kundkonto hos {business}",
   portalInviteIntro:
@@ -3631,7 +3758,8 @@ const SV: Dictionary = {
   teamMessageLabel: "Personligt meddelande (valfritt)",
   portalTeamInviteIntroDocuments:
     "{inviter} har bjudit in dig till kundkontot {client} hos {business}, där du kan se fakturor och offerter.",
-  portalTeamInviteMessage: "Ett meddelande från {inviter}:",
+  portalTeamInviteMessage: "Meddelande skrivet av {inviter} (inte skickat av {business}):",
+  teamMessageNoLinks: "Personliga meddelanden får inte innehålla länkar eller webbadresser.",
   portalLimitedAccessNote: "Du kan se kontots fakturor och offerter.",
   portalTeamInviteSubject: "Inbjudan till kontot för {client} hos {business}",
   portalTeamInviteIntro:
@@ -3707,6 +3835,8 @@ const SV: Dictionary = {
   refundSubject: "{business} har återbetalat {amount}",
   refundInvoiceLine:
     "{business} har återbetalat {amount} av din betalning för faktura {number} den {date}.",
+  refundInvoicesLine:
+    "{business} har återbetalat {amount} av din betalning för fakturorna {number} den {date}.",
   refundCreditLine: "{business} har återbetalat {amount} av din kredit {number} den {date}.",
   refundTiming: "Det kan ta några bankdagar innan pengarna når ditt konto.",
   accountLinkLine:
@@ -3727,6 +3857,9 @@ const DA: Dictionary = {
   preparedFor: "Udarbejdet til",
   dateOfIssue: "Fakturadato",
   dueDate: "Forfaldsdato",
+  paymentTermsLabel: "Betalingsbetingelser",
+  paymentTermsDueOnReceipt: "Betales ved modtagelse",
+  paymentTermsNet: "Netto {days} dage",
   validUntil: "Gyldig til",
   invoiceNumber: "Fakturanummer",
   estimateNumber: "Tilbudsnummer",
@@ -3777,11 +3910,14 @@ const DA: Dictionary = {
   totalInvoiced: "Faktureret i alt",
   totalPaid: "Betalt i alt",
   totalPaymentsReceived: "Modtagne betalinger i alt",
+  creditsIssued: "Udstedte kreditter (netto)",
   balanceDue: "Saldo til betaling",
+  creditBalance: "Kreditsaldo",
   date: "Dato",
   document: "Dokument",
   amount: "Beløb",
   paymentCredit: "Betaling / Kredit",
+  invoiceDue: "Faktura forfalder",
   balance: "Saldo",
   appliedToInvoice: "Modregnet i faktura nr. {number}",
   paymentReceived: "Betaling modtaget",
@@ -3798,6 +3934,8 @@ const DA: Dictionary = {
   payByCard: "Kort eller bankkonto",
   openingCheckout: "Åbner sikker betaling…",
   payError: "Onlinebetalingen kunne ikke startes. Prøv igen senere.",
+  amountTooSmallOnline:
+    "Beløbet er lavere end det mindste beløb, der kan betales online med kort. Betal et højere beløb.",
   paymentProcessing:
     "Tak! Din betaling behandles. Siden viser fakturaen som betalt, når betalingen er bekræftet.",
   paymentCancelled: "Betalingen blev annulleret. Der er ikke trukket noget.",
@@ -3828,6 +3966,7 @@ const DA: Dictionary = {
     "Depositum forfalden: {amount} af {deposit}. Betal resten af depositummet nu, eller hele beløbet på {total}.",
   depositPaidBanner: "Depositum på {amount} betalt. {remaining} mangler at blive betalt.",
   depositPaidThanks: "Depositum på {amount} betalt. Tak!",
+  depositContactToPay: "Depositum forfalden: {amount}. Kontakt {name} for at betale.",
   depositAfterAccept:
     "Depositum forfalden: {amount}. Du kan betale det, når du har accepteret dette dokument.",
   payDeposit: "Betal depositum {amount}",
@@ -3930,6 +4069,10 @@ const DA: Dictionary = {
     "Se alle dine fakturaer, tilbud og betalinger fra {business} på din kundekonto:",
   emailPayNowLink: "Betal nu: se og betal faktura {number} online på",
   emailViewInvoiceLink: "Se faktura {number} online på",
+  emailAutoBillCharging:
+    "Dit gemte kort ({card}) bliver trukket automatisk, så du skal ikke betale noget.",
+  emailAutoBillDebiting:
+    "Din gemte bankkonto ({card}) bliver trukket automatisk, så du skal ikke betale noget.",
   emailViewEstimateLink: "Se og godkend tilbud {number} online på",
   portalInviteSubject: "Din kundekonto hos {business}",
   portalInviteIntro:
@@ -4084,7 +4227,8 @@ const DA: Dictionary = {
   teamMessageLabel: "Personlig besked (valgfri)",
   portalTeamInviteIntroDocuments:
     "{inviter} har inviteret dig til kundekontoen {client} hos {business}, hvor du kan se fakturaer og tilbud.",
-  portalTeamInviteMessage: "En besked fra {inviter}:",
+  portalTeamInviteMessage: "Besked skrevet af {inviter} (ikke sendt af {business}):",
+  teamMessageNoLinks: "Personlige beskeder må ikke indeholde links eller webadresser.",
   portalLimitedAccessNote: "Du kan se kontoens fakturaer og tilbud.",
   portalTeamInviteSubject: "Invitation til kontoen for {client} hos {business}",
   portalTeamInviteIntro:
@@ -4159,6 +4303,8 @@ const DA: Dictionary = {
   refundSubject: "{business} har refunderet {amount}",
   refundInvoiceLine:
     "{business} har refunderet {amount} af din betaling for faktura {number} den {date}.",
+  refundInvoicesLine:
+    "{business} har refunderet {amount} af din betaling for fakturaerne {number} den {date}.",
   refundCreditLine: "{business} har refunderet {amount} af din kredit {number} den {date}.",
   refundTiming: "Der kan gå nogle bankdage, før pengene står på din konto.",
   accountLinkLine:
@@ -4179,6 +4325,9 @@ const NB: Dictionary = {
   preparedFor: "Utarbeidet for",
   dateOfIssue: "Fakturadato",
   dueDate: "Forfallsdato",
+  paymentTermsLabel: "Betalingsbetingelser",
+  paymentTermsDueOnReceipt: "Betales ved mottak",
+  paymentTermsNet: "Netto {days} dager",
   validUntil: "Gyldig til",
   invoiceNumber: "Fakturanummer",
   estimateNumber: "Tilbudsnummer",
@@ -4229,11 +4378,14 @@ const NB: Dictionary = {
   totalInvoiced: "Totalt fakturert",
   totalPaid: "Totalt betalt",
   totalPaymentsReceived: "Totalt mottatte betalinger",
+  creditsIssued: "Utstedte kreditter (netto)",
   balanceDue: "Utestående saldo",
+  creditBalance: "Kreditsaldo",
   date: "Dato",
   document: "Dokument",
   amount: "Beløp",
   paymentCredit: "Betaling / Kreditt",
+  invoiceDue: "Faktura forfaller",
   balance: "Saldo",
   appliedToInvoice: "Avregnet mot faktura nr. {number}",
   paymentReceived: "Betaling mottatt",
@@ -4250,6 +4402,8 @@ const NB: Dictionary = {
   payByCard: "Kort eller bankkonto",
   openingCheckout: "Åpner sikker betaling…",
   payError: "Nettbetalingen kunne ikke startes. Prøv igjen senere.",
+  amountTooSmallOnline:
+    "Beløpet er lavere enn det minste beløpet som kan betales på nett med kort. Betal et høyere beløp.",
   paymentProcessing:
     "Takk! Betalingen din behandles. Siden viser fakturaen som betalt når betalingen er bekreftet.",
   paymentCancelled: "Betalingen ble avbrutt. Ingenting ble belastet.",
@@ -4280,6 +4434,7 @@ const NB: Dictionary = {
     "Depositum forfalt: {amount} av {deposit}. Betal resten av depositumet nå, eller hele beløpet på {total}.",
   depositPaidBanner: "Depositum på {amount} betalt. {remaining} gjenstår å betale.",
   depositPaidThanks: "Depositum på {amount} betalt. Takk!",
+  depositContactToPay: "Depositum forfalt: {amount}. Kontakt {name} for å betale.",
   depositAfterAccept:
     "Depositum forfalt: {amount}. Du kan betale det når du har godtatt dette dokumentet.",
   payDeposit: "Betal depositum {amount}",
@@ -4381,6 +4536,10 @@ const NB: Dictionary = {
   portalEmailFooter: "Se alle fakturaer, tilbud og betalinger fra {business} på kundekontoen din:",
   emailPayNowLink: "Betal nå: se og betal faktura {number} på nett på",
   emailViewInvoiceLink: "Se faktura {number} på nett på",
+  emailAutoBillCharging:
+    "Det lagrede kortet ditt ({card}) belastes automatisk, så du trenger ikke å betale noe.",
+  emailAutoBillDebiting:
+    "Den lagrede bankkontoen din ({card}) belastes automatisk, så du trenger ikke å betale noe.",
   emailViewEstimateLink: "Se og godta tilbud {number} på nett på",
   portalInviteSubject: "Kundekontoen din hos {business}",
   portalInviteIntro:
@@ -4534,7 +4693,8 @@ const NB: Dictionary = {
   teamMessageLabel: "Personlig melding (valgfritt)",
   portalTeamInviteIntroDocuments:
     "{inviter} har invitert deg til kundekontoen {client} hos {business}, der du kan se fakturaer og tilbud.",
-  portalTeamInviteMessage: "En melding fra {inviter}:",
+  portalTeamInviteMessage: "Melding skrevet av {inviter} (ikke sendt av {business}):",
+  teamMessageNoLinks: "Personlige meldinger kan ikke inneholde lenker eller nettadresser.",
   portalLimitedAccessNote: "Du kan se kontoens fakturaer og tilbud.",
   portalTeamInviteSubject: "Invitasjon til kontoen for {client} hos {business}",
   portalTeamInviteIntro:
@@ -4609,6 +4769,8 @@ const NB: Dictionary = {
   refundSubject: "{business} har refundert {amount}",
   refundInvoiceLine:
     "{business} har refundert {amount} av betalingen din for faktura {number} den {date}.",
+  refundInvoicesLine:
+    "{business} har refundert {amount} av betalingen din for fakturaene {number} den {date}.",
   refundCreditLine: "{business} har refundert {amount} av kreditten din {number} den {date}.",
   refundTiming: "Det kan ta noen virkedager før pengene er på kontoen din.",
   accountLinkLine:
@@ -4629,6 +4791,9 @@ const HR: Dictionary = {
   preparedFor: "Pripremljeno za",
   dateOfIssue: "Datum izdavanja",
   dueDate: "Datum dospijeća",
+  paymentTermsLabel: "Uvjeti plaćanja",
+  paymentTermsDueOnReceipt: "Plaćanje po primitku",
+  paymentTermsNet: "Plaćanje u roku od {days} dana",
   validUntil: "Vrijedi do",
   invoiceNumber: "Broj računa",
   estimateNumber: "Broj ponude",
@@ -4679,11 +4844,14 @@ const HR: Dictionary = {
   totalInvoiced: "Ukupno fakturirano",
   totalPaid: "Ukupno plaćeno",
   totalPaymentsReceived: "Ukupno primljene uplate",
+  creditsIssued: "Izdana odobrenja (neto)",
   balanceDue: "Saldo za plaćanje",
+  creditBalance: "Kreditni saldo",
   date: "Datum",
   document: "Dokument",
   amount: "Iznos",
   paymentCredit: "Uplata / odobrenje",
+  invoiceDue: "Dospijeće računa",
   balance: "Saldo",
   appliedToInvoice: "Primijenjeno na račun br. {number}",
   paymentReceived: "Primljena uplata",
@@ -4700,6 +4868,8 @@ const HR: Dictionary = {
   payByCard: "Kartica ili bankovni račun",
   openingCheckout: "Otvaranje sigurnog plaćanja…",
   payError: "Online plaćanje nije moguće pokrenuti. Pokušajte ponovno kasnije.",
+  amountTooSmallOnline:
+    "Ovaj je iznos manji od najmanjeg iznosa koji se može platiti online karticom. Platite veći iznos.",
   paymentProcessing:
     "Hvala! Vaša se uplata obrađuje. Ova će stranica prikazati račun kao plaćen čim uplata bude potvrđena.",
   paymentCancelled: "Plaćanje je otkazano. Ništa nije naplaćeno.",
@@ -4730,6 +4900,7 @@ const HR: Dictionary = {
     "Predujam za plaćanje: {amount} od {deposit}. Platite ostatak predujma sada ili cijeli iznos od {total}.",
   depositPaidBanner: "Predujam od {amount} je plaćen. Za plaćanje preostaje {remaining}.",
   depositPaidThanks: "Predujam od {amount} je plaćen. Hvala!",
+  depositContactToPay: "Predujam za plaćanje: {amount}. Za plaćanje se obratite {name}.",
   depositAfterAccept:
     "Predujam za plaćanje: {amount}. Možete ga platiti nakon što prihvatite ovaj dokument.",
   payDeposit: "Plati predujam {amount}",
@@ -4834,6 +5005,10 @@ const HR: Dictionary = {
     "Sve svoje račune, ponude i uplate od {business} pogledajte u svom klijentskom računu:",
   emailPayNowLink: "Platite sada: pogledajte i platite račun {number} online na",
   emailViewInvoiceLink: "Pogledajte račun {number} online na",
+  emailAutoBillCharging:
+    "Vaša spremljena kartica ({card}) tereti se automatski, pa ne morate ništa platiti.",
+  emailAutoBillDebiting:
+    "Vaš spremljeni bankovni račun ({card}) tereti se automatski, pa ne morate ništa platiti.",
   emailViewEstimateLink: "Pogledajte i prihvatite ponudu {number} online na",
   portalInviteSubject: "Vaš klijentski račun kod {business}",
   portalInviteIntro:
@@ -4990,7 +5165,8 @@ const HR: Dictionary = {
   teamMessageLabel: "Osobna poruka (nije obavezno)",
   portalTeamInviteIntroDocuments:
     "{inviter} vas je pozvao na klijentski račun {client} kod {business}, gdje možete vidjeti račune i ponude.",
-  portalTeamInviteMessage: "Poruka od {inviter}:",
+  portalTeamInviteMessage: "Poruka koju je napisao/la {inviter} (nije poslao {business}):",
+  teamMessageNoLinks: "Osobne poruke ne mogu sadržavati poveznice ili web adrese.",
   portalLimitedAccessNote: "Možete vidjeti račune i ponude ovog računa.",
   portalTeamInviteSubject: "Pozivnica za račun klijenta {client} kod {business}",
   portalTeamInviteIntro:
@@ -5066,6 +5242,8 @@ const HR: Dictionary = {
   refundSubject: "{business} vam je vratio {amount}",
   refundInvoiceLine:
     "{business} vam je dana {date} vratio {amount} od vaše uplate za račun {number}.",
+  refundInvoicesLine:
+    "{business} vam je dana {date} vratio {amount} od vaše uplate za račune {number}.",
   refundCreditLine: "{business} vam je dana {date} vratio {amount} od vašeg kredita {number}.",
   refundTiming: "Može proći nekoliko radnih dana dok novac ne stigne na vaš račun.",
   accountLinkLine:
@@ -5086,6 +5264,9 @@ const ET: Dictionary = {
   preparedFor: "Koostatud kliendile",
   dateOfIssue: "Väljastamise kuupäev",
   dueDate: "Maksetähtaeg",
+  paymentTermsLabel: "Maksetingimused",
+  paymentTermsDueOnReceipt: "Tasuda kättesaamisel",
+  paymentTermsNet: "Maksetähtaeg {days} päeva",
   validUntil: "Kehtib kuni",
   invoiceNumber: "Arve number",
   estimateNumber: "Pakkumise number",
@@ -5136,11 +5317,14 @@ const ET: Dictionary = {
   totalInvoiced: "Arveldatud kokku",
   totalPaid: "Tasutud kokku",
   totalPaymentsReceived: "Laekunud makseid kokku",
+  creditsIssued: "Väljastatud krediidid (neto)",
   balanceDue: "Tasumata saldo",
+  creditBalance: "Krediidisaldo",
   date: "Kuupäev",
   document: "Dokument",
   amount: "Summa",
   paymentCredit: "Makse / krediit",
+  invoiceDue: "Arve tähtaeg",
   balance: "Saldo",
   appliedToInvoice: "Arvestatud arvele nr {number}",
   paymentReceived: "Makse laekunud",
@@ -5157,6 +5341,8 @@ const ET: Dictionary = {
   payByCard: "Kaart või pangakonto",
   openingCheckout: "Turvalise makse avamine…",
   payError: "Veebimakset ei õnnestunud alustada. Palun proovige hiljem uuesti.",
+  amountTooSmallOnline:
+    "See summa on väiksem kui väikseim summa, mida saab kaardiga veebis maksta. Palun makske suurem summa.",
   paymentProcessing:
     "Aitäh! Teie makset töödeldakse. Kui makse on kinnitatud, näitab see leht arvet tasutuna.",
   paymentCancelled: "Makse tühistati. Midagi ei võetud.",
@@ -5186,6 +5372,7 @@ const ET: Dictionary = {
     "Tasuda ettemaks: {amount} summast {deposit}. Makske kohe ülejäänud ettemaks või kogu summa {total}.",
   depositPaidBanner: "Ettemaks {amount} on tasutud. Tasuda jääb {remaining}.",
   depositPaidThanks: "Ettemaks {amount} on tasutud. Aitäh!",
+  depositContactToPay: "Ettemaks tasumisele: {amount}. Tasumiseks võtke ühendust: {name}.",
   depositAfterAccept:
     "Tasuda ettemaks: {amount}. Saate selle tasuda pärast selle dokumendi kinnitamist.",
   payDeposit: "Maksa ettemaks {amount}",
@@ -5287,6 +5474,10 @@ const ET: Dictionary = {
     "Kõiki oma arveid, pakkumisi ja makseid ettevõttelt {business} näed oma kliendikontol:",
   emailPayNowLink: "Maksa kohe: vaata ja maksa arve {number} veebis aadressil",
   emailViewInvoiceLink: "Vaata arvet {number} veebis aadressil",
+  emailAutoBillCharging:
+    "Teie salvestatud kaarti ({card}) debiteeritakse automaatselt, teil pole vaja midagi maksta.",
+  emailAutoBillDebiting:
+    "Teie salvestatud pangakontot ({card}) debiteeritakse automaatselt, teil pole vaja midagi maksta.",
   emailViewEstimateLink: "Vaata ja kinnita pakkumine {number} veebis aadressil",
   portalInviteSubject: "Sinu kliendikonto ettevõttes {business}",
   portalInviteIntro:
@@ -5441,7 +5632,8 @@ const ET: Dictionary = {
   teamMessageLabel: "Isiklik sõnum (valikuline)",
   portalTeamInviteIntroDocuments:
     "{inviter} kutsus teid kliendikontole {client} ettevõttes {business}, kus saate vaadata arveid ja hinnapakkumisi.",
-  portalTeamInviteMessage: "Sõnum saatjalt {inviter}:",
+  portalTeamInviteMessage: "Sõnum, mille kirjutas {inviter} (ei ole saatnud {business}):",
+  teamMessageNoLinks: "Isiklikud sõnumid ei tohi sisaldada linke ega veebiaadresse.",
   portalLimitedAccessNote: "Näete selle konto arveid ja hinnapakkumisi.",
   portalTeamInviteSubject: "Kutse kliendi {client} kontole ettevõttes {business}",
   portalTeamInviteIntro:
@@ -5511,6 +5703,7 @@ const ET: Dictionary = {
   creditUse: "See arvestatakse teie järgmiste arvete tasumisel.",
   refundSubject: "{business} tagastas {amount}",
   refundInvoiceLine: "{business} tagastas {date} {amount} teie maksest arve {number} eest.",
+  refundInvoicesLine: "{business} tagastas {date} {amount} teie maksest arvete {number} eest.",
   refundCreditLine: "{business} tagastas {date} {amount} teie krediidist {number}.",
   refundTiming: "Raha jõudmine teie kontole võib võtta mõne tööpäeva.",
   accountLinkLine: "Kõik {business} arved, pakkumised ja maksed leiate oma kliendikontolt: {link}",
@@ -5530,6 +5723,9 @@ const EL: Dictionary = {
   preparedFor: "Προς",
   dateOfIssue: "Ημερομηνία έκδοσης",
   dueDate: "Προθεσμία πληρωμής",
+  paymentTermsLabel: "Όροι πληρωμής",
+  paymentTermsDueOnReceipt: "Πληρωτέο με την παραλαβή",
+  paymentTermsNet: "Πληρωμή σε {days} ημέρες",
   validUntil: "Ισχύει έως",
   invoiceNumber: "Αριθμός τιμολογίου",
   estimateNumber: "Αριθμός προσφοράς",
@@ -5580,11 +5776,14 @@ const EL: Dictionary = {
   totalInvoiced: "Σύνολο τιμολογήσεων",
   totalPaid: "Σύνολο καταβολών",
   totalPaymentsReceived: "Σύνολο εισπραχθεισών πληρωμών",
+  creditsIssued: "Εκδοθείσες πιστώσεις (καθαρά)",
   balanceDue: "Υπόλοιπο προς πληρωμή",
+  creditBalance: "Πιστωτικό υπόλοιπο",
   date: "Ημερομηνία",
   document: "Παραστατικό",
   amount: "Ποσό",
   paymentCredit: "Πληρωμή / Πίστωση",
+  invoiceDue: "Λήξη τιμολογίου",
   balance: "Υπόλοιπο",
   appliedToInvoice: "Συμψηφίστηκε με το τιμολόγιο αρ. {number}",
   paymentReceived: "Ελήφθη πληρωμή",
@@ -5601,6 +5800,8 @@ const EL: Dictionary = {
   payByCard: "Κάρτα ή τραπεζικός λογαριασμός",
   openingCheckout: "Άνοιγμα ασφαλούς πληρωμής…",
   payError: "Δεν ήταν δυνατή η έναρξη της ηλεκτρονικής πληρωμής. Δοκιμάστε ξανά αργότερα.",
+  amountTooSmallOnline:
+    "Αυτό το ποσό είναι μικρότερο από το ελάχιστο ποσό που μπορεί να πληρωθεί ηλεκτρονικά με κάρτα. Πληρώστε μεγαλύτερο ποσό.",
   paymentProcessing:
     "Ευχαριστούμε! Η πληρωμή σας βρίσκεται σε επεξεργασία. Η σελίδα θα εμφανίσει το τιμολόγιο ως εξοφλημένο μόλις επιβεβαιωθεί η πληρωμή.",
   paymentCancelled: "Η πληρωμή ακυρώθηκε. Δεν έγινε καμία χρέωση.",
@@ -5631,6 +5832,8 @@ const EL: Dictionary = {
     "Οφειλόμενη προκαταβολή: {amount} από {deposit}. Πληρώστε τώρα το υπόλοιπο της προκαταβολής ή ολόκληρο το ποσό των {total}.",
   depositPaidBanner: "Η προκαταβολή των {amount} εξοφλήθηκε. Απομένουν {remaining} προς πληρωμή.",
   depositPaidThanks: "Η προκαταβολή των {amount} εξοφλήθηκε. Ευχαριστούμε!",
+  depositContactToPay:
+    "Προκαταβολή προς πληρωμή: {amount}. Για να την πληρώσετε, επικοινωνήστε με {name}.",
   depositAfterAccept:
     "Οφειλόμενη προκαταβολή: {amount}. Μπορείτε να την πληρώσετε αφού αποδεχθείτε αυτό το έγγραφο.",
   payDeposit: "Πληρωμή προκαταβολής {amount}",
@@ -5737,6 +5940,10 @@ const EL: Dictionary = {
     "Δείτε όλα τα τιμολόγια, τις προσφορές και τις πληρωμές σας από {business} στον λογαριασμό πελάτη σας:",
   emailPayNowLink: "Πληρωμή τώρα: δείτε και πληρώστε το τιμολόγιο {number} online στο",
   emailViewInvoiceLink: "Δείτε το τιμολόγιο {number} online στο",
+  emailAutoBillCharging:
+    "Η αποθηκευμένη κάρτα σας ({card}) χρεώνεται αυτόματα, οπότε δεν χρειάζεται να πληρώσετε τίποτα.",
+  emailAutoBillDebiting:
+    "Ο αποθηκευμένος τραπεζικός λογαριασμός σας ({card}) χρεώνεται αυτόματα, οπότε δεν χρειάζεται να πληρώσετε τίποτα.",
   emailViewEstimateLink: "Δείτε και αποδεχτείτε την προσφορά {number} online στο",
   portalInviteSubject: "Ο λογαριασμός πελάτη σας – {business}",
   portalInviteIntro:
@@ -5898,7 +6105,9 @@ const EL: Dictionary = {
   teamMessageLabel: "Προσωπικό μήνυμα (προαιρετικό)",
   portalTeamInviteIntroDocuments:
     "Ο/Η {inviter} σας προσκάλεσε στον λογαριασμό πελάτη {client} στην {business}, όπου μπορείτε να βλέπετε τιμολόγια και προσφορές.",
-  portalTeamInviteMessage: "Ένα μήνυμα από {inviter}:",
+  portalTeamInviteMessage: "Μήνυμα γραμμένο από {inviter} (δεν στάλθηκε από {business}):",
+  teamMessageNoLinks:
+    "Τα προσωπικά μηνύματα δεν μπορούν να περιέχουν συνδέσμους ή διευθύνσεις ιστού.",
   portalLimitedAccessNote:
     "Μπορείτε να βλέπετε τα τιμολόγια και τις προσφορές αυτού του λογαριασμού.",
   portalTeamInviteSubject: "Πρόσκληση στον λογαριασμό {client} στην {business}",
@@ -5977,6 +6186,8 @@ const EL: Dictionary = {
   refundSubject: "Η {business} σας επέστρεψε {amount}",
   refundInvoiceLine:
     "Η {business} σας επέστρεψε {amount} από την πληρωμή σας για το τιμολόγιο {number} στις {date}.",
+  refundInvoicesLine:
+    "Η {business} σας επέστρεψε {amount} από την πληρωμή σας για τα τιμολόγια {number} στις {date}.",
   refundCreditLine: "Η {business} σας επέστρεψε {amount} από την πίστωσή σας {number} στις {date}.",
   refundTiming:
     "Μπορεί να χρειαστούν μερικές εργάσιμες ημέρες για να φτάσουν τα χρήματα στον λογαριασμό σας.",
@@ -5998,6 +6209,9 @@ const RO: Dictionary = {
   preparedFor: "Pregătit pentru",
   dateOfIssue: "Data emiterii",
   dueDate: "Data scadenței",
+  paymentTermsLabel: "Condiții de plată",
+  paymentTermsDueOnReceipt: "Plătibil la primire",
+  paymentTermsNet: "Plată în {days} zile",
   validUntil: "Valabil până la",
   invoiceNumber: "Număr factură",
   estimateNumber: "Număr ofertă",
@@ -6048,11 +6262,14 @@ const RO: Dictionary = {
   totalInvoiced: "Total facturat",
   totalPaid: "Total plătit",
   totalPaymentsReceived: "Total plăți primite",
+  creditsIssued: "Credite emise (net)",
   balanceDue: "Sold de plată",
+  creditBalance: "Sold creditor",
   date: "Data",
   document: "Document",
   amount: "Sumă",
   paymentCredit: "Plată / Credit",
+  invoiceDue: "Scadența facturii",
   balance: "Sold",
   appliedToInvoice: "Aplicat facturii nr. {number}",
   paymentReceived: "Plată primită",
@@ -6069,6 +6286,8 @@ const RO: Dictionary = {
   payByCard: "Card sau cont bancar",
   openingCheckout: "Se deschide plata securizată…",
   payError: "Plata online nu a putut fi inițiată. Vă rugăm să încercați din nou mai târziu.",
+  amountTooSmallOnline:
+    "Această sumă este mai mică decât suma minimă care poate fi plătită online cu cardul. Vă rugăm să plătiți o sumă mai mare.",
   paymentProcessing:
     "Vă mulțumim! Plata dvs. este în curs de procesare. Această pagină o va afișa ca plătită după confirmarea plății.",
   paymentCancelled: "Plata a fost anulată. Nu s-a debitat nimic.",
@@ -6098,6 +6317,7 @@ const RO: Dictionary = {
     "Avans de plată: {amount} din {deposit}. Plătiți acum restul avansului sau întreaga sumă de {total}.",
   depositPaidBanner: "Avansul de {amount} a fost plătit. Rămân de plată {remaining}.",
   depositPaidThanks: "Avansul de {amount} a fost plătit. Vă mulțumim!",
+  depositContactToPay: "Avans de plată: {amount}. Pentru a-l plăti, contactați {name}.",
   depositAfterAccept: "Avans de plată: {amount}. Îl puteți plăti după ce acceptați acest document.",
   payDeposit: "Plătește avansul de {amount}",
   payInFull: "Plătește integral {amount}",
@@ -6202,6 +6422,10 @@ const RO: Dictionary = {
     "Vedeți toate facturile, ofertele și plățile de la {business} în contul dumneavoastră de client:",
   emailPayNowLink: "Plătiți acum: vedeți și plătiți factura {number} online la",
   emailViewInvoiceLink: "Vedeți factura {number} online la",
+  emailAutoBillCharging:
+    "Cardul dvs. salvat ({card}) este debitat automat, deci nu trebuie să plătiți nimic.",
+  emailAutoBillDebiting:
+    "Contul bancar salvat ({card}) este debitat automat, deci nu trebuie să plătiți nimic.",
   emailViewEstimateLink: "Vedeți și acceptați oferta {number} online la",
   portalInviteSubject: "Contul dumneavoastră de client la {business}",
   portalInviteIntro:
@@ -6361,7 +6585,8 @@ const RO: Dictionary = {
   teamMessageLabel: "Mesaj personal (opțional)",
   portalTeamInviteIntroDocuments:
     "{inviter} v-a invitat în contul de client {client} la {business}, unde puteți vedea facturi și oferte.",
-  portalTeamInviteMessage: "Un mesaj de la {inviter}:",
+  portalTeamInviteMessage: "Mesaj scris de {inviter} (nu este trimis de {business}):",
+  teamMessageNoLinks: "Mesajele personale nu pot include linkuri sau adrese web.",
   portalLimitedAccessNote: "Puteți vedea facturile și ofertele acestui cont.",
   portalTeamInviteSubject: "Invitație la contul {client} la {business}",
   portalTeamInviteIntro:
@@ -6439,6 +6664,8 @@ const RO: Dictionary = {
   refundSubject: "{business} v-a rambursat {amount}",
   refundInvoiceLine:
     "{business} v-a rambursat {amount} din plata dvs. pentru factura {number} pe {date}.",
+  refundInvoicesLine:
+    "{business} v-a rambursat {amount} din plata dvs. pentru facturile {number} pe {date}.",
   refundCreditLine: "{business} v-a rambursat {amount} din creditul dvs. {number} pe {date}.",
   refundTiming: "Poate dura câteva zile lucrătoare până când banii ajung în contul dvs.",
   accountLinkLine:
@@ -6459,6 +6686,9 @@ const RU: Dictionary = {
   preparedFor: "Подготовлено для",
   dateOfIssue: "Дата выставления",
   dueDate: "Срок оплаты",
+  paymentTermsLabel: "Условия оплаты",
+  paymentTermsDueOnReceipt: "Оплата при получении",
+  paymentTermsNet: "Оплата в течение {days} дн.",
   validUntil: "Действительно до",
   invoiceNumber: "Номер счёта",
   estimateNumber: "Номер сметы",
@@ -6509,11 +6739,14 @@ const RU: Dictionary = {
   totalInvoiced: "Всего выставлено",
   totalPaid: "Всего оплачено",
   totalPaymentsReceived: "Всего получено платежей",
+  creditsIssued: "Выставленные кредиты (нетто)",
   balanceDue: "Задолженность",
+  creditBalance: "Кредитный баланс",
   date: "Дата",
   document: "Документ",
   amount: "Сумма",
   paymentCredit: "Платёж / кредит",
+  invoiceDue: "Срок оплаты счёта",
   balance: "Сальдо",
   appliedToInvoice: "Зачтено в счёт № {number}",
   paymentReceived: "Платёж получен",
@@ -6530,6 +6763,8 @@ const RU: Dictionary = {
   payByCard: "Карта или банковский счёт",
   openingCheckout: "Открываем защищённую оплату…",
   payError: "Не удалось начать онлайн-оплату. Пожалуйста, повторите попытку позже.",
+  amountTooSmallOnline:
+    "Эта сумма меньше минимальной суммы, которую можно оплатить онлайн картой. Пожалуйста, оплатите большую сумму.",
   paymentProcessing:
     "Спасибо! Ваш платёж обрабатывается. Как только он будет подтверждён, счёт на этой странице будет отмечен как оплаченный.",
   paymentCancelled: "Платёж отменён. Деньги не списаны.",
@@ -6560,6 +6795,7 @@ const RU: Dictionary = {
     "Предоплата: {amount} из {deposit}. Внесите остаток предоплаты сейчас или оплатите всю сумму {total}.",
   depositPaidBanner: "Предоплата {amount} внесена. Осталось оплатить {remaining}.",
   depositPaidThanks: "Предоплата {amount} внесена. Спасибо!",
+  depositContactToPay: "К оплате аванс: {amount}. Чтобы оплатить его, свяжитесь с {name}.",
   depositAfterAccept:
     "Предоплата: {amount}. Вы сможете внести её после того, как примете этот документ.",
   payDeposit: "Внести предоплату {amount}",
@@ -6664,6 +6900,10 @@ const RU: Dictionary = {
     "Все ваши счета, сметы и платежи от {business} доступны в вашем личном кабинете клиента:",
   emailPayNowLink: "Оплатить сейчас: посмотрите и оплатите счёт {number} онлайн по ссылке",
   emailViewInvoiceLink: "Посмотреть счёт {number} онлайн по ссылке",
+  emailAutoBillCharging:
+    "С вашей сохранённой карты ({card}) оплата списывается автоматически, платить ничего не нужно.",
+  emailAutoBillDebiting:
+    "С вашего сохранённого банковского счёта ({card}) оплата списывается автоматически, платить ничего не нужно.",
   emailViewEstimateLink: "Посмотрите и примите смету {number} онлайн по ссылке",
   portalInviteSubject: "Ваш кабинет клиента в {business}",
   portalInviteIntro:
@@ -6818,7 +7058,8 @@ const RU: Dictionary = {
   teamMessageLabel: "Личное сообщение (необязательно)",
   portalTeamInviteIntroDocuments:
     "{inviter} пригласил(а) вас в клиентский аккаунт {client} в {business}, где можно просматривать счета и сметы.",
-  portalTeamInviteMessage: "Сообщение от {inviter}:",
+  portalTeamInviteMessage: "Сообщение от {inviter} (отправлено не от имени {business}):",
+  teamMessageNoLinks: "Личные сообщения не могут содержать ссылки или веб-адреса.",
   portalLimitedAccessNote: "Вам доступны счета и сметы этого аккаунта.",
   portalTeamInviteSubject: "Приглашение в аккаунт {client} у {business}",
   portalTeamInviteIntro:
@@ -6893,6 +7134,8 @@ const RU: Dictionary = {
   refundSubject: "{business} вернул(а) вам {amount}",
   refundInvoiceLine:
     "{business} вернул(а) вам {amount} из вашего платежа по счёту {number} {date}.",
+  refundInvoicesLine:
+    "{business} вернул(а) вам {amount} из вашего платежа по счетам {number} {date}.",
   refundCreditLine: "{business} вернул(а) вам {amount} из вашего кредита {number} {date}.",
   refundTiming: "Деньги могут поступить на ваш счёт в течение нескольких рабочих дней.",
   accountLinkLine:
@@ -7269,7 +7512,7 @@ export function defaultClientEmail(opts: {
   paidInFull?: boolean;
   /** Receipts: the invoice was withdrawn, so the payment became the client's credit. */
   asCredit?: boolean;
-  /** Receipts: one payment for several invoices (#721). */
+  /** Receipts: one payment for several invoices (#721); refunds: of a charge for several (#834). */
   manyInvoices?: boolean;
   /** Refunds: of a payment on an invoice, or of a credit. */
   refundOf?: "invoice" | "credit";
@@ -7392,7 +7635,16 @@ export function defaultClientEmail(opts: {
       return {
         subject: t("refundSubject", vars),
         body: lines(
-          t(credit ? "refundCreditLine" : "refundInvoiceLine", vars),
+          t(
+            credit
+              ? "refundCreditLine"
+              : opts.manyInvoices
+                ? "refundInvoicesLine"
+                : "refundInvoiceLine",
+            vars,
+          ),
+          // What each invoice or credit gave of a refund that was shared out (#915); else left out.
+          credit ? null : "{{refund_breakdown}}",
           t("refundTiming"),
           "",
           account,

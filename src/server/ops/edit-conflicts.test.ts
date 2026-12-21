@@ -120,6 +120,7 @@ describe("edit conflicts", () => {
     const { t, add, client } = await setup();
     const inv = await add("invoices", {
       clientSourceId: client.sourceId,
+      status: "sent",
       lines: [{ name: "Work", qty: 1, unitCost: 1000 }],
     });
     const payment = await add("payments", {

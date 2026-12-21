@@ -6,10 +6,10 @@ import {
   createClient,
   createInvoice,
   expect,
-  simulatedEmailsSince,
   test,
   today,
   uniq,
+  signInToPortal,
 } from "./helpers";
 
 /**
@@ -152,6 +152,12 @@ test("open dialogs and menus have no serious accessibility violations", async ({
   const createTax = page.getByRole("dialog", { name: "Create Tax" });
   await expect(createTax).toBeVisible();
   await expectNoSeriousViolations(page, "Create Tax dialog", testInfo);
+
+  // A report's Settings panel: its Apply button only shows there.
+  await visit(page, "/reports/profit-loss");
+  await page.getByRole("button", { name: "Report Settings" }).click();
+  await expect(page.getByRole("dialog", { name: "Report Settings" })).toBeVisible();
+  await expectNoSeriousViolations(page, "Report Settings panel", testInfo);
 });
 
 test("a dialog opens with Enter, keeps Tab inside, and Escape returns focus", async ({ page }) => {
@@ -209,21 +215,7 @@ test("signed-out pages have no serious accessibility violations", async ({
   await expect(anon.getByLabel("Email")).toBeVisible();
   await expectNoSeriousViolations(anon, "portal sign-in", testInfo);
 
-  const since = Date.now() - 1000;
-  await anon.getByLabel("Email").fill(client.email);
-  await anon.getByRole("button", { name: "Email me a sign-in link" }).click();
-  await expect(anon.getByRole("main")).toContainText(/emailed a sign-in link/);
-  let signIn: string | undefined;
-  await expect
-    .poll(() => {
-      signIn = simulatedEmailsSince(since)
-        .map((text) => /https?:\/\/\S+\/portal#token=\S+/.exec(text)?.[0])
-        .find(Boolean);
-      return signIn;
-    })
-    .toBeTruthy();
-  await anon.goto(signIn!);
-  await anon.getByRole("button", { name: "Continue" }).click();
+  await signInToPortal(anon, client.email);
   await expect(anon.getByRole("main")).toContainText(client.organization);
   await expectNoSeriousViolations(anon, "signed-in portal", testInfo);
 
@@ -416,6 +408,7 @@ test("date fields have one name, take typed dates, and open a calendar", async (
   await expect(refusal).toBeVisible();
   await expect(date).toHaveAttribute("aria-invalid", "true");
   await expect(date).toHaveAccessibleDescription(/02\/30\/2026 isn't a real date/);
+  await expect(date).toHaveAttribute("data-refused", /isn't a real date/);
   await expect(date).toHaveValue("04/05/2026");
   await date.fill("04/06/2026");
   await expect(refusal).toHaveCount(0);
@@ -466,4 +459,156 @@ test("a project's Reports tab, team picker and invite have no serious accessibil
   await team.getByRole("button", { name: "Invite a Team Member" }).click();
   await expect(page.getByRole("dialog", { name: /^Invite a Team Member to/ })).toBeVisible();
   await expectNoSeriousViolations(page, "Invite to project dialog", testInfo);
+});
+
+async function openPicker(page: Page, name: RegExp, key: string) {
+  const button = page.getByRole("button", { name });
+  await button.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(button).toBeFocused();
+  await expect(button).toHaveAttribute("type", "button");
+  const [picker] = await Promise.all([page.waitForEvent("filechooser"), page.keyboard.press(key)]);
+  return picker.element();
+}
+
+test.describe("receipt pickers", () => {
+  test.use({ hasTouch: true });
+  test("keyboard opens the expense and camera pickers", async ({ page }) => {
+    await visit(page, "/expenses/new");
+    const receipt = await openPicker(page, /Upload Receipt/, "Enter");
+    expect(await receipt.getAttribute("accept")).toBe("image/*,application/pdf");
+    const camera = await openPicker(page, /Take a photo/, "Space");
+    expect(await camera.getAttribute("capture")).toBe("environment");
+    await expect(page).toHaveURL(/expenses\/new$/);
+  });
+});
+
+test("keyboard opens both project file pickers", async ({ page }) => {
+  const client = await createClient(page);
+  const project = await create(page, "projects", {
+    title: uniq("Design"),
+    clientSourceId: client.sourceId,
+    clientAccess: true,
+  });
+  await signInToPortal(page, client.email);
+  await page.getByRole("tab", { name: /Projects/ }).click();
+  await page.getByRole("row").filter({ hasText: project.title }).getByRole("button").click();
+  const file = await openPicker(page, /Add a file/, "Space");
+  const attachment = await openPicker(page, /Attach files/, "Enter");
+  expect(await file.evaluate((el, other) => el !== other, attachment)).toBe(true);
+  await expect(file.getAttribute("multiple")).resolves.toBe("");
+  await expect(attachment.getAttribute("multiple")).resolves.toBe("");
+});
+
+test("keyboard search only points to visible results and Escape returns focus", async ({
+  page,
+}) => {
+  const term = uniq("Studio");
+  await createClient(page, term + " A");
+  await createClient(page, term + " B");
+  await visit(page, "/");
+  const trigger = page.getByRole("button", { name: "Search", exact: true });
+  const search = page.getByRole("combobox", { name: "Search", exact: true });
+  await trigger.press("Enter");
+  await expect(search).not.toHaveAttribute("aria-controls", /./);
+  await search.press("Escape");
+  await expect(trigger).toBeFocused();
+  await trigger.press("Enter");
+  await search.fill(term);
+  const list = page.getByRole("listbox", { name: "Search results" });
+  const options = list.getByRole("group", { name: "Clients" }).getByRole("option");
+  await expect(options).toHaveCount(2);
+  await expect(search).toHaveAttribute("aria-controls", (await list.getAttribute("id"))!);
+  await options.first().press("Escape");
+  await expect(trigger).toBeFocused();
+  await trigger.press("Enter");
+  await search.press("ArrowDown");
+  await expect(options.nth(1)).toHaveAttribute("aria-selected", "true");
+  await expect(search).toHaveAttribute(
+    "aria-activedescendant",
+    (await options.nth(1).getAttribute("id"))!,
+  );
+  const name = await options.nth(1).innerText();
+  await search.press("Enter");
+  await expect(page).toHaveURL(/\/clients\/.+/);
+  await expect(page.getByRole("main")).toContainText(name.split("\n")[0]);
+});
+
+test("keyboard search keeps partial results and distinguishes errors from no matches", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  await visit(page, "/");
+  await page.getByRole("button", { name: "Search", exact: true }).click();
+  const search = page.getByRole("combobox", { name: "Search", exact: true });
+  const empty = uniq("Unmatched");
+  await search.fill(empty);
+  await expect(page.getByText(/No matching records/)).toBeVisible();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route("**/api/expenses?*", async (route) => {
+    await gate;
+    await route.fulfill({ status: 500, json: { error: "Unavailable" } });
+  });
+  await search.fill(empty + " two");
+  await expect(page.getByText("Searching…")).toBeVisible();
+  await expect(search).not.toHaveAttribute("aria-activedescendant", /./);
+  release();
+  await expect(page.getByText(/Couldn't load search results/)).toBeVisible();
+  await search.fill(client.organization);
+  await expect(page.getByRole("option", { name: new RegExp(client.organization) })).toBeVisible();
+  await expect(page.getByText(/Some results may be missing/)).toBeVisible();
+});
+
+test("keyboard calendar uses the business day and closes before its dialog", async ({ page }) => {
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 50);
+  await page.clock.setFixedTime(new Date("2026-12-31T19:00:00Z"));
+  await page.route("**/api/business-profile", async (route) => {
+    const response = await route.fetch();
+    const profile = await response.json();
+    (profile.data ?? profile).timezone = "Asia/Tokyo";
+    await route.fulfill({ response, json: profile });
+  });
+  await visit(page, `/invoices/${invoice.sourceId}`);
+  await page.getByRole("button", { name: "Add a Payment" }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Add a Payment" });
+  const choose = dialog.getByRole("button", { name: "Choose date" });
+  const calendar = dialog.getByRole("dialog", { name: "Choose date" });
+  await choose.press("Enter");
+  await expect(calendar.locator('[aria-current="date"]')).toHaveAttribute("data-day", "2027-01-01");
+  await expect(calendar.getByLabel("Year").locator("option").last()).toHaveText("2037");
+  await page.keyboard.press("Escape");
+  await expect(choose).toBeFocused();
+  await choose.press("Enter");
+  await choose.press("Escape");
+  await expect(calendar).toBeHidden();
+  await expect(dialog).toBeVisible();
+  await choose.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(calendar).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+});
+
+test("keyboard month links show the chart totals and open invoices", async ({ page }) => {
+  await visit(page, "/");
+  const chart = page.getByRole("region", { name: "Revenue and Expenses" });
+  const link = chart.locator('a[href*="/invoices?"]').last();
+  const summary = chart.getByRole("status");
+  await expect(summary).toBeEmpty();
+  await chart.locator("[data-month]").last().hover();
+  await expect(summary).toContainText(/: received .*outstanding/);
+  const totals = await summary.innerText();
+  await page.mouse.move(0, 0);
+  await expect(summary).toBeEmpty();
+  await link.focus();
+  await expect(summary).toHaveText(totals);
+  await link.press("Tab");
+  await expect(summary).toBeEmpty();
+  await link.press("Enter");
+  await expect(page).toHaveURL(/\/invoices\?.*from=.*to=/);
 });

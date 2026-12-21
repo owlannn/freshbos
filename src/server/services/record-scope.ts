@@ -10,7 +10,9 @@
  *   sees every entry. Anyone else (employee, contractor) sees and changes only their own hours.
  * - Projects: owners, admins, managers and accountants see every project. Employees and contractors
  *   see only the projects they are assigned to (Team → member → projects); any other project answers
- *   404. Employees may edit their assigned projects but not add new ones; contractors only view them.
+ *   404. They view their assigned projects and track time on them; the project's settings are for
+ *   owners, admins, managers and the project's own manager, who picks its client from the clients
+ *   they can see.
  *   Time a member logged on a project they've since been taken off stays visible as their own time.
  * - Clients: anyone who bills, approves or keeps the books (owner, admin, manager, accountant) sees
  *   every client. An employee sees only the clients tied to their work: clients of the projects
@@ -21,8 +23,8 @@
  * - Client Access (Team → member → Client Access, as in FreshBooks): owners and admins can limit any
  *   member but an owner to some clients ("Only Specific Clients Visible") or hide some ("All Clients
  *   Visible" except a few). It narrows every record tied to a client: the client and its contacts,
- *   invoices, estimates, payments, credit notes, recurring templates, retainers, projects, time
- *   entries, expenses and sent emails, plus their child rows. Records with no client stay visible.
+ *   invoices, estimates, payments, other income, credit notes, recurring templates, retainers,
+ *   projects, time entries, expenses and sent emails, plus their child rows. Records with no client stay visible.
  *   An employee also sees the clients picked for them (read-only), besides the ones they work with.
  *
  * Custom permissions widen the scope through the same flags: granting an employee
@@ -132,6 +134,8 @@ const DIRECT_CLIENT_RESOURCES = new Set([
   "estimates",
   "payments",
   "onlinePaymentOrders",
+  "otherIncomes",
+  "otherIncome",
   "creditNotes",
   "recurringProfiles",
   "invoiceProfiles",

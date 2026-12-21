@@ -228,8 +228,8 @@ export function apiErrorMessage(err: unknown, fallback: string): string {
 
 function TypeBadge({ type }: { type: AccountType }) {
   const map: Record<AccountType, { color: string; icon: React.ReactNode }> = {
-    asset: { color: "#9333ea", icon: <Plus size={11} strokeWidth={2.5} /> },
-    liability: { color: "#d97706", icon: <Minus size={11} strokeWidth={2.5} /> },
+    asset: { color: "var(--purple)", icon: <Plus size={11} strokeWidth={2.5} /> },
+    liability: { color: "var(--amber)", icon: <Minus size={11} strokeWidth={2.5} /> },
     equity: { color: "var(--blue)", icon: <Equal size={11} strokeWidth={2.5} /> },
     income: { color: "var(--green)", icon: <ArrowUp size={11} strokeWidth={2.5} /> },
     expense: { color: "var(--red)", icon: <ArrowDown size={11} strokeWidth={2.5} /> },
@@ -507,7 +507,7 @@ export function ChartOfAccountsPage() {
         <div
           className="card pad"
           role="status"
-          style={{ borderColor: "#d97706", marginBottom: 12 }}
+          style={{ borderColor: "var(--warning-border)", marginBottom: 12 }}
         >
           <strong>More than one account could receive these postings</strong>
           <ul style={{ margin: "6px 0", paddingLeft: 18, fontSize: 13.5 }}>
@@ -558,7 +558,7 @@ export function ChartOfAccountsPage() {
               borderRadius: 999,
               height: 34,
               padding: "0 16px",
-              borderColor: "#6b7c93",
+              borderColor: "var(--border-strong)",
               fontWeight: 500,
             }}
             aria-expanded={filtersOpen}
@@ -642,7 +642,7 @@ export function ChartOfAccountsPage() {
                 <Fragment key={acc.sourceId}>
                   <tr
                     style={{
-                      background: "#ffffff",
+                      background: "var(--surface)",
                       cursor: "pointer",
                       opacity: acc.archived ? 0.6 : 1,
                     }}
@@ -754,7 +754,7 @@ export function ChartOfAccountsPage() {
           style={{
             position: "fixed",
             inset: 0,
-            background: "rgba(10, 31, 68, 0.45)",
+            background: "var(--scrim)",
             display: "grid",
             placeItems: "center",
             zIndex: 100,

@@ -1,4 +1,8 @@
 // Client-side CSV helpers used by list "Import" / "Export" actions.
+import { toCsv } from "../../shared/csv";
+
+// The CSV writer is shared with the server (emailed report CSVs, #962).
+export { csvCell, toCsv } from "../../shared/csv";
 
 /** Largest CSV we will parse in the browser (characters). Bigger files should go through a server import. */
 export const MAX_CSV_CHARS = 10 * 1024 * 1024;
@@ -106,32 +110,6 @@ export function readFileText(file: File, maxBytes = MAX_CSV_CHARS): Promise<stri
     reader.onerror = () => reject(reader.error);
     reader.readAsText(file);
   });
-}
-
-const NUMERIC = /^[-+]?(\d[\d,]*)?(\.\d+)?$/;
-
-/**
- * Encode one value as a CSV cell.
- * - Text starting with = + - @ tab or CR is prefixed with ' so spreadsheets don't run it as a formula (CSV injection).
- *   Plain numbers such as "-12.50" are left alone.
- * - Values containing a quote, comma, LF or CR are quoted.
- */
-export function csvCell(v: unknown): string {
-  if (v === null || v === undefined) return "";
-  if (typeof v === "number" || typeof v === "bigint") return String(v);
-  let s = typeof v === "object" ? JSON.stringify(v) : String(v);
-  if (/^[=+\-@\t\r]/.test(s) && !NUMERIC.test(s)) s = `'${s}`;
-  return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
-}
-
-/** Build CSV text. With no rows, the file holds just the header row (or is empty when no columns are known). */
-export function toCsv(rows: Array<Record<string, unknown>>, columns?: string[]): string {
-  const cols = columns ?? Array.from(new Set(rows.flatMap((r) => Object.keys(r))));
-  const lines = [
-    cols.map(csvCell).join(","),
-    ...rows.map((r) => cols.map((c) => csvCell(r[c])).join(",")),
-  ];
-  return cols.length === 0 && rows.length === 0 ? "" : lines.join("\r\n");
 }
 
 // Download rows as a CSV file. A UTF-8 BOM is prepended so Excel opens non-ASCII text correctly.

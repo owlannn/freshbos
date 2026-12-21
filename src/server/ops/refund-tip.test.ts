@@ -141,6 +141,7 @@ async function paidInvoice(
         payment_intent: "pi_1",
         metadata: {
           freshbos_kind: "invoice",
+          freshbos_business: "primary",
           invoice_source_id: invoiceSourceId,
           tip_amount: tipAmount,
         },

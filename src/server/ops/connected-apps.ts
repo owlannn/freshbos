@@ -115,12 +115,20 @@ export function disconnectAppIn(sqlite: SqlLike, userSourceId: string, clientId:
   sqlite
     .prepare("DELETE FROM oauth_app_usage WHERE user_id = ? AND client_id = ?")
     .run(userSourceId, clientId);
-  for (const table of ["oauth_access_token", "oauth_refresh_token"])
-    sqlite
-      .prepare(
-        `UPDATE ${table} SET revoked = ? WHERE user_id = ? AND client_id = ? AND revoked IS NULL`,
-      )
-      .run(now, userSourceId, clientId);
+  sqlite
+    .prepare(
+      "UPDATE oauth_access_token SET revoked = COALESCE(revoked, ?) WHERE user_id = ? AND client_id = ?",
+    )
+    .run(now, userSourceId, clientId);
+  sqlite
+    .prepare(
+      `UPDATE oauth_refresh_token
+       SET revoked = COALESCE(revoked, ?),
+           rotation_replay_response = NULL,
+           rotation_replay_expires_at = NULL
+       WHERE user_id = ? AND client_id = ?`,
+    )
+    .run(now, userSourceId, clientId);
 }
 
 /** GET /api/auth/connected-apps */

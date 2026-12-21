@@ -16,7 +16,7 @@
  */
 import type { DatabaseClient } from "../../db/client";
 import { fromMinor, toMinor } from "../../shared/business";
-import { moneyScale } from "../../shared/money";
+import { minorStep, moneyScale } from "../../shared/money";
 
 /** Minor units of a currency (cents, or fils for KWD and the other three-decimal currencies, #481). */
 const minorIn = (v: number, currency?: string | null): number => toMinor(v, moneyScale(currency));
@@ -56,6 +56,8 @@ export type CashReceipt = {
   amount: number;
   /** Its currency, for a receipt of no known invoice (else the invoice's or credit's). */
   currencyCode?: string | null;
+  /** A zero-total invoice settling without cash (#872): carries its signed net and tax. */
+  settles?: boolean;
 };
 
 /**
@@ -70,6 +72,11 @@ export type CashReceipt = {
  * its date, so only its pre-tax share is income given back. Its refunds, in date order, share
  * out the credit's net in whole cents the same way, so a full refund (in one or several parts)
  * gives back exactly the credit's net, and a tax-free credit is all net.
+ *
+ * A sales credit applied to an invoice (#871) is a negative receipt on the credit too, so the
+ * credit gives back its share when it is used, as when it is refunded; the invoice's side is the
+ * payment from the credit, in its own order. A zero-total exchange invoice settles on its date
+ * (`settles`, #872). Once a document is settled its net and each signed tax equal its accrual.
  *
  * `byEntry` has each receipt's step (netMinor = income, taxMinor = sales tax); `byInvoice` has
  * each invoice's allocation, for splitting tax over its tax lines.
@@ -116,8 +123,10 @@ export function allocateInvoiceCash(
         id: r.id,
         date: (r.date ?? "").slice(0, 10),
         amountMinor: minorIn(r.amount, inv.currencyCode),
+        ...(r.settles ? { settles: true } : {}),
       })),
-      { capAtTotal: true },
+      // A whole-unit currency (JPY) is shared out in whole units (#858).
+      { capAtTotal: true, unitMinor: minorStep(inv.currencyCode) },
     );
     byInvoice.set(invoiceId, doc);
     for (const step of doc.steps) byEntry.set(step.id, step);
@@ -134,6 +143,7 @@ export function allocateInvoiceCash(
         date: (r.date ?? "").slice(0, 10),
         amountMinor: minorIn(r.amount, cn.currencyCode),
       })),
+      { unitMinor: minorStep(cn.currencyCode) },
     );
     byCredit.set(creditId, doc);
     for (const step of doc.steps) byEntry.set(step.id, step);

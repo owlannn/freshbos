@@ -3,6 +3,8 @@
  * filters, sorts, pages and totals it (src/server/ops/domain-list-pages-documents.ts).
  */
 import { toMinor } from "./business";
+import { agingRangeFor, daysOverdue } from "./receivables";
+import type { AgingKey } from "./receivables";
 
 /** The bill fields these rules read: the stored columns, and the raw record for imports. */
 export type BillLike = {
@@ -40,13 +42,21 @@ export function billListCurrency(b: BillLike, defaultCurrency: string): string {
 export function billListOutstandingMills(b: BillLike): number {
   const raw = rawOf(b);
   const st = String(b.status ?? "").toLowerCase();
-  if (st === "paid" || st === "archived" || st === "deleted") return 0;
+  if (st === "paid" || st === "draft" || st === "archived" || st === "deleted") return 0;
   const stored = b.outstandingAmount ?? b.balance;
   if (stored !== null && stored !== undefined && stored !== "")
     return Math.max(0, toMinor(stored as string, 3));
   const total = toMinor((b.amount ?? raw.amount ?? 0) as string | number, 3);
   const paid = toMinor((b.paidAmount ?? raw.amount_paid ?? 0) as string | number, 3);
   return Math.max(0, total - paid);
+}
+
+/** Whole calendar days past the bill's due date (issue date when there is none) on `asOf`. */
+export function billDaysOverdue(
+  b: { dueDate?: string | null; issueDate?: string | null },
+  asOf: string,
+): number {
+  return daysOverdue({ dueDate: b.dueDate, createDate: b.issueDate }, asOf);
 }
 
 /** Open bills summed per currency, in thousandths: what is outstanding, and what of it is overdue. */
@@ -71,12 +81,17 @@ export function billListTotals(
 /** A bill as the server lists and filters it. */
 export type BillListRow = {
   sourceId: string;
+  vendorSourceId?: string | null;
   vendorName: string;
   billNumber: string;
   notes: string;
   status: string;
   amount: string | null;
+  /** Amount still owed in thousandths (billListOutstandingMills). */
+  outstandingMills?: number;
+  currencyCode?: string | null;
   issueDate: string | null;
+  dueDate?: string | null;
   /** Stored visibility: 0 active, 1 deleted, 2 archived. */
   visibilityState: number;
 };
@@ -84,17 +99,87 @@ export type BillListRow = {
 export type BillListFilters = {
   view?: "active" | "archived" | "deleted";
   q?: string;
+  /**
+   * Stored status ("partial", "paid", "draft") or an open-bill status: "unpaid" (any open bill
+   * with a balance, including partially paid) or "overdue" (open and past its due date).
+   */
   status?: string;
+  /** Vendor source id. */
+  vendor?: string;
+  /** Open bills that are this many days past due (AGING_RANGES). */
+  aging?: AgingKey | "";
+  /** Issued on or after (YYYY-MM-DD). */
+  from?: string;
+  /** Issued on or before (YYYY-MM-DD). */
+  to?: string;
+  /** ISO 4217 currency code. */
+  currency?: string;
+  /** Business-timezone date (YYYY-MM-DD), used for overdue and aging filters. */
+  today?: string;
+  /** Fallback currency when a bill has no stored currencyCode. */
+  defaultCurrency?: string;
 };
 
 const viewOf = (vis: number) => (vis === 1 ? "deleted" : vis === 2 ? "archived" : "active");
 
+function isBillOwed(b: BillListRow): boolean {
+  if (b.visibilityState === 1) return false;
+  const st = b.status.toLowerCase();
+  if (st === "paid" || st === "draft" || st === "archived" || st === "deleted") return false;
+  return b.outstandingMills === undefined ? true : b.outstandingMills > 0;
+}
+
 export function filterBillList(rows: BillListRow[], f: BillListFilters): BillListRow[] {
+  const wanted = f.view ?? "active";
   const q = f.q?.trim().toLowerCase() ?? "";
+  const status = f.status?.trim().toLowerCase() ?? "";
+  const owedFilter = status === "unpaid" || status === "overdue" || Boolean(f.aging);
+  const currency = f.currency?.trim().toUpperCase() ?? "";
+  const today = f.today ?? "";
   return rows.filter((b) => {
-    if (viewOf(b.visibilityState) !== (f.view ?? "active")) return false;
-    if (f.status && b.status.toLowerCase() !== f.status.toLowerCase()) return false;
-    if (q && !`${b.vendorName} ${b.billNumber} ${b.notes}`.toLowerCase().includes(q)) return false;
+    const view = viewOf(b.visibilityState);
+    const owed = isBillOwed(b);
+    // Archived bills still owed join the unpaid, overdue and aging filters (archiving only tidies
+    // the list; Accounts Payable Aging still counts them, matching src/shared/invoice-list.ts).
+    if (view !== wanted && !(wanted === "active" && owedFilter && view === "archived" && owed))
+      return false;
+    if (wanted === "active") {
+      if (f.aging) {
+        if (!owed || !today || agingRangeFor(billDaysOverdue(b, today)) !== f.aging) return false;
+      }
+      if (status === "unpaid") {
+        if (!owed) return false;
+      } else if (status === "overdue") {
+        if (!owed || !today || !(billDaysOverdue(b, today) > 0)) return false;
+      } else if (status && b.status.toLowerCase() !== status) {
+        return false;
+      }
+    } else if (status === "unpaid") {
+      const st = b.status.toLowerCase();
+      if (st !== "unpaid" && st !== "partial") return false;
+    } else if (status === "overdue") {
+      const st = b.status.toLowerCase();
+      if (st === "paid" || st === "draft" || !today || !(billDaysOverdue(b, today) > 0))
+        return false;
+    } else if (status && b.status.toLowerCase() !== status) {
+      return false;
+    }
+    if (f.vendor && (b.vendorSourceId ?? "") !== f.vendor) return false;
+    if (currency) {
+      const billCur = (b.currencyCode || f.defaultCurrency || "").toUpperCase();
+      if (billCur !== currency) return false;
+    }
+    // By calendar day: an issueDate stored as a timestamp still falls on its day (#992 review).
+    const issued = (b.issueDate ?? "").slice(0, 10);
+    if (f.from && (!issued || issued < f.from)) return false;
+    if (f.to && (!issued || issued > f.to)) return false;
+    if (q) {
+      const numQ = q.startsWith("#") ? q.slice(1).trim() : "";
+      const matches =
+        `${b.vendorName} ${b.billNumber} ${b.notes}`.toLowerCase().includes(q) ||
+        (Boolean(numQ) && b.billNumber.toLowerCase().includes(numQ));
+      if (!matches) return false;
+    }
     return true;
   });
 }

@@ -61,6 +61,14 @@
 # origin instead of FreshBooks, e.g. a local mock FreshBooks API for tests.
 # FRESHBOOKS_API_BASE_URL=http://localhost:5390
 
+# Google Drive off-site backups (docs/offsite-backups.md). Create a Web OAuth
+# client in Google Cloud with redirect URI <APP_URL>/api/backups/offsite/google/callback.
+# GOOGLE_CLIENT_ID=
+# GOOGLE_CLIENT_SECRET=
+# Development only (refused unless ENVIRONMENT=development): mock Google OAuth / Drive APIs.
+# GOOGLE_OAUTH_BASE_URL=http://localhost:4393
+# GOOGLE_DRIVE_API_BASE_URL=http://localhost:4394
+
 # Optional error tracking with your own Sentry project (docs/configuration.md,
 # "Error tracking (Sentry)"). Off when unset; nothing is sent anywhere without it.
 # SENTRY_DSN=https://<key>@o<org>.ingest.sentry.io/<project>

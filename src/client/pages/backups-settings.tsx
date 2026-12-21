@@ -4,8 +4,10 @@
  * - Restore points: Cloudflare point-in-time recovery bookmarks saved before each update and
  *   before a backup is restored. Restore one, or undo the last restore.
  * - Restore to a moment: any date and time in the last 30 days (Cloudflare keeps that history).
- * - Download backup: the whole database as database.sql (the same file as `pnpm run backup`).
- * - Restore from backup: upload a database.sql; it replaces every record.
+ * - Download backup: this business's database as database.sql (the same file as `pnpm run backup`).
+ * - Restore from backup: upload a database.sql; it replaces every record of this business.
+ * - Off-site backups (#911): scheduled, encrypted copies in an S3-compatible bucket
+ *   (./offsite-backups-section.tsx).
  *
  * Each asks for the owner's password again (and the two-factor code when it's on). Server:
  * src/server/ops/backups.ts. Files in R2 aren't in the backup file (docs/deploy-cloudflare.md).
@@ -23,6 +25,7 @@ import { Loading } from "../components/ui";
 import { Modal } from "../components/form-bits";
 import { useToast } from "../components/toast";
 import { useSession } from "../lib/session";
+import { OffsiteBackupsSection } from "./offsite-backups-section";
 
 type RestorePoint = {
   id: number;
@@ -136,7 +139,7 @@ export function BackupsSettingsPage() {
         <div style={{ minWidth: 0 }}>
           <h1 style={{ margin: 0, fontSize: 22 }}>Backups</h1>
           <p className="muted" style={{ margin: "2px 0 0", fontSize: 13.5 }}>
-            Restore points, and a copy of your whole database to keep somewhere safe.
+            Restore points, and a copy of this business's books to keep somewhere safe.
           </p>
         </div>
       </div>
@@ -185,14 +188,14 @@ export function BackupsSettingsPage() {
               display: "grid",
               gap: 8,
               padding: "12px",
-              border: "1px solid var(--border, #d8dee4)",
+              border: "1px solid var(--border)",
               borderRadius: 8,
             }}
           >
             <strong>Restore to a moment</strong>
             <span className="muted" style={{ fontSize: 12.5 }}>
-              Put the whole database back to any date and time in the last 30 days, for example just
-              before records were deleted or imported by mistake. Only this business's books go
+              Put this business's books back to any date and time in the last 30 days, for example
+              just before records were deleted or imported by mistake. Only this business's books go
               back; sign-ins and passwords stay as they are. You can undo it afterwards.
             </span>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
@@ -220,7 +223,7 @@ export function BackupsSettingsPage() {
               </button>
             </div>
             {momentProblem ? (
-              <span style={{ fontSize: 12.5, color: "#b91c1c" }}>{momentProblem}</span>
+              <span style={{ fontSize: 12.5, color: "var(--danger-text)" }}>{momentProblem}</span>
             ) : null}
           </div>
         ) : null}
@@ -240,7 +243,7 @@ export function BackupsSettingsPage() {
                 justifyContent: "space-between",
                 gap: 12,
                 padding: "10px 12px",
-                border: "1px solid var(--border, #d8dee4)",
+                border: "1px solid var(--border)",
                 borderRadius: 8,
               }}
             >
@@ -265,6 +268,8 @@ export function BackupsSettingsPage() {
         </div>
       </section>
 
+      <OffsiteBackupsSection twoFactorRequired={data?.twoFactorRequired ?? false} />
+
       <section
         className="card"
         style={{ padding: 20, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}
@@ -273,7 +278,7 @@ export function BackupsSettingsPage() {
           <Download size={16} /> Download backup
         </h2>
         <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-          Your whole database as one file (<code>database.sql</code>), the same as{" "}
+          This business's books as one file (<code>database.sql</code>), the same as{" "}
           <code>pnpm run backup</code> makes. It holds password hashes, bank connection credentials
           and the secrets saved in Settings: keep it somewhere private.
         </p>
@@ -297,9 +302,11 @@ export function BackupsSettingsPage() {
           <Upload size={16} /> Restore from backup
         </h2>
         <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-          Replaces <strong>every</strong> record in {APP_NAME} with the backup's, and signs everyone
-          out. A restore point is saved first, so you can undo it above. The backup must come from
-          this version of {APP_NAME} or an older one.
+          Replaces <strong>every</strong> record of this business with the backup's. People who sign
+          in to this business only are signed out and get their passwords, two-factor and access
+          tokens back from the backup; anyone who also belongs to another business keeps their
+          sign-in as it is. A restore point is saved first, so you can undo it above. The backup
+          must come from this version of {APP_NAME} or an older one.
         </p>
         <R2Note docsUrl={docsUrl} />
         <input
@@ -341,8 +348,9 @@ export function BackupsSettingsPage() {
 
 function R2Note({ docsUrl }: { docsUrl: string | undefined }) {
   return (
-    <p style={{ margin: 0, fontSize: 13, color: "#8a4b00" }}>
-      Uploaded files kept in your R2 bucket (receipts, attachments, logos) aren't in this file.{" "}
+    <p style={{ margin: 0, fontSize: 13, color: "var(--amber)" }}>
+      Uploaded files kept in your R2 bucket (receipts, attachments, logos) aren't in this file
+      (off-site backups and <code>pnpm run backup</code> copy them).{" "}
       {docsUrl ? (
         <a href={docsUrl} target="_blank" rel="noopener noreferrer">
           How to back them up
@@ -461,8 +469,8 @@ function ConfirmDialog({
         style={{ display: "grid", gap: 12, fontSize: 13.5, lineHeight: 1.5 }}
       >
         {pending.kind === "restorePoint" ? (
-          <p style={{ margin: 0, color: "#8a4b00" }}>
-            The whole database goes back to {formatWhen(pending.point.createdAt)}. Everything
+          <p style={{ margin: 0, color: "var(--amber)" }}>
+            This business's books go back to {formatWhen(pending.point.createdAt)}. Everything
             entered since is lost{pending.undo ? "" : " (you can undo this restore afterwards)"}.{" "}
             {APP_NAME} restarts; you may need to sign in again.
             {pending.point.kind === "update"
@@ -471,17 +479,19 @@ function ConfirmDialog({
           </p>
         ) : null}
         {pending.kind === "moment" ? (
-          <p style={{ margin: 0, color: "#8a4b00" }}>
-            The whole database goes back to about {formatWhen(pending.at)}. Everything entered since
-            is lost (you can undo this restore afterwards). Sign-ins and passwords aren't changed.{" "}
-            {APP_NAME} restarts; you may need to sign in again. If {APP_NAME} was updated since
-            then, the update runs again on the restored data.
+          <p style={{ margin: 0, color: "var(--amber)" }}>
+            This business's books go back to about {formatWhen(pending.at)}. Everything entered
+            since is lost (you can undo this restore afterwards). Sign-ins and passwords aren't
+            changed. {APP_NAME} restarts; you may need to sign in again. If {APP_NAME} was updated
+            since then, the update runs again on the restored data.
           </p>
         ) : null}
         {pending.kind === "upload" ? (
-          <p style={{ margin: 0, color: "#b91c1c" }}>
-            Every record in {APP_NAME} is replaced with the contents of{" "}
-            <strong>{pending.file.name}</strong>, and everyone is signed out. A restore point is
+          <p style={{ margin: 0, color: "var(--danger-text)" }}>
+            Every record of this business is replaced with the contents of{" "}
+            <strong>{pending.file.name}</strong>. People who sign in to this business only are
+            signed out and get their passwords, two-factor and access tokens from the backup; anyone
+            who also belongs to another business keeps their sign-in as it is. A restore point is
             saved first.
           </p>
         ) : null}

@@ -23,6 +23,7 @@ import { fieldDateFormat, fieldDateProblem, parseFieldDate } from "../../shared/
 import type { FieldDateFormat } from "../../shared/field-date-format";
 import { isRealIsoDate } from "../../shared/iso-date";
 import { defaultDateFormat, defaultLocale } from "../lib/format";
+import { useToday } from "../lib/business";
 import { withDescription } from "./decimal-input";
 
 // useLayoutEffect warns during SSR; the attributes it sets only matter in the browser.
@@ -109,7 +110,7 @@ function DateCalendar({
   onPick: (iso: string) => void;
   label: string;
 }) {
-  const todayStr = fmt(new Date());
+  const todayStr = useToday();
   const [focusDay, setFocusDay] = useState(() => (isRealIsoDate(value) ? value : todayStr));
   const view = dateOf(focusDay);
   const year = view.getFullYear();
@@ -134,7 +135,7 @@ function DateCalendar({
   );
   const dayName = useMemo(() => new Intl.DateTimeFormat(locale, { dateStyle: "full" }), [locale]);
   // Month and year menus jump straight to any date (a lock date years back is two picks).
-  const thisYear = new Date().getFullYear();
+  const thisYear = Number(todayStr.slice(0, 4));
   const years: number[] = [];
   for (let y = Math.min(year, thisYear - 30); y <= Math.max(year, thisYear + 10); y++)
     years.push(y);
@@ -317,7 +318,20 @@ export function CalendarButton({
   };
 
   return (
-    <span className="cal-anchor" ref={anchor}>
+    <span
+      className="cal-anchor"
+      ref={anchor}
+      onBlur={(e) => {
+        if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(e) => {
+        if (open && e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          close();
+        }
+      }}
+    >
       <button
         ref={button}
         type="button"
@@ -333,20 +347,7 @@ export function CalendarButton({
         <CalIcon size={iconSize} aria-hidden="true" />
       </button>
       {open && (
-        <div
-          id={popId}
-          className="ctl-pop cal-pop"
-          role="dialog"
-          aria-label={label}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              // Close the calendar only, not a dialog it's in.
-              e.preventDefault();
-              e.stopPropagation();
-              close();
-            }
-          }}
-        >
+        <div id={popId} className="ctl-pop cal-pop" role="dialog" aria-label={label}>
           <DateCalendar
             value={value}
             label={label}
@@ -416,16 +417,12 @@ export function DatePicker({
   // just reported doesn't, so "2026-01-05" stays as typed until the field is left. When the
   // business's format arrives (or changes), a field that isn't being typed in is rewritten in it.
   useEffect(() => {
-    setText((t) => {
-      const typed = t.trim() ? parseFieldDate(t, fmt) : "";
-      if (typed === current)
-        return typeof document !== "undefined" && document.activeElement === input.current
-          ? t
-          : shown(current);
+    const typed = text.trim() ? parseFieldDate(text, fmt) : "";
+    if (typed !== current) {
       setProblem(null);
       input.current?.setCustomValidity("");
-      return shown(current);
-    });
+    } else if (document.activeElement === input.current) return;
+    setText(shown(current));
     // `shown` follows `fmt`, which is keyed by its locale and date format.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current, fmt.locale, fmt.dateFormat]);
@@ -483,7 +480,7 @@ export function DatePicker({
           aria-labelledby={ariaLabelledby}
           aria-invalid={problem || ariaInvalid ? true : undefined}
           aria-describedby={ariaDescribedby}
-          data-refused={problem ? "" : undefined}
+          data-refused={problem || undefined}
           disabled={disabled}
           required={required}
           value={text}

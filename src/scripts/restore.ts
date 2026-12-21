@@ -7,8 +7,8 @@
  * ADMIN_SEED_TOKEN secret on the Worker. The whole file is parsed first, and the target checks
  * every table and column before the rows are uploaded; the live data is swapped in one
  * transaction at the end, so a backup that can't be restored leaves the target unchanged.
- * Files stored in the database (no R2 bucket) are part of the backup. Files in R2: run the
- * backup's download-files.sh, then upload them with
+ * Files stored in the database (no R2 bucket) are part of the backup. Files in R2 are in the
+ * backup's files/ folder: upload them with
  * `pnpm exec cf r2 objects put <key> --bucket-name <bucket> --file files/<key>` (same keys).
  */
 import { readFile } from "node:fs/promises";

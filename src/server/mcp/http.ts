@@ -38,7 +38,7 @@ export async function mcpPost(
   headers.set("MCP-Protocol-Version", MCP_PROTOCOL_VERSION);
 
   if (!result.ok) {
-    if (result.status === 401) {
+    if (result.status === 401 || (result.status === 429 && result.details?.authFailed === true)) {
       const origin = originOf(
         request.url,
         request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim(),
@@ -57,8 +57,9 @@ export async function mcpPost(
     const retryAfter = result.details?.retryAfterSeconds;
     if (result.status === 429 && typeof retryAfter === "number")
       headers.set("Retry-After", String(retryAfter));
+    const { authFailed: _authFailed, ...publicDetails } = result.details ?? {};
     return jsonResponse(
-      { ...(result.details ?? {}), ok: false, error: result.error },
+      { ...publicDetails, ok: false, error: result.error },
       { status: result.status, headers },
     );
   }

@@ -12,6 +12,7 @@ import { MAX_UPLOAD_BYTES } from "./file-storage";
 import { LIST_PAGE_ROWS } from "./list-paging";
 import type { OpInput, OpName, OpOutput } from "./ops";
 import type { OpResult, RequestMeta } from "./ops/types";
+import type { StreamedOpResult } from "./streamed-result";
 import type { RestoreCarry } from "./backups/restore-points";
 import type { FreshbosDatabaseDO } from "./runtime/database-do";
 import { loadRuntimeConfig } from "./runtime/env";
@@ -65,6 +66,8 @@ const ALWAYS_REACHABLE = new Set<string>([
   "auth.session",
   "auth.logout",
   "auth.login",
+  "auth.oidc.status",
+  "auth.oidc.start",
   "business.list",
 ]);
 
@@ -73,18 +76,23 @@ export const BUSINESS_SWITCHED_HEADER = "X-Freshbos-Business-Switched";
 
 const primaryTarget = (): BusinessTarget => ({ businessId: null, doName: PRIMARY_DO_NAME });
 
+/** How to call the object: `call` (one result) or `callStreamed` (a list as a stream, #898). */
+type CallMethod = "call" | "callStreamed";
+
 async function callAt<K extends OpName>(
   request: Request,
   target: BusinessTarget,
   op: K,
   input?: OpInput<K>,
-): Promise<OpResult<OpOutput<K>>> {
-  const result = await databaseStub(target.doName).call(op, input, {
-    ...requestMeta(request),
-    businessId: target.businessId,
-    doName: target.doName,
-  });
-  return result as OpResult<OpOutput<K>>;
+  method: CallMethod = "call",
+): Promise<StreamedOpResult<OpOutput<K>>> {
+  const meta = { ...requestMeta(request), businessId: target.businessId, doName: target.doName };
+  const stub = databaseStub(target.doName);
+  const result =
+    method === "callStreamed"
+      ? await stub.callStreamed(op, input, meta)
+      : await stub.call(op, input, meta);
+  return result as StreamedOpResult<OpOutput<K>>;
 }
 
 /**
@@ -96,9 +104,10 @@ async function fallBack<K extends OpName>(
   exclude: string | null,
   op: K,
   input?: OpInput<K>,
-): Promise<OpResult<OpOutput<K>>> {
+  method: CallMethod = "call",
+): Promise<StreamedOpResult<OpOutput<K>>> {
   const target = (await personsBusiness(request, exclude).catch(() => null)) ?? primaryTarget();
-  const result = await callAt(request, target, op, input);
+  const result = await callAt(request, target, op, input, method);
   const id = target.doName === PRIMARY_DO_NAME ? null : target.businessId;
   return {
     ...result,
@@ -145,20 +154,31 @@ export async function callOp<K extends OpName>(
   op: K,
   input?: OpInput<K>,
 ): Promise<OpResult<OpOutput<K>>> {
+  return (await routedCall(request, op, input, "call")) as OpResult<OpOutput<K>>;
+}
+
+async function routedCall<K extends OpName>(
+  request: Request,
+  op: K,
+  input: OpInput<K> | undefined,
+  method: CallMethod,
+): Promise<StreamedOpResult<OpOutput<K>>> {
   const target = await businessTarget(request);
   const reachable = ALWAYS_REACHABLE.has(op);
   // Signing in, checking the session, signing out and the business list always work (#693, #748):
   // a tab or cookie naming a business that's gone moves to one the person belongs to.
-  if (!target) return reachable ? fallBack(request, null, op, input) : UNKNOWN_BUSINESS;
-  if (target.staleCookie) return fallBack(request, null, op, input);
-  const result = await callAt(request, target, op, input);
+  if (!target) return reachable ? fallBack(request, null, op, input, method) : UNKNOWN_BUSINESS;
+  if (target.staleCookie) return fallBack(request, null, op, input, method);
+  const result = await callAt(request, target, op, input, method);
   // A business the person no longer belongs to: forget it and use one they do.
   const denied =
     (!result.ok && result.status === 403 && result.details?.business === "denied") ||
     result.headers.some(([name]) => name === NOT_MEMBER_HEADER);
-  if (denied && (target.source === "cookie" || reachable))
-    return fallBack(request, target.businessId, op, input);
-  return result as OpResult<OpOutput<K>>;
+  if (denied && (target.source === "cookie" || reachable)) {
+    await result.body?.cancel();
+    return fallBack(request, target.businessId, op, input, method);
+  }
+  return result;
 }
 
 /**
@@ -186,9 +206,10 @@ export async function restartWithRestore(
 }
 
 /** Turns an op result into an HTTP response: JSON data, or `{ ok: false, error, ...details }` with the op's status. */
-export function opResponse(result: OpResult): Response {
+export function opResponse(result: StreamedOpResult): Response {
   const headers = new Headers({ "Content-Type": "application/json; charset=utf-8" });
   for (const [name, value] of result.headers) headers.append(name, value);
+  if (result.body) return new Response(result.body, { status: result.status, headers });
   const body = result.ok
     ? result.data
     : { ...(result.details ?? {}), ok: false, error: result.error };
@@ -208,18 +229,35 @@ export async function callDb<K extends OpName>(
 }
 
 /**
+ * A list page op (`{ rows, total, ... }`): with `all` (every matching row: "Select all N matching",
+ * CSV exports), the Durable Object runs it once and streams the answer (#898), so it can pass the
+ * 32 MiB one call may return; otherwise one call.
+ */
+export async function callDbPage<K extends OpName>(
+  request: Request,
+  op: K,
+  input: OpInput<K> & { all?: boolean },
+): Promise<Response> {
+  if (!input.all) return callDb(request, op, input);
+  return opResponse(await routedCall(request, op, input, "callStreamed"));
+}
+
+/**
  * A list op (`{ data: rows }`, with `limit`/`offset`) as one JSON response. With a `limit` the op
  * answers in one call. Without one the whole list is read a page at a time and streamed: a large
  * list (tens of thousands of invoices) is more than one Durable Object call may return (32 MiB) or
  * hold. Rows that move between pages while it streams (a record added meanwhile) aren't repeated.
  * An op whose pages can be short (rows it filters out after paging) answers `nextOffset` (null on
- * the last page); otherwise a short page is the last.
+ * the last page); otherwise a short page is the last. `rowKey` names a row (its `sourceId` by
+ * default) for that check: a list whose rows share source ids (client contacts: every imported
+ * primary contact is `primary`, #898) passes its own.
  */
 export async function callDbList<K extends OpName>(
   request: Request,
   op: K,
   input: OpInput<K> & { limit?: number; offset?: number },
   pageRows = LIST_PAGE_ROWS,
+  rowKey: (row: Record<string, unknown>) => unknown = defaultRowKey,
 ): Promise<Response> {
   if (input.limit !== undefined) return callDb(request, op, input);
   const startOffset = input.offset ?? 0;
@@ -242,11 +280,8 @@ export async function callDbList<K extends OpName>(
   const seen = new Set<string>();
   const keyOf = (row: unknown): string | null => {
     if (!row || typeof row !== "object") return null;
-    const r = row as Record<string, unknown>;
-    const id = r.sourceId ?? r.source_id ?? r.id;
-    if (id === undefined || id === null) return null;
-    // An expense is listed once per attachment.
-    return `${String(id)}\u0000${String(r.attachment_source_id ?? "")}`;
+    const key = rowKey(row as Record<string, unknown>);
+    return key === undefined || key === null ? null : String(key);
   };
   let page: unknown[] | null = firstRows;
   let opened = false;
@@ -283,6 +318,24 @@ export async function callDbList<K extends OpName>(
     },
   });
   return new Response(body, { status: firstResult.status, headers });
+}
+
+/** A streamed row's identity: its source id (an expense is listed once per attachment). */
+function defaultRowKey(r: Record<string, unknown>): string | null {
+  const id = r.sourceId ?? r.source_id ?? r.id;
+  if (id === undefined || id === null) return null;
+  return `${String(id)}\u0000${String(r.attachment_source_id ?? "")}`;
+}
+
+/**
+ * A client contact's identity in a streamed list: its row id. Source ids repeat across clients
+ * (an imported primary contact is `primary` on every client), so they can't tell contacts apart.
+ */
+export function clientContactRowKey(r: Record<string, unknown>): string | null {
+  if (r.id !== undefined && r.id !== null) return `id\u0000${String(r.id)}`;
+  const id = r.sourceId ?? r.source_id;
+  if (id === undefined || id === null) return null;
+  return `${String(r.clientSourceId ?? r.client_source_id ?? "")}\u0000${String(id)}`;
 }
 
 export function jsonResponse(data: unknown, init: ResponseInit = {}): Response {
@@ -326,12 +379,17 @@ export async function readJson<T = unknown>(
   return parsed.data;
 }
 
-/** Checks `Authorization: Bearer <ADMIN_SEED_TOKEN>` in the route (for admin routes that don't need the DO). */
-export function requireAdminToken(request: Request): void {
+/**
+ * Checks `Authorization: Bearer <ADMIN_SEED_TOKEN>` in the route, before it reads the body. Null when
+ * it's right. A wrong token gets an admin op's own answer, which counts it: 401, or 429 after too
+ * many from one address (src/server/ops/execute.ts).
+ */
+export async function refuseWrongAdminToken(request: Request): Promise<Response | null> {
   const token = loadRuntimeConfig(env).adminSeedToken;
   if (!token) throw new ApiError(404, "Not found");
-  if (!safeEqual(request.headers.get("authorization") ?? "", `Bearer ${token}`))
-    throw new ApiError(401, "Unauthorized");
+  if (safeEqual(request.headers.get("authorization") ?? "", `Bearer ${token}`)) return null;
+  const result = await callOp(request, "admin.status");
+  return result.ok ? errorResponse(401, "Unauthorized") : opResponse(result);
 }
 
 // ---------------------------------------------------------------------------
@@ -429,9 +487,20 @@ function finalize(
   const origin = request.headers.get("origin");
   if (isOpenOAuthPath(request)) {
     res.headers.set("Access-Control-Allow-Origin", "*");
+    if (request.method === "OPTIONS") {
+      res.headers.set("Access-Control-Allow-Methods", "POST");
+      res.headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    }
   } else if (policy.corsEnabled && origin && policy.allowed.has(origin)) {
     res.headers.set("Access-Control-Allow-Origin", origin);
     res.headers.set("Access-Control-Allow-Credentials", "true");
+    if (request.method === "OPTIONS") {
+      res.headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE");
+      res.headers.set(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, X-Freshbos-Business",
+      );
+    }
     res.headers.append("Vary", "Origin");
   }
   return res;
@@ -491,22 +560,9 @@ export function apiHandlers(handlers: Partial<Record<Method, Handler>>) {
     // Unhandled methods get a JSON 405 instead of falling through to the HTML app shell.
     out[method] = wrap(h ?? notAllowed);
   }
-  out.OPTIONS = ({ request }) => {
-    const policy = originPolicy();
-    const origin = request.headers.get("origin");
-    const headers = new Headers({ Allow: [...allowed, "OPTIONS"].join(", ") });
-    if (isOpenOAuthPath(request)) {
-      headers.set("Access-Control-Allow-Origin", "*");
-      headers.set("Access-Control-Allow-Methods", "POST");
-      headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    } else if (policy.corsEnabled && origin && policy.allowed.has(origin)) {
-      headers.set("Access-Control-Allow-Origin", origin);
-      headers.set("Access-Control-Allow-Credentials", "true");
-      headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE");
-      headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
-      headers.set("Vary", "Origin");
-    }
-    return new Response(null, { status: 204, headers });
-  };
+  out.OPTIONS = wrap(
+    () =>
+      new Response(null, { status: 204, headers: { Allow: [...allowed, "OPTIONS"].join(", ") } }),
+  );
   return out;
 }

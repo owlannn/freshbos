@@ -13,7 +13,7 @@ You need Node.js 22.23+, 24.22+ or 26.12+ (what the `cf` CLI supports; see
 `.nvmrc`). Use pnpm: the repository has only a `pnpm-lock.yaml`, and
 `packageManager` in `package.json` pins the pnpm version. Your global pnpm must be 11.28.4 or newer to start the pinned
 version; older ones (10.x) fail with `ENOEXEC`. Run `pnpm self-update`, or as
-a one-off `sh ~/Library/pnpm/.tools/pnpm/12.29.0/bin/pnpm install`. The toolchain is
+a one-off on macOS `sh ~/Library/pnpm/.tools/pnpm/12.29.0/bin/pnpm install`. The toolchain is
 [Vite+](https://viteplus.dev): the scripts run its `vp` CLI from
 `node_modules`, so installing `vp` globally is optional. Cloudflare tooling is
 the `cf` CLI (`pnpm exec cf`) with `cloudflare.config.ts`; there is no Wrangler

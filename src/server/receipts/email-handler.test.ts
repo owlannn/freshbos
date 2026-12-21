@@ -16,7 +16,8 @@ import type { IncomingEmail } from "./email-handler";
 import { ingestReceiptEmail } from "./inbox";
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
-const CF_AUTH = "mx.cloudflare.net; spf=pass smtp.mailfrom=example.com; dkim=pass; dmarc=pass";
+const CF_AUTH =
+  "mx.cloudflare.net; dkim=pass header.d=example.com; dmarc=pass header.from=example.com policy.dmarc=reject; spf=pass smtp.mailfrom=sam@example.com";
 
 function base64(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes));
@@ -25,6 +26,8 @@ function base64(bytes: Uint8Array): string {
 /** A minimal multipart message with one PNG attachment, as Email Routing would hand it over. */
 function mime(opts: {
   from?: string;
+  /** Whole `From:` header lines, instead of the one from `from`. */
+  fromHeaders?: string[];
   auth?: string | null;
   messageId?: string;
   attachment?: Uint8Array | null;
@@ -32,7 +35,7 @@ function mime(opts: {
   const boundary = "freshbos-test-boundary";
   const lines = [
     ...(opts.auth === null ? [] : [`Authentication-Results: ${opts.auth ?? CF_AUTH}`]),
-    `From: Sam Tester <${opts.from ?? "sam@example.com"}>`,
+    ...(opts.fromHeaders ?? [`From: Sam Tester <${opts.from ?? "sam@example.com"}>`]),
     "To: receipts@books.example.com",
     "Subject: Fwd: Your Acme Hardware receipt",
     `Message-ID: <${opts.messageId ?? crypto.randomUUID()}@example.com>`,
@@ -128,14 +131,45 @@ function setup(ai: Record<string, unknown> = { provider: "cloudflare", receiptSc
 }
 
 describe("dmarcPassed", () => {
+  const h = (value: string) => ({ key: "authentication-results", originalKey: "", value });
+  const from = (value: string) => ({ key: "from", originalKey: "From", value });
+  const sam = from("Sam Tester <sam@example.com>");
+
   it("trusts only the first Authentication-Results header, from Cloudflare's MX", () => {
-    const h = (value: string) => ({ key: "authentication-results", originalKey: "", value });
-    expect(dmarcPassed([h(CF_AUTH)])).toBe(true);
+    expect(dmarcPassed([h(CF_AUTH), sam])).toBe(true);
     expect(
-      dmarcPassed([h("mx.cloudflare.net; dmarc=fail"), h("mx.cloudflare.net; dmarc=pass")]),
+      dmarcPassed([
+        h("mx.cloudflare.net; dmarc=fail header.from=example.com"),
+        h("mx.cloudflare.net; dmarc=pass header.from=example.com"),
+        sam,
+      ]),
     ).toBe(false);
-    expect(dmarcPassed([h("evil.example.com; dmarc=pass")])).toBe(false);
-    expect(dmarcPassed([])).toBe(false);
+    expect(dmarcPassed([h("evil.example.com; dmarc=pass header.from=example.com"), sam])).toBe(
+      false,
+    );
+    expect(dmarcPassed([sam])).toBe(false);
+  });
+
+  it("needs the pass to be for the domain of the one From: address", () => {
+    expect(dmarcPassed([h("mx.cloudflare.net; dmarc=pass"), sam])).toBe(false);
+    expect(dmarcPassed([h("mx.cloudflare.net; dmarc=pass header.from=EXAMPLE.com"), sam])).toBe(
+      true,
+    );
+    expect(dmarcPassed([h("mx.cloudflare.net; dmarc=pass header.from=example.org"), sam])).toBe(
+      false,
+    );
+    // header.from of another result (DKIM's) doesn't count.
+    expect(
+      dmarcPassed([
+        h(
+          "mx.cloudflare.net; dkim=pass header.from=example.com; dmarc=pass header.from=example.org",
+        ),
+        sam,
+      ]),
+    ).toBe(false);
+    expect(dmarcPassed([h(CF_AUTH)])).toBe(false);
+    expect(dmarcPassed([h(CF_AUTH), from("sam@example.com, mallory@example.org")])).toBe(false);
+    expect(dmarcPassed([h(CF_AUTH), sam, from("mallory@example.org")])).toBe(false);
   });
 });
 
@@ -300,6 +334,23 @@ describe("receipts emailed in", () => {
         { deliver },
       ],
       ["no auth header", message(mime({ auth: null })), { deliver }],
+      [
+        "dmarc pass for another domain",
+        message(
+          mime({ auth: CF_AUTH.replace("header.from=example.com", "header.from=example.org") }),
+        ),
+        { deliver },
+      ],
+      [
+        "several From addresses",
+        message(mime({ fromHeaders: ["From: sam@example.com, jane.roe@example.org"] })),
+        { deliver, skipDmarc: true },
+      ],
+      [
+        "two From headers",
+        message(mime({ fromHeaders: ["From: sam@example.com", "From: jane.roe@example.org"] })),
+        { deliver, skipDmarc: true },
+      ],
       ["too large", message(mime({}), { rawSize: MAX_EMAIL_BYTES + 1 }), { deliver }],
       [
         "other address",

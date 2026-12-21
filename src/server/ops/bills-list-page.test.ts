@@ -4,6 +4,8 @@
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { billPayments } from "../../db/schema";
+import { filterBillList } from "../../shared/bill-list";
+import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 
 let t: ReturnType<typeof createTestApp> | undefined;
@@ -86,5 +88,206 @@ describe("Bills list on the server", () => {
     expect(withReview.review.bills.map((b: { sourceId: string }) => b.sourceId).sort()).toEqual(
       [made[0], made[2], made[3], made[4]].sort(),
     );
+  });
+
+  it("filters by vendor, status (unpaid/overdue), aging, issue dates and currency (#991)", async () => {
+    t = createTestApp();
+    await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
+    const app = t;
+    const today = businessToday(loadReportBusinessInfo(app.db));
+    const shift = (days: number) => {
+      const d = new Date(`${today}T00:00:00Z`);
+      d.setUTCDate(d.getUTCDate() + days);
+      return d.toISOString().slice(0, 10);
+    };
+
+    const vPaper = (
+      await app.request("POST", "/api/resources/billVendors", { name: "Paper & Co." })
+    ).json.data;
+    const vFiber = (
+      await app.request("POST", "/api/resources/billVendors", { name: "Example Fiber" })
+    ).json.data;
+
+    const addBill = async (body: Record<string, unknown>) => {
+      const res = await app.request("POST", "/api/resources/bills", body);
+      expect(res.status, JSON.stringify(res.json)).toBeLessThan(300);
+      return res.json.data.sourceId as string;
+    };
+
+    // Paper & Co.:
+    // 1. Current (due in 10 days), USD, unpaid
+    const bCurrent = await addBill({
+      vendorSourceId: vPaper.sourceId,
+      billNumber: "P-CURR",
+      issueDate: shift(-5),
+      dueDate: shift(10),
+      currencyCode: "USD",
+      lines: [{ description: "Paper", amount: 100 }],
+    });
+    // 2. 15 days overdue (1-30), partially paid, USD
+    const bPartial = await addBill({
+      vendorSourceId: vPaper.sourceId,
+      billNumber: "P-15",
+      issueDate: shift(-45),
+      dueDate: shift(-15),
+      currencyCode: "USD",
+      lines: [{ description: "Ink", amount: 200 }],
+    });
+    await app.request("POST", "/api/resources/billPayments", {
+      billSourceId: bPartial,
+      amount: 50,
+      date: shift(-10),
+      type: "Check",
+    });
+    // 3. 45 days overdue (31-60), archived but still unpaid, USD
+    const bArchived = await addBill({
+      vendorSourceId: vPaper.sourceId,
+      billNumber: "P-45",
+      issueDate: shift(-75),
+      dueDate: shift(-45),
+      currencyCode: "USD",
+      lines: [{ description: "Toner", amount: 300 }],
+    });
+    await app.request("PUT", `/api/resources/bills/${bArchived}`, { visibilityState: 2 });
+    // 4. Paid bill, USD
+    const bPaid = await addBill({
+      vendorSourceId: vPaper.sourceId,
+      billNumber: "P-PAID",
+      issueDate: shift(-20),
+      dueDate: shift(-5),
+      currencyCode: "USD",
+      lines: [{ description: "Labels", amount: 75 }],
+    });
+    await app.request("POST", "/api/resources/billPayments", {
+      billSourceId: bPaid,
+      amount: 75,
+      date: shift(-4),
+      type: "Check",
+    });
+    // 5. Draft bill, USD
+    const bDraft = await addBill({
+      vendorSourceId: vPaper.sourceId,
+      billNumber: "P-DRAFT",
+      issueDate: shift(-2),
+      dueDate: shift(-1),
+      currencyCode: "USD",
+      status: "draft",
+      lines: [{ description: "Draft order", amount: 90 }],
+    });
+    // 6. Future-dated bill (issued tomorrow), USD
+    const bFuture = await addBill({
+      vendorSourceId: vPaper.sourceId,
+      billNumber: "P-FUT",
+      issueDate: shift(1),
+      dueDate: shift(30),
+      currencyCode: "USD",
+      lines: [{ description: "Future", amount: 60 }],
+    });
+    // 7. CAD bill for Example Fiber, 100 days overdue (91+)
+    const bCad = await addBill({
+      vendorSourceId: vFiber.sourceId,
+      billNumber: "F-CAD",
+      issueDate: shift(-120),
+      dueDate: shift(-100),
+      currencyCode: "CAD",
+      lines: [{ description: "Transit", amount: 400 }],
+    });
+
+    const ids = async (qs: string) =>
+      (
+        (await app.request("GET", `/api/bills/list?${qs}`)).json.data.rows as Array<{
+          sourceId: string;
+        }>
+      )
+        .map((r) => r.sourceId)
+        .sort();
+
+    const first = (await app.request("GET", "/api/bills/list?limit=1")).json.data;
+    expect(first.currencies).toEqual(["CAD", "USD"]);
+
+    // vendor + status=unpaid + currency + to=today matches unpaid, partial, and archived owed (not paid, draft, future, other vendor/currency).
+    expect(await ids(`vendor=${vPaper.sourceId}&status=unpaid&currency=USD&to=${today}`)).toEqual(
+      [bArchived, bCurrent, bPartial].sort(),
+    );
+
+    // status=overdue excludes current, paid, draft.
+    expect(await ids(`vendor=${vPaper.sourceId}&status=overdue&currency=USD&to=${today}`)).toEqual(
+      [bArchived, bPartial].sort(),
+    );
+
+    // status=partial, paid, draft match their exact stored statuses.
+    expect(await ids(`vendor=${vPaper.sourceId}&status=partial`)).toEqual([bPartial]);
+    expect(await ids(`vendor=${vPaper.sourceId}&status=paid`)).toEqual([bPaid]);
+    expect(await ids(`vendor=${vPaper.sourceId}&status=draft`)).toEqual([bDraft]);
+
+    // aging buckets
+    expect(await ids(`vendor=${vPaper.sourceId}&aging=1-30&currency=USD&to=${today}`)).toEqual([
+      bPartial,
+    ]);
+    expect(await ids(`vendor=${vPaper.sourceId}&aging=31-60&currency=USD&to=${today}`)).toEqual([
+      bArchived,
+    ]);
+    expect(await ids(`vendor=${vPaper.sourceId}&aging=61-90&currency=USD&to=${today}`)).toEqual([]);
+    expect(await ids(`vendor=${vFiber.sourceId}&aging=91%2B&currency=CAD&to=${today}`)).toEqual([
+      bCad,
+    ]);
+
+    // Issue date range (from/to)
+    expect(
+      await ids(
+        `vendor=${vPaper.sourceId}&status=unpaid&currency=USD&from=${shift(-60)}&to=${shift(-31)}`,
+      ),
+    ).toEqual([bPartial]);
+    expect(await ids(`vendor=${vPaper.sourceId}&from=${shift(1)}`)).toEqual([bFuture]);
+
+    // Calendar-day comparison when issueDate is stored as an ISO timestamp (matching #992 review).
+    const tsRows = [
+      {
+        sourceId: "ts-1",
+        vendorSourceId: "v1",
+        vendorName: "Paper & Co.",
+        billNumber: "B-TS",
+        notes: "",
+        status: "unpaid",
+        amount: "100.00",
+        outstandingMills: 100000,
+        currencyCode: "USD",
+        issueDate: "2026-11-19T14:30:00Z",
+        dueDate: "2026-12-19",
+        visibilityState: 0,
+      },
+      {
+        sourceId: "no-date",
+        vendorSourceId: "v1",
+        vendorName: "Paper & Co.",
+        billNumber: "B-ND",
+        notes: "",
+        status: "unpaid",
+        amount: "50.00",
+        outstandingMills: 50000,
+        currencyCode: "USD",
+        issueDate: null,
+        dueDate: null,
+        visibilityState: 0,
+      },
+    ];
+    expect(
+      filterBillList(tsRows, {
+        vendor: "v1",
+        status: "unpaid",
+        from: "2026-11-19",
+        to: "2026-11-19",
+        today: "2026-12-20",
+        defaultCurrency: "USD",
+      }).map((r) => r.sourceId),
+    ).toEqual(["ts-1"]);
+    // Dateless bills do not slip through a `to` bound.
+    expect(
+      filterBillList(tsRows, {
+        to: "2026-12-20",
+        today: "2026-12-20",
+        defaultCurrency: "USD",
+      }).map((r) => r.sourceId),
+    ).toEqual(["ts-1"]);
   });
 });

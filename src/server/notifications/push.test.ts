@@ -77,7 +77,11 @@ async function setup(opts: { status?: number } = {}) {
           amount_total: cents,
           currency: "usd",
           payment_intent: `pi_${id}`,
-          metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceId },
+          metadata: {
+            freshbos_kind: "invoice",
+            freshbos_business: "primary",
+            invoice_source_id: invoiceId,
+          },
         },
       },
     });
@@ -229,5 +233,184 @@ describe("owner notification events as push", () => {
     await s.deliver();
     expect(s.queued()[0]).toMatchObject({ status: "pending", attempts: 1 });
     expect(s.queued()[0].lastError).toContain("503");
+  });
+});
+
+describe("push subscription lifecycle", () => {
+  it("removes the browser's push subscription on sign-out and leaves other devices alone", async () => {
+    const s = await setup();
+    const device1 = "https://fcm.googleapis.com/fcm/send/device-1";
+    const device2 = "https://updates.push.services.mozilla.com/wpush/v2/device-2";
+    expect((await s.subscribe(device1)).status).toBe(200);
+    expect((await s.subscribe(device2)).status).toBe(200);
+
+    // An unauthenticated logout with someone else's endpoint does not touch their subscription.
+    const ownerCookie = s.t.getCookie();
+    s.t.setCookie("");
+    expect((await s.t.request("POST", "/api/auth/logout", { pushEndpoint: device1 })).status).toBe(
+      200,
+    );
+    expect(s.t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(2);
+
+    // Signing out with device-1 removes only device-1.
+    s.t.setCookie(ownerCookie);
+    const out = await s.t.request("POST", "/api/auth/logout", { pushEndpoint: device1 });
+    expect(out.status).toBe(200);
+    expect(out.json).toEqual({ ok: true, authenticated: false });
+    const remaining = s.t.db.select().from(schema.pushSubscriptions).all();
+    expect(remaining.map((r) => r.endpoint)).toEqual([device2]);
+
+    // Subsequent owner event queues only for device-2.
+    await s.paidOnline(s.invoice(100), 4000);
+    expect(s.queued()).toHaveLength(1);
+    expect(s.queued()[0].subscriptionId).toBe(remaining[0].id);
+
+    // Signing in again and signing out with device-2 removes the last device, so no pushes queue.
+    expect(
+      (
+        await s.t.request("POST", "/api/auth/login", {
+          identifier: TEST_OWNER.email,
+          password: TEST_OWNER.password,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await s.t.request("POST", "/api/auth/logout", { pushEndpoint: device2 })).status).toBe(
+      200,
+    );
+    expect(s.t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(0);
+    await s.paidOnline(s.invoice(100), 4000, "cs_2");
+    expect(s.queued()).toHaveLength(0);
+  });
+
+  it("clears push subscriptions when a team member is archived, suspended or deleted", async () => {
+    for (const action of ["archive", "suspend", "delete"] as const) {
+      const s = await setup();
+      const ownerCookie = s.t.getCookie();
+      const invited = await s.t.request("POST", "/api/team-members", {
+        firstName: "Sam",
+        lastName: "Example",
+        email: "sam@example.com",
+        role: "admin",
+      });
+      expect(invited.status).toBe(201);
+      const memberId = invited.json.data.userSourceId as string;
+      const token = new URL(invited.json.inviteUrl as string).searchParams.get("reset")!;
+      s.t.setCookie("");
+      expect(
+        (
+          await s.t.request("POST", "/api/auth/reset-password", {
+            token,
+            password: "SamsPassword123!",
+          })
+        ).status,
+      ).toBe(200);
+
+      const endpoint = `https://fcm.googleapis.com/fcm/send/sam-${action}`;
+      expect((await s.subscribe(endpoint)).status).toBe(200);
+      expect(s.t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(1);
+
+      s.t.setCookie(ownerCookie);
+      if (action === "delete") {
+        expect((await s.t.request("DELETE", `/api/team-members/${memberId}`)).status).toBe(200);
+      } else {
+        expect(
+          (
+            await s.t.request("PUT", `/api/team-members/${memberId}`, {
+              status: action === "archive" ? "Archived" : "Suspended",
+              ...(action === "archive" ? { visibilityState: 1 } : {}),
+            })
+          ).status,
+        ).toBe(200);
+      }
+      expect(s.t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(0);
+
+      // Restoring/undeleting does not resume old device pushes.
+      expect(
+        (
+          await s.t.request("PUT", `/api/team-members/${memberId}`, {
+            status: "Active",
+            visibilityState: 0,
+          })
+        ).status,
+      ).toBe(200);
+      await s.paidOnline(s.invoice(100), 4000, `cs_${action}`);
+      expect(s.queued()).toHaveLength(0);
+    }
+  });
+
+  it("clears push subscriptions on password reset, change-password, profile password update, and admin set-password", async () => {
+    const adminToken = "test-admin-seed-token";
+    const t = createTestApp({}, { adminToken });
+    apps.push(t);
+    expect(
+      (await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER }))
+        .status,
+    ).toBe(200);
+
+    const addSub = async (label: string) =>
+      t.request("POST", "/api/auth/push", {
+        endpoint: `https://fcm.googleapis.com/fcm/send/${label}`,
+        keys: await deviceKeys(),
+        deviceLabel: label,
+      });
+
+    // reset-password clears push subscriptions.
+    expect((await addSub("reset-pw")).status).toBe(200);
+    expect(t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(1);
+    const ownerId = (
+      t.sqlite.prepare("SELECT source_id FROM users WHERE email = ?").get(TEST_OWNER.email) as {
+        source_id: string;
+      }
+    ).source_id;
+    const { token: resetToken } = await t.world.directory.client.createUserToken(ownerId, "reset");
+    const pw1 = "reset-password-zero-000";
+    expect(
+      (await t.request("POST", "/api/auth/reset-password", { token: resetToken, password: pw1 }))
+        .status,
+    ).toBe(200);
+    expect(t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(0);
+
+    // change-password clears push subscriptions.
+    expect((await addSub("change-pw")).status).toBe(200);
+    expect(t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(1);
+    const pw2 = "updated-password-one-123";
+    expect(
+      (
+        await t.request("POST", "/api/auth/change-password", {
+          currentPassword: pw1,
+          newPassword: pw2,
+        })
+      ).status,
+    ).toBe(200);
+    expect(t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(0);
+
+    // profile password update clears push subscriptions.
+    expect((await addSub("profile-pw")).status).toBe(200);
+    expect(t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(1);
+    const pw3 = "updated-password-two-456";
+    expect(
+      (
+        await t.request("PUT", "/api/auth/profile", {
+          currentPassword: pw2,
+          newPassword: pw3,
+        })
+      ).status,
+    ).toBe(200);
+    expect(t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(0);
+
+    // admin set-password clears push subscriptions.
+    expect((await addSub("admin-pw")).status).toBe(200);
+    expect(t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(1);
+    expect(
+      (
+        await t.request(
+          "POST",
+          "/api/admin/set-password",
+          { identifier: TEST_OWNER.email, password: "updated-password-three-789" },
+          { Authorization: `Bearer ${adminToken}` },
+        )
+      ).status,
+    ).toBe(200);
+    expect(t.db.select().from(schema.pushSubscriptions).all()).toHaveLength(0);
   });
 });

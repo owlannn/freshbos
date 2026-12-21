@@ -29,6 +29,45 @@ export const DEFAULT_DOCUMENT_BRAND: DocumentBrand = {
   showTaxNumber: true,
 };
 
+/** Accent swatches shared by Settings → Brand Appearance and the document editor style panel. */
+export const DOCUMENT_ACCENT_SWATCHES: readonly string[] = [
+  DEFAULT_DOCUMENT_BRAND.accentColor,
+  "#0075dd",
+  "#592888",
+  "#18294a",
+  "#36a902",
+  "#0d9488",
+  "#e11d48",
+  "#d97706",
+  "#111827",
+];
+
+export const DOCUMENT_HEX_COLOR_ERROR = "Use a 6-digit hex color, e.g. #0075dd";
+
+export const DOCUMENT_TEMPLATE_OPTIONS: ReadonlyArray<{
+  value: DocumentTemplate;
+  label: string;
+}> = [
+  { value: "modern", label: "Modern" },
+  { value: "classic", label: "Classic" },
+  { value: "simple", label: "Simple" },
+];
+
+/**
+ * Shared font choices for Settings → Brand Appearance and the document editor style panel.
+ * Each label names the actual font family and avoids the old "Classic" collision (where Brand
+ * meant Georgia serif and the editor meant Trebuchet MS).
+ */
+export const DOCUMENT_FONT_OPTIONS: ReadonlyArray<{
+  value: DocumentFont;
+  label: string;
+}> = [
+  { value: "sans", label: "Sans (Helvetica / System)" },
+  { value: "serif", label: "Serif (Georgia / Times)" },
+  { value: "classic", label: "Trebuchet MS (Sans)" },
+  { value: "mono", label: "Monospace (Courier / System)" },
+];
+
 const HEX = /^#[0-9a-f]{6}$/i;
 const FONTS: readonly DocumentFont[] = ["sans", "serif", "classic", "mono"];
 const TEMPLATES: readonly DocumentTemplate[] = ["modern", "classic", "simple"];
@@ -115,6 +154,38 @@ export function resolveDocumentStyle(
     showLogo: brand.showLogo,
     showTaxNumber: brand.showTaxNumber,
   };
+}
+
+/**
+ * Merges a document style update into an existing rawJson object. When a legacy document without
+ * `styleOverride` is first given an explicit override (such as changing only Template Style),
+ * drop the old ignored editor defaults (#1e293b, "sans", templateStyle) so setting
+ * `styleOverride: true` does not freeze fields the user did not change.
+ */
+export function documentStyleForUpdate(
+  prevRaw: Record<string, unknown>,
+  style: {
+    accentColor?: string;
+    fontFamily?: string;
+    templateStyle?: string;
+    styleOverride?: boolean;
+  },
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...prevRaw };
+  if (style.styleOverride === true && prevRaw.styleOverride !== true) {
+    const prevAccent = String(prevRaw.accentColor ?? "").trim();
+    if (!style.accentColor && prevAccent.toLowerCase() === LEGACY_DEFAULT_ACCENT) {
+      delete next.accentColor;
+    }
+    const prevFont = documentFontFrom(prevRaw.fontFamily);
+    if (!style.fontFamily && prevFont === "sans") {
+      delete next.fontFamily;
+    }
+    if (!style.templateStyle) {
+      delete next.templateStyle;
+    }
+  }
+  return { ...next, ...style };
 }
 
 /** CSS font stack for a document font. */

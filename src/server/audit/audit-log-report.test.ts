@@ -57,7 +57,7 @@ describe("Audit Log report", () => {
       .run();
 
     const report = runReport(app.db, "audit-log", ALL_TIME);
-    const rows = report.rows.map((r) => ({ at: r.label, action: r.cells[0], actor: r.cells[2] }));
+    const rows = report.rows.map((r) => ({ at: r.label, action: r.cells[5], actor: r.cells[3] }));
 
     // One format: local "YYYY-MM-DD HH:MM", no seconds.
     for (const r of rows) expect(r.at).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
@@ -121,7 +121,7 @@ describe("Audit Log report", () => {
     for (let page = 0; page < 10; page++) {
       const report = runReport(app.db, "audit-log", { ...day, cursor });
       subtitles.push(report.subtitle ?? "");
-      for (const r of report.rows) seen.push(String(r.cells[3]));
+      for (const r of report.rows) seen.push(String(r.cells[4]));
       cursor = report.nextCursor;
       if (!cursor) break;
     }
@@ -144,7 +144,7 @@ describe("Audit Log report", () => {
     );
     expect(second.status).toBe(200);
     expect(second.json.rows).toHaveLength(AUDIT_LOG_MAX_ROWS);
-    expect(second.json.rows[0].cells[3]).not.toBe(first.json.rows.at(-1).cells[3]);
+    expect(second.json.rows[0].cells[4]).not.toBe(first.json.rows.at(-1).cells[4]);
     // A cursor that isn't one is the first page.
     expect(runReport(app.db, "audit-log", { ...day, cursor: "nonsense" }).rows[0]).toEqual(
       runReport(app.db, "audit-log", day).rows[0],

@@ -10,8 +10,11 @@
  */
 import { eq } from "drizzle-orm";
 import { clients } from "../../db/schema";
+import { checkApiEndpointPermission } from "../services/auth-service";
 import { emailClientSignInLink, normalizeEmail } from "./client-portal";
-import { isRecord } from "./domain-shared";
+import { isRecord, sessionOf } from "./domain-shared";
+import { assertVisible } from "./record-scope";
+import { OpError } from "./types";
 import type { OpContext } from "./types";
 
 /** The body key the project form sends: `true` to email the client when Client Access turns on. */
@@ -19,14 +22,32 @@ export const SEND_CLIENT_INVITE_KEY = "sendClientInvite";
 
 export type ProjectInviteResult =
   | { sent: true; email: string }
-  | { sent: false; reason: "no_email" | "failed"; message: string };
+  | { sent: false; reason: "no_email" | "rate_limited" | "failed"; message: string };
+
+/**
+ * Requires the same permission as `POST /api/clients/:id/portal-invite` (owners and admins with
+ * Clients access) before sending a client portal sign-in link from a project save.
+ */
+export function assertCanSendProjectInvite(ctx: OpContext): void {
+  const auth = sessionOf(ctx);
+  const perm = checkApiEndpointPermission(
+    "POST",
+    "/api/clients/client/portal-invite",
+    auth.member.permissions,
+  );
+  if (!perm.allowed || (auth.member.role !== "owner" && auth.member.role !== "admin")) {
+    throw new OpError(403, perm.reason || "Only owners and admins can send portal invites");
+  }
+}
 
 /** Takes the "email the client" flag out of a project body (it isn't a project field). */
-export function takeSendClientInvite(body: Record<string, unknown>): boolean {
+export function takeSendClientInvite(body: Record<string, unknown>, ctx?: OpContext): boolean {
   const value = body[SEND_CLIENT_INVITE_KEY] ?? body.send_client_invite;
   delete body[SEND_CLIENT_INVITE_KEY];
   delete body.send_client_invite;
-  return value === true || value === "true";
+  const requested = value === true || value === "true";
+  if (requested && ctx) assertCanSendProjectInvite(ctx);
+  return requested;
 }
 
 type ProjectLike = {
@@ -54,11 +75,13 @@ export async function sendProjectInvite(
   ctx: OpContext,
   project: ProjectLike,
 ): Promise<ProjectInviteResult | null> {
+  assertCanSendProjectInvite(ctx);
   const projectSourceId = typeof project.sourceId === "string" ? project.sourceId : "";
   const clientSourceId = typeof project.clientSourceId === "string" ? project.clientSourceId : "";
   if (!projectSourceId || !clientSourceId || !project.clientAccess || project.internal) return null;
   const client = ctx.db.select().from(clients).where(eq(clients.sourceId, clientSourceId)).get();
   if (!client || Number(client.visibilityState ?? 0) === 1) return null;
+  assertVisible(ctx, "clients", client);
   if (!normalizeEmail(client.email))
     return {
       sent: false,
@@ -81,6 +104,9 @@ export async function sendProjectInvite(
     });
     return { sent: true, email };
   } catch (err) {
+    if (err instanceof OpError && err.status === 429) {
+      return { sent: false, reason: "rate_limited", message: err.message };
+    }
     const message = err instanceof Error ? err.message : String(err);
     return { sent: false, reason: "failed", message };
   }

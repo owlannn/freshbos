@@ -10,6 +10,14 @@ import { startErrorTracking } from "../client/lib/error-tracking";
 import { registerServiceWorker } from "../client/lib/pwa";
 import { clearLegacyAuthStorage } from "../client/lib/session";
 import { installTabBusiness } from "../client/lib/tab-business";
+import {
+  DARK_THEME_COLOR,
+  LIGHT_THEME_COLOR,
+  THEME_INIT_SCRIPT,
+  applyThemePreference,
+  getThemePreference,
+  metaContentForPreference,
+} from "../client/lib/theme";
 import appCss from "../client/styles.css?url";
 import { APP_NAME } from "../shared/app-info";
 
@@ -17,6 +25,7 @@ import { APP_NAME } from "../shared/app-info";
 if (typeof window !== "undefined") clearLegacyAuthStorage();
 // Several businesses (#290): each tab keeps the business it shows and names it in API requests.
 if (typeof window !== "undefined") installTabBusiness();
+if (typeof window !== "undefined") applyThemePreference(getThemePreference());
 // Installable app and push notifications: the service worker caches the app shell only.
 if (typeof window !== "undefined") registerServiceWorker();
 // Optional Sentry error tracking: loads only when the operator set SENTRY_DSN (docs/configuration.md).
@@ -33,7 +42,8 @@ export const Route = createRootRoute({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1.0" },
-      { name: "theme-color", content: "#0067c0" },
+      { name: "theme-color", content: LIGHT_THEME_COLOR, media: "(prefers-color-scheme: light)" },
+      { name: "theme-color", content: DARK_THEME_COLOR, media: "(prefers-color-scheme: dark)" },
       // Installed app (PWA): public/manifest.webmanifest, public/sw.js.
       { name: "mobile-web-app-capable", content: "yes" },
       { name: "apple-mobile-web-app-capable", content: "yes" },
@@ -47,6 +57,7 @@ export const Route = createRootRoute({
       { rel: "apple-touch-icon", href: "/icons/apple-touch-icon.png" },
       { rel: "stylesheet", href: appCss },
     ],
+    scripts: [{ children: THEME_INIT_SCRIPT }],
   }),
   shellComponent: RootDocument,
   component: RootComponent,
@@ -58,6 +69,7 @@ function RootDocument({ children }: { children: ReactNode }) {
   return (
     <html lang="en">
       <head>
+        <meta name="color-scheme" content={metaContentForPreference(getThemePreference())} />
         <HeadContent />
       </head>
       <body>

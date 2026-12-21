@@ -1,0 +1,135 @@
+{
+  "announcements": [],
+  "advisories": [
+    {
+      "ghsaId": "GHSA-rv3c-q4m8-qrxm",
+      "severity": "high",
+      "fixedVersion": "0.8.14"
+    },
+    {
+      "ghsaId": "GHSA-8h89-5gv6-2vq2",
+      "severity": "low",
+      "fixedVersion": "0.8.10"
+    },
+    {
+      "ghsaId": "GHSA-gvc5-695x-v3wm",
+      "severity": "low",
+      "fixedVersion": "0.8.10"
+    },
+    {
+      "ghsaId": "GHSA-mgf6-6h5j-f52c",
+      "severity": "high",
+      "fixedVersion": "0.8.10"
+    },
+    {
+      "ghsaId": "GHSA-3hc6-2v9q-v7h8",
+      "severity": "high",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-448p-v5cg-8f79",
+      "severity": "medium",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-47qh-r4qf-3874",
+      "severity": "medium",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-85fp-qvwf-7wc7",
+      "severity": "medium",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-fcpf-9pcg-6f5m",
+      "severity": "medium",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-g6x4-6jh5-7hmr",
+      "severity": "medium",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-j23v-f8f6-369h",
+      "severity": "high",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-q6h9-7h53-63gf",
+      "severity": "medium",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-rg84-h6gc-j92r",
+      "severity": "high",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-vx75-362x-7cmx",
+      "severity": "medium",
+      "fixedVersion": "0.8.8"
+    },
+    {
+      "ghsaId": "GHSA-2qmm-j6x5-87c9",
+      "severity": "medium",
+      "fixedVersion": "0.8.7"
+    },
+    {
+      "ghsaId": "GHSA-7mq9-h34f-wv5v",
+      "severity": "low",
+      "fixedVersion": "0.8.7"
+    },
+    {
+      "ghsaId": "GHSA-c8rp-p45q-h5v3",
+      "severity": "low",
+      "fixedVersion": "0.8.7"
+    },
+    {
+      "ghsaId": "GHSA-fp8m-qmjp-8wp4",
+      "severity": "medium",
+      "fixedVersion": "0.8.7"
+    },
+    {
+      "ghsaId": "GHSA-gchf-m9jx-wfm3",
+      "severity": "medium",
+      "fixedVersion": "0.8.7"
+    },
+    {
+      "ghsaId": "GHSA-hh5g-r2ff-j7r8",
+      "severity": "low",
+      "fixedVersion": "0.8.7"
+    },
+    {
+      "ghsaId": "GHSA-mq56-2pqv-3f9x",
+      "severity": "low",
+      "fixedVersion": "0.8.7"
+    },
+    {
+      "ghsaId": "GHSA-vrqq-8r6c-h7r8",
+      "severity": "medium",
+      "fixedVersion": "0.8.7"
+    },
+    {
+      "ghsaId": "GHSA-8qrm-755v-2wjj",
+      "severity": "low",
+      "fixedVersion": "0.8.6"
+    },
+    {
+      "ghsaId": "GHSA-5fm4-hqph-j2c4",
+      "severity": "high",
+      "fixedVersion": "0.8.0"
+    },
+    {
+      "ghsaId": "GHSA-rxqg-mpf4-28q4",
+      "severity": "critical",
+      "fixedVersion": "0.8.0"
+    },
+    {
+      "ghsaId": "GHSA-4r89-5ff5-5c3w",
+      "severity": "medium",
+      "fixedVersion": "0.7.4"
+    }
+  ]
+}

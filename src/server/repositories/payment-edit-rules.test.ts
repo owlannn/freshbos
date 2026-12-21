@@ -23,11 +23,16 @@ afterEach(() => {
 
 const any = (v: unknown) => v as Record<string, any>;
 
-function setup() {
+function setup(currencyCode = "USD") {
   t = createTestApp();
   t.db
     .insert(schema.businessSettings)
-    .values({ businessSourceId: "b1", companyName: "Acme Inc.", baseCurrency: "USD", rawJson: {} })
+    .values({
+      businessSourceId: "b1",
+      companyName: "Acme Inc.",
+      baseCurrency: currencyCode,
+      rawJson: {},
+    })
     .run();
   const db = t.db;
   const client = any(
@@ -176,8 +181,8 @@ describe("payment amounts", () => {
 });
 
 describe("applying a credit", () => {
-  function withCredit() {
-    const ctx = setup();
+  function withCredit(currency = "USD", total = 60) {
+    const ctx = setup(currency);
     const credit = any(
       createTypedResource(ctx.db, "creditNotes", {
         clientSourceId: ctx.client.sourceId,
@@ -186,9 +191,61 @@ describe("applying a credit", () => {
         lines: [{ name: "Credit", qty: 1, unitCost: 50 }],
       }),
     );
-    const inv = ctx.newInvoice(60);
+    const inv = ctx.newInvoice(total);
     return { ...ctx, credit, inv };
   }
+
+  it("can spend exactly the last 30 cents after a refund", async () => {
+    const { db, credit, inv } = withCredit();
+    await executeResourceAction(db, "creditNotes", credit.sourceId, "refund_credit", {
+      amount: "39.70",
+      date: "2024-03-02",
+    });
+    const { payment } = any(
+      await executeResourceAction(db, "invoices", inv.sourceId, "apply_credit", {
+        creditNoteSourceId: credit.sourceId,
+        amount: "10.00",
+      }),
+    );
+    expect(
+      any(updateTypedResource(db, "payments", payment.sourceId, { amount: "10.30" })).amount,
+    ).toBe("10.30");
+    expect(any(getResource(db, "creditNotes", credit.sourceId)).remainingAmount).toBe("0.00");
+  });
+
+  it("counts refunds even if the cached remaining credit is stale", async () => {
+    const { db, credit, inv } = withCredit();
+    const { payment } = any(
+      await executeResourceAction(db, "invoices", inv.sourceId, "apply_credit", {
+        creditNoteSourceId: credit.sourceId,
+        amount: "10.00",
+      }),
+    );
+    await executeResourceAction(db, "creditNotes", credit.sourceId, "refund_credit", {
+      amount: "39.70",
+      date: "2024-03-02",
+    });
+    db.update(schema.creditNotes).set({ remainingAmount: "40.00" }).run();
+    expect(() =>
+      updateTypedResource(db, "payments", payment.sourceId, { amount: "10.31" }),
+    ).toThrow("The credit only has 0.30 remaining");
+    expect(invoice(db, inv.sourceId).paidAmount).toBe("10.00");
+  });
+
+  it("rejects an increase one fils over the invoice balance", async () => {
+    const { db, credit, inv } = withCredit("KWD", 10.005);
+    const { payment } = any(
+      await executeResourceAction(db, "invoices", inv.sourceId, "apply_credit", {
+        creditNoteSourceId: credit.sourceId,
+        amount: "10.000",
+      }),
+    );
+    expect(() =>
+      updateTypedResource(db, "payments", payment.sourceId, { amount: "10.006" }),
+    ).toThrow("The invoice only has 0.005 outstanding");
+    updateTypedResource(db, "payments", payment.sourceId, { amount: "10.005" });
+    expect(invoice(db, inv.sourceId).outstanding).toBe("0.000");
+  });
 
   it("applies once when the same request is sent twice (a double click)", async () => {
     const { db, credit, inv } = withCredit();

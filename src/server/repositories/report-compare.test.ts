@@ -97,4 +97,43 @@ describe("mergeComparisonRows", () => {
       ["Net Profit (USD)", 79.9, 39.9, 40, "+100.3%"],
     ]);
   });
+
+  it("interleaves period buckets side by side when bucketCount > 0 (#1003)", () => {
+    const cur = [
+      { label: "Income", cells: ["", "", ""], kind: "section" as const },
+      {
+        label: "Invoice",
+        cells: [100, 200, 300],
+        kind: "line" as const,
+        indentLevel: 1 as const,
+        cellHrefs: ["/q1-cur", "/q2-cur", "/tot-cur"],
+      },
+      { label: "Gross Margin", cells: ["80%", "90%", "86.7%"], badgeCells: true },
+    ];
+    const prev = [
+      { label: "Income", cells: ["", "", ""], kind: "section" as const },
+      {
+        label: "Invoice",
+        cells: [50, 100, 150],
+        kind: "line" as const,
+        indentLevel: 1 as const,
+        cellHrefs: ["/q1-prev", "/q2-prev", "/tot-prev"],
+      },
+      { label: "Gross Margin", cells: ["70%", "75%", "73.3%"], badgeCells: true },
+    ];
+    const out = mergeComparisonRows(cur, prev, 2);
+    expect(out[0].cells).toEqual(["", "", "", "", "", "", "", ""]);
+    expect(out[1].cells).toEqual([100, 50, 200, 100, 300, 150, 150, "+100%"]);
+    expect(out[1].cellHrefs).toEqual([
+      "/q1-cur",
+      "/q1-prev",
+      "/q2-cur",
+      "/q2-prev",
+      "/tot-cur",
+      "/tot-prev",
+      null,
+      null,
+    ]);
+    expect(out[2].cells).toEqual(["80%", "70%", "90%", "75%", "86.7%", "73.3%", "", ""]);
+  });
 });

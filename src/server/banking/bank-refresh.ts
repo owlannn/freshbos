@@ -86,6 +86,8 @@ export async function syncAndTrackHealth(
   deps: { db: DatabaseClient; recordEvent: RecordEvent },
   connectionSourceId: string,
   source: string,
+  /** The broken connections before a reconnect that ran first (default: taken now). */
+  brokenBefore: Connection[] = brokenConnections(deps.db),
 ) {
   const { db } = deps;
   const before = loadConnection(db, connectionSourceId);
@@ -100,6 +102,9 @@ export async function syncAndTrackHealth(
       raw.last_sync_attempt_at = attemptAt;
       patchConnection(db, conn, { status: "connected", raw });
     }
+    // Judged on the rows from before the sync: a SimpleFIN sync rewrites raw_json (dropping
+    // connection_error) for this account and the others on its access URL.
+    recordRestoredConnections(deps, brokenBefore, source);
     return result;
   } catch (err) {
     const conn = loadConnection(db, connectionSourceId);
@@ -115,6 +120,42 @@ export async function syncAndTrackHealth(
     }
     throw err;
   }
+}
+
+const isBroken = (conn: Connection) =>
+  isRecord(conn.rawJson) && isRecord(conn.rawJson.connection_error);
+
+/** The connections that are broken now (a sync failed and they need the owner). */
+export function brokenConnections(db: DatabaseClient): Connection[] {
+  return db.select().from(bankConnections).all().filter(isBroken);
+}
+
+/**
+ * Records `banking.connection_restored` for each connection of `brokenBefore` that isn't broken
+ * any more: after a sync, a new Plaid Link or connecting SimpleFIN again (#976).
+ */
+export function recordRestoredConnections(
+  deps: { db: DatabaseClient; recordEvent: RecordEvent },
+  brokenBefore: Connection[],
+  source: string,
+) {
+  for (const was of brokenBefore) {
+    const now = loadConnection(deps.db, was.sourceId);
+    if (now && !isBroken(now)) recordConnectionRestored(deps, now, source);
+  }
+}
+
+/** Records in the Audit Log that a broken connection works again (#976). */
+export function recordConnectionRestored(
+  deps: { recordEvent: RecordEvent },
+  conn: Pick<Connection, "sourceId" | "institutionName" | "accountName">,
+  source: string,
+) {
+  deps.recordEvent("banking.connection_restored", source, {
+    connectionSourceId: conn.sourceId,
+    institutionName: conn.institutionName,
+    accountName: conn.accountName,
+  });
 }
 
 /**

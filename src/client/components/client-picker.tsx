@@ -228,16 +228,24 @@ export function ClientPicker({
   value,
   placeholder = "Select a client…",
   includeArchived,
+  includeDeleted,
   limit = 20,
   ...rest
 }: PickerProps<PickedClient> & {
   /** Archived clients too (a filter over older records). */
   includeArchived?: boolean;
+  /** Deleted clients too (the Audit Log's Client filter). */
+  includeDeleted?: boolean;
   limit?: number;
 }) {
   const [search, setSearch] = useState({ q: "", open: false });
   const onSearch = useCallback((q: string, open: boolean) => setSearch({ q, open }), []);
-  const found = useClientSearch(search.q, { enabled: search.open, limit, includeArchived });
+  const found = useClientSearch(search.q, {
+    enabled: search.open,
+    limit,
+    includeArchived,
+    includeDeleted,
+  });
   const chosen = usePickedClient(
     value && !(rest.options ?? []).some((o) => o.value === value) ? value : undefined,
   );

@@ -15,6 +15,8 @@ import { Loading } from "../components/ui";
 import { PortalShell } from "./public-portal";
 import {
   businessToCompany,
+  clientPortalHref,
+  withPageBusiness,
   PublicFetchError,
   publicGet,
   publicPost,
@@ -78,27 +80,32 @@ function fmtDate(locale: string, iso: string | null | undefined): string {
 export function AgreementSignPage() {
   const { token = "" } = useParams({ strict: false }) as { token?: string };
   return (
-    <AgreementSigning url={token ? `/api/public/agreements/${encodeURIComponent(token)}` : ""} />
+    <AgreementSigning
+      key={token}
+      url={token ? `/api/public/agreements/${encodeURIComponent(token)}` : ""}
+    />
   );
 }
 
 /** An agreement in the client portal (/portal/agreements/:agreementId). */
 export function PortalAgreementPage() {
   const { agreementId = "" } = useParams({ strict: false }) as { agreementId?: string };
+  const portal = clientPortalHref();
   return (
     <AgreementSigning
-      portal
+      key={`${portal}:${agreementId}`}
+      portal={portal}
       url={agreementId ? `/api/portal/agreements/${encodeURIComponent(agreementId)}` : ""}
     />
   );
 }
 
 /** The agreement behind `url` (its API: GET, /viewed, /sign, /decline, /pdf). */
-function AgreementSigning({ url, portal = false }: { url: string; portal?: boolean }) {
+function AgreementSigning({ url, portal }: { url: string; portal?: string }) {
   const qc = useQueryClient();
   const q = useQuery({
     enabled: Boolean(url),
-    queryKey: ["public-agreement", url],
+    queryKey: ["public-agreement", url, portal],
     queryFn: () => publicGet<{ data: PublicAgreement }>(url).then((r) => r.data),
     retry: false,
     // Always asked afresh, never kept after leaving the page: a signer's status changes, and a
@@ -106,10 +113,15 @@ function AgreementSigning({ url, portal = false }: { url: string; portal?: boole
     staleTime: 0,
     gcTime: 0,
   });
+  const signIn = q.error instanceof PublicFetchError && q.error.status === 401 ? portal : undefined;
+  useEffect(() => {
+    if (signIn) window.location.replace(signIn);
+  }, [signIn]);
+
   // In the portal, the session says the client's language and the business, for the error page.
   const session = useQuery({
-    enabled: portal && q.isError,
-    queryKey: ["portal-session"],
+    enabled: !!portal && q.isError && !signIn,
+    queryKey: ["portal-session", portal],
     queryFn: () =>
       publicGet<{ business?: Record<string, unknown>; documentLocale?: { language?: string } }>(
         "/api/portal/session",
@@ -163,20 +175,16 @@ function AgreementSigning({ url, portal = false }: { url: string; portal?: boole
   }, [language]);
 
   useEffect(() => {
-    const name = data?.you?.name;
-    if (name && !signature.text) setSignature((s) => (s.text ? s : { ...s, text: name }));
-    if (data && !viewed.current && data.you?.canSign) {
+    if (!viewed.current && data?.you?.canSign) {
       viewed.current = true;
+      const name = data.you.name;
+      if (name) setSignature((s) => ({ ...s, text: name }));
       void publicPost(`${url}/viewed`, {});
     }
-  }, [data, signature.text, url]);
+  }, [data, url]);
 
+  if (signIn) return <Loading />;
   if (!url || q.isError) {
-    // The portal session ended: back to the sign-in page.
-    if (portal && q.error instanceof PublicFetchError && q.error.status === 401) {
-      window.location.assign("/portal");
-      return <Loading />;
-    }
     const notFound = q.error instanceof PublicFetchError && q.error.status === 404;
     // In the portal, the page is in the signed-in client's language, under the business's name.
     const language = portal ? session.data?.documentLocale?.language : undefined;
@@ -195,7 +203,7 @@ function AgreementSigning({ url, portal = false }: { url: string; portal?: boole
             {notFound || !url ? en("notFound") : en("signError")}
           </h1>
           {portal ? (
-            <a className="btn" href="/portal">
+            <a className="btn" href={portal}>
               {documentTranslator(language ?? "en")("backToAccount")}
             </a>
           ) : (
@@ -341,13 +349,13 @@ function AgreementSigning({ url, portal = false }: { url: string; portal?: boole
       actions={
         <>
           {portal ? (
-            <a className="btn" href="/portal">
+            <a className="btn" href={portal}>
               {dt("backToAccount")}
             </a>
           ) : null}
           {/* The portal offers the signed PDF only. */}
           {!portal || status === "completed" ? (
-            <a className="btn" href={`${url}/pdf`}>
+            <a className="btn" href={withPageBusiness(`${url}/pdf`)}>
               {status === "completed" ? t("downloadSigned") : t("downloadPdf")}
             </a>
           ) : null}
@@ -390,7 +398,7 @@ function AgreementSigning({ url, portal = false }: { url: string; portal?: boole
           </div>
           <RichTextView
             html={agreement.contentHtml}
-            imageSrc={(fileId) => `${url}/images/${encodeURIComponent(fileId)}`}
+            imageSrc={(fileId) => withPageBusiness(`${url}/images/${encodeURIComponent(fileId)}`)}
           />
         </article>
 
@@ -462,7 +470,7 @@ function AgreementSigning({ url, portal = false }: { url: string; portal?: boole
               <div
                 id="sign-error"
                 role="alert"
-                style={{ color: "#b91c1c", marginTop: 10, fontSize: 13.5 }}
+                style={{ color: "var(--danger-text)", marginTop: 10, fontSize: 13.5 }}
               >
                 {error}
               </div>

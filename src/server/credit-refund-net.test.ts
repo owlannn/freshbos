@@ -62,7 +62,7 @@ function cycle() {
   return {
     combined: cashIncome(dec),
     sum: cashIncome(nov) + cashIncome(dec, dec),
-    tax: card(report("tax-summary", dec, "cash"), "Taxes Billed (Sales)"),
+    tax: card(report("tax-summary", dec, "cash"), "Taxes Collected (Sales)"),
     accrual: card(report("profit-loss", dec), "Total Income"),
     cash: balance(dec, "Cash"),
     credit: balance(dec, "Client Credits"),
@@ -217,7 +217,7 @@ it("refunding a customer's excess payment isn't income, even with tax on the inv
   await refund(over!.sourceId, 20, dec);
   expect(cashIncome(nov)).toBe(10000);
   expect(cashIncome(dec, dec)).toBe(0);
-  expect(card(report("tax-summary", dec, "cash"), "Taxes Billed (Sales)")).toBe(500);
+  expect(card(report("tax-summary", dec, "cash"), "Taxes Collected (Sales)")).toBe(500);
   expect(balance(dec, "Client Credits")).toBe(0);
   expect(balance(dec, "Cash")).toBe(10500);
 });

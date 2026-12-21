@@ -10,6 +10,7 @@ import { useToast } from "../../components/toast";
 import { money } from "../../lib/format";
 import { projectServiceBudgets } from "../../../shared/project-settings";
 import { checkedHourlyRate } from "../../../shared/money";
+import { invalidateFinancialViews } from "../../lib/api";
 import type { GenericRow } from "../../lib/api";
 import { stopForRefusedAmount } from "../../lib/refused-amount";
 
@@ -219,6 +220,7 @@ export function ProjectTeamRatesModal({
       qc.invalidateQueries({ queryKey: ["resource", "projects"] }),
       qc.invalidateQueries({ queryKey: ["resources", "projects"] }),
       qc.invalidateQueries({ queryKey: ["resources", "timeEntries"] }),
+      invalidateFinancialViews(qc),
     ]);
     toast("Team rates saved for this project", "success");
     onClose();
@@ -300,7 +302,7 @@ export function ProjectTeamRatesModal({
                       {r.billableCurrencyMismatch && !v.billable.trim() ? (
                         <div
                           role="alert"
-                          style={{ fontSize: 12, marginTop: 4, color: "var(--danger, #b91c1c)" }}
+                          style={{ fontSize: 12, marginTop: 4, color: "var(--danger)" }}
                         >
                           {money(r.billableRate ?? r.profileBillableRate, r.billableCurrency)}{" "}
                           isn&apos;t used: this project bills in {billCurrency}, and rates

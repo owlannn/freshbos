@@ -136,16 +136,19 @@ describe("settings validation", () => {
   it("rejects values that aren't Stripe keys, and accepts real-looking ones", async () => {
     await setupOwner();
     const bad = await t!.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripe: true,
       stripeSecretKey: "not-a-stripe-key",
     });
     expect(bad.status).toBe(400);
     expect(bad.json.error).toMatch(/sk_live_ or sk_test_/);
     const publishable = await t!.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripeSecretKey: "pk_test_abcdef123456",
     });
     expect(publishable.status).toBe(400);
     const badHook = await t!.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripeWebhookSecret: "sk_test_abcdef123456",
     });
     expect(badHook.status).toBe(400);
@@ -155,6 +158,7 @@ describe("settings validation", () => {
     );
 
     const ok = await t!.request("PUT", "/api/settings/payments", {
+      password: TEST_OWNER.password,
       stripe: true,
       stripeSecretKey: "sk_test_abcdef123456",
       stripeWebhookSecret: "whsec_abcdef123456",
@@ -163,6 +167,7 @@ describe("settings validation", () => {
     expect(
       (
         await t!.request("PUT", "/api/settings/payments", {
+          password: TEST_OWNER.password,
           stripeSecretKey: "rk_live_abcdef123456",
         })
       ).status,

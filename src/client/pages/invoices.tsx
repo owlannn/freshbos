@@ -47,6 +47,7 @@ import {
   apiSend,
   clientNameMap,
   emailGreetingName,
+  invalidateFinancialViews,
   useCreateResource,
   useDeleteResource,
   useResource,
@@ -182,12 +183,17 @@ import {
   daysBetween,
   daysPastDue,
   formatMoneyWhole,
-  sumByCurrency,
   totalsByCurrency,
 } from "./documents/locale";
 import { exportCsv, parseCsv, readFileText } from "../lib/csv";
 import { defaultCurrency, formatDate, money, moneyWithCode } from "../lib/format";
 import { markInvoicePaid, recordBulkPayment } from "../lib/mark-paid";
+import {
+  invoiceMoreActions,
+  MARK_PAID_METHOD,
+  markPaidConfirmText,
+  markPaidResultToast,
+} from "./documents/invoice-more-actions";
 import { availableCredits, creditLabel, overpaymentCreditFor } from "../lib/credits";
 import {
   AGING_RANGES,
@@ -196,6 +202,7 @@ import {
   templateFilterLabel,
 } from "../lib/invoice-search";
 import { daysOverdue, receivableBalance, summarizeReceivables } from "../../shared/receivables";
+import { recurringMonthlyByCurrency } from "../../shared/recurring-revenue";
 import type { InvoiceBucket, InvoiceListSearch } from "../lib/invoice-search";
 import { DecimalInput } from "../components/decimal-input";
 import { DialogBox, ModalBackdrop } from "../components/form-bits";
@@ -338,7 +345,10 @@ function useInvoicesPage(params: InvoiceListParams, table: ListServerQuery | nul
     enabled: table !== null,
     queryFn: () =>
       apiGet<{ data: InvoicesPageData }>(invoicesListUrl(params, table)).then((r) => r.data),
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, previousQuery) => {
+      const prevParams = previousQuery?.queryKey?.[3] as InvoiceListParams | undefined;
+      return prevParams?.view === params.view ? previous : undefined;
+    },
   });
 }
 
@@ -438,9 +448,9 @@ export function InvoicesPage() {
   // Currencies offered in the KPI/filters: the business currency plus every currency actually used.
   const usedCurrencies = pageData?.currencies ?? [business.currency.toUpperCase()];
   const kpiTotals = pageData?.totals ?? { overdue: 0, outstanding: 0, draft: 0 };
-  // A failed load shows a dash, never $0: zeros would read as "no invoices" (#523).
+  // Loading or a failed load shows a dash, never $0: zeros would read as "no invoices" (#523, #1076).
   const kpiMoney = (n: number) =>
-    !pageData && invoicesPage.isError ? "—" : formatMoneyWhole(n, kpiCurrency, business.locale);
+    !pageData ? "—" : formatMoneyWhole(n, kpiCurrency, business.locale);
   const recent = pageData?.recent ?? [];
   const pageRows = pageData?.rows ?? [];
   // The clients of the invoices on screen only (#492).
@@ -564,6 +574,25 @@ export function InvoicesPage() {
     },
   ];
 
+  // The selected invoices a payment can go on: something owed, and not a draft (#1018: a draft is
+  // sent, or marked sent, before it is paid). Says why when none can.
+  const payableRows = (selectedRows: InvoiceRow[]) => {
+    const owed = selectedRows.filter((inv) => Number(inv.outstanding ?? inv.amount ?? 0) > 0);
+    if (owed.length === 0) {
+      toast("The selected invoices have nothing outstanding", "default");
+      return [];
+    }
+    const payable = owed.filter((inv) => displayStatus(inv, today) !== "Draft");
+    const drafts = owed.length - payable.length;
+    if (payable.length === 0)
+      toast("Drafts can't be paid. Send them, or mark them as sent, first.", "default");
+    else if (drafts > 0)
+      toast(
+        `Skipping ${drafts} draft invoice(s): send them, or mark them as sent, first.`,
+        "default",
+      );
+    return payable;
+  };
   const bulkActions: BulkAction<InvoiceRow>[] = [
     {
       // FreshBooks: Bulk Actions → Edit and Duplicate, for one checked invoice.
@@ -620,6 +649,7 @@ export function InvoicesPage() {
         if (done) clearSelection();
         qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
         qc.invalidateQueries({ queryKey: ["resources", "sentEmails"] });
+        void invalidateFinancialViews(qc);
       },
     },
     {
@@ -705,11 +735,8 @@ export function InvoicesPage() {
         // Marking as paid records a payment for the outstanding balance; the server recomputes the
         // invoice's paid/outstanding/status from its payments. FreshBooks: up to 30 at once, with a
         // date and method.
-        const unpaid = selectedRows.filter((inv) => Number(inv.outstanding ?? inv.amount ?? 0) > 0);
-        if (unpaid.length === 0) {
-          toast("The selected invoices have nothing outstanding", "default");
-          return;
-        }
+        const unpaid = payableRows(selectedRows);
+        if (unpaid.length === 0) return;
         if (unpaid.length > MAX_MARK_PAID) {
           toast(`Mark up to ${MAX_MARK_PAID} invoices as paid at once`, "default");
           return;
@@ -723,11 +750,8 @@ export function InvoicesPage() {
       label: "Add Payments",
       icon: <CreditCard size={13} />,
       onClick: (selectedRows, clearSelection) => {
-        const unpaid = selectedRows.filter((inv) => Number(inv.outstanding ?? inv.amount ?? 0) > 0);
-        if (unpaid.length === 0) {
-          toast("The selected invoices have nothing outstanding", "default");
-          return;
-        }
+        const unpaid = payableRows(selectedRows);
+        if (unpaid.length === 0) return;
         if (unpaid.length > MAX_MARK_PAID) {
           toast(`Add payments to up to ${MAX_MARK_PAID} invoices at once`, "default");
           return;
@@ -821,7 +845,7 @@ export function InvoicesPage() {
           "—";
         return (
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <div className="cell-main" style={{ fontWeight: 600, color: "#0d1b2a" }}>
+            <div className="cell-main" style={{ fontWeight: 600, color: "var(--text)" }}>
               {cName}
             </div>
             <div className="cell-sub">
@@ -851,7 +875,7 @@ export function InvoicesPage() {
           <div
             className="cell-sub"
             style={{
-              color: "#213343",
+              color: "var(--text)",
               fontSize: 13,
               display: "block",
               maxWidth: 340,
@@ -880,7 +904,10 @@ export function InvoicesPage() {
               {formatDate(i.createDate)}
             </div>
             {daysOverdue > 0 ? (
-              <div className="cell-sub" style={{ color: "#d92b2b", fontSize: 12, fontWeight: 500 }}>
+              <div
+                className="cell-sub"
+                style={{ color: "var(--danger)", fontSize: 12, fontWeight: 500 }}
+              >
                 Due {daysOverdue} {daysOverdue === 1 ? "day" : "days"} ago
               </div>
             ) : i.dueDate ? (
@@ -903,7 +930,7 @@ export function InvoicesPage() {
         const badgeLabel = invoiceBadgeLabel(i, today);
         return (
           <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2 }}>
-            <div className="cell-main" style={{ fontWeight: 700, color: "#0d1b2a" }}>
+            <div className="cell-main" style={{ fontWeight: 700, color: "var(--text)" }}>
               {moneyCode(i.amount, i.currencyCode ?? defaultCurrency())}
             </div>
             <div className="cell-sub" style={{ marginTop: 2 }}>
@@ -1009,7 +1036,7 @@ export function InvoicesPage() {
                 type="button"
                 onClick={() => toggleKpiBucket("overdue")}
                 style={{
-                  background: kpiBucketFilter === "overdue" ? "#eef6fc" : "transparent",
+                  background: kpiBucketFilter === "overdue" ? "var(--accent-soft)" : "transparent",
                   border: "none",
                   borderRadius: 8,
                   padding: "10px 12px",
@@ -1027,14 +1054,17 @@ export function InvoicesPage() {
                 >
                   {kpiMoney(kpiTotals.overdue)}
                 </div>
-                <div style={{ fontSize: 13, color: "#5a6b7c", marginTop: 4 }}>overdue</div>
+                <div style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 4 }}>
+                  overdue
+                </div>
               </button>
 
               <button
                 type="button"
                 onClick={() => toggleKpiBucket("outstanding")}
                 style={{
-                  background: kpiBucketFilter === "outstanding" ? "#eef6fc" : "transparent",
+                  background:
+                    kpiBucketFilter === "outstanding" ? "var(--accent-soft)" : "transparent",
                   border: "none",
                   borderRadius: 8,
                   padding: "10px 12px",
@@ -1052,7 +1082,7 @@ export function InvoicesPage() {
                 >
                   {kpiMoney(kpiTotals.outstanding)}
                 </div>
-                <div style={{ fontSize: 13, color: "#5a6b7c", marginTop: 4 }}>
+                <div style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 4 }}>
                   total outstanding
                 </div>
               </button>
@@ -1061,7 +1091,7 @@ export function InvoicesPage() {
                 type="button"
                 onClick={() => toggleKpiBucket("draft")}
                 style={{
-                  background: kpiBucketFilter === "draft" ? "#eef6fc" : "transparent",
+                  background: kpiBucketFilter === "draft" ? "var(--accent-soft)" : "transparent",
                   border: "none",
                   borderRadius: 8,
                   padding: "10px 12px",
@@ -1079,7 +1109,9 @@ export function InvoicesPage() {
                 >
                   {kpiMoney(kpiTotals.draft)}
                 </div>
-                <div style={{ fontSize: 13, color: "#5a6b7c", marginTop: 4 }}>in draft</div>
+                <div style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 4 }}>
+                  in draft
+                </div>
               </button>
             </div>
           </div>
@@ -1181,7 +1213,7 @@ export function InvoicesPage() {
             rows={pageRows}
             columns={columns}
             rowKey={(i) => i.sourceId}
-            loading={invoicesPage.isLoading}
+            loading={tableQuery === null || invoicesPage.isLoading}
             loadError={pageData ? undefined : invoicesPage.error}
             onRetry={() => void invoicesPage.refetch()}
             server={{
@@ -1447,6 +1479,7 @@ export function InvoicesPage() {
             setBulkPaid(null);
             qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
             qc.invalidateQueries({ queryKey: ["resources", "payments"] });
+            void invalidateFinancialViews(qc);
           }}
         />
       )}
@@ -1505,6 +1538,7 @@ export function InvoicesPage() {
             qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
             qc.invalidateQueries({ queryKey: ["resources", "payments"] });
             qc.invalidateQueries({ queryKey: ["resources", "creditNotes"] });
+            void invalidateFinancialViews(qc);
           }}
         />
       )}
@@ -1599,6 +1633,7 @@ export function InvoicesPage() {
               },
             );
             qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
+            void invalidateFinancialViews(qc);
             return sendRes;
           }}
         />
@@ -1611,6 +1646,7 @@ export function InvoicesPage() {
           onImported={() => {
             setShowImportModal(false);
             qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
+            void invalidateFinancialViews(qc);
           }}
         />
       )}
@@ -1823,7 +1859,7 @@ function ImportInvoicesCsvModal({
                 <ul
                   role="alert"
                   style={{
-                    color: "#b91c1c",
+                    color: "var(--danger-text)",
                     fontSize: 12.5,
                     margin: "8px 0 0",
                     paddingLeft: 18,
@@ -1915,7 +1951,7 @@ function ImportInvoicesCsvModal({
                     ))}
                   </div>
                   {missingRequired.length > 0 ? (
-                    <p role="alert" style={{ color: "#b91c1c", fontSize: 12.5 }}>
+                    <p role="alert" style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
                       Choose which column holds the{" "}
                       {missingRequired.map((c) => c.label.toLowerCase()).join(" and ")}.
                     </p>
@@ -1948,7 +1984,10 @@ function ImportInvoicesCsvModal({
                               </td>
                               <td>{r.dueDate || "—"}</td>
                               <td
-                                style={{ color: r.problem ? "#b91c1c" : "#15803d", fontSize: 12 }}
+                                style={{
+                                  color: r.problem ? "var(--danger)" : "var(--success)",
+                                  fontSize: 12,
+                                }}
                               >
                                 {r.problem ?? "Ready"}
                               </td>
@@ -1960,7 +1999,7 @@ function ImportInvoicesCsvModal({
                   )}
                 </>
               ) : csvText.trim() ? (
-                <p role="alert" style={{ color: "#b91c1c", fontSize: 12.5 }}>
+                <p role="alert" style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
                   No rows found. The first line must be a header row followed by at least one data
                   row.
                 </p>
@@ -2043,6 +2082,8 @@ export function InvoiceDetailPage() {
   const updateInvoice = useUpdateResource("invoices");
   const dupInvoice = useCreateResource<InvoiceRow>("invoices");
   const duplicating = useRef(false);
+  // Mark as Paid in progress: a second click does nothing until it's done.
+  const markingPaid = useRef(false);
   const attachments = useDocumentAttachments("invoice", invoiceId);
 
   const [showPayment, setShowPayment] = useState(false);
@@ -2173,6 +2214,7 @@ export function InvoiceDetailPage() {
     // Payments can create, resize or use the client's credit.
     qc.invalidateQueries({ queryKey: ["resources", "creditNotes"] });
     qc.invalidateQueries({ queryKey: ["resources", "clients"] });
+    void invalidateFinancialViews(qc);
   };
 
   const setStatus = async (status: string, label: string) => {
@@ -2334,6 +2376,45 @@ export function InvoiceDetailPage() {
     }, "Couldn't mark the invoice as bad debt");
   };
 
+  // FreshBooks' Mark as Paid (#1018): one click records the whole balance, today, by the method bulk
+  // Mark as Paid defaults to. Passes the confirmed amount as `atMost`, so if the balance rose in
+  // another tab nothing is recorded and the user sees what is owed now.
+  const markPaid = () => {
+    if (markingPaid.current || amountDue <= 0) return;
+    const confirmed = storedMoney(amountDue, inv.currencyCode);
+    if (
+      !window.confirm(
+        markPaidConfirmText({
+          invoiceLabel: String(inv.invoiceNumber ?? inv.sourceId),
+          amount: money(amountDue, currency),
+          date: formatDate(today),
+          method: MARK_PAID_METHOD,
+        }),
+      )
+    )
+      return;
+    markingPaid.current = true;
+    return run(async () => {
+      try {
+        const result = await markInvoicePaid(
+          apiSend,
+          inv,
+          {
+            date: today,
+            type: MARK_PAID_METHOD,
+            note: "Marked as paid",
+          },
+          confirmed,
+        );
+        refresh();
+        const notice = markPaidResultToast(result, (v) => money(v, currency));
+        toast(notice.message, notice.variant);
+      } finally {
+        markingPaid.current = false;
+      }
+    }, "Couldn't mark the invoice as paid");
+  };
+
   const assign = (projectId: string) =>
     run(async () => {
       await updateInvoice.mutateAsync({
@@ -2346,6 +2427,24 @@ export function InvoiceDetailPage() {
     }, "Couldn't update the project");
 
   const isArchived = Number(inv.visibilityState ?? 0) === 2;
+  // A draft takes no payments (#1018): send it, or mark it sent, first.
+  const isDraft = st === "Draft";
+  const canRecordPayment = canRequest("POST", "/api/resources/payments") && !isDraft;
+  const moreActions = invoiceMoreActions({
+    status: st,
+    archived: isArchived,
+    outstanding: amountDue,
+    canRemind,
+    canChargeCard,
+    can: {
+      edit: canEditInvoice,
+      delete: canDeleteInvoice,
+      send: canSendInvoice,
+      create: canCreateInvoice,
+      createTemplate: canCreateTemplate,
+      recordPayment: canRecordPayment,
+    },
+  });
   const archive = async () => {
     if (await lifecycle.archive([inv])) navigate({ to: "/invoices" });
   };
@@ -2450,7 +2549,7 @@ export function InvoiceDetailPage() {
   };
 
   return (
-    <div style={{ maxWidth: 960, margin: "0 auto" }}>
+    <div className="doc-view" style={{ maxWidth: 960, margin: "0 auto" }}>
       {/* Back Link */}
       <div style={{ marginBottom: 8 }}>
         <button
@@ -2474,7 +2573,7 @@ export function InvoiceDetailPage() {
           gap: 12,
         }}
       >
-        <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700, color: "#0d1b2a" }}>
+        <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700, color: "var(--text)" }}>
           Invoice {inv.invoiceNumber ?? inv.sourceId}
         </h1>
 
@@ -2509,93 +2608,141 @@ export function InvoiceDetailPage() {
             style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
           >
             <Dropdown label="More Actions">
-              {canCreateInvoice && (
-                <button onClick={duplicate}>
-                  <Copy size={15} /> Duplicate
-                </button>
-              )}
-              {/* FreshBooks' Make Recurring: a recurring template with this invoice's lines and client. */}
-              {canCreateTemplate && (
-                <button
-                  onClick={() =>
-                    navigate({
-                      to: "/recurring-templates/new",
-                      search: { fromInvoice: inv.sourceId },
-                    })
-                  }
-                >
-                  <RefreshCw size={15} /> Make Recurring
-                </button>
-              )}
-              <button onClick={() => setShowPayment(true)}>
-                <CreditCard size={15} /> Add a Payment
-              </button>
-              {canChargeCard && Number(inv.outstanding ?? 0) > 0 && st !== "Draft" ? (
-                <ChargeCardMenuItem
-                  invoiceSourceId={inv.sourceId}
-                  onOpen={() => setShowChargeCard(true)}
-                />
-              ) : null}
-              <button onClick={() => setShowApplyCredit(true)}>
-                <DollarSign size={15} /> Apply Credit
-              </button>
-              {canEditInvoice && st === "Draft" && !isArchived && (
-                <button onClick={() => setStatus("sent", "Marked as sent")}>
-                  <CheckCircle size={15} /> Mark as Sent
-                </button>
-              )}
-              {canSendInvoice && canRemind && !isArchived && (
-                <button onClick={sendReminder}>
-                  <Bell size={15} /> Send Reminder
-                </button>
-              )}
-              <button onClick={() => setShowPayment(true)}>
-                <CheckCircle size={15} /> Mark as Paid
-              </button>
-              {canEditInvoice && !isArchived && st !== "Draft" && amountDue > 0 && (
-                <button onClick={markBadDebt}>
-                  <Ban size={15} /> Mark as Bad Debt
-                </button>
-              )}
-              {canEditInvoice && !isArchived && (
-                <button onClick={() => setShowAssign(true)}>
-                  <FolderPlus size={15} /> Assign to Project
-                </button>
-              )}
-              {!isArchived && (
-                // Sharing marks a draft sent: an archived invoice refuses it until unarchived.
-                <button onClick={shareLink}>
-                  <Link2 size={15} /> Get Share Link
-                </button>
-              )}
-              <button onClick={openClientPortal}>
-                <Link2 size={15} /> Open Client Portal View ↗
-              </button>
-              <button onClick={() => window.print()}>
-                <Printer size={15} /> Print
-              </button>
-              <button onClick={viewAuditLog}>
-                <History size={15} /> View Audit Log
-              </button>
-              <button onClick={downloadPdf}>
-                <FileDown size={15} /> Download PDF
-              </button>
-              {(canEditInvoice || canDeleteInvoice) && <div className="sep" />}
-              {canEditInvoice &&
-                (isArchived ? (
-                  <button onClick={restore}>
-                    <RotateCcw size={15} /> Unarchive
-                  </button>
-                ) : (
-                  <button onClick={archive}>
-                    <Archive size={15} /> Archive
-                  </button>
-                ))}
-              {canDeleteInvoice && (
-                <button style={{ color: "var(--red)" }} onClick={remove}>
-                  <Trash2 size={15} /> Delete
-                </button>
-              )}
+              {/* FreshBooks' order (#1018): its items, then payments, then Freshbos' own. */}
+              {moreActions.map((item, i) => {
+                switch (item) {
+                  case "separator":
+                    return <div key={`sep-${i}`} className="sep" />;
+                  case "print":
+                    return (
+                      <button key={item} onClick={() => window.print()}>
+                        <Printer size={15} /> Print
+                      </button>
+                    );
+                  case "sendReminder":
+                    return (
+                      <button key={item} onClick={sendReminder}>
+                        <Bell size={15} /> Send Reminder
+                      </button>
+                    );
+                  case "sendByEmail":
+                    return (
+                      <button key={item} onClick={() => setShowEmail(true)}>
+                        <Mail size={15} /> Send by Email
+                      </button>
+                    );
+                  case "markSent":
+                    return (
+                      <button key={item} onClick={() => setStatus("sent", "Marked as sent")}>
+                        <CheckCircle size={15} /> Mark as Sent
+                      </button>
+                    );
+                  case "downloadPdf":
+                    return (
+                      <button key={item} onClick={downloadPdf}>
+                        <FileDown size={15} /> Download PDF
+                      </button>
+                    );
+                  case "archive":
+                    return (
+                      <button key={item} onClick={archive}>
+                        <Archive size={15} /> Archive
+                      </button>
+                    );
+                  case "unarchive":
+                    return (
+                      <button key={item} onClick={restore}>
+                        <RotateCcw size={15} /> Unarchive
+                      </button>
+                    );
+                  case "delete":
+                    return (
+                      <button key={item} style={{ color: "var(--red)" }} onClick={remove}>
+                        <Trash2 size={15} /> Delete
+                      </button>
+                    );
+                  case "shareLink":
+                    // Sharing marks a draft sent: an archived invoice refuses it until unarchived.
+                    return (
+                      <button key={item} onClick={shareLink}>
+                        <Link2 size={15} /> Get Share Link
+                      </button>
+                    );
+                  case "addPayment":
+                    return (
+                      <button key={item} onClick={() => setShowPayment(true)}>
+                        <CreditCard size={15} /> Add a Payment
+                      </button>
+                    );
+                  case "markPaid":
+                    return (
+                      <button key={item} onClick={markPaid}>
+                        <CheckCircle size={15} /> Mark as Paid
+                      </button>
+                    );
+                  case "chargeCard":
+                    return (
+                      <ChargeCardMenuItem
+                        key={item}
+                        invoiceSourceId={inv.sourceId}
+                        onOpen={() => setShowChargeCard(true)}
+                      />
+                    );
+                  case "applyCredit":
+                    return (
+                      <button key={item} onClick={() => setShowApplyCredit(true)}>
+                        <DollarSign size={15} /> Apply Credit
+                      </button>
+                    );
+                  case "duplicate":
+                    return (
+                      <button key={item} onClick={duplicate}>
+                        <Copy size={15} /> Duplicate
+                      </button>
+                    );
+                  case "assignProject":
+                    return (
+                      <button key={item} onClick={() => setShowAssign(true)}>
+                        <FolderPlus size={15} /> Assign to Project
+                      </button>
+                    );
+                  case "auditLog":
+                    return (
+                      <button key={item} onClick={viewAuditLog}>
+                        <History size={15} /> View Audit Log
+                      </button>
+                    );
+                  case "makeRecurring":
+                    // FreshBooks' Make Recurring: a recurring template with this invoice's lines and client.
+                    return (
+                      <button
+                        key={item}
+                        onClick={() =>
+                          navigate({
+                            to: "/recurring-templates/new",
+                            search: { fromInvoice: inv.sourceId },
+                          })
+                        }
+                      >
+                        <RefreshCw size={15} /> Make Recurring
+                      </button>
+                    );
+                  case "clientPortal":
+                    return (
+                      <button key={item} onClick={openClientPortal}>
+                        <Link2 size={15} /> Open Client Portal View ↗
+                      </button>
+                    );
+                  case "badDebt":
+                    return (
+                      <button key={item} onClick={markBadDebt}>
+                        <Ban size={15} /> Mark as Bad Debt
+                      </button>
+                    );
+                  default:
+                    return null;
+                }
+              })}
             </Dropdown>
 
             {isArchived && !canEditInvoice ? null : isArchived ? (
@@ -2693,12 +2840,12 @@ export function InvoiceDetailPage() {
             justifyContent: "space-between",
             gap: 12,
             background: "var(--accent-soft)",
-            border: "1px solid #99caff",
+            border: "1px solid var(--accent-border)",
             borderLeft: "4px solid var(--accent)",
             borderRadius: 6,
             padding: "12px 16px",
             marginBottom: 20,
-            color: "#0d1b2a",
+            color: "var(--text)",
             fontSize: 13.5,
           }}
         >
@@ -2822,23 +2969,27 @@ export function InvoiceDetailPage() {
             <h2 style={{ margin: 0, fontSize: 18 }}>
               All Payments For Invoice {inv.invoiceNumber ?? inv.sourceId}
             </h2>
-            <button
-              type="button"
-              className="ui-table-add-btn"
-              title="Add a Payment"
-              onClick={() => setShowPayment(true)}
-            >
-              <Plus size={16} />
-            </button>
+            {canRecordPayment ? (
+              <button
+                type="button"
+                className="ui-table-add-btn"
+                title="Add a Payment"
+                onClick={() => setShowPayment(true)}
+              >
+                <Plus size={16} />
+              </button>
+            ) : null}
           </div>
-          <div className="actions" style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn sm" onClick={() => setShowApplyCredit(true)}>
-              Apply Credit
-            </button>
-            <button type="button" className="btn sm primary" onClick={() => setShowPayment(true)}>
-              <Plus size={14} /> Add a Payment
-            </button>
-          </div>
+          {canRecordPayment ? (
+            <div className="actions" style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn sm" onClick={() => setShowApplyCredit(true)}>
+                Apply Credit
+              </button>
+              <button type="button" className="btn sm primary" onClick={() => setShowPayment(true)}>
+                <Plus size={14} /> Add a Payment
+              </button>
+            </div>
+          ) : null}
         </div>
         {invPayments.length > 0 ? (
           <div className="table-wrap">
@@ -2937,9 +3088,15 @@ export function InvoiceDetailPage() {
             </table>
           </div>
         ) : (
-          <div style={{ padding: "20px 24px", color: "#5a6b7c", fontSize: 13.5 }}>
-            No payments recorded for this invoice yet. Click <strong>Add a Payment</strong> to
-            record one.
+          <div style={{ padding: "20px 24px", color: "var(--text-muted)", fontSize: 13.5 }}>
+            {isDraft ? (
+              <>This invoice is a draft. Send it, or mark it as sent, to record a payment.</>
+            ) : (
+              <>
+                No payments recorded for this invoice yet. Click <strong>Add a Payment</strong> to
+                record one.
+              </>
+            )}
           </div>
         )}
       </section>
@@ -3012,12 +3169,13 @@ export function InvoiceDetailPage() {
                     gap: 12,
                     fontSize: 13,
                     paddingBottom: 10,
-                    borderBottom: idx < historyItems.length - 1 ? "1px solid #eef2f6" : "none",
+                    borderBottom:
+                      idx < historyItems.length - 1 ? "1px solid var(--border-subtle)" : "none",
                   }}
                 >
-                  <span style={{ color: "#5a6b7c" }}>{ev.date}</span>
-                  <span style={{ fontWeight: 600, color: "#0d1b2a" }}>{ev.actor}</span>
-                  <span style={{ color: "#213343" }}>{ev.text}</span>
+                  <span style={{ color: "var(--text-muted)" }}>{ev.date}</span>
+                  <span style={{ fontWeight: 600, color: "var(--text)" }}>{ev.actor}</span>
+                  <span style={{ color: "var(--text)" }}>{ev.text}</span>
                 </div>
               ))}
             </div>
@@ -3364,6 +3522,8 @@ interface RecurringProfileRow {
   includePdf?: boolean | null;
   /** Charge the client's saved card when each invoice is issued. */
   autoBill?: boolean | null;
+  /** Invoices it issued with an AutoPay retry still to run (#842). */
+  pendingAutoPayRetries?: number | null;
   /** Invoices issued so far, and how many in total (0 = until stopped). */
   occurrences?: number | null;
   totalOccurrences?: number | null;
@@ -3459,20 +3619,14 @@ export function RecurringTemplatesPage() {
     [view, rows, archivedTemplates.data],
   );
 
-  // Recurring revenue per currency; currencies are never merged or converted.
+  // Monthly before-tax recurring revenue per currency, matching Recurring Revenue reports (#1084).
   const totalsByCurrency = useMemo(
     () =>
-      [
-        ...sumByCurrency(
-          billing.filter(
-            (r) => String(r.status ?? "Active").toLowerCase() === "active" && !clientDeleted(r),
-          ),
-          (r) =>
-            r.currencyCode ?? ((r.rawJson as Raw)?.currency_code as string) ?? business.currency,
-          (r) => Number(r.amount ?? 0),
+      recurringMonthlyByCurrency(
+        billing.filter(
+          (r) => String(r.status ?? "Active").toLowerCase() === "active" && !clientDeleted(r),
         ),
-      ].sort((a, b) =>
-        a[0] === business.currency ? -1 : b[0] === business.currency ? 1 : a[0].localeCompare(b[0]),
+        business.currency,
       ),
     [billing, business.currency, deletedClients],
   );
@@ -3506,6 +3660,7 @@ export function RecurringTemplatesPage() {
       );
       qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
       qc.invalidateQueries({ queryKey: ["resources", "recurringProfiles"] });
+      void invalidateFinancialViews(qc);
       const { message, tone } = generateNowMessage(res);
       toast(message, tone);
       if (res.invoiceSourceId) {
@@ -3516,19 +3671,29 @@ export function RecurringTemplatesPage() {
       }
     }, "Couldn't generate the invoice");
 
-  const setTemplateStatus = (tpl: RecurringProfileRow, status: "Active" | "Paused") =>
-    run(async () => {
+  const setTemplateStatus = (tpl: RecurringProfileRow, status: "Active" | "Paused") => {
+    // A failed AutoPay charge on an invoice it already issued is still retried: that invoice is
+    // owed (#766). Asked first, so pausing isn't taken to stop it (#842).
+    const retries = tpl.pendingAutoPayRetries ?? 0;
+    if (
+      status === "Paused" &&
+      retries > 0 &&
+      !window.confirm(
+        `${retries === 1 ? "An invoice" : `${retries} invoices`} from this template ${retries === 1 ? "has" : "have"} an automatic payment retry scheduled. Pausing stops new invoices, but the retry still runs, as the invoice is owed. Pause the template?`,
+      )
+    )
+      return;
+    return run(async () => {
       const res = await updateTemplate.mutateAsync({ sourceId: tpl.sourceId, body: { status } });
       qc.invalidateQueries({ queryKey: ["resources", "recurringProfiles"] });
       toast(
         status === "Paused"
-          ? // A failed AutoPay charge on an invoice it already issued is still retried: that invoice
-            // is owed (#766). Said here, so pausing isn't taken to stop it.
-            "Recurring template paused. No new invoices are made; an automatic payment retry already scheduled for an invoice it issued still runs, as that invoice is owed."
+          ? "Recurring template paused. No new invoices are made."
           : `Recurring template resumed.${nextInvoiceNote(res.data)}`,
         "success",
       );
     }, "Couldn't change the template's status");
+  };
 
   const columns: ListColumn<RecurringProfileRow>[] = [
     {
@@ -3679,8 +3844,8 @@ export function RecurringTemplatesPage() {
               <div style={{ fontSize: 28, fontWeight: 700, color: "var(--accent)" }}>
                 {formatMoneyWhole(total, cur, business.locale)} {cur}
               </div>
-              <div style={{ fontSize: 13, color: "#5a6b7c", marginTop: 4 }}>
-                active recurring revenue per cycle
+              <div style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 4 }}>
+                active monthly recurring revenue (before tax)
               </div>
             </div>
           ))}
@@ -3907,14 +4072,14 @@ function RetainerUsageCell({ period, currency }: { period: RetainerPeriod; curre
       {included != null && included > 0 && (
         <div
           aria-hidden
-          style={{ height: 4, borderRadius: 2, background: "var(--line, #e5e7eb)", maxWidth: 160 }}
+          style={{ height: 4, borderRadius: 2, background: "var(--border)", maxWidth: 160 }}
         >
           <div
             style={{
               width: `${pct}%`,
               height: "100%",
               borderRadius: 2,
-              background: over || pct >= 90 ? "var(--danger, #dc2626)" : "var(--accent, #2563eb)",
+              background: over || pct >= 90 ? "var(--danger)" : "var(--accent)",
             }}
           />
         </div>
@@ -3957,7 +4122,14 @@ export function RetainersPage() {
 
   // ?new=retainer (the dashboard's Create New… menu) opens New Retainer.
   const [showModal, setShowModal] = useState(useOpenNewParam("retainer"));
-  const [usageFor, setUsageFor] = useState<string | null>(null);
+  // ?usage=<retainer id> opens that retainer's usage (a Retainer Summary row links here, #973).
+  const usageParam = (useSearch({ strict: false }) as Record<string, unknown>).usage;
+  const [usageFor, setUsageFor] = useState<string | null>(
+    // A numeric id in a hand-written link parses as a number.
+    typeof usageParam === "string" || typeof usageParam === "number"
+      ? String(usageParam) || null
+      : null,
+  );
 
   // The retainers' clients only (#492).
   const retainerClients = useClientsByIds((retainers.data ?? []).map((r) => r.clientSourceId));
@@ -4213,6 +4385,7 @@ export function RetainersPage() {
                 }
                 if (!res.ok) throw new Error(res.error || "Couldn't generate the retainer invoice");
                 qc.invalidateQueries({ queryKey: ["resources"] });
+                void invalidateFinancialViews(qc);
                 toast(
                   `Retainer invoice generated${res.nextIssueDate ? `; next period starts ${formatDate(res.nextIssueDate)}` : ""}`,
                   "success",
@@ -4286,6 +4459,7 @@ function RetainerUsageModal({
       if (!res.ok) throw new Error(res.error || "Couldn't invoice the excess hours");
       qc.invalidateQueries({ queryKey: ["resources"] });
       qc.invalidateQueries({ queryKey: ["resource", "retainers", sourceId] });
+      void invalidateFinancialViews(qc);
       toast("Excess hours invoice created", "success");
       const invId = res.invoiceSourceId;
       if (invId)

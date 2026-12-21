@@ -48,6 +48,8 @@ const bankAccount = async (accountName: string, accountType = "checking", accoun
       accountName,
       accountType,
       accountMask,
+      // Posting to Cash, as one added before #832 does: the tests below give it its account.
+      accountSourceId: null,
     })
   ).sourceId as string;
 /** A bank line. Positive: money out (a withdrawal or card charge). Negative: money in. */
@@ -91,8 +93,8 @@ const statusOf = (p: Promise<unknown>) =>
     (e: { status: number }) => e.status,
   );
 
-const CHECKING = "Cash (1000) — Checking (1111) (1)";
-const CARD = "Cards Payable (2100) — Card (2222) (1)";
+const CHECKING = "Cash (1000) — Checking (1111) (1000-1)";
+const CARD = "Cards Payable (2100) — Card (2222) (2100-1)";
 const COST = "Operating Expenses (6000) — Uncategorized Expenses";
 
 describe("balances per bank account and card", () => {
@@ -163,7 +165,7 @@ describe("balances per bank account and card", () => {
     await api("POST", `banking/transactions/${from}/transfer`, { counterpartSourceId: to });
     expect(balances()).toEqual({
       [CARD]: 50,
-      "Cards Payable (2100) — Other card (3333) (2)": -50,
+      "Cards Payable (2100) — Other card (3333) (2100-2)": -50,
     });
     expect(cashFlow()).toEqual([0, 0, 0]);
   });
@@ -430,6 +432,99 @@ describe("opening balances", () => {
   });
 });
 
+describe("a new bank account or card (#832)", () => {
+  it("gets an account of its own: under Cash for a bank account, Cards Payable for a card", async () => {
+    const created = (body: Record<string, unknown>) =>
+      add("bankConnections", { institutionName: "Example Bank", ...body }) as Promise<{
+        sourceId: string;
+        accountSourceId: string | null;
+      }>;
+    const checking = await created({ accountName: "Checking", accountMask: "1111" });
+    const card = await created({
+      accountName: "Card",
+      accountType: "credit card",
+      accountMask: "2222",
+    });
+    expect(checking.accountSourceId).toMatch(/^sub:/);
+    expect(card.accountSourceId).toMatch(/^sub:/);
+    await match(
+      await line(card.sourceId, "2026-03-04", 25),
+      "expense",
+      await expense("2026-03-02", 25),
+    );
+    await match(
+      await line(checking.sourceId, "2026-03-05", 40),
+      "expense",
+      await expense("2026-03-03", 40),
+    );
+    expect(balances()).toEqual({ [CHECKING]: -40, [CARD]: -25, [COST]: 65 });
+    // One chosen when it is added, or Cash (null), is kept.
+    expect(
+      (await created({ accountName: "Savings", accountSourceId: null })).accountSourceId,
+    ).toBeNull();
+    expect(
+      (await created({ accountName: "Other", accountSourceId: checking.accountSourceId }))
+        .accountSourceId,
+    ).toBe(checking.accountSourceId);
+  });
+
+  it("swaps its account for one of the right kind when it turns out to be a card", async () => {
+    const created = (await add("bankConnections", {
+      institutionName: "Example Bank",
+      accountName: "Card",
+      accountMask: "2222",
+    })) as { sourceId: string };
+    const changed = (await api("PUT", `resources/bankConnections/${created.sourceId}`, {
+      accountType: "credit card",
+    })) as { accountSourceId: string };
+    await match(
+      await line(created.sourceId, "2026-03-04", 25),
+      "expense",
+      await expense("2026-03-02", 25),
+    );
+    expect(balances()).toEqual({ [CARD]: -25, [COST]: 25 });
+    const [cash] = (await api("GET", "resources/journalEntryAccounts")) as Array<{
+      subAccounts: unknown[];
+    }>;
+    expect(cash!.subAccounts).toEqual([]);
+    expect(changed.accountSourceId).toMatch(/^sub:/);
+  });
+
+  it("gets one after another bank account's was removed, whose number is then free", async () => {
+    const created = (accountName: string) =>
+      add("bankConnections", { institutionName: "Example Bank", accountName }) as Promise<{
+        sourceId: string;
+        accountSourceId: string | null;
+      }>;
+    // Cash's sub-accounts 1 and 2; turning the first into a card removes sub-account 1.
+    const first = await created("First");
+    await created("Second");
+    await api("PUT", `resources/bankConnections/${first.sourceId}`, { accountType: "credit card" });
+    // There's one left under Cash (number 2): the next is number 3, not a taken 2.
+    const third = await created("Third");
+    expect(third.accountSourceId).toMatch(/^sub:/);
+    const [cash] = (await api("GET", "resources/journalEntryAccounts")) as Array<{
+      subAccounts: Array<{ name: string; subAccountNumber: string }>;
+    }>;
+    expect(cash!.subAccounts.map((a) => [a.name, a.subAccountNumber])).toEqual([
+      ["Second", "2"],
+      ["Third", "3"],
+    ]);
+  });
+
+  it("gets one when it comes from an uploaded statement", async () => {
+    const r = await app.request("POST", "/api/banking/import-statement", {
+      content: "Date,Description,Amount\n2026-03-04,Coffee,-4.50\n",
+      filename: "statement.csv",
+      institutionName: "Example Bank",
+      accountName: "Statement account",
+    });
+    expect(r.status).toBe(200);
+    const conn = app.db.select().from(bankConnections).all()[0]!;
+    expect(conn.accountSourceId).toMatch(/^sub:/);
+  });
+});
+
 describe("choosing the account", () => {
   it("adds one account per bank account, and one parent for cards", async () => {
     const card = await bankAccount("Card", "credit card", "2222");
@@ -480,6 +575,7 @@ describe("choosing the account", () => {
       institutionName: "Other Bank",
       accountName: "Checking",
       accountMask: "1111",
+      accountSourceId: null,
     });
     await ownAccount(second.sourceId);
     await ownAccount(await bankAccount("Checking"));

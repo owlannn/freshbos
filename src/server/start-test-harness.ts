@@ -31,6 +31,7 @@ import type { TestDirectory } from "./directory/test-directory";
 import { ingestReceiptEmail } from "./receipts/inbox";
 import type { InboundReceiptEmail } from "./receipts/types";
 import type { RequestMeta } from "./ops/types";
+import { streamListResult } from "./streamed-result";
 
 type Handler = (ctx: {
   request: Request;
@@ -52,6 +53,8 @@ export type StartBackend = {
   hold?: HoldStore | null;
   /** Counts `restart()` calls (the Durable Object's ctx.abort()). */
   restarts?: number;
+  /** Counts `callStreamed()` calls (a list sent as a stream, #898). */
+  streamedCalls?: number;
   /**
    * The most bytes one RPC argument or result may take, serialized (workerd: 32 MiB). Tests lower
    * it to show a download stays under the limit without making 32 MiB of files.
@@ -111,22 +114,32 @@ const databaseNamespace = {
   idFromName: (name: string) => name,
   get: (name: string) => {
     const backend = () => backendNamed(name);
+    const run = async (op: string, input: unknown, meta: RequestMeta) => {
+      if (backend().recovery) return recoveryOpResult();
+      checkRpcSize(input);
+      return executeOp(
+        {
+          services: backend().services,
+          adminToken: backend().adminToken ?? null,
+          backupToken: backend().backupToken ?? null,
+        },
+        op,
+        rpcCopy(input),
+        rpcCopy(meta),
+      );
+    };
     return {
       call: async (op: string, input: unknown, meta: RequestMeta) => {
-        if (backend().recovery) return recoveryOpResult();
-        checkRpcSize(input);
-        const result = await executeOp(
-          {
-            services: backend().services,
-            adminToken: backend().adminToken ?? null,
-            backupToken: backend().backupToken ?? null,
-          },
-          op,
-          rpcCopy(input),
-          rpcCopy(meta),
-        );
+        const result = await run(op, input, meta);
         checkRpcSize(result);
         return rpcCopy(result);
+      },
+      // A returned stream isn't part of the serialized result (workerd streams it with flow control).
+      callStreamed: async (op: string, input: unknown, meta: RequestMeta) => {
+        const { body, ...rest } = streamListResult(await run(op, input, meta));
+        checkRpcSize(rest);
+        backend().streamedCalls = (backend().streamedCalls ?? 0) + 1;
+        return body ? { ...rpcCopy(rest), body } : rpcCopy(rest);
       },
       auth: async (request: SerializedRequest) =>
         rpcCopy(await forwardAuthRequest(backend().services, rpcCopy(request))),
@@ -217,12 +230,18 @@ function routeTable(): RouteEntry[] {
  * (`/api/Clients/x/MERGE/` reaches the merge route), so tests see what production serves.
  */
 function matchRoute(pathname: string): { file: string; params: Record<string, string> } | null {
-  if (!pathname.toLowerCase().startsWith("/api/")) return null;
-  const parts = pathname
-    .slice("/api/".length)
-    .replace(/(.)\/+$/, "$1")
-    .split("/")
-    .map((p) => decodeURIComponent(p));
+  let decodedParts: string[];
+  try {
+    decodedParts = pathname
+      .replace(/^\/+/, "")
+      .replace(/\/+$/, "")
+      .split("/")
+      .map((p) => decodeURIComponent(p));
+  } catch {
+    return null;
+  }
+  if (decodedParts[0]?.toLowerCase() !== "api" || decodedParts.length < 2) return null;
+  const parts = decodedParts.slice(1);
   for (const route of routeTable()) {
     const params: Record<string, string> = {};
     let ok = true;

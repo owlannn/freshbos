@@ -9,6 +9,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { files } from "../db/schema";
 import { businessOfToken, requestedBusiness } from "./business-id";
 import { businessBucketKey } from "./file-storage";
 import { ops } from "./ops/index";
@@ -60,7 +61,7 @@ function listRouteFiles(dir: string): string[] {
 const staffRoutes = listRouteFiles(API_DIR).flatMap((file) => {
   const source = readFileSync(file, "utf-8");
   const id = relative(API_DIR, file).replace(/\.ts$/, "").split(sep).join("/");
-  const names = [...source.matchAll(/call(?:DbList|Db|Op)\(\s*request,\s*"([^"]+)"/g)].map(
+  const names = [...source.matchAll(/call(?:DbList|DbPage|Db|Op)\(\s*request,\s*"([^"]+)"/g)].map(
     (m) => m[1]!,
   );
   const access = (n: string) => (ops as Record<string, { access: string }>)[n]?.access;
@@ -114,6 +115,33 @@ describe("which business a request is for", () => {
 });
 
 describe("two businesses on one install", { timeout: 60_000 }, () => {
+  it("routes checkout share tokens to the issuing business", async () => {
+    const { acme, globex, globexId } = await twoBusinesses();
+    for (const app of [acme, globex]) {
+      const name = app === acme ? "Design" : "Workshop";
+      const created = await app.request("POST", "/api/resources/checkoutLinks", {
+        name,
+        amount: "60.00",
+        currencyCode: "USD",
+        active: true,
+      });
+      expect(created.status).toBe(201);
+      const share = await app.request(
+        "GET",
+        `/api/checkout-links/${created.json.data.sourceId}/share-link`,
+      );
+      const url = new URL(share.json.url);
+      expect(url.searchParams.get("business")).toBe(app === acme ? null : globexId);
+      const opened = await acme.request(
+        "GET",
+        `/api/public/checkout-links/${share.json.token}${url.search}`,
+        undefined,
+        { Cookie: "" },
+      );
+      expect(opened.json.data.name).toBe(name);
+    }
+  });
+
   it("refuses every staff route of a business its member doesn't belong to", async () => {
     const { acme, globexId } = await twoBusinesses();
     expect(staffRoutes.length).toBeGreaterThan(150);
@@ -229,6 +257,68 @@ describe("two businesses on one install", { timeout: 60_000 }, () => {
     expect((await view(acme, globexToken.slice(globexId.length + 1))).status).toBe(404);
   });
 
+  it("shows each business's own logo on its public pages and in the app", async () => {
+    const { acme, globex, globexId } = await twoBusinesses();
+    for (const [app, bytes] of [
+      [acme, [0x89, 0x50, 0x4e, 0x47, 1]],
+      [globex, [0x89, 0x50, 0x4e, 0x47, 2]],
+    ] as const) {
+      await app.storage.put("logos/logo.png", new Uint8Array(bytes), "image/png");
+      app.db
+        .insert(files)
+        .values({
+          sourceId: "logo-1",
+          originalFilename: "logo.png",
+          localPath: "logos/logo.png",
+          mediaType: "image/png",
+          storageStatus: "stored",
+          rawJson: {},
+        })
+        .run();
+      expect(
+        (await app.request("PUT", "/api/settings/business", { logoFileSourceId: "logo-1" })).status,
+      ).toBe(200);
+    }
+    const client = (
+      await globex.request("POST", "/api/resources/clients", { organization: "Initech" })
+    ).json.data;
+    const invoice = (
+      await globex.request("POST", "/api/resources/invoices", {
+        clientSourceId: client.sourceId,
+        status: "sent",
+        lines: [{ name: "Work", qty: 1, unitCost: 100 }],
+      })
+    ).json.data;
+    const token = (await globex.request("GET", `/api/invoices/${invoice.sourceId}/share-link`)).json
+      .token as string;
+    const anonymous = { Cookie: "" };
+    const logoUrls = [
+      (
+        await acme.request(
+          "GET",
+          `/api/public/invoices/${encodeURIComponent(token)}`,
+          undefined,
+          anonymous,
+        )
+      ).json.data.business.logoUrl,
+      (await acme.request("GET", `/api/portal/session?business=${globexId}`, undefined, anonymous))
+        .json.business.logoUrl,
+      (await globex.request("GET", "/api/business-profile")).json.logoUrl,
+    ];
+    for (const logoUrl of logoUrls) {
+      // An <img> sends no business header, and a client's page never follows the staff cookie.
+      const res = await acme.app.request(`https://books.example.com${logoUrl}`);
+      expect(res.status, logoUrl).toBe(200);
+      expect(Array.from(new Uint8Array(await res.arrayBuffer())), logoUrl).toEqual([
+        0x89, 0x50, 0x4e, 0x47, 2,
+      ]);
+    }
+    // Business #1's logo is where it always was.
+    expect((await acme.request("GET", "/api/business-profile")).json.logoUrl).toBe(
+      "/api/public/logo",
+    );
+  });
+
   it("names each business's client portal cookie apart", () => {
     expect(clientPortalCookieName(null)).toBe("freshbos_client_portal");
     expect(clientPortalCookieName("biz_abcdef0123")).toBe("freshbos_client_portal_biz_abcdef0123");
@@ -298,6 +388,7 @@ describe("two businesses on one install", { timeout: 60_000 }, () => {
     expect(
       (
         await globex.request("PUT", "/api/settings/payments", {
+          password: TEST_OWNER.password,
           stripe: true,
           stripeSecretKey: "sk_test_globex",
           stripeWebhookSecret: "whsec_globex",

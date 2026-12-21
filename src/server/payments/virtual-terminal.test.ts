@@ -1000,4 +1000,81 @@ describe("Charge Card in currencies Stripe charges in steps", () => {
     expect((await succeeded(s, stripe, "pi_vt1")).status).toBe(200);
     expect(s.credits()).toHaveLength(1);
   });
+
+  it("reports draft invoices as unavailable and refuses typed and saved-method charges, while webhooks still record (#1018)", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    storeSavedCard(s.t.db, s.client.sourceId, {
+      customerId: "cus_1",
+      paymentMethodId: "pm_1",
+      brand: "visa",
+      last4: "4242",
+      expMonth: 12,
+      expYear: 2032,
+      methodType: "card",
+    });
+    const draftId = String(
+      (
+        createTypedResource(s.t.db, "invoices", {
+          clientSourceId: s.client.sourceId,
+          status: "draft",
+          createDate: "2027-01-01",
+          dueDate: "2027-01-31",
+          lines: [{ name: "Consulting", qty: 1, unitCost: 100 }],
+        }) as Record<string, unknown>
+      ).sourceId,
+    );
+    const draftPath = `/api/invoices/${draftId}/charge`;
+
+    const info = await s.t.request("GET", draftPath);
+    expect(info.status).toBe(200);
+    expect(info.json.data).toMatchObject({
+      available: false,
+      canEnterCard: false,
+    });
+    expect(info.json.data.reason).toMatch(/draft/i);
+
+    const typed = await s.t.request("POST", draftPath, {
+      amount: "100.00",
+      requestId: "req-draftcard1",
+    });
+    expect(typed.status).toBe(409);
+    expect(typed.json.code).toBe("invoice_draft");
+
+    const saved = await s.t.request("POST", draftPath, {
+      useSavedMethod: true,
+      requestId: "req-draftsave1",
+    });
+    expect(saved.status).toBe(409);
+    expect(saved.json.code).toBe("invoice_draft");
+    expect(stripe.posts("/v1/payment_intents")).toHaveLength(0);
+
+    // Payments arriving through Stripe webhooks remain unaffected.
+    const hook = await s.webhook({
+      id: "evt_draft_webhook",
+      type: "payment_intent.succeeded",
+      data: {
+        object: {
+          id: "pi_draft_hook",
+          object: "payment_intent",
+          status: "succeeded",
+          amount: 10000,
+          amount_received: 10000,
+          currency: "usd",
+          metadata: {
+            freshbos_kind: "virtual_terminal",
+            invoice_source_id: draftId,
+          },
+        },
+      },
+    });
+    expect(hook.status, JSON.stringify(hook.json)).toBe(200);
+    const draftPayments = s.t.db
+      .select()
+      .from(schema.payments)
+      .all()
+      .filter((p) => p.invoiceSourceId === draftId && p.visibilityState !== 1);
+    expect(draftPayments).toHaveLength(1);
+    expect(draftPayments[0].amount).toBe("100.00");
+  });
 });

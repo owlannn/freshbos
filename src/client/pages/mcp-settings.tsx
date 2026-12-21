@@ -26,7 +26,7 @@ import { APP_NAME } from "../../shared/app-info";
 import { MCP_EXAMPLE_PROMPTS, TOKEN_PLACEHOLDER, mcpClientGuides } from "../../shared/mcp-connect";
 import type { McpClientGuide } from "../../shared/mcp-connect";
 import { apiGet, apiSend, errorMessage } from "../lib/api";
-import { Loading, onTabListKeyDown } from "../components/ui";
+import { LoadError, Loading, onTabListKeyDown } from "../components/ui";
 import { useToast } from "../components/toast";
 import { useSession } from "../lib/session";
 import { DecimalInput } from "../components/decimal-input";
@@ -76,8 +76,8 @@ function CopyBox({ value, multiline = false }: { value: string; multiline?: bool
             margin: 0,
             maxWidth: "100%",
             padding: "12px 14px",
-            background: "var(--surface-subtle, #f6f8fa)",
-            border: "1px solid var(--border, #d8dee4)",
+            background: "var(--surface-subtle)",
+            border: "1px solid var(--border)",
             borderRadius: 8,
             fontSize: 12.5,
             overflowX: "auto",
@@ -105,8 +105,8 @@ function CopyBox({ value, multiline = false }: { value: string; multiline?: bool
           flex: 1,
           minWidth: 0,
           padding: "8px 10px",
-          background: "var(--surface-subtle, #f6f8fa)",
-          border: "1px solid var(--border, #d8dee4)",
+          background: "var(--surface-subtle)",
+          border: "1px solid var(--border)",
           borderRadius: 6,
           fontSize: 13,
           wordBreak: "break-all",
@@ -129,8 +129,11 @@ export function McpSettingsPage() {
   const qc = useQueryClient();
   const toast = useToast();
   const [name, setName] = useState("");
-  const [readOnly, setReadOnly] = useState(false);
-  const [expiresInDays, setExpiresInDays] = useState<string>("");
+  const [accessLevel, setAccessLevel] = useState<"read" | "write" | null>(null);
+  const [expiryPreset, setExpiryPreset] = useState<
+    "30" | "90" | "180" | "365" | "never" | "custom"
+  >("90");
+  const [customExpiresInDays, setCustomExpiresInDays] = useState<string>("");
   const [creating, setCreating] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [newToken, setNewToken] = useState<{
@@ -158,13 +161,12 @@ export function McpSettingsPage() {
   const handleDisconnect = async (app: ConnectedApp) => {
     if (!window.confirm(`Disconnect "${app.clientName}"? It loses access right away.`)) return;
     setRevokingId(app.id);
-    setError(null);
     try {
       await apiSend(`/api/auth/connected-apps/${encodeURIComponent(app.id)}`, "DELETE");
       await qc.invalidateQueries({ queryKey: APPS_KEY });
       toast(`Disconnected "${app.clientName}"`, "success");
     } catch (err) {
-      setError(errorMessage(err));
+      toast(errorMessage(err), "error");
     } finally {
       setRevokingId(null);
     }
@@ -183,10 +185,28 @@ export function McpSettingsPage() {
       setError("Enter a name for this token (for example: Claude Desktop)");
       return;
     }
+    if (!accessLevel) {
+      setError("Choose Read-only or Read & write access for this token.");
+      return;
+    }
+    const rawDays =
+      expiryPreset === "never"
+        ? null
+        : expiryPreset === "custom"
+          ? customExpiresInDays.trim()
+          : expiryPreset;
+    const days = rawDays ? Number(rawDays) : null;
+    if (
+      expiryPreset === "custom" &&
+      (!days || !Number.isFinite(days) || Math.floor(days) < 1 || Math.floor(days) > 3650)
+    ) {
+      setError("Enter a custom expiry between 1 and 3650 days.");
+      return;
+    }
     setError(null);
     setCreating(true);
     try {
-      const days = expiresInDays.trim() ? Number(expiresInDays.trim()) : null;
+      const readOnly = accessLevel === "read";
       const res = await apiSend<{ ok: true; token: string; data: ApiTokenRecord }>(
         "/api/auth/tokens",
         "POST",
@@ -198,8 +218,9 @@ export function McpSettingsPage() {
       );
       setNewToken({ token: res.token, name: res.data.name, readOnly: res.data.readOnly });
       setName("");
-      setExpiresInDays("");
-      setReadOnly(false);
+      setExpiryPreset("90");
+      setCustomExpiresInDays("");
+      setAccessLevel(null);
       await qc.invalidateQueries({ queryKey: TOKENS_KEY });
       toast("Token created — copy it now, it won't be shown again.", "success");
     } catch (err) {
@@ -215,19 +236,19 @@ export function McpSettingsPage() {
     )
       return;
     setRevokingId(token.id);
-    setError(null);
     try {
       await apiSend(`/api/auth/tokens/${encodeURIComponent(token.id)}`, "DELETE");
       await qc.invalidateQueries({ queryKey: TOKENS_KEY });
       toast(`Revoked "${token.name}"`, "success");
     } catch (err) {
-      setError(errorMessage(err));
+      toast(errorMessage(err), "error");
     } finally {
       setRevokingId(null);
     }
   };
 
-  if (tokensQuery.isLoading) return <Loading />;
+  // Only the first time: Retry in the token list keeps the page on screen.
+  if (tokensQuery.isPending && !tokensQuery.errorUpdateCount) return <Loading />;
 
   const tokens = tokensQuery.data?.data ?? [];
   const apps = appsQuery.data?.data ?? [];
@@ -261,12 +282,6 @@ export function McpSettingsPage() {
         </div>
       </div>
 
-      {error ? (
-        <div className="notice warn" role="alert">
-          {error}
-        </div>
-      ) : null}
-
       <section
         className="card"
         style={{ padding: 20, display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}
@@ -291,7 +306,11 @@ export function McpSettingsPage() {
           Assistants that sign in to {APP_NAME} (Claude, ChatGPT, Codex, Cursor and others) are
           listed here. Disconnect one to stop its access right away.
         </p>
-        {apps.length === 0 ? (
+        {appsQuery.isPending ? (
+          <Loading />
+        ) : !appsQuery.data ? (
+          <LoadError what="connected apps" onRetry={() => void appsQuery.refetch()} />
+        ) : apps.length === 0 ? (
           <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
             No connected apps.
           </p>
@@ -307,7 +326,7 @@ export function McpSettingsPage() {
                   justifyContent: "space-between",
                   gap: 12,
                   padding: "10px 12px",
-                  border: "1px solid var(--border, #d8dee4)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
                 }}
               >
@@ -365,9 +384,11 @@ export function McpSettingsPage() {
               gap: 10,
             }}
           >
-            <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
-              <span>Token name</span>
+            <div style={{ display: "grid", gap: 4, fontSize: 13 }}>
+              <label htmlFor="mcp-token-name">Token name</label>
               <input
+                id="mcp-token-name"
+                name="tokenName"
                 type="text"
                 className="input"
                 placeholder="e.g. Claude Desktop"
@@ -376,51 +397,127 @@ export function McpSettingsPage() {
                 maxLength={100}
                 required
               />
-            </label>
-            <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
-              <span>Expires in (days)</span>
-              <DecimalInput
+            </div>
+            <div style={{ display: "grid", gap: 4, fontSize: 13 }}>
+              <label htmlFor="mcp-token-expiry">Expires in</label>
+              <select
+                id="mcp-token-expiry"
+                name="expiresIn"
                 className="input"
-                placeholder="Never"
-                maxDecimals={0}
-                maxIntegerDigits={4}
-                value={expiresInDays}
-                onValueChange={(_, text) => setExpiresInDays(text)}
-              />
-            </label>
+                value={expiryPreset}
+                onChange={(e) =>
+                  setExpiryPreset(
+                    e.target.value as "30" | "90" | "180" | "365" | "never" | "custom",
+                  )
+                }
+              >
+                <option value="30">30 days</option>
+                <option value="90">90 days</option>
+                <option value="180">180 days</option>
+                <option value="365">1 year (365 days)</option>
+                <option value="never">Never</option>
+                <option value="custom">Custom (days)…</option>
+              </select>
+            </div>
+            {expiryPreset === "custom" ? (
+              <div style={{ display: "grid", gap: 4, fontSize: 13 }}>
+                <label htmlFor="mcp-token-custom-days">Custom expiry (days)</label>
+                <DecimalInput
+                  id="mcp-token-custom-days"
+                  name="customExpiresInDays"
+                  className="input"
+                  placeholder="e.g. 14"
+                  maxDecimals={0}
+                  maxIntegerDigits={4}
+                  value={customExpiresInDays}
+                  onValueChange={(_, text) => setCustomExpiresInDays(text)}
+                  required
+                />
+              </div>
+            ) : null}
           </div>
-          <label
+          <fieldset
             style={{
-              display: "inline-flex",
-              alignItems: "center",
+              border: "1px solid var(--border)",
+              borderRadius: 8,
+              padding: "10px 12px 12px",
+              margin: 0,
+              display: "grid",
               gap: 8,
-              fontSize: 13.5,
-              cursor: "pointer",
             }}
           >
-            <input
-              type="checkbox"
-              checked={readOnly}
-              onChange={(e) => setReadOnly(e.target.checked)}
-            />
-            <span>
-              <strong>Read-only</strong> — allow querying clients, invoices, expenses, and reports,
-              but block creating or editing records
-            </span>
-          </label>
-          <div>
+            <legend style={{ fontSize: 13, fontWeight: 600, padding: "0 4px" }}>
+              Access level
+            </legend>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 13.5 }}>
+              <input
+                id="mcp-token-access-read"
+                type="radio"
+                name="accessLevel"
+                value="read"
+                checked={accessLevel === "read"}
+                onChange={() => setAccessLevel("read")}
+                required
+                style={{ marginTop: 3 }}
+              />
+              <label htmlFor="mcp-token-access-read" style={{ cursor: "pointer" }}>
+                <strong>Read-only</strong> — allow querying clients, invoices, expenses, and
+                reports, but block creating or editing records
+              </label>
+            </div>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 13.5 }}>
+              <input
+                id="mcp-token-access-write"
+                type="radio"
+                name="accessLevel"
+                value="write"
+                checked={accessLevel === "write"}
+                onChange={() => setAccessLevel("write")}
+                required
+                style={{ marginTop: 3 }}
+              />
+              <label htmlFor="mcp-token-access-write" style={{ cursor: "pointer" }}>
+                <strong>Read &amp; write</strong> — allow querying and creating, editing, or
+                deleting records within your role's permissions
+              </label>
+            </div>
+          </fieldset>
+          {accessLevel === "write" || expiryPreset === "never" ? (
+            <div className="notice warn" role="note" style={{ fontSize: 13 }}>
+              {accessLevel === "write" && expiryPreset === "never"
+                ? "A read & write token with no expiry stays active until you revoke it and can create, edit, or delete any records your role allows."
+                : accessLevel === "write"
+                  ? "A read & write token can create, edit, or delete any records your role allows until it expires or is revoked."
+                  : "A token with no expiry stays active until you revoke it here."}
+            </div>
+          ) : null}
+          {error ? (
+            <div className="notice warn" role="alert">
+              {error}
+            </div>
+          ) : null}
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={creating}
+              disabled={creating || accessLevel === null}
               style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
             >
               <Plus size={14} /> {creating ? "Creating..." : "Create token"}
             </button>
+            {accessLevel === null ? (
+              <span className="muted" style={{ fontSize: 12.5 }}>
+                Choose Read-only or Read &amp; write to create a token.
+              </span>
+            ) : null}
           </div>
         </form>
 
-        {tokens.length === 0 ? (
+        {tokensQuery.isPending ? (
+          <Loading />
+        ) : !tokensQuery.data ? (
+          <LoadError what="tokens" onRetry={() => void tokensQuery.refetch()} />
+        ) : tokens.length === 0 ? (
           <p className="muted" style={{ margin: "4px 0 0", fontSize: 13.5 }}>
             No active tokens yet. Create one for clients that can't sign in, then send it as an{" "}
             <code>Authorization: Bearer</code> header.
@@ -437,7 +534,7 @@ export function McpSettingsPage() {
                   justifyContent: "space-between",
                   gap: 12,
                   padding: "10px 12px",
-                  border: "1px solid var(--border, #d8dee4)",
+                  border: "1px solid var(--border)",
                   borderRadius: 8,
                 }}
               >
@@ -605,7 +702,7 @@ function ExamplePrompts() {
               alignItems: "center",
               gap: 10,
               padding: "10px 12px",
-              border: "1px solid var(--border, #d8dee4)",
+              border: "1px solid var(--border)",
               borderRadius: 8,
               minWidth: 0,
             }}

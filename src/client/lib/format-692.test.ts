@@ -1,6 +1,12 @@
 /** #692: timestamps follow the business's date format; amounts with a code use the short symbol. */
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { formatDateText, formatDateTime, moneyWithCode, setFormatDefaults } from "./format";
+import {
+  formatDateText,
+  formatDateTime,
+  initials,
+  moneyWithCode,
+  setFormatDefaults,
+} from "./format";
 
 afterEach(() => setFormatDefaults({ locale: "en-US", currency: "USD", dateFormat: "" }));
 
@@ -31,5 +37,15 @@ describe("formatDateText (#761)", () => {
     expect(formatDateText("2026-12-19")).toBe("12/19/2026");
     expect(formatDateText("Total Cash — Cash")).toBe("Total Cash — Cash");
     expect(formatDateText("2026-12-19 note")).toBe("2026-12-19 note");
+  });
+});
+
+describe("initials (#834)", () => {
+  it("never cuts an emoji or an accented letter in half", () => {
+    expect(initials("Jane Doe")).toBe("JD");
+    expect(initials("Robin 🙂")).toBe("R🙂");
+    expect(initials("👩‍💻")).toBe("👩‍💻");
+    expect(initials("Élodie")).toBe("ÉL");
+    expect(initials(" ")).toBe("?");
   });
 });

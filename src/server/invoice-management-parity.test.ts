@@ -81,13 +81,14 @@ describe("View Audit Log", () => {
     await app.request("PUT", `/api/resources/invoices/${b.sourceId}`, { notes: "Net 30" });
     const entities = (record?: string) =>
       runReport(app.db, "audit-log", { start: "2000-01-01", end: "2099-12-31", record }).rows.map(
-        (r) => String(r.cells[1]),
+        // Entry Type and Entry Number (#976): the invoice's number.
+        (r) => `${r.cells[1]} ${r.cells[2]}`,
       );
     const all = entities();
-    expect(all.some((e) => e.includes(`Invoice #${a.sourceId}`))).toBe(true);
-    expect(all.some((e) => e.includes(`Invoice #${b.sourceId}`))).toBe(true);
+    expect(all).toContain(`Invoice ${a.invoiceNumber}`);
+    expect(all).toContain(`Invoice ${b.invoiceNumber}`);
     const onlyA = entities(`invoices:${a.sourceId}`);
     expect(onlyA.length).toBeGreaterThan(0);
-    expect(onlyA.every((e) => e.includes(`Invoice #${a.sourceId} `))).toBe(true);
+    expect(onlyA.every((e) => e === `Invoice ${a.invoiceNumber}`)).toBe(true);
   });
 });

@@ -7,6 +7,8 @@ import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { INVOICE_ACTIONS, MCP_MAX_BATCH, MCP_PROTOCOL_VERSION } from "./server";
 import { MCP_RATE_LIMIT } from "../ops/mcp";
 import { MCP_UNAUTHENTICATED_LIMIT } from "../ops/execute";
+import { ReportInput } from "../ops/domain-reporting";
+import { KNOWN_REPORT_TYPES } from "../repositories/reports";
 import { APP_VERSION } from "../../shared/version";
 
 let t: ReturnType<typeof createTestApp> | undefined;
@@ -213,7 +215,7 @@ describe("MCP server (/api/mcp)", () => {
     expect(JSON.stringify(clients.json)).not.toContain("Acme 0");
   });
 
-  it("rate limits unauthenticated and bad-token MCP requests per IP, not members", async () => {
+  it("rate limits bad bearer tokens across /api and /api/mcp per IP while keeping token-less OAuth discovery open", async () => {
     const app = await setupOwner();
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Mine" })).json;
     const ping = { jsonrpc: "2.0", id: 1, method: "ping" };
@@ -223,22 +225,52 @@ describe("MCP server (/api/mcp)", () => {
         "cf-connecting-ip": ip,
         ...(auth ? { Authorization: `Bearer ${auth}` } : {}),
       });
+    const restFrom = (ip: string, auth: string) =>
+      app.request("GET", "/api/resources/clients", undefined, {
+        Cookie: "",
+        "cf-connecting-ip": ip,
+        Authorization: `Bearer ${auth}`,
+      });
 
-    // A member's own requests from the address don't use up the unauthenticated allowance.
+    // A member's own requests from the address don't use up the failed-token allowance.
     for (let i = 0; i < 5; i++) expect((await from("203.0.113.7", token)).status).toBe(200);
 
-    for (let i = 0; i < MCP_UNAUTHENTICATED_LIMIT; i++) {
-      const res = await from("203.0.113.7", i % 2 ? "fbos_not-a-real-token" : undefined);
-      expect(res.status).toBe(401);
+    // Split invalid bearer tokens across /api/resources/clients and /api/mcp from the same IP.
+    const half = Math.floor(MCP_UNAUTHENTICATED_LIMIT / 2);
+    for (let i = 0; i < half; i++) {
+      expect((await restFrom("203.0.113.7", "fbos_not-a-real-token")).status).toBe(401);
     }
-    const over = await from("203.0.113.7", "fbos_not-a-real-token");
-    expect(over.status).toBe(429);
-    expect(Number(over.headers.get("retry-after"))).toBeGreaterThan(0);
-    expect((await from("203.0.113.7")).status).toBe(429);
+    for (let i = half; i < MCP_UNAUTHENTICATED_LIMIT; i++) {
+      expect((await from("203.0.113.7", "fbos_not-a-real-token")).status).toBe(401);
+    }
+
+    // Both /api/mcp and /api/resources/clients return 429 + Retry-After once the shared bucket is full.
+    const overMcp = await from("203.0.113.7", "fbos_not-a-real-token");
+    expect(overMcp.status).toBe(429);
+    expect(Number(overMcp.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(overMcp.headers.get("www-authenticate")).toContain("resource_metadata=");
+
+    const overRest = await restFrom("203.0.113.7", "fbos_not-a-real-token");
+    expect(overRest.status).toBe(429);
+    expect(Number(overRest.headers.get("retry-after"))).toBeGreaterThan(0);
+
+    // Token-less OAuth discovery probes on /api/mcp are not blocked and still get WWW-Authenticate.
+    const discovery = await from("203.0.113.7");
+    expect(discovery.status).toBe(401);
+    expect(discovery.headers.get("www-authenticate")).toContain("resource_metadata=");
+    expect(discovery.headers.get("www-authenticate")).not.toContain("invalid_token");
 
     // A valid token still works from that address, and other addresses aren't affected.
     expect((await from("203.0.113.7", token)).status).toBe(200);
-    expect((await from("198.51.100.9")).status).toBe(401);
+    expect((await from("198.51.100.9", "fbos_not-a-real-token")).status).toBe(401);
+
+    // Multiple IPv6 addresses in the same /64 share one bucket on /api/resources/clients.
+    for (let i = 0; i < MCP_UNAUTHENTICATED_LIMIT; i++) {
+      const res = await restFrom(`2001:db8:42:99::${(i + 1).toString(16)}`, "fbos_bad");
+      expect(res.status).toBe(401);
+    }
+    const overV6 = await restFrom("2001:db8:42:99::ffff", "fbos_bad");
+    expect(overV6.status).toBe(429);
   });
 
   it("rate limits each member's MCP messages, counting every message of a batch", async () => {
@@ -411,6 +443,39 @@ describe("MCP server (/api/mcp)", () => {
     expect(blocked.json.result.isError).toBe(true);
   });
 
+  // Was a bug: run_report left out Tax Payments, Profitability Details and Recurring Revenue
+  // Details, and the parameters GET /api/reports/:type takes besides dates, currency and method.
+  it("run_report lists every report and parameter the REST route takes", async () => {
+    const app = await setupOwner();
+    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
+    const listRes = await mcpPost(app, { jsonrpc: "2.0", id: 1, method: "tools/list" }, token);
+    const tool: { inputSchema: { properties: { type: { enum: string[] } } } } =
+      listRes.json.result.tools.find((x: { name: string }) => x.name === "run_report");
+    // The other names runReport accepts are true aliases for a listed report (same code and
+    // output). account-balances and manual-journal-entry return different output, so both stay
+    // listed.
+    const aliases = new Set(["time-entry", "profitability-summary", "bank-reconciliation-summary"]);
+    expect([...tool.inputSchema.properties.type.enum].sort()).toEqual(
+      [...KNOWN_REPORT_TYPES].filter((t) => !aliases.has(t)).sort(),
+    );
+    expect(Object.keys(tool.inputSchema.properties).sort()).toEqual(
+      Object.keys(ReportInput.shape).sort(),
+    );
+    // manual-journal-entry returns its own filtered report, not the full journal-entry ledger.
+    const manualRes = await mcpPost(
+      app,
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "run_report", arguments: { type: "manual-journal-entry" } },
+      },
+      token,
+    );
+    expect(manualRes.json.result.isError).toBeFalsy();
+    expect(JSON.parse(manualRes.json.result.content[0].text).title).toBe("Manual Journal Entries");
+  });
+
   it("lists only invoice actions that exist (#360)", async () => {
     const app = await setupOwner();
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
@@ -443,6 +508,21 @@ describe("MCP server (/api/mcp)", () => {
         token,
       );
       expect(res.json.result.content[0].text, action).not.toContain("Unknown action");
+    }
+    // An action the tool doesn't list is refused, even one the server knows for other records.
+    for (const action of ["stop_timer", "resolve_duplicate", "accept"]) {
+      const res = await mcpPost(
+        app,
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "invoice_action", arguments: { sourceId: invoice.sourceId, action } },
+        },
+        token,
+      );
+      expect(res.json.result.isError, action).toBe(true);
+      expect(res.json.result.content[0].text, action).toContain("action must be one of");
     }
   });
 

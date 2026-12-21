@@ -193,7 +193,7 @@ export function ExportExpensesModal({
           </div>
         )}
         {rangeError && (
-          <p role="alert" style={{ color: "var(--red, #b91c1c)", fontSize: 12.5, margin: 0 }}>
+          <p role="alert" style={{ color: "var(--danger)", fontSize: 12.5, margin: 0 }}>
             {rangeError}
           </p>
         )}

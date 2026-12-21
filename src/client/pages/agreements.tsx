@@ -3,10 +3,10 @@
 // signers, audit trail, countersignature and signed PDF. API: /api/agreements (ops/agreements.ts).
 import { useEstimateWording } from "../lib/estimate-wording";
 import { UnsavedChangesGuard, useUnsavedChanges } from "../components/unsaved-changes";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Navigate, useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowLeft, FileSignature, Plus, Trash2 } from "lucide-react";
+import { ArrowLeft, FileSignature, Plus, RotateCcw, Trash2 } from "lucide-react";
 import {
   AGREEMENT_MERGE_FIELDS,
   AGREEMENT_STATUS_LABELS,
@@ -16,7 +16,7 @@ import type { AgreementStatus } from "../../shared/agreements";
 import { DOCUMENT_LANGUAGE_NAMES, DOCUMENT_LANGUAGES } from "../../shared/document-i18n";
 import { FolderSubTabs } from "../components/kit";
 import { RichTextEditor, RichTextView } from "../components/kit/RichText";
-import { DecimalField, Field, Modal, TextField } from "../components/form-bits";
+import { DecimalField, Field, Modal, TextField, focusFirstInvalid } from "../components/form-bits";
 import { DatePicker, MoneyInput, Select, Toggle } from "../components/inputs";
 import type { Option } from "../components/inputs";
 import { SignaturePad, signatureProblem } from "../components/signature-pad";
@@ -46,6 +46,7 @@ type AgreementListRow = {
   completedAt: string | null;
   expiresOn: string | null;
   createdAt: string;
+  deletedAt?: string | null;
 };
 
 type Signer = {
@@ -64,6 +65,11 @@ type Signer = {
   signature?: { type: string; text: string; image: string | null } | null;
   ip?: string | null;
   userAgent?: string | null;
+  completionEmail?: {
+    status: "sent" | "failed" | "sending";
+    sentAt: string | null;
+    detail: string | null;
+  } | null;
 };
 
 type AgreementDetail = {
@@ -110,6 +116,7 @@ type Template = {
   title: string;
   bodyHtml: string;
   updatedAt: string;
+  deletedAt?: string | null;
 };
 
 const SIGNER_STATUS_LABELS: Record<string, string> = {
@@ -149,8 +156,12 @@ function useTemplates() {
 
 export function AgreementsPage() {
   const navigate = useNavigate();
+  const qc = useQueryClient();
+  const toast = useToast();
   const can = useCanRequest();
   const [tab, setTab] = useState<"agreements" | "templates">("agreements");
+  const [showDeleted, setShowDeleted] = useState(false);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
   const [status, setStatus] = useState("");
   // ?client=<id> (from a client's Agreements tab) opens the list filtered to that client.
   const [client, setClient] = useState(() =>
@@ -162,9 +173,23 @@ export function AgreementsPage() {
     queryKey: ["agreements"],
     queryFn: () => apiGet<{ data: AgreementListRow[] }>("/api/agreements").then((r) => r.data),
   });
+  const deletedAgreements = useQuery({
+    enabled: tab === "agreements" && showDeleted,
+    queryKey: ["agreements", "deleted"],
+    queryFn: () =>
+      apiGet<{ data: AgreementListRow[] }>("/api/agreements?deleted=1").then((r) => r.data),
+  });
   const templates = useTemplates();
+  const deletedTemplates = useQuery({
+    enabled: tab === "templates" && showDeleted,
+    queryKey: ["agreement-templates", "deleted"],
+    queryFn: () =>
+      apiGet<{ data: Template[] }>("/api/agreements/templates?deleted=1").then((r) => r.data),
+  });
   const [editing, setEditing] = useState<Template | "new" | null>(null);
   const canCreate = can("POST", "/api/agreements");
+  const canRestoreAgreement = can("POST", "/api/agreements/x/restore");
+  const canRestoreTemplate = can("POST", "/api/agreements/templates/x/restore");
   const rows = (list.data ?? []).filter(
     (r) => (!status || r.status === status) && (!client || r.clientSourceId === client),
   );
@@ -175,6 +200,37 @@ export function AgreementsPage() {
         .map((r) => [r.clientSourceId!, r.clientName ?? r.clientSourceId!]),
     ),
   ].sort((a, b) => a[1].localeCompare(b[1]));
+
+  const restoreAgreement = async (row: AgreementListRow) => {
+    setRestoringId(row.sourceId);
+    try {
+      await apiSend(`/api/agreements/${encodeURIComponent(row.sourceId)}/restore`, "POST", {});
+      await qc.invalidateQueries({ queryKey: ["agreements"] });
+      await qc.invalidateQueries({ queryKey: ["agreement", row.sourceId] });
+      toast(`Restored ${row.agreementNumber}`, "success");
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const restoreTemplate = async (row: Template) => {
+    setRestoringId(row.sourceId);
+    try {
+      await apiSend(
+        `/api/agreements/templates/${encodeURIComponent(row.sourceId)}/restore`,
+        "POST",
+        {},
+      );
+      await qc.invalidateQueries({ queryKey: ["agreement-templates"] });
+      toast(`Restored "${row.name}"`, "success");
+    } catch (err) {
+      toast(errorMessage(err), "error");
+    } finally {
+      setRestoringId(null);
+    }
+  };
 
   return (
     <>
@@ -205,130 +261,264 @@ export function AgreementsPage() {
           { value: "templates", label: "Templates", count: templates.data?.length ?? 0 },
         ]}
         value={tab}
-        onChange={(v) => setTab(v as "agreements" | "templates")}
+        onChange={(v) => {
+          setTab(v as "agreements" | "templates");
+          setShowDeleted(false);
+        }}
       />
       {tab === "agreements" ? (
-        <div className="card">
-          <div style={{ padding: "12px 16px", display: "flex", gap: 8, alignItems: "center" }}>
-            <label htmlFor="agreement-status" className="muted" style={{ fontSize: 13 }}>
-              Status
-            </label>
-            <select
-              id="agreement-status"
-              className="input"
-              style={{ width: 220 }}
-              value={status}
-              onChange={(e) => setStatus(e.target.value)}
+        showDeleted ? (
+          <div className="card">
+            <div
+              style={{
+                padding: "12px 16px",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+              }}
             >
-              <option value="">All</option>
-              {Object.entries(AGREEMENT_STATUS_LABELS).map(([k, v]) => (
-                <option key={k} value={k}>
-                  {v}
-                </option>
-              ))}
-            </select>
-            <label
-              htmlFor="agreement-client"
-              className="muted"
-              style={{ fontSize: 13, marginLeft: 8 }}
-            >
-              Client
-            </label>
-            <select
-              id="agreement-client"
-              className="input"
-              style={{ width: 240 }}
-              value={client}
-              onChange={(e) => setClient(e.target.value)}
-            >
-              <option value="">All clients</option>
-              {client && !clientOptions.some(([id]) => id === client) ? (
-                <option value={client}>This client</option>
-              ) : null}
-              {clientOptions.map(([id, name]) => (
-                <option key={id} value={id}>
-                  {name}
-                </option>
-              ))}
-            </select>
+              <strong>Deleted agreements</strong>
+              <button type="button" className="btn ghost sm" onClick={() => setShowDeleted(false)}>
+                Back to active agreements
+              </button>
+            </div>
+            {deletedAgreements.isLoading ? (
+              <Loading />
+            ) : (
+              <DataTable<AgreementListRow>
+                rows={deletedAgreements.data ?? []}
+                rowKey={(r) => r.sourceId}
+                emptyMessage="No deleted agreements."
+                columns={[
+                  { key: "number", header: "Number", render: (r) => r.agreementNumber },
+                  { key: "title", header: "Title", render: (r) => r.title },
+                  { key: "client", header: "Client", render: (r) => r.clientName ?? "—" },
+                  {
+                    key: "status",
+                    header: "Status",
+                    render: (r) => <StatusBadge status={statusLabel(r.status)} />,
+                  },
+                  {
+                    key: "deleted",
+                    header: "Deleted",
+                    render: (r) => (r.deletedAt ? formatDate(r.deletedAt) : "—"),
+                  },
+                  ...(canRestoreAgreement
+                    ? [
+                        {
+                          key: "actions",
+                          header: "",
+                          render: (r: AgreementListRow) => (
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={restoringId === r.sourceId}
+                              onClick={() => void restoreAgreement(r)}
+                            >
+                              <RotateCcw size={13} />{" "}
+                              {restoringId === r.sourceId ? "Restoring…" : "Restore"}
+                            </button>
+                          ),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
+            )}
           </div>
-          {list.isLoading ? (
+        ) : (
+          <>
+            <div className="card">
+              <div style={{ padding: "12px 16px", display: "flex", gap: 8, alignItems: "center" }}>
+                <label htmlFor="agreement-status" className="muted" style={{ fontSize: 13 }}>
+                  Status
+                </label>
+                <select
+                  id="agreement-status"
+                  className="input"
+                  style={{ width: 220 }}
+                  value={status}
+                  onChange={(e) => setStatus(e.target.value)}
+                >
+                  <option value="">All</option>
+                  {Object.entries(AGREEMENT_STATUS_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+                <label
+                  htmlFor="agreement-client"
+                  className="muted"
+                  style={{ fontSize: 13, marginLeft: 8 }}
+                >
+                  Client
+                </label>
+                <select
+                  id="agreement-client"
+                  className="input"
+                  style={{ width: 240 }}
+                  value={client}
+                  onChange={(e) => setClient(e.target.value)}
+                >
+                  <option value="">All clients</option>
+                  {client && !clientOptions.some(([id]) => id === client) ? (
+                    <option value={client}>This client</option>
+                  ) : null}
+                  {clientOptions.map(([id, name]) => (
+                    <option key={id} value={id}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {list.isLoading ? (
+                <Loading />
+              ) : (
+                <DataTable<AgreementListRow>
+                  rows={rows}
+                  rowKey={(r) => r.sourceId}
+                  onRowClick={(r) =>
+                    void navigate({
+                      to: "/agreements/$agreementId",
+                      params: { agreementId: r.sourceId },
+                    })
+                  }
+                  emptyMessage="No agreements yet. Create one, or start from a template."
+                  columns={[
+                    {
+                      key: "number",
+                      header: "Number",
+                      sortable: true,
+                      sortValue: (r) => r.agreementNumber,
+                      render: (r) => (
+                        <a
+                          href={`/agreements/${encodeURIComponent(r.sourceId)}`}
+                          onClick={(e) => e.preventDefault()}
+                        >
+                          {r.agreementNumber}
+                        </a>
+                      ),
+                    },
+                    {
+                      key: "title",
+                      header: "Title",
+                      sortable: true,
+                      sortValue: (r) => r.title,
+                      render: (r) => r.title,
+                    },
+                    { key: "client", header: "Client", render: (r) => r.clientName ?? "—" },
+                    {
+                      key: "status",
+                      header: "Status",
+                      sortable: true,
+                      sortValue: (r) => r.status,
+                      render: (r) => <StatusBadge status={statusLabel(r.status)} />,
+                    },
+                    {
+                      key: "signed",
+                      header: "Signed",
+                      render: (r) =>
+                        r.signersTotal ? `${r.signersSigned} of ${r.signersTotal}` : "—",
+                    },
+                    {
+                      key: "sent",
+                      header: "Sent",
+                      sortable: true,
+                      sortValue: (r) => r.sentAt ?? "",
+                      render: (r) => (r.sentAt ? formatDate(r.sentAt) : "—"),
+                    },
+                  ]}
+                />
+              )}
+            </div>
+            <div style={{ display: "flex", justifyContent: "center", marginTop: 12 }}>
+              <button type="button" className="btn ghost sm" onClick={() => setShowDeleted(true)}>
+                View deleted agreements
+              </button>
+            </div>
+          </>
+        )
+      ) : showDeleted ? (
+        <div className="card">
+          <div
+            style={{
+              padding: "12px 16px",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <strong>Deleted templates</strong>
+            <button type="button" className="btn ghost sm" onClick={() => setShowDeleted(false)}>
+              Back to active templates
+            </button>
+          </div>
+          {deletedTemplates.isLoading ? (
             <Loading />
           ) : (
-            <DataTable<AgreementListRow>
-              rows={rows}
+            <DataTable<Template>
+              rows={deletedTemplates.data ?? []}
               rowKey={(r) => r.sourceId}
-              onRowClick={(r) =>
-                void navigate({
-                  to: "/agreements/$agreementId",
-                  params: { agreementId: r.sourceId },
-                })
-              }
-              emptyMessage="No agreements yet. Create one, or start from a template."
+              emptyMessage="No deleted templates."
               columns={[
+                { key: "name", header: "Template", render: (r) => r.name },
+                { key: "title", header: "Agreement title", render: (r) => r.title },
                 {
-                  key: "number",
-                  header: "Number",
-                  sortable: true,
-                  sortValue: (r) => r.agreementNumber,
-                  render: (r) => (
-                    <a
-                      href={`/agreements/${encodeURIComponent(r.sourceId)}`}
-                      onClick={(e) => e.preventDefault()}
-                    >
-                      {r.agreementNumber}
-                    </a>
-                  ),
+                  key: "deleted",
+                  header: "Deleted",
+                  render: (r) => (r.deletedAt ? formatDate(r.deletedAt) : "—"),
                 },
-                {
-                  key: "title",
-                  header: "Title",
-                  sortable: true,
-                  sortValue: (r) => r.title,
-                  render: (r) => r.title,
-                },
-                { key: "client", header: "Client", render: (r) => r.clientName ?? "—" },
-                {
-                  key: "status",
-                  header: "Status",
-                  sortable: true,
-                  sortValue: (r) => r.status,
-                  render: (r) => <StatusBadge status={statusLabel(r.status)} />,
-                },
-                {
-                  key: "signed",
-                  header: "Signed",
-                  render: (r) => (r.signersTotal ? `${r.signersSigned} of ${r.signersTotal}` : "—"),
-                },
-                {
-                  key: "sent",
-                  header: "Sent",
-                  sortable: true,
-                  sortValue: (r) => r.sentAt ?? "",
-                  render: (r) => (r.sentAt ? formatDate(r.sentAt) : "—"),
-                },
+                ...(canRestoreTemplate
+                  ? [
+                      {
+                        key: "actions",
+                        header: "",
+                        render: (r: Template) => (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={restoringId === r.sourceId}
+                            onClick={() => void restoreTemplate(r)}
+                          >
+                            <RotateCcw size={13} />{" "}
+                            {restoringId === r.sourceId ? "Restoring…" : "Restore"}
+                          </button>
+                        ),
+                      },
+                    ]
+                  : []),
               ]}
             />
           )}
         </div>
       ) : (
-        <div className="card">
-          {templates.isLoading ? (
-            <Loading />
-          ) : (
-            <DataTable<Template>
-              rows={templates.data ?? []}
-              rowKey={(r) => r.sourceId}
-              onRowClick={(r) => (canCreate ? setEditing(r) : undefined)}
-              emptyMessage="No templates yet. A template is agreement text you reuse, with merge fields such as {{client.name}}."
-              columns={[
-                { key: "name", header: "Template", render: (r) => r.name },
-                { key: "title", header: "Agreement title", render: (r) => r.title },
-                { key: "updated", header: "Updated", render: (r) => formatDate(r.updatedAt) },
-              ]}
-            />
-          )}
-        </div>
+        <>
+          <div className="card">
+            {templates.isLoading ? (
+              <Loading />
+            ) : (
+              <DataTable<Template>
+                rows={templates.data ?? []}
+                rowKey={(r) => r.sourceId}
+                onRowClick={(r) => (canCreate ? setEditing(r) : undefined)}
+                emptyMessage="No templates yet. A template is agreement text you reuse, with merge fields such as {{client.name}}."
+                columns={[
+                  { key: "name", header: "Template", render: (r) => r.name },
+                  { key: "title", header: "Agreement title", render: (r) => r.title },
+                  { key: "updated", header: "Updated", render: (r) => formatDate(r.updatedAt) },
+                ]}
+              />
+            )}
+          </div>
+          <div style={{ display: "flex", justifyContent: "center", marginTop: 12 }}>
+            <button type="button" className="btn ghost sm" onClick={() => setShowDeleted(true)}>
+              View deleted templates
+            </button>
+          </div>
+        </>
       )}
       {editing ? (
         <TemplateModal
@@ -381,10 +571,20 @@ function TemplateModal({ template, onClose }: { template: Template | null; onClo
   const [title, setTitle] = useState(template?.title ?? "");
   const [body, setBody] = useState(template?.bodyHtml ?? "");
   const [busy, setBusy] = useState(false);
+  const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState("");
   const unknown = unknownMergeFields(`${title} ${body}`);
 
+  useEffect(() => {
+    if (name.trim()) setNameError(null);
+  }, [name]);
+
   const save = async () => {
+    if (!name.trim()) {
+      setNameError("Enter a template name.");
+      focusFirstInvalid();
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -401,7 +601,13 @@ function TemplateModal({ template, onClose }: { template: Template | null; onClo
     }
   };
   const remove = async () => {
-    if (!template || !window.confirm(`Delete the template "${template.name}"?`)) return;
+    if (
+      !template ||
+      !window.confirm(
+        `Delete the template "${template.name}"? You can restore it later from Deleted templates.`,
+      )
+    )
+      return;
     try {
       await apiSend(`/api/agreements/templates/${encodeURIComponent(template.sourceId)}`, "DELETE");
       await qc.invalidateQueries({ queryKey: ["agreement-templates"] });
@@ -438,7 +644,13 @@ function TemplateModal({ template, onClose }: { template: Template | null; onClo
       }
     >
       <div style={{ display: "grid", gap: 12 }}>
-        <TextField label="Template name" value={name} onChange={setName} required />
+        <TextField
+          label="Template name"
+          value={name}
+          onChange={setName}
+          required
+          error={nameError}
+        />
         <TextField
           label="Agreement title"
           value={title}
@@ -450,12 +662,12 @@ function TemplateModal({ template, onClose }: { template: Template | null; onClo
         </Field>
         <MergeFieldHelp onInsert={insertAtCursor} />
         {unknown.length ? (
-          <div role="alert" style={{ color: "#b45309", fontSize: 13 }}>
+          <div role="alert" style={{ color: "var(--amber)", fontSize: 13 }}>
             Not a merge field: {unknown.map((k) => `{{${k}}}`).join(", ")}
           </div>
         ) : null}
         {error ? (
-          <div role="alert" style={{ color: "#b91c1c" }}>
+          <div role="alert" style={{ color: "var(--danger-text)" }}>
             {error}
           </div>
         ) : null}
@@ -595,9 +807,14 @@ function AgreementEditor({ existing }: { existing: AgreementDetail | null }) {
   usePageTitle(existing ? `Edit ${existing.agreementNumber}` : "New Agreement");
   const [d, setD] = useState<Draft>(() => (existing ? draftFrom(existing) : EMPTY_DRAFT));
   const [busy, setBusy] = useState(false);
+  const [titleError, setTitleError] = useState<string | null>(null);
   const [error, setError] = useState("");
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) =>
     setD((p) => ({ ...p, [key]: value }));
+
+  useEffect(() => {
+    if (d.title.trim()) setTitleError(null);
+  }, [d.title]);
 
   const templates = useTemplates();
   const projects = useResourceList<GenericRow>("projects");
@@ -655,6 +872,11 @@ function AgreementEditor({ existing }: { existing: AgreementDetail | null }) {
   const unsaved = useUnsavedChanges(d);
   const save = (andSend: boolean) => unsaved.whileSaving(() => saveNow(andSend));
   const saveNow = async (andSend: boolean): Promise<boolean> => {
+    if (!d.title.trim()) {
+      setTitleError("Enter an agreement title.");
+      focusFirstInvalid();
+      return false;
+    }
     setBusy(true);
     setError("");
     try {
@@ -769,7 +991,11 @@ function AgreementEditor({ existing }: { existing: AgreementDetail | null }) {
         }
       />
       {error ? (
-        <div role="alert" className="card pad" style={{ color: "#b91c1c", marginBottom: 12 }}>
+        <div
+          role="alert"
+          className="card pad"
+          style={{ color: "var(--danger-text)", marginBottom: 12 }}
+        >
           {error}
         </div>
       ) : null}
@@ -793,7 +1019,13 @@ function AgreementEditor({ existing }: { existing: AgreementDetail | null }) {
                 />
               </Field>
             ) : null}
-            <TextField label="Title" value={d.title} onChange={(v) => set("title", v)} required />
+            <TextField
+              label="Title"
+              value={d.title}
+              onChange={(v) => set("title", v)}
+              required
+              error={titleError}
+            />
             <Field label="Agreement text" full>
               <RichTextEditor
                 value={d.bodyHtml}
@@ -804,7 +1036,7 @@ function AgreementEditor({ existing }: { existing: AgreementDetail | null }) {
             </Field>
             <MergeFieldHelp onInsert={insertAtCursor} />
             {unknown.length ? (
-              <div role="alert" style={{ color: "#b45309", fontSize: 13 }}>
+              <div role="alert" style={{ color: "var(--amber)", fontSize: 13 }}>
                 Not a merge field: {unknown.map((k) => `{{${k}}}`).join(", ")}. It can't be sent
                 until it's fixed.
               </div>
@@ -1015,6 +1247,7 @@ export function AgreementDetailPage() {
   const { state } = useSession();
   const q = useAgreement(agreementId);
   const [busy, setBusy] = useState(false);
+  const [resendingSignerId, setResendingSignerId] = useState<string | null>(null);
   const [countersigning, setCountersigning] = useState(false);
   const [voiding, setVoiding] = useState(false);
   usePageTitle(q.data ? `${q.data.agreementNumber} · ${q.data.title}` : "Agreement");
@@ -1024,11 +1257,30 @@ export function AgreementDetailPage() {
   if (!a) return <EmptyState message="Agreement not found." />;
   const base = `/api/agreements/${encodeURIComponent(a.sourceId)}`;
   const canWrite = can("POST", `${base}/send`);
+  const canResendCompletion = can("POST", `${base}/resend-completion`);
   const canCountersign =
     (state?.permissions.level ?? 0) >= 80 && can("POST", `${base}/countersign`);
   const refresh = async () => {
     await qc.invalidateQueries({ queryKey: ["agreement", a.sourceId] });
     await qc.invalidateQueries({ queryKey: ["agreements"] });
+  };
+  const resendCompletion = async (signer: Signer) => {
+    if (!signer.sourceId) return;
+    setResendingSignerId(signer.sourceId);
+    try {
+      await apiSend(`${base}/resend-completion`, "POST", {
+        signerSourceId: signer.sourceId,
+      });
+      toast(`Signed copy sent to ${signer.email}`, "success");
+      await refresh();
+      await qc.invalidateQueries({ queryKey: ["resources", "sentEmails"] });
+    } catch (err) {
+      toast(`Not sent: ${errorMessage(err)}`, "error");
+      await refresh();
+      await qc.invalidateQueries({ queryKey: ["resources", "sentEmails"] });
+    } finally {
+      setResendingSignerId(null);
+    }
   };
   const act = async (label: string, fn: () => Promise<unknown>, done: string) => {
     setBusy(true);
@@ -1154,7 +1406,12 @@ export function AgreementDetailPage() {
                 className="btn"
                 aria-label="Delete agreement"
                 onClick={async () => {
-                  if (!window.confirm(`Delete ${a.agreementNumber}?`)) return;
+                  if (
+                    !window.confirm(
+                      `Delete ${a.agreementNumber}? You can restore it later from Deleted agreements.`,
+                    )
+                  )
+                    return;
                   try {
                     await apiSend(base, "DELETE");
                     await qc.invalidateQueries({ queryKey: ["agreements"] });
@@ -1182,7 +1439,10 @@ export function AgreementDetailPage() {
             <div
               role="status"
               className="card pad"
-              style={{ borderLeft: `4px solid ${a.intact ? "#16a34a" : "#b91c1c"}`, fontSize: 13 }}
+              style={{
+                borderLeft: `4px solid ${a.intact ? "var(--success)" : "var(--danger)"}`,
+                fontSize: 13,
+              }}
             >
               {a.intact ? (
                 <>
@@ -1206,7 +1466,7 @@ export function AgreementDetailPage() {
           {a.status === "draft" &&
           a.preview &&
           (a.preview.empty.length || a.preview.unknown.length) ? (
-            <div role="alert" className="card pad" style={{ color: "#b45309", fontSize: 13 }}>
+            <div role="alert" className="card pad" style={{ color: "var(--amber)", fontSize: 13 }}>
               {a.preview.unknown.length
                 ? `Not a merge field: ${a.preview.unknown.map((k) => `{{${k}}}`).join(", ")}. `
                 : ""}
@@ -1257,8 +1517,8 @@ export function AgreementDetailPage() {
                           style={{
                             maxWidth: 220,
                             maxHeight: 60,
-                            background: "#fff",
-                            border: "1px solid #e2e8f0",
+                            background: "var(--surface)",
+                            border: "1px solid var(--border)",
                           }}
                         />
                       ) : (
@@ -1273,6 +1533,48 @@ export function AgreementDetailPage() {
                   ) : null}
                   {s.declineReason ? (
                     <div style={{ fontSize: 13 }}>Reason: {s.declineReason}</div>
+                  ) : null}
+                  {a.status === "completed" && s.completionEmail ? (
+                    s.completionEmail.status === "failed" ? (
+                      <div
+                        role="alert"
+                        style={{
+                          marginTop: 6,
+                          fontSize: 12.5,
+                          color: "var(--danger-text)",
+                          display: "grid",
+                          gap: 6,
+                        }}
+                      >
+                        <div>
+                          Signed copy email failed
+                          {s.completionEmail.detail
+                            ? `: ${s.completionEmail.detail.replace(/^Error:\s*/i, "")}`
+                            : ""}
+                        </div>
+                        {canResendCompletion && s.sourceId ? (
+                          <div>
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={busy || resendingSignerId !== null}
+                              onClick={() => void resendCompletion(s)}
+                            >
+                              {resendingSignerId === s.sourceId ? "Sending…" : "Resend signed copy"}
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : s.completionEmail.status === "sent" ? (
+                      <div className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                        Signed copy emailed
+                        {s.completionEmail.sentAt ? ` ${dateTime(s.completionEmail.sentAt)}` : ""}
+                      </div>
+                    ) : (
+                      <div className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+                        Sending signed copy…
+                      </div>
+                    )
                   ) : null}
                 </li>
               ))}
@@ -1358,7 +1660,10 @@ export function AgreementDetailPage() {
             </dl>
             {a.onSignedResult
               ? Object.entries(a.onSignedResult).map(([k, r]) => (
-                  <div key={k} style={{ marginTop: 8, color: r.ok ? "#15803d" : "#b91c1c" }}>
+                  <div
+                    key={k}
+                    style={{ marginTop: 8, color: r.ok ? "var(--success)" : "var(--danger)" }}
+                  >
                     {k === "invoice" ? "Invoice" : "Recurring template"}:{" "}
                     {r.ok ? (k === "invoice" ? "sent" : "activated") : r.error}
                   </div>
@@ -1550,7 +1855,7 @@ function CountersignModal({
           </span>
         </label>
         {error ? (
-          <div role="alert" style={{ color: "#b91c1c" }}>
+          <div role="alert" style={{ color: "var(--danger-text)" }}>
             {error}
           </div>
         ) : null}

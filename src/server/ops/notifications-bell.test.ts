@@ -21,6 +21,7 @@ afterEach(() => {
 });
 
 type Item = {
+  id: string;
   type: string;
   title: string;
   message: string;
@@ -246,6 +247,45 @@ describe("notification bell", () => {
     expect((await bell(manager)).data.some((i) => i.type === "clients.card_saved")).toBe(true);
     const employee = signInAs("employee");
     expect((await bell(employee)).data.some((i) => i.type === "clients.card_saved")).toBe(false);
+  });
+
+  it("names who declined an invite and what a payment recorded as credit was (#834)", async () => {
+    const { t, ownerCookie, bell } = await setup();
+    t.services.recordEvent("team_members.invite_declined", "auth-api", {
+      userSourceId: "u-declined",
+      name: "Jane Doe",
+      email: "jane@example.com",
+    });
+    t.services.recordEvent("payments.recorded_as_credit", "stripe-webhook", {
+      creditNoteSourceId: "cn-1",
+      invoiceSourceId: "inv-1",
+      invoiceNumber: "0042",
+      invoiceDeleted: true,
+      clientSourceId: "c-acme",
+      organization: "Acme Inc.",
+      amount: "25.00",
+      currencyCode: "USD",
+      gateway: "Stripe",
+    });
+    t.services.recordEvent("paypal.order_reconciled", "paypal-reconcile", {
+      invoiceSourceId: "inv-1",
+      orderId: "ORDER-1",
+      status: "paid",
+    });
+    const items = (await bell(ownerCookie)).data;
+    expect(items.find((i) => i.type === "team_members.invite_declined")).toMatchObject({
+      title: "Invite declined",
+      message: "Jane Doe declined the invitation to join your team.",
+      linkUrl: "/team-members",
+    });
+    expect(items.find((i) => i.type === "payments.recorded_as_credit")).toMatchObject({
+      title: "Payment recorded as credit for invoice 0042",
+      linkUrl: "/clients/c-acme",
+    });
+    expect(items.find((i) => i.type === "payments.recorded_as_credit")?.message).toContain(
+      "Acme Inc. paid $25.00 for deleted invoice 0042",
+    );
+    expect(items.some((i) => i.type === "paypal.order_reconciled")).toBe(false);
   });
 
   it("says what a declined portal charge was for (#696)", async () => {
@@ -480,5 +520,266 @@ describe("comment switches", () => {
       estimateComment: true,
       projectComment: false,
     });
+  });
+});
+
+describe("single notification read/unread and pagination (#694)", () => {
+  it("toggles a single notification read and back to unread, even after Mark all as read", async () => {
+    const { t, ownerCookie, signInAs, bell } = await setup();
+    const manager = signInAs("manager");
+
+    t.services.recordEvent("invoice.viewed", "public", {
+      invoiceSourceId: "inv-1",
+      invoiceNumber: "0042",
+      organization: "Acme Inc.",
+    });
+    t.services.recordEvent("invoice.paid", "stripe-webhook", {
+      invoiceSourceId: "inv-1",
+      invoiceNumber: "0042",
+      organization: "Acme Inc.",
+      amount: "100.00",
+      currencyCode: "USD",
+    });
+
+    const initial = await bell(ownerCookie);
+    const viewed = initial.data.find((i) => i.type === "invoice.viewed")!;
+    const paid = initial.data.find((i) => i.type === "invoice.paid")!;
+    expect(viewed.read).toBe(false);
+    expect(paid.read).toBe(false);
+    const initialUnread = initial.unreadCount;
+
+    // Mark a single notification read via PATCH.
+    t.setCookie(ownerCookie);
+    const markedRead = await t.request("PATCH", `/api/notifications/${paid.id}`, { read: true });
+    expect(markedRead.status).toBe(200);
+    expect(markedRead.json).toMatchObject({
+      ok: true,
+      id: paid.id,
+      read: true,
+      unreadCount: initialUnread - 1,
+    });
+    expect((await bell(ownerCookie)).data.find((i) => i.id === paid.id)?.read).toBe(true);
+    // Manager's own read state is untouched.
+    expect((await bell(manager)).data.find((i) => i.id === paid.id)?.read).toBe(false);
+
+    // Mark all as read, then mark one item back to unread.
+    t.setCookie(ownerCookie);
+    const allRead = await t.request("POST", "/api/notifications/mark-read", { all: true });
+    expect(allRead.status).toBe(200);
+    expect(allRead.json).toEqual({ ok: true, unreadCount: 0 });
+    expect((await bell(ownerCookie)).unreadCount).toBe(0);
+
+    const markedUnread = await t.request("PATCH", `/api/notifications/${viewed.id}`, {
+      read: false,
+    });
+    expect(markedUnread.status).toBe(200);
+    expect(markedUnread.json).toMatchObject({
+      ok: true,
+      id: viewed.id,
+      read: false,
+      unreadCount: 1,
+    });
+    const afterUnread = await bell(ownerCookie);
+    expect(afterUnread.unreadCount).toBe(1);
+    expect(afterUnread.data.find((i) => i.id === viewed.id)?.read).toBe(false);
+    expect(afterUnread.data.find((i) => i.id === paid.id)?.read).toBe(true);
+  });
+
+  it("returns 404 when toggling notifications hidden by Client Access, modules, or age", async () => {
+    const { t, ownerCookie, bell } = await setup();
+    t.db
+      .insert(schema.clients)
+      .values({
+        sourceId: "c-globex",
+        organization: "Globex Ltd.",
+        email: "globex@example.com",
+        currencyCode: "USD",
+        rawJson: {},
+      })
+      .run();
+    t.db
+      .insert(schema.invoices)
+      .values({
+        sourceId: "inv-globex",
+        invoiceNumber: "0099",
+        clientSourceId: "c-globex",
+        organization: "Globex Ltd.",
+        status: "sent",
+        currencyCode: "USD",
+        amount: "250.00",
+        outstanding: "250.00",
+        paidAmount: "0.00",
+        rawJson: {},
+      })
+      .run();
+
+    const restrictedManager = createTeamMemberRecord(
+      t.db,
+      { email: "restricted@example.com", firstName: "Restricted", role: "manager" },
+      { status: "Active" },
+    );
+    t.setCookie(ownerCookie);
+    expect(
+      (
+        await t.request("PUT", `/api/team-members/${restrictedManager.sourceId}`, {
+          clientAccess: { mode: "specific", clientIds: ["c-acme"] },
+        })
+      ).status,
+    ).toBe(200);
+    const managerCookie = t.sessionCookie(restrictedManager.userSourceId);
+
+    const employee = createTeamMemberRecord(
+      t.db,
+      { email: "emp@example.com", firstName: "Emp", role: "employee" },
+      { status: "Active" },
+    );
+    const employeeCookie = t.sessionCookie(employee.userSourceId);
+
+    t.services.recordEvent("invoice.viewed", "public", {
+      invoiceSourceId: "inv-1",
+      invoiceNumber: "0042",
+      clientSourceId: "c-acme",
+    });
+    t.services.recordEvent("invoice.viewed", "public", {
+      invoiceSourceId: "inv-globex",
+      invoiceNumber: "0099",
+      clientSourceId: "c-globex",
+    });
+    t.services.recordEvent("clients.card_saved", "stripe-webhook", {
+      clientSourceId: "c-acme",
+      card: "Visa ending 4242",
+    });
+    // Quiet event and old event (> 5 months)
+    t.services.recordEvent("auth.login", "auth", { userSourceId: "someone-else" });
+    const old = new Date();
+    old.setUTCMonth(old.getUTCMonth() - 6);
+    const oldRow = t.db
+      .insert(schema.appEvents)
+      .values({
+        type: "invoice.viewed",
+        source: "public",
+        payloadJson: { invoiceSourceId: "inv-1", invoiceNumber: "0042" },
+        receivedAt: old.toISOString(),
+      })
+      .returning({ id: schema.appEvents.id })
+      .get();
+
+    const ownerItems = (await bell(ownerCookie)).data;
+    const acmeNotif = ownerItems.find(
+      (i) => i.type === "invoice.viewed" && i.clientSourceId === "c-acme",
+    )!;
+    const globexNotif = ownerItems.find(
+      (i) => i.type === "invoice.viewed" && i.clientSourceId === "c-globex",
+    )!;
+    const cardNotif = ownerItems.find((i) => i.type === "clients.card_saved")!;
+    const loginEvent = t.db
+      .select({ id: schema.appEvents.id })
+      .from(schema.appEvents)
+      .all()
+      .find(
+        (e) => e.id > 0 && e.id !== oldRow.id && !ownerItems.some((o) => o.id === `event-${e.id}`),
+      );
+
+    // Restricted manager can toggle Acme's notification, NOT Globex's.
+    t.setCookie(managerCookie);
+    expect(
+      (await t.request("PATCH", `/api/notifications/${acmeNotif.id}`, { read: true })).status,
+    ).toBe(200);
+    expect(
+      (await t.request("PATCH", `/api/notifications/${globexNotif.id}`, { read: true })).status,
+    ).toBe(404);
+
+    // Employee without Payments module gets 404 on clients.card_saved.
+    t.setCookie(employeeCookie);
+    expect(
+      (await t.request("PATCH", `/api/notifications/${cardNotif.id}`, { read: true })).status,
+    ).toBe(404);
+
+    // Quiet, expired, missing, or malformed ids return 404 for everyone.
+    t.setCookie(ownerCookie);
+    expect(
+      (await t.request("PATCH", `/api/notifications/event-${oldRow.id}`, { read: true })).status,
+    ).toBe(404);
+    if (loginEvent) {
+      expect(
+        (await t.request("PATCH", `/api/notifications/event-${loginEvent.id}`, { read: true }))
+          .status,
+      ).toBe(404);
+    }
+    expect(
+      (await t.request("PATCH", "/api/notifications/event-999999", { read: true })).status,
+    ).toBe(404);
+    expect(
+      (await t.request("PATCH", "/api/notifications/not-a-valid-id", { read: true })).status,
+    ).toBe(404);
+  });
+
+  it("paginates older notifications, filters by unread, and marks all past 40 read", async () => {
+    const { t, ownerCookie } = await setup();
+    // Create 48 distinct notifications (> default bell limit of 40).
+    for (let i = 1; i <= 48; i += 1) {
+      t.services.recordEvent("invoice.viewed", "public", {
+        invoiceSourceId: "inv-1",
+        invoiceNumber: String(i).padStart(4, "0"),
+        organization: "Acme Inc.",
+      });
+    }
+
+    t.setCookie(ownerCookie);
+    const defaultBell = await t.request("GET", "/api/notifications");
+    expect(defaultBell.status).toBe(200);
+    expect(defaultBell.json.data).toHaveLength(40);
+    expect(defaultBell.json.hasMore).toBe(true);
+    expect(defaultBell.json.nextOffset).toBe(40);
+    expect(defaultBell.json.unreadCount).toBe(48);
+
+    // Paginate 20 at a time through all 48.
+    const p1 = await t.request("GET", "/api/notifications?limit=20&offset=0&filter=all");
+    const p2 = await t.request("GET", "/api/notifications?limit=20&offset=20&filter=all");
+    const p3 = await t.request("GET", "/api/notifications?limit=20&offset=40&filter=all");
+    expect(p1.json.data).toHaveLength(20);
+    expect(p1.json.hasMore).toBe(true);
+    expect(p1.json.nextOffset).toBe(20);
+    expect(p2.json.data).toHaveLength(20);
+    expect(p2.json.hasMore).toBe(true);
+    expect(p2.json.nextOffset).toBe(40);
+    expect(p3.json.data).toHaveLength(8);
+    expect(p3.json.hasMore).toBe(false);
+    expect(p3.json.nextOffset).toBeNull();
+
+    const allIds = [...p1.json.data, ...p2.json.data, ...p3.json.data].map((n: Item) => n.id);
+    expect(new Set(allIds).size).toBe(48);
+
+    // Mark 2 items read on page 1, verify unread filter omits them and counts 46.
+    await t.request("PATCH", `/api/notifications/${allIds[0]}`, { read: true });
+    await t.request("PATCH", `/api/notifications/${allIds[1]}`, { read: true });
+    const unreadPage = await t.request("GET", "/api/notifications?limit=25&offset=0&filter=unread");
+    expect(unreadPage.status).toBe(200);
+    expect(unreadPage.json.unreadCount).toBe(46);
+    expect(unreadPage.json.data).toHaveLength(25);
+    expect(unreadPage.json.hasMore).toBe(true);
+    expect(unreadPage.json.nextOffset).toBe(25);
+    expect(unreadPage.json.data.every((n: Item) => n.read === false)).toBe(true);
+    expect(unreadPage.json.data.some((n: Item) => n.id === allIds[0])).toBe(false);
+
+    // Mark all as read clears all 48, including the 8 older items beyond the bell's top 40.
+    const markAll = await t.request("POST", "/api/notifications/mark-read", { all: true });
+    expect(markAll.json).toEqual({ ok: true, unreadCount: 0 });
+    const unreadEmpty = await t.request(
+      "GET",
+      "/api/notifications?limit=25&offset=0&filter=unread",
+    );
+    expect(unreadEmpty.json.data).toEqual([]);
+    expect(unreadEmpty.json.unreadCount).toBe(0);
+    expect(unreadEmpty.json.hasMore).toBe(false);
+
+    // Marking one of the older items (index 45) back to unread surfaces it in filter=unread.
+    const olderId = allIds[45]!;
+    const unreadOlder = await t.request("PATCH", `/api/notifications/${olderId}`, { read: false });
+    expect(unreadOlder.status).toBe(200);
+    expect(unreadOlder.json.unreadCount).toBe(1);
+    const unreadOnly = await t.request("GET", "/api/notifications?limit=25&offset=0&filter=unread");
+    expect(unreadOnly.json.unreadCount).toBe(1);
+    expect(unreadOnly.json.data.map((n: Item) => n.id)).toEqual([olderId]);
   });
 });

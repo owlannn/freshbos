@@ -55,7 +55,7 @@ export function RecurringTemplateSettings({
     <div
       style={{
         padding: "14px 18px",
-        borderBottom: "1px solid #f1f5f9",
+        borderBottom: "1px solid var(--border-subtle)",
         display: "grid",
         gap: 12,
         fontSize: 13,

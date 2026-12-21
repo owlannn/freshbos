@@ -1,7 +1,9 @@
 import Database from "better-sqlite3";
 import { getTableConfig, SQLiteTable } from "drizzle-orm/sqlite-core";
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { formatMinor, moneyDecimals } from "../shared/money";
 import {
+  intlCurrencyDecimals,
   latestSchemaVersion,
   migrateDatabase,
   MIGRATIONS,
@@ -180,6 +182,17 @@ describe("migrateDatabase", () => {
       "SELECT * FROM bank_transaction_match_records WHERE match_type = ? AND match_source_id = ?",
       "SELECT * FROM sent_emails WHERE entity_type = ? AND entity_source_id = ?",
       "SELECT * FROM app_events WHERE received_at >= ?",
+      // Migration 57: a client's records in the other tables that link to it.
+      "SELECT * FROM sent_emails WHERE client_source_id = ?",
+      "SELECT * FROM online_payment_orders WHERE client_source_id = ?",
+      "SELECT * FROM other_incomes WHERE client_source_id = ?",
+      "SELECT * FROM projects WHERE client_source_id = ?",
+      "SELECT * FROM journal_entry_details WHERE client_source_id = ?",
+      "SELECT * FROM recurring_profiles WHERE client_source_id = ?",
+      "SELECT * FROM retainers WHERE client_source_id = ?",
+      "SELECT * FROM notification_emails WHERE client_source_id = ?",
+      "SELECT * FROM document_comments WHERE client_source_id = ?",
+      "SELECT * FROM mileage_trips WHERE client_source_id = ?",
     ];
     for (const sql of lookups) {
       const params = (sql.match(/\?/g) ?? []).map(() => null);
@@ -263,6 +276,72 @@ describe("migrateDatabase", () => {
       { userSourceId: "u1" },
     ]);
   });
+  it("keeps every tax payment and reconciliation amount as it read before (migration 58)", () => {
+    const db = new Database(":memory:");
+    sqlite = db;
+    migrateDatabase(db);
+    db.exec(`
+      DELETE FROM schema_migrations WHERE id = 58;
+      INSERT INTO tax_payments (source_id, tax_name, date, amount_minor, currency_code, created_at, updated_at)
+        VALUES ('HUF', 'VAT', '2026-01-15', 1000, 'HUF', 'x', 'x'),
+               ('IQD', 'VAT', '2026-01-15', -1000, 'IQD', 'x', 'x'),
+               ('USD', 'VAT', '2026-01-15', 1000, 'USD', 'x', 'x'),
+               ('JPY', 'VAT', '2026-01-15', 1000, 'JPY', 'x', 'x');
+      INSERT INTO bank_reconciliations (source_id, bank_connection_source_id, statement_end_date,
+          opening_balance_minor, ending_balance_minor, currency_code, status, created_at, updated_at)
+        VALUES ('HUF', 'a1', '2026-01-31', 5000, 2999, 'HUF', 'completed', 'x', 'x'),
+               ('IQD', 'a3', '2026-01-31', -5000, 0, 'IQD', 'in_progress', 'x', 'x'),
+               ('JPY', 'a4', '2026-01-31', 5000, 2999, 'JPY', 'completed', 'x', 'x'),
+               ('USD', 'a2', '2026-01-31', 5000, 2999, 'USD', 'completed', 'x', 'x');
+      INSERT INTO bank_reconciliation_items (reconciliation_source_id, bank_transaction_source_id, amount_minor)
+        VALUES ('HUF', 't1', 2001), ('HUF', 't5', -7), ('IQD', 't3', -2001), ('JPY', 't4', 2001),
+               ('USD', 't2', 2001);
+    `);
+    const read = (sql: string) => db.prepare(sql).all() as Array<{ code: string; minor: number }>;
+    const amounts = (decimals: (code: string) => number) =>
+      [
+        ...read("SELECT currency_code AS code, amount_minor AS minor FROM tax_payments"),
+        ...read(
+          "SELECT currency_code AS code, opening_balance_minor AS minor FROM bank_reconciliations",
+        ),
+        ...read(
+          "SELECT currency_code AS code, ending_balance_minor AS minor FROM bank_reconciliations",
+        ),
+        ...read(`SELECT r.currency_code AS code, i.amount_minor AS minor
+          FROM bank_reconciliation_items i JOIN bank_reconciliations r
+          ON r.source_id = i.reconciliation_source_id`),
+      ].map(({ code, minor }) => `${code} ${Number(formatMinor(minor, decimals(code)))}`);
+    const before = amounts(intlCurrencyDecimals);
+
+    expect(migrateDatabase(db)).toEqual(["58_minor_units_from_currency_table"]);
+    // Read with the currency table now (HUF 2 decimals, IQD 3), each amount is what Intl read.
+    expect(amounts(moneyDecimals)).toEqual(before);
+    // Exact integers, scaled only where the decimals changed (HUF ×100, IQD ×1000).
+    expect(read("SELECT currency_code AS code, amount_minor AS minor FROM tax_payments")).toEqual([
+      { code: "HUF", minor: 100000 },
+      { code: "IQD", minor: -1000000 },
+      { code: "USD", minor: 1000 },
+      { code: "JPY", minor: 1000 },
+    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT bank_transaction_source_id AS tx, amount_minor AS minor FROM bank_reconciliation_items ORDER BY tx",
+        )
+        .all(),
+    ).toEqual([
+      { tx: "t1", minor: 200100 },
+      { tx: "t2", minor: 2001 },
+      { tx: "t3", minor: -2001000 },
+      { tx: "t4", minor: 2001 },
+      { tx: "t5", minor: -700 },
+    ]);
+    // Run once: a later start-up leaves every amount alone.
+    const after = amounts(moneyDecimals);
+    expect(migrateDatabase(db)).toEqual([]);
+    expect(amounts(moneyDecimals)).toEqual(after);
+  });
+
   it("copies members' current rates onto the projects they're on (migration 50)", () => {
     sqlite = new Database(":memory:");
     migrateDatabase(sqlite);
@@ -453,5 +532,38 @@ describe("migrateDatabase", () => {
         .prepare("SELECT source_id, gateway, note, raw_json FROM payments ORDER BY source_id")
         .all(),
     ).toEqual(rows);
+  });
+
+  it("adds vendor default taxes and tax visibility_state, backfilling existing taxes as active (migration 62)", () => {
+    sqlite = new Database(":memory:");
+    migrateDatabase(sqlite);
+    sqlite.exec(`
+      DELETE FROM schema_migrations WHERE id = 62;
+      INSERT INTO taxes (source_id, name, amount, visibility_state, raw_json) VALUES ('t1', 'GST', '5', NULL, '{}');
+    `);
+    expect(migrateDatabase(sqlite)).toEqual(["62_tax_setup_parity"]);
+    expect(
+      sqlite.prepare("SELECT visibility_state FROM taxes WHERE source_id = 't1'").get(),
+    ).toEqual({
+      visibility_state: 0,
+    });
+    const vendorCols = tableColumns(sqlite).bill_vendors;
+    expect(vendorCols).toContain("default_tax1");
+    expect(vendorCols).toContain("default_tax2");
+    expect(tableColumns(sqlite).taxes).toContain("visibility_state");
+  });
+
+  it("adds nullable is_personal column on expenses and is safe to re-run (migration 63)", () => {
+    sqlite = new Database(":memory:");
+    migrateDatabase(sqlite);
+    expect(tableColumns(sqlite).expenses).toContain("is_personal");
+    sqlite.exec(`
+      INSERT INTO expenses (source_id, vendor, amount, raw_json) VALUES ('e1', 'Example Shop', '10.00', '{}');
+      DELETE FROM schema_migrations WHERE id = 63;
+    `);
+    expect(migrateDatabase(sqlite)).toEqual(["63_expense_is_personal"]);
+    expect(sqlite.prepare("SELECT is_personal FROM expenses WHERE source_id = 'e1'").get()).toEqual(
+      { is_personal: null },
+    );
   });
 });

@@ -14,6 +14,7 @@ import * as expenses from "../ops/domain-expenses";
 import * as reporting from "../ops/domain-reporting";
 import * as resources from "../ops/domain-resources";
 import { errorToResult } from "../ops/execute";
+import { OpError } from "../ops/types";
 import type { OpContext, OpDefinition } from "../ops/types";
 import { BLOCKED_GENERIC_RESOURCES, checkApiEndpointPermission } from "../services/auth-service";
 
@@ -27,10 +28,12 @@ export const REPORT_TYPES = [
   "balance-sheet",
   "cash-flow",
   "tax-summary",
+  "tax-payments",
   "trial-balance",
   "account-balances",
   "general-ledger",
   "journal-entry",
+  "manual-journal-entry",
   "expense-report",
   "mileage",
   "revenue-by-client",
@@ -43,9 +46,11 @@ export const REPORT_TYPES = [
   "online-payments",
   "time-entry-details",
   "project-profitability",
+  "profitability-details",
   "team-utilization",
   "retainer-summary",
   "recurring-revenue",
+  "recurring-revenue-details",
   "bank-reconciliation",
   "audit-log",
 ] as const;
@@ -129,6 +134,9 @@ const ERR_INVALID_REQUEST = -32600;
 const ERR_METHOD_NOT_FOUND = -32601;
 const ERR_INVALID_PARAMS = -32602;
 const ERR_INTERNAL = -32603;
+
+/** An argument as one segment of the path its permission is checked against. */
+const segment = (value: unknown) => encodeURIComponent(String(value ?? ""));
 
 function rpcOk(id: JsonRpcId, result: unknown): JsonRpcSuccess {
   return { jsonrpc: "2.0", id, result };
@@ -284,7 +292,8 @@ const TOOLS: ToolDef[] = [
         end: { type: "string", description: "End date (YYYY-MM-DD)" },
         asOf: {
           type: "string",
-          description: "Point-in-time date for balance sheet / aging reports (YYYY-MM-DD)",
+          description:
+            "Point-in-time date for balance sheet, aging and profitability reports (YYYY-MM-DD)",
         },
         currency: { type: "string", description: "ISO 3-letter currency code" },
         method: {
@@ -292,11 +301,185 @@ const TOOLS: ToolDef[] = [
           enum: ["accrual", "cash"],
           description: "Accounting method (default: accrual)",
         },
+        compare: {
+          type: "string",
+          enum: ["previous-period", "previous-year"],
+          description:
+            "Profit and Loss and Revenue by Client: compare with the previous period or year",
+        },
+        account: {
+          type: "string",
+          description:
+            'General Ledger: only this account (its sourceId), or a sub-account as "sub:<id>"',
+        },
+        record: {
+          type: "string",
+          description: 'Audit Log: one record\'s changes, as "<resource>:<sourceId>"',
+        },
+        paymentFor: {
+          type: "string",
+          enum: ["invoice", "credit", "other-income", "checkout-links"],
+          description:
+            "Payments Collected: invoice payments, credit received on account (prepayments, overpayments), other income, or checkout link payments only",
+        },
+        paymentMethod: {
+          type: "string",
+          description:
+            'Payments Collected: one or more payment methods, comma-separated (any case), e.g. "Cash,Credit Card" or "Credit"',
+        },
+        allCurrencies: {
+          type: "string",
+          enum: ["1"],
+          description: "Payments Collected: every currency, each with its own total",
+        },
+        teamMember: {
+          type: "string",
+          description:
+            "Time Entry Details and Team Utilization: one team member's time (their user id)",
+        },
+        project: {
+          type: "string",
+          description:
+            "Time Entry Details, the profitability reports and the Expense Report: one project's sourceId (Time Entry Details and the profitability reports list the choices in `projects`)",
+        },
+        clients: {
+          type: "string",
+          description:
+            'Reports with a Clients filter (the Audit Log, recurring-revenue, recurring-revenue-details, …): the clients\' sourceIds, comma-separated (ignored by the others). Time Entry Details: "internal" is time for no client',
+        },
+        groupBy: {
+          type: "string",
+          description:
+            'Reports with a Group By option: the grouping (ignored by the others). Accounts Aging and Accounts Payable Aging: "overdue" (default, days past due) or "outstanding" (days since issue). Profit and Loss and Revenue by Client: Break Down Totals by "month", "quarter", "year" or "total". Expense Report: "category" (default), "merchant", "source", "client" or "project". Time Entry Details: member, client, project, service or week. Profitability Summary: "project" (default) or "client"',
+        },
+        breakdown: {
+          type: "string",
+          enum: ["account", "transactionType"],
+          description:
+            'Profit and Loss: "account" (default, by account and expense category) or "transactionType" (grouped by source document type)',
+        },
+        percentOfIncome: {
+          type: "string",
+          enum: ["show"],
+          description: "Profit and Loss and Revenue by Client: add a % of Income column",
+        },
+        changes: {
+          type: "string",
+          enum: ["amount", "percent", "none"],
+          description:
+            "Profit and Loss and Revenue by Client with compare: which change columns to keep (both when unset)",
+        },
+        revenueType: {
+          type: "string",
+          enum: ["outstanding"],
+          description:
+            "Revenue by Client: what is still owed on the period's invoices (FreshBooks' Total Outstanding) instead of revenue",
+        },
+        timeStatus: {
+          type: "string",
+          enum: ["billed", "unbilled", "non-billable"],
+          description: "Time Entry Details: only billed, unbilled or non-billable time",
+        },
+        columns: {
+          type: "string",
+          description:
+            "Time Entry Details: extra columns, comma-separated: rate (Billable Rate), cost-rate, cost (Total Cost). Owners and admins only.",
+        },
+        client: {
+          type: "string",
+          description:
+            "Retainer Summary: the retainer client's sourceId, for one retainer period's hours and time (groupBy: team-member, client, project or service)",
+        },
+        period: {
+          type: "string",
+          description:
+            'Retainer Summary: one retainer period, as "<retainerSourceId>:<periodStart>" (the report\'s retainerPeriods list them; default: the current period)',
+        },
+        tax: {
+          type: "string",
+          description: "Tax Payments: one tax's payments only, by its name (e.g. GST)",
+        },
+        item: {
+          type: "string",
+          description:
+            "Item Sales: one item, by the name its rows show (single-item alias for `items`)",
+        },
+        items: {
+          type: "string",
+          description:
+            'Item Sales: one or more item names (or itemSourceIds), comma-separated (escape commas in names as "%2C"), e.g. "Design,Hosting"',
+        },
+        invoiceStatus: {
+          type: "string",
+          description:
+            'Invoice Details (any status, comma-separated, e.g. "paid,overdue") and Item Sales (paid, auto-paid): only invoices with these statuses today (draft, sent, viewed, partial, overdue, paid, auto-paid)',
+        },
+        dateField: {
+          type: "string",
+          enum: ["issue", "paid"],
+          description:
+            "Invoice Details: apply the date range to the issue date (default) or the paid date",
+        },
+        view: {
+          type: "string",
+          enum: ["summary", "details"],
+          description:
+            'Invoice Details, Item Sales and the Expense Report: "details" lists the records behind each row (default summary)',
+        },
+        limitTo: {
+          type: "string",
+          enum: ["internal", "clients"],
+          description:
+            "Expense Report: only expenses with no client (internal) or with any client (clients)",
+        },
+        excludePersonal: {
+          type: "string",
+          enum: ["1", "0"],
+          description:
+            'Expense Report: "1" omits personal expenses from the report (default includes them)',
+        },
+        includeAutomatic: {
+          type: "string",
+          enum: ["1", "0"],
+          description:
+            'Journal Entry: "1" includes automatic ledger postings (invoices, payments, bills, etc.); default shows manual journal entries only',
+        },
+        user: {
+          type: "string",
+          description:
+            'Audit Log: one team member\'s changes (their user id), or "me" for your own',
+        },
+        changeType: {
+          type: "string",
+          enum: ["create", "delete", "edit", "settings", "status", "undelete"],
+          description: "Audit Log: one change type",
+        },
+        entryType: {
+          type: "string",
+          description:
+            "Audit Log: one entry type: bank-account, bill, client, credit, estimate, expense, invoice, item, journal-entry, other-income, payment, project, recurring, retainer, setting, tax-payment, team-member, time-entry or other",
+        },
+        entryNumber: {
+          type: "string",
+          description: "Audit Log: one record, by its number (an invoice's number) or sourceId",
+        },
+        showTeamMembers: {
+          type: "string",
+          enum: ["no", "yes"],
+          description:
+            'Profitability Details: "yes" adds a Team Members labour breakdown under each project (default no)',
+        },
+        cursor: {
+          type: "string",
+          description: "Audit Log: the nextCursor of the previous page, for older events",
+        },
       },
       required: ["type"],
     },
-    staticPermission: { method: "GET", pathname: "/api/reports/profit-loss" },
-    permission: (args) => ({ method: "GET", pathname: `/api/reports/${String(args.type ?? "")}` }),
+    // Listed for anyone who can run a report (a manager runs aging, not Profit and Loss); each
+    // call is checked against its own report.
+    staticPermission: { method: "GET", pathname: "/api/reports/accounts-aging" },
+    permission: (args) => ({ method: "GET", pathname: `/api/reports/${segment(args.type)}` }),
     execute: (ctx, args) => runOp(ctx, reporting.report, args),
   },
 
@@ -322,7 +505,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "GET", pathname: "/api/resources/clients" },
     permission: (args) => ({
       method: "GET",
-      pathname: `/api/resources/clients/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/clients/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) =>
       runOp(ctx, resources.get, { resource: "clients", sourceId: requireString(args, "sourceId") }),
@@ -362,7 +545,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "PUT", pathname: "/api/resources/clients" },
     permission: (args) => ({
       method: "PUT",
-      pathname: `/api/resources/clients/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/clients/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) =>
       runOp(ctx, resources.update, {
@@ -408,7 +591,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "GET", pathname: "/api/resources/invoices" },
     permission: (args) => ({
       method: "GET",
-      pathname: `/api/resources/invoices/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/invoices/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) =>
       runOp(ctx, resources.get, {
@@ -451,7 +634,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "PUT", pathname: "/api/resources/invoices" },
     permission: (args) => ({
       method: "PUT",
-      pathname: `/api/resources/invoices/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/invoices/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) =>
       runOp(ctx, resources.update, {
@@ -481,15 +664,20 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "POST", pathname: "/api/resources/invoices" },
     permission: (args) => ({
       method: "POST",
-      pathname: `/api/resources/invoices/${String(args.sourceId ?? "")}/actions/${String(args.action ?? "")}`,
+      pathname: `/api/resources/invoices/${segment(args.sourceId)}/actions/${segment(args.action)}`,
     }),
-    execute: (ctx, args) =>
-      runOp(ctx, resources.action, {
+    execute: (ctx, args) => {
+      // Only the actions the tool lists, whatever the client sends.
+      const action = requireString(args, "action");
+      if (!(INVOICE_ACTIONS as readonly string[]).includes(action))
+        throw new OpError(400, `action must be one of: ${INVOICE_ACTIONS.join(", ")}`);
+      return runOp(ctx, resources.action, {
         resource: "invoices",
         sourceId: requireString(args, "sourceId"),
-        action: requireString(args, "action"),
+        action,
         body: isObject(args.data) ? args.data : {},
-      }),
+      });
+    },
   },
 
   // Estimates
@@ -523,7 +711,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "GET", pathname: "/api/resources/estimates" },
     permission: (args) => ({
       method: "GET",
-      pathname: `/api/resources/estimates/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/estimates/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) =>
       runOp(ctx, resources.get, {
@@ -565,7 +753,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "GET", pathname: "/api/agreements" },
     permission: (args) => ({
       method: "GET",
-      pathname: `/api/agreements/${String(args.sourceId ?? "")}`,
+      pathname: `/api/agreements/${segment(args.sourceId)}`,
     }),
     execute: async (ctx, args) => {
       const res = await runOp(ctx, agreementOps.get, { sourceId: requireString(args, "sourceId") });
@@ -620,7 +808,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "PUT", pathname: "/api/resources/estimates" },
     permission: (args) => ({
       method: "PUT",
-      pathname: `/api/resources/estimates/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/estimates/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) =>
       runOp(ctx, resources.update, {
@@ -678,7 +866,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "GET", pathname: "/api/expenses" },
     permission: (args) => ({
       method: "GET",
-      pathname: `/api/expenses/${String(args.sourceId ?? "")}`,
+      pathname: `/api/expenses/${segment(args.sourceId)}`,
     }),
     execute: async (ctx, args) =>
       camelCaseKeys(await runOp(ctx, expenses.get, { sourceId: requireString(args, "sourceId") })),
@@ -699,6 +887,11 @@ const TOOLS: ToolDef[] = [
         clientSourceId: { type: "string", description: "Optional client sourceId if billable" },
         projectSourceId: { type: "string", description: "Optional project sourceId" },
         billable: { type: "boolean", description: "Whether the expense is billable to a client" },
+        isPersonal: {
+          type: "boolean",
+          description:
+            "Whether this is a personal expense (excluded from Profit & Loss and Dashboard Spending)",
+        },
         taxName1: { type: "string", description: "Optional first tax name" },
         taxAmount1: { type: ["number", "string"], description: "Optional first tax amount" },
         taxPercent1: { type: ["number", "string"], description: "Optional first tax percent" },
@@ -720,7 +913,7 @@ const TOOLS: ToolDef[] = [
         data: {
           type: "object",
           description:
-            "Expense fields to update (vendor, amount, date, categorySourceId, notes, etc.)",
+            "Expense fields to update (vendor, amount, date, categorySourceId, notes, isPersonal, etc.)",
         },
       },
       required: ["sourceId", "data"],
@@ -728,7 +921,7 @@ const TOOLS: ToolDef[] = [
     staticPermission: { method: "PUT", pathname: "/api/expenses" },
     permission: (args) => ({
       method: "PUT",
-      pathname: `/api/expenses/${String(args.sourceId ?? "")}`,
+      pathname: `/api/expenses/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) =>
       runOp(ctx, expenses.update, {
@@ -851,7 +1044,7 @@ const TOOLS: ToolDef[] = [
         data: {
           type: "object",
           description:
-            "Time entry fields (e.g. projectSourceId, clientSourceId, duration in seconds, startedAt ISO string, note, billable). Or give date (YYYY-MM-DD), startTime and endTime (e.g. 09:00 and 17:30) instead of startedAt and duration.",
+            "Time entry fields (e.g. projectSourceId, clientSourceId, duration in seconds (saved to the nearest minute), startedAt ISO string, note, billable). Or give date (YYYY-MM-DD), startTime and endTime (e.g. 09:00 and 17:30) instead of startedAt and duration.",
         },
       },
       required: ["data"],
@@ -945,7 +1138,7 @@ const TOOLS: ToolDef[] = [
     },
     permission: (args) => ({
       method: "GET",
-      pathname: `/api/resources/${String(args.resource ?? "")}`,
+      pathname: `/api/resources/${segment(args.resource)}`,
     }),
     execute: (ctx, args) => {
       const resource = requireString(args, "resource");
@@ -968,7 +1161,7 @@ const TOOLS: ToolDef[] = [
     },
     permission: (args) => ({
       method: "GET",
-      pathname: `/api/resources/${String(args.resource ?? "")}/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/${segment(args.resource)}/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) => {
       const resource = requireString(args, "resource");
@@ -996,7 +1189,7 @@ const TOOLS: ToolDef[] = [
     },
     permission: (args) => ({
       method: "POST",
-      pathname: `/api/resources/${String(args.resource ?? "")}`,
+      pathname: `/api/resources/${segment(args.resource)}`,
     }),
     execute: (ctx, args) => {
       const resource = requireString(args, "resource");
@@ -1024,7 +1217,7 @@ const TOOLS: ToolDef[] = [
     },
     permission: (args) => ({
       method: "PUT",
-      pathname: `/api/resources/${String(args.resource ?? "")}/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/${segment(args.resource)}/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) => {
       const resource = requireString(args, "resource");
@@ -1053,7 +1246,7 @@ const TOOLS: ToolDef[] = [
     },
     permission: (args) => ({
       method: "DELETE",
-      pathname: `/api/resources/${String(args.resource ?? "")}/${String(args.sourceId ?? "")}`,
+      pathname: `/api/resources/${segment(args.resource)}/${segment(args.sourceId)}`,
     }),
     execute: (ctx, args) => {
       const resource = requireString(args, "resource");

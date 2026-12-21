@@ -45,6 +45,7 @@ describe("Create expense dialog", () => {
     expect(
       bankExpensePayload({ ...v, clientSourceId: "c1", billable: true, markupPercent: "10" }),
     ).toMatchObject({ clientSourceId: "c1", billable: true, markupPercent: "10" });
+    expect(bankExpensePayload({ ...v, isPersonal: true })).toMatchObject({ isPersonal: true });
   });
 
   it("needs a category, and a client to bill", () => {

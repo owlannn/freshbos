@@ -24,6 +24,7 @@ export const TaxPaymentBody = z.object({
   currencyCode: z.string().max(3).optional(),
   periodStart: OptionalDate,
   periodEnd: OptionalDate,
+  dueDate: OptionalDate,
   reference: z.string().max(200).nullable().optional(),
   notes: z.string().max(2000).nullable().optional(),
 });

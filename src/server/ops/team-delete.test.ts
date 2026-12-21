@@ -5,6 +5,7 @@
  * can be undeleted. Inviting a deleted member's email again brings the same member back.
  */
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
+import { projects } from "../../db/schema";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 
 type App = ReturnType<typeof createTestApp>;
@@ -72,6 +73,30 @@ beforeAll(async () => {
 afterAll(() => t?.close());
 
 describe("team member profile", () => {
+  it("records each newly assigned project once even beyond 100", async () => {
+    const { member } = await inviteAndAccept("many-projects@example.com", 0);
+    const ids = Array.from({ length: 105 }, (_, i) => `project-${i}`);
+    for (const sourceId of ids)
+      t.db
+        .insert(projects)
+        .values({ sourceId, title: sourceId, clientSourceId: clientId, rawJson: {} })
+        .run();
+    const events = () =>
+      t.sqlite
+        .prepare(
+          `SELECT json_extract(payload_json, '$.projectSourceId') AS id FROM app_events
+           WHERE type = 'project.member_added' AND json_extract(payload_json, '$.recipientUserSourceId') = ?
+           ORDER BY app_events.id`,
+        )
+        .all(member.userSourceId);
+    const before = events();
+    const updated = await call(ownerCookie, "PUT", `/api/team-members/${member.userSourceId}`, {
+      assignedProjectIds: [projectId, "missing", ...ids, ids[0]],
+    });
+    expect(updated.status).toBe(200);
+    expect(events()).toEqual([...before, ...ids.map((id) => ({ id }))]);
+  });
+
   it("saves a phone number and home address", async () => {
     const { member } = await inviteAndAccept("lee@example.com", 0);
     const res = await call(ownerCookie, "PUT", `/api/team-members/${member.userSourceId}`, {

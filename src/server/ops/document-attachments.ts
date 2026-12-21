@@ -24,6 +24,8 @@ import { z } from "zod";
 import { bills, estimates, fileLinks, files, invoices } from "../../db/schema";
 import { getResource } from "../repositories/resources";
 import type { FileStorage } from "../file-storage";
+import { resolveEmailTransportConfig } from "../services/email-service";
+import { emailAttachmentAllowance, emailTooLarge } from "../services/email-size";
 import {
   DOCUMENT_ATTACHMENT_RELATION,
   detachDocumentAttachment,
@@ -43,6 +45,8 @@ import type { StoredFileLocation } from "./project-file-uploads";
 import { asClientError, PathId } from "./domain-shared";
 import { assertVisible, canSeeClient, scopeWriteBody } from "./record-scope";
 import { defineOp, OpError } from "./types";
+
+export { MAX_EMAIL_ATTACHMENT_BYTES } from "../services/email-size";
 import type { OpContext } from "./types";
 
 const Kind = z.enum(["invoice", "estimate", "project", "bill"]);
@@ -169,19 +173,37 @@ export function locateDocumentAttachment(
   };
 }
 
-/** Every attachment of a document with its bytes, for sending with the email. */
+/**
+ * Every attachment of a document with its bytes, for sending with the email. Over what the email
+ * provider takes in one message (#912: Postmark's 10 MB, base64 counted; never over
+ * MAX_EMAIL_ATTACHMENT_BYTES), a 413 before any file is read (by their stored sizes), or as soon
+ * as the files read pass it. The PDF and text are counted when the email is sent (sendEmail).
+ */
 export async function loadDocumentAttachments(
   ctx: { db: OpContext["db"]; storage: FileStorage },
   kind: AttachmentOwnerKind,
   documentSourceId: string,
 ): Promise<Array<{ filename: string; mediaType: string; bytes: Uint8Array }>> {
+  const attachments = listDocumentAttachments(ctx.db, kind, documentSourceId).filter(
+    (a) => a.localPath,
+  );
+  const { provider } = resolveEmailTransportConfig(ctx.db);
+  const maxBytes = emailAttachmentAllowance(provider);
+  const tooLarge = (totalBytes: number) =>
+    emailTooLarge({ provider, kind, totalBytes, maxBytes, withPdf: false, hasFiles: true });
+  const stored = attachments.reduce((sum, a) => sum + Math.max(0, a.byteLength ?? 0), 0);
+  if (stored > maxBytes) throw tooLarge(stored);
   const out: Array<{ filename: string; mediaType: string; bytes: Uint8Array }> = [];
-  for (const a of listDocumentAttachments(ctx.db, kind, documentSourceId)) {
-    if (!a.localPath) continue;
-    const obj = await ctx.storage.get(a.localPath);
+  let total = 0;
+  for (const a of attachments) {
+    const obj = await ctx.storage.get(a.localPath!);
     // A missing object can't be sent; the email still goes out with the rest.
     if (!obj) continue;
-    out.push({ filename: a.filename, mediaType: a.mediaType, bytes: await readAll(obj.body) });
+    const bytes = await readAll(obj.body);
+    total += bytes.byteLength;
+    // A size the database doesn't know (or got wrong): counted as the files are read.
+    if (total > maxBytes) throw tooLarge(Math.max(total, stored));
+    out.push({ filename: a.filename, mediaType: a.mediaType, bytes });
   }
   return out;
 }

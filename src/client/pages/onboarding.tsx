@@ -18,13 +18,35 @@ import {
 } from "../lib/locale-options";
 import { AuthLayout, FormError } from "./login";
 
-type Step = "business" | "owner" | "import" | "done";
+type Step =
+  | "business"
+  | "owner"
+  | "import"
+  | "done"
+  | "restore-connect"
+  | "restore-pick"
+  | "restore-done";
 const STEPS: Array<{ key: Step; label: string }> = [
   { key: "business", label: "Business" },
   { key: "owner", label: "Your account" },
   { key: "import", label: "Import" },
   { key: "done", label: "Done" },
 ];
+
+type OffsiteBackupItem = { folder: string; createdAt: string | null };
+
+function formatBackupTime(iso: string): string {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleString(undefined, {
+        year: "numeric",
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      });
+}
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -138,6 +160,22 @@ export function OnboardingWizard({ onFinished }: { onFinished: () => Promise<voi
   const setupCodeRequired = setupStatus.data?.setupCodeRequired === true;
   const setupCodeIsToken = setupStatus.data?.setupCodeKind === "token";
   const [setupCode, setSetupCode] = useState("");
+  const [offsite, setOffsite] = useState({
+    endpoint: "",
+    region: "auto",
+    bucket: "",
+    pathPrefix: "freshbos",
+    accessKeyId: "",
+    secretAccessKey: "",
+  });
+  const [offsiteBackups, setOffsiteBackups] = useState<OffsiteBackupItem[]>([]);
+  const [selectedFolder, setSelectedFolder] = useState("");
+  const [backupPassphrase, setBackupPassphrase] = useState("");
+  const [restoredSummary, setRestoredSummary] = useState<{
+    rows: number;
+    queuedFiles: number;
+    businessName: string | null;
+  } | null>(null);
 
   const countries = useMemo(() => countryOptions(), []);
   const currencies = useMemo(() => currencyOptions(), []);
@@ -148,6 +186,80 @@ export function OnboardingWizard({ onFinished }: { onFinished: () => Promise<voi
     setBusiness((b) => ({ ...b, [key]: value }));
   const setOwn = (key: keyof typeof owner, value: string) =>
     setOwner((o) => ({ ...o, [key]: value }));
+  const setOff = (key: keyof typeof offsite, value: string) =>
+    setOffsite((o) => ({ ...o, [key]: value }));
+
+  const findOffsiteBackups = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!offsite.endpoint.trim()) return fail("Enter the endpoint.", "offsite-endpoint");
+    if (!offsite.bucket.trim()) return fail("Enter the bucket name.", "offsite-bucket");
+    if (!offsite.accessKeyId.trim()) return fail("Enter the access key ID.", "offsite-akid");
+    if (!offsite.secretAccessKey) return fail("Enter the secret access key.", "offsite-secret");
+    if (setupCodeRequired && !setupCode.trim()) {
+      return fail(
+        setupCodeIsToken ? "Enter your SETUP_TOKEN." : "Enter the setup code from the server log.",
+        "restore-setup-code",
+      );
+    }
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await apiSend<{ backups: OffsiteBackupItem[] }>(
+        "/api/setup/offsite/list",
+        "POST",
+        {
+          endpoint: offsite.endpoint.trim(),
+          region: offsite.region.trim() || "auto",
+          bucket: offsite.bucket.trim(),
+          pathPrefix: offsite.pathPrefix.trim(),
+          accessKeyId: offsite.accessKeyId.trim(),
+          secretAccessKey: offsite.secretAccessKey,
+          ...(setupCodeRequired ? { setupCode: setupCode.trim() } : {}),
+        },
+      );
+      setOffsiteBackups(res.backups);
+      setSelectedFolder(res.backups[0]?.folder ?? "");
+      setStep("restore-pick");
+    } catch (err) {
+      setError(errorMessage(err, "Couldn't list backups from that bucket."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const restoreFromOffsite = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!selectedFolder) return fail("Choose a backup to restore.");
+    if (!backupPassphrase) return fail("Enter the backup passphrase.", "offsite-passphrase");
+    setError(null);
+    setSubmitting(true);
+    try {
+      const res = await apiSend<{
+        rows: number;
+        queuedFiles: number;
+        businessName: string | null;
+      }>("/api/setup/offsite/restore", "POST", {
+        endpoint: offsite.endpoint.trim(),
+        region: offsite.region.trim() || "auto",
+        bucket: offsite.bucket.trim(),
+        pathPrefix: offsite.pathPrefix.trim(),
+        accessKeyId: offsite.accessKeyId.trim(),
+        secretAccessKey: offsite.secretAccessKey,
+        folder: selectedFolder,
+        passphrase: backupPassphrase,
+        ...(setupCodeRequired ? { setupCode: setupCode.trim() } : {}),
+      });
+      setBackupPassphrase("");
+      setOffsite((o) => ({ ...o, secretAccessKey: "" }));
+      writeDraft(null);
+      setRestoredSummary(res);
+      setStep("restore-done");
+    } catch (err) {
+      setError(errorMessage(err, "Couldn't restore that backup."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   const submitBusiness = (e: FormEvent) => {
     e.preventDefault();
@@ -234,17 +346,21 @@ export function OnboardingWizard({ onFinished }: { onFinished: () => Promise<voi
   };
 
   const stepIndex = STEPS.findIndex((s) => s.key === step);
+  const inRestoreFlow =
+    step === "restore-connect" || step === "restore-pick" || step === "restore-done";
 
   return (
     <AuthLayout wide>
-      <ol className="setup-steps" aria-label="Setup progress">
-        {STEPS.map((s, i) => (
-          <li key={s.key} className={i < stepIndex ? "done" : i === stepIndex ? "current" : ""}>
-            <span className="setup-step-dot">{i < stepIndex ? <Check size={12} /> : i + 1}</span>
-            {s.label}
-          </li>
-        ))}
-      </ol>
+      {!inRestoreFlow ? (
+        <ol className="setup-steps" aria-label="Setup progress">
+          {STEPS.map((s, i) => (
+            <li key={s.key} className={i < stepIndex ? "done" : i === stepIndex ? "current" : ""}>
+              <span className="setup-step-dot">{i < stepIndex ? <Check size={12} /> : i + 1}</span>
+              {s.label}
+            </li>
+          ))}
+        </ol>
+      ) : null}
 
       {step === "business" ? (
         <form className="auth-form" onSubmit={submitBusiness} noValidate>
@@ -417,12 +533,229 @@ export function OnboardingWizard({ onFinished }: { onFinished: () => Promise<voi
               />
             </div>
           </div>
-          <div className="auth-actions">
+          <div
+            className="auth-actions"
+            style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}
+          >
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                setError(null);
+                setStep("restore-connect");
+              }}
+            >
+              Restore from an off-site backup
+            </button>
             <button type="submit" className="btn primary">
               Continue
             </button>
           </div>
         </form>
+      ) : null}
+
+      {step === "restore-connect" ? (
+        <form className="auth-form" onSubmit={findOffsiteBackups} noValidate>
+          <h1 className="auth-title">Restore from an off-site backup</h1>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Connect to the S3-compatible bucket where your encrypted {APP_NAME} backups are stored.
+          </p>
+          <FormError message={error && !error.field ? error.message : null} />
+          <div className="form-grid">
+            <div className="field full">
+              <label htmlFor="offsite-endpoint">Endpoint *</label>
+              <input
+                id="offsite-endpoint"
+                className="input"
+                autoFocus
+                placeholder="https://<account id>.r2.cloudflarestorage.com"
+                value={offsite.endpoint}
+                onChange={(e) => setOff("endpoint", e.target.value)}
+                {...invalidProps("offsite-endpoint", error)}
+              />
+              <FieldError id="offsite-endpoint" error={error} />
+            </div>
+            <div className="field">
+              <label htmlFor="offsite-bucket">Bucket *</label>
+              <input
+                id="offsite-bucket"
+                className="input"
+                value={offsite.bucket}
+                onChange={(e) => setOff("bucket", e.target.value)}
+                {...invalidProps("offsite-bucket", error)}
+              />
+              <FieldError id="offsite-bucket" error={error} />
+            </div>
+            <div className="field">
+              <label htmlFor="offsite-region">Region</label>
+              <input
+                id="offsite-region"
+                className="input"
+                placeholder="auto"
+                value={offsite.region}
+                onChange={(e) => setOff("region", e.target.value)}
+              />
+            </div>
+            <div className="field full">
+              <label htmlFor="offsite-prefix">Folder in the bucket</label>
+              <input
+                id="offsite-prefix"
+                className="input"
+                placeholder="freshbos"
+                value={offsite.pathPrefix}
+                onChange={(e) => setOff("pathPrefix", e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="offsite-akid">Access key ID *</label>
+              <input
+                id="offsite-akid"
+                className="input"
+                autoComplete="off"
+                value={offsite.accessKeyId}
+                onChange={(e) => setOff("accessKeyId", e.target.value)}
+                {...invalidProps("offsite-akid", error)}
+              />
+              <FieldError id="offsite-akid" error={error} />
+            </div>
+            <div className="field">
+              <label htmlFor="offsite-secret">Secret access key *</label>
+              <input
+                id="offsite-secret"
+                className="input"
+                type="password"
+                autoComplete="off"
+                value={offsite.secretAccessKey}
+                onChange={(e) => setOff("secretAccessKey", e.target.value)}
+                {...invalidProps("offsite-secret", error)}
+              />
+              <FieldError id="offsite-secret" error={error} />
+            </div>
+            {setupCodeRequired ? (
+              <div className="field full">
+                <label htmlFor="restore-setup-code">
+                  {setupCodeIsToken ? "Setup token *" : "Setup code (from the server log) *"}
+                </label>
+                <input
+                  id="restore-setup-code"
+                  className="input"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={setupCode}
+                  onChange={(e) => setSetupCode(e.target.value)}
+                  {...invalidProps("restore-setup-code", error)}
+                />
+                <FieldError id="restore-setup-code" error={error} />
+              </div>
+            ) : null}
+          </div>
+          <div className="auth-actions">
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                setError(null);
+                setStep("business");
+              }}
+              disabled={submitting}
+            >
+              Back
+            </button>
+            <button type="submit" className="btn primary" disabled={submitting}>
+              {submitting ? "Checking bucket…" : "Find backups"}
+            </button>
+          </div>
+        </form>
+      ) : null}
+
+      {step === "restore-pick" ? (
+        <form className="auth-form" onSubmit={restoreFromOffsite} noValidate>
+          <h1 className="auth-title">Choose a backup to restore</h1>
+          <p className="muted" style={{ marginTop: 0 }}>
+            Select an off-site backup from <strong>{offsite.bucket.trim()}</strong> and enter the
+            backup passphrase. Uploaded files will be copied back into storage in the background.
+          </p>
+          <FormError message={error && !error.field ? error.message : null} />
+          {offsiteBackups.length === 0 ? (
+            <p className="muted">No off-site backups were found at that location.</p>
+          ) : (
+            <div className="form-grid">
+              <div className="field full">
+                <label htmlFor="offsite-folder">Backup copy *</label>
+                <select
+                  id="offsite-folder"
+                  className="select"
+                  value={selectedFolder}
+                  onChange={(e) => setSelectedFolder(e.target.value)}
+                  disabled={submitting}
+                >
+                  {offsiteBackups.map((b) => (
+                    <option key={b.folder} value={b.folder}>
+                      {b.createdAt ? `${formatBackupTime(b.createdAt)} (${b.folder})` : b.folder}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field full">
+                <label htmlFor="offsite-passphrase">Backup passphrase *</label>
+                <input
+                  id="offsite-passphrase"
+                  className="input"
+                  type="password"
+                  autoComplete="off"
+                  value={backupPassphrase}
+                  onChange={(e) => setBackupPassphrase(e.target.value)}
+                  disabled={submitting}
+                  {...invalidProps("offsite-passphrase", error)}
+                />
+                <FieldError id="offsite-passphrase" error={error} />
+              </div>
+            </div>
+          )}
+          <div className="auth-actions">
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                setError(null);
+                setStep("restore-connect");
+              }}
+              disabled={submitting}
+            >
+              Back
+            </button>
+            {offsiteBackups.length > 0 ? (
+              <button type="submit" className="btn primary" disabled={submitting}>
+                {submitting ? "Restoring…" : "Restore backup"}
+              </button>
+            ) : null}
+          </div>
+        </form>
+      ) : null}
+
+      {step === "restore-done" ? (
+        <div className="auth-form">
+          <h1 className="auth-title">Backup restored</h1>
+          <p className="muted" style={{ marginTop: 0 }}>
+            {restoredSummary?.businessName ? (
+              <>
+                <strong>{restoredSummary.businessName}</strong> has been restored (
+                {restoredSummary.rows} records).
+              </>
+            ) : (
+              <>Restored {restoredSummary?.rows ?? 0} records.</>
+            )}{" "}
+            {restoredSummary && restoredSummary.queuedFiles > 0
+              ? `${restoredSummary.queuedFiles} uploaded files are copying back into storage in the background (check Settings → Backups for progress). `
+              : ""}
+            Sign in with your restored owner account.
+          </p>
+          <div className="auth-actions">
+            <button type="button" className="btn primary" onClick={finish} disabled={submitting}>
+              {submitting ? "Loading…" : "Sign in"}
+            </button>
+          </div>
+        </div>
       ) : null}
 
       {step === "owner" ? (

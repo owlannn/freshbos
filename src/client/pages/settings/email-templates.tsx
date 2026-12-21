@@ -144,8 +144,8 @@ export function EmailTemplatesEditor({
               padding: "7px 10px",
               cursor: "pointer",
               fontSize: 13.5,
-              background: t.id === selected ? "#eaf2fd" : "transparent",
-              color: t.id === selected ? "var(--accent)" : "#213343",
+              background: t.id === selected ? "var(--accent-soft)" : "transparent",
+              color: t.id === selected ? "var(--accent)" : "var(--text)",
               fontWeight: t.id === selected ? 700 : 500,
               display: "flex",
               justifyContent: "space-between",
@@ -154,7 +154,9 @@ export function EmailTemplatesEditor({
           >
             <span>{w(t.label)}</span>
             {isCustomised(form, t.id) ? (
-              <span style={{ fontSize: 11, color: "#556b82", fontWeight: 600 }}>Edited</span>
+              <span style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>
+                Edited
+              </span>
             ) : null}
           </button>
         ))}
@@ -162,12 +164,14 @@ export function EmailTemplatesEditor({
 
       <div style={{ flex: "1 1 380px", display: "flex", flexDirection: "column", gap: 12 }}>
         <div>
-          <div style={{ fontWeight: 700, color: "#18294a", fontSize: 15 }}>{w(type.label)}</div>
-          <div style={{ fontSize: 13, color: "#556b82", marginTop: 2 }}>{w(type.description)}</div>
+          <div style={{ fontWeight: 700, color: "var(--text)", fontSize: 15 }}>{w(type.label)}</div>
+          <div style={{ fontSize: 13, color: "var(--text-muted)", marginTop: 2 }}>
+            {w(type.description)}
+          </div>
         </div>
 
         {isReminder ? (
-          <div style={{ fontSize: 13, color: "#475569" }}>
+          <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
             Edit the reminder subject and message, and see its merge fields, in{" "}
             <Link
               to="/settings/$section"
@@ -180,7 +184,7 @@ export function EmailTemplatesEditor({
           </div>
         ) : (
           <>
-            <div style={{ fontSize: 13, color: "#475569", lineHeight: 1.5 }}>
+            <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.5 }}>
               Leave the subject or message empty to send the built-in text (shown greyed out),
               translated into each client&apos;s language. Text you write is sent as written, in
               every language.
@@ -223,7 +227,7 @@ export function EmailTemplatesEditor({
               </button>
             </div>
             <div className="email-placeholders" aria-label={`Merge fields for ${w(type.label)}`}>
-              <div style={{ fontWeight: 600, color: "#18294a", marginBottom: 6 }}>
+              <div style={{ fontWeight: 600, color: "var(--text)", marginBottom: 6 }}>
                 Merge fields, filled in when the email is sent
               </div>
               <dl>

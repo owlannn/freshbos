@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMediaQuery } from "../lib/use-media-query";
 import { PushSettings } from "./push-settings";
+import { AppearanceSettings, ThemeMenuControl } from "./theme-control";
 import { TeamNotificationSettings } from "../pages/notification-settings";
 import { TwoFactorSettings } from "./two-factor-settings";
 import type { FormEvent, ReactNode } from "react";
@@ -40,6 +41,7 @@ import { APP_NAME, FEEDBACK_URL, REPO_URL } from "../../shared/app-info";
 import { APP_COMMIT, APP_VERSION } from "../../shared/version";
 import { AccessReviewBanner } from "./AccessReviewBanner";
 import { UpdateBanner } from "./UpdateBanner";
+import { OffsiteBackupBanner } from "./OffsiteBackupBanner";
 import { useToast } from "./toast";
 import { FloatingTimer, openFloatingTimer } from "./kit/FloatingTimer";
 import { LogoMark } from "./Logo";
@@ -50,6 +52,14 @@ import { BusinessSwitcher } from "./business-switcher";
 import { useDebouncedValue } from "../lib/use-debounced-value";
 import { shortcutIgnoredFor } from "../lib/shortcut-target";
 import { formatDate, money as formatMoney } from "../lib/format";
+import {
+  markNotificationsReadApi,
+  relativeTime,
+  setNotificationReadState,
+  splitInternalLink,
+  toNotification,
+} from "../lib/notifications";
+import type { NotificationItem, NotificationsResponse } from "../lib/notifications";
 import { timezoneOptions } from "../lib/locale-options";
 import { MIN_PASSWORD_LENGTH, passwordProblem, useSession } from "../lib/session";
 import type { SessionHandle, SessionPermissions, SessionUser } from "../lib/session";
@@ -419,6 +429,7 @@ function AuthenticatedApp({ session, user }: { session: SessionHandle; user: Ses
         <main className="content" id="main-content" tabIndex={-1}>
           <AccessReviewBanner />
           <UpdateBanner role={permissions.role} />
+          <OffsiteBackupBanner role={permissions.role} />
           {routeAllowed ? <Outlet /> : <NoAccessScreen homeTo={firstAllowedPath(permissions)} />}
         </main>
       </div>
@@ -792,6 +803,8 @@ function AccountProfileModal({
           </div>
         </form>
 
+        <AppearanceSettings />
+
         <TwoFactorSettings />
 
         <PushSettings />
@@ -879,61 +892,54 @@ function NavGroup({
   );
 }
 
-type NotificationItem = {
-  id: string;
-  title: string;
-  message: string;
-  createdAt: string;
-  to: string;
-  read: boolean;
-  /** A follow-up on the item: "Follow-up", "Send a thank you" (#570). */
-  action: { label: string; to: string } | null;
-};
-
-type NotificationsResponse = {
-  seenAt?: string;
-  data?: Array<Record<string, unknown>>;
-  notifications?: Array<Record<string, unknown>>;
-};
-
-function relativeTime(iso: string): string {
-  if (!iso) return "";
-  const t = new Date(
-    iso.includes("T") || iso.includes(" ") ? iso.replace(" ", "T") : iso,
-  ).getTime();
-  if (Number.isNaN(t)) return "";
-  const diffSec = Math.round((t - Date.now()) / 1000);
-  const abs = Math.abs(diffSec);
-  const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
-  if (abs < 60) return rtf.format(diffSec, "second");
-  if (abs < 3600) return rtf.format(Math.round(diffSec / 60), "minute");
-  if (abs < 86400) return rtf.format(Math.round(diffSec / 3600), "hour");
-  if (abs < 86400 * 30) return rtf.format(Math.round(diffSec / 86400), "day");
-  return formatDate(new Date(t).toISOString());
-}
-
-/** Only allow in-app links from notification payloads. */
-function safeInternalPath(value: unknown): string {
-  const s = typeof value === "string" ? value : "";
-  return s.startsWith("/") && !s.startsWith("//") ? s : "/";
-}
-
-function toNotification(raw: Record<string, unknown>, idx: number): NotificationItem {
-  return {
-    id: String(raw.id ?? `notif-${idx}`),
-    title: String(raw.title ?? ""),
-    message: String(raw.message ?? raw.text ?? ""),
-    createdAt: String(raw.createdAt ?? raw.date ?? ""),
-    to: safeInternalPath(raw.linkUrl ?? raw.to ?? raw.href),
-    read: raw.read === true,
-    action:
-      raw.action && typeof raw.action === "object"
-        ? {
-            label: String((raw.action as Record<string, unknown>).label ?? ""),
-            to: safeInternalPath((raw.action as Record<string, unknown>).linkUrl),
-          }
-        : null,
-  };
+/** A single row inside the top-bar notification bell menu (#694). */
+export function BellNotificationRow({
+  item: n,
+  toggling = false,
+  onOpen,
+  onToggleRead,
+}: {
+  item: NotificationItem;
+  toggling?: boolean;
+  onOpen: (target: NotificationItem) => void;
+  onToggleRead: (target: NotificationItem) => void;
+}) {
+  const titleId = useId();
+  return (
+    <div className={`notif-row ${n.read ? "" : "unread"}`}>
+      <div className="notif-row-main">
+        <button type="button" className="notif-item" onClick={() => onOpen(n)}>
+          <span id={titleId} className="notif-title">
+            {n.title}
+          </span>
+          {n.message ? <span className="notif-msg">{n.message}</span> : null}
+          {n.createdAt ? (
+            <span className="faint notif-when">{relativeTime(n.createdAt)}</span>
+          ) : null}
+        </button>
+        <button
+          type="button"
+          className={`notif-read-toggle ${n.read ? "is-read" : "is-unread"}`}
+          aria-label={n.read ? "Mark as unread" : "Mark as read"}
+          aria-describedby={titleId}
+          title={n.read ? "Mark as unread" : "Mark as read"}
+          disabled={toggling}
+          onClick={() => onToggleRead(n)}
+        >
+          <span className="notif-dot" aria-hidden="true" />
+        </button>
+      </div>
+      {n.action ? (
+        <button
+          type="button"
+          className="btn ghost sm notif-action"
+          onClick={() => onOpen({ ...n, to: n.action!.to })}
+        >
+          {n.action.label}
+        </button>
+      ) : null}
+    </div>
+  );
 }
 
 function amountOf(row: Record<string, unknown>): { value: unknown; currency: string | undefined } {
@@ -965,10 +971,12 @@ function TopBar({
 }) {
   const [open, setOpen] = useState<"search" | "notifications" | "help" | "account" | null>(null);
   const [search, setSearch] = useState("");
+  const searchButton = useRef<HTMLButtonElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const toast = useToast();
   const queryClient = useQueryClient();
+  const wording = useEstimateWording();
 
   // The server searches (a few matches of each kind, never every record of large books), once the
   // typing pauses, and only in modules the user can see.
@@ -1009,14 +1017,20 @@ function TopBar({
     return Array.isArray(list) ? list.map(toNotification) : [];
   }, [notificationsQuery.data]);
 
-  const unreadCount = notifications.filter((n) => !n.read).length;
+  const unreadCount =
+    notificationsQuery.data?.unreadCount ?? notifications.filter((n) => !n.read).length;
   // The red count is of notifications that came in since the bell was last opened: opening it clears
   // the count, and the items stay unread (bold) until clicked or "Mark all as read", as in FreshBooks.
   // The mark is kept on the account, so opening the bell on one device clears it on all (#595).
   const [openedAt, setOpenedAt] = useState("");
+  const [togglingIds, setTogglingIds] = useState<Set<string>>(() => new Set());
   const serverSeenAt = notificationsQuery.data?.seenAt ?? "";
   const seenAt = openedAt > serverSeenAt ? openedAt : serverSeenAt;
-  const newCount = notifications.filter((n) => !n.read && n.createdAt > seenAt).length;
+  const newCount =
+    openedAt > serverSeenAt
+      ? notifications.filter((n) => !n.read && n.createdAt > seenAt).length
+      : (notificationsQuery.data?.unseenCount ??
+        notifications.filter((n) => !n.read && n.createdAt > seenAt).length);
   const openNotifications = () => {
     const opening = open !== "notifications";
     setOpen(opening ? "notifications" : null);
@@ -1025,8 +1039,8 @@ function TopBar({
         (max, n) => (n.createdAt > max ? n.createdAt : max),
         seenAt,
       );
-      setOpenedAt(latest);
-      void apiSend("/api/notifications/seen", "POST", { at: latest }).catch(() => {
+      setOpenedAt(latest || new Date().toISOString());
+      void apiSend("/api/notifications/seen", "POST", { at: latest || undefined }).catch(() => {
         // Not saved: the count comes back on the next load, nothing else is lost.
       });
     }
@@ -1034,10 +1048,26 @@ function TopBar({
 
   const markRead = async (body: { ids?: string[]; all?: boolean }) => {
     try {
-      await apiSend("/api/notifications/mark-read", "POST", body);
+      await markNotificationsReadApi(body);
       await queryClient.invalidateQueries({ queryKey: ["notifications"] });
     } catch (err) {
       toast(`Couldn't update notifications: ${errorMessage(err)}`, "error");
+    }
+  };
+
+  const toggleRead = async (n: NotificationItem) => {
+    setTogglingIds((prev) => new Set(prev).add(n.id));
+    try {
+      await setNotificationReadState(n.id, !n.read);
+      await queryClient.invalidateQueries({ queryKey: ["notifications"] });
+    } catch (err) {
+      toast(`Couldn't update notification: ${errorMessage(err)}`, "error");
+    } finally {
+      setTogglingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(n.id);
+        return next;
+      });
     }
   };
 
@@ -1045,8 +1075,8 @@ function TopBar({
     setOpen(null);
     if (!n.read) void markRead({ ids: [n.id] });
     // A follow-up's link carries what to open, e.g. "/invoices/inv-1?email=thanks".
-    const [path, query] = n.to.split("?");
-    navigate({ to: path, search: query ? Object.fromEntries(new URLSearchParams(query)) : {} });
+    const { path, search: queryParams } = splitInternalLink(n.to);
+    navigate({ to: path, search: queryParams });
   };
 
   useEffect(() => {
@@ -1060,7 +1090,8 @@ function TopBar({
       const active = document.activeElement;
       const dropdown = active instanceof HTMLElement ? active.closest(".dropdown") : null;
       setOpen(null);
-      dropdown?.querySelector<HTMLElement>("button")?.focus();
+      if (open === "search") searchButton.current?.focus();
+      else dropdown?.querySelector<HTMLElement>("button")?.focus();
     };
     document.addEventListener("mousedown", handler);
     document.addEventListener("keydown", onKey);
@@ -1071,16 +1102,48 @@ function TopBar({
   }, [open]);
 
   // The server matched these (names, numbers, emails, notes, vendors, categories, statuses...).
+  // Each query fetches SEARCH_FETCH (5) rows so we know when more matches exist beyond the
+  // displayed slice (#1093).
   const searchResults = useMemo(() => {
-    if (!typed) return null;
+    if (!typed || !search.trim()) return null;
+    // While the debounce catches up, keep the popup open (it shows "Searching…") instead of closing
+    // and reopening it on every keystroke.
+    if (search.trim() !== typed) {
+      return {
+        clients: [],
+        invoices: [],
+        estimates: [],
+        expenses: [],
+        hasMore: { clients: false, invoices: false, estimates: false, expenses: false },
+      };
+    }
+    const allClients = clientsQuery.data ?? [];
+    const allInvoices = invoicesQuery.data ?? [];
+    const allEstimates = estimatesQuery.data ?? [];
+    // Archived expenses, not deleted ones (includeArchived returns both).
+    const allExpenses = (expensesQuery.data ?? []).filter((e) => searchVisibility(e) !== 1);
     return {
-      clients: (clientsQuery.data ?? []).slice(0, 4),
-      invoices: (invoicesQuery.data ?? []).slice(0, 4),
-      estimates: (estimatesQuery.data ?? []).slice(0, 3),
-      // Archived expenses, not deleted ones (includeArchived returns both).
-      expenses: (expensesQuery.data ?? []).filter((e) => searchVisibility(e) !== 1).slice(0, 4),
+      clients: allClients.slice(0, 4),
+      invoices: allInvoices.slice(0, 4),
+      estimates: allEstimates.slice(0, 3),
+      expenses: allExpenses.slice(0, 4),
+      hasMore: {
+        clients: allClients.length > 4,
+        invoices: allInvoices.length > 4,
+        estimates: allEstimates.length > 3,
+        expenses: allExpenses.length > 4,
+      },
     };
-  }, [typed, clientsQuery.data, invoicesQuery.data, estimatesQuery.data, expensesQuery.data]);
+  }, [
+    search,
+    typed,
+    clientsQuery.data,
+    invoicesQuery.data,
+    estimatesQuery.data,
+    expensesQuery.data,
+  ]);
+
+  const moreSearchPath = (basePath: string) => `${basePath}?q=${encodeURIComponent(typed)}`;
 
   // Every result's page, in the order shown: Arrow keys move the highlight, Enter opens it (#523).
   const resultPaths = useMemo(
@@ -1090,20 +1153,25 @@ function TopBar({
             ...searchResults.clients.map(
               (c) => `/clients/${encodeURIComponent(String(c.sourceId ?? c.id ?? ""))}`,
             ),
+            ...(searchResults.hasMore.clients ? [moreSearchPath("/clients")] : []),
             ...searchResults.invoices.map(
               (i) => `/invoices/${encodeURIComponent(String(i.sourceId ?? i.id ?? ""))}`,
             ),
+            ...(searchResults.hasMore.invoices ? [moreSearchPath("/invoices")] : []),
             ...searchResults.estimates.map(
               (e) => `/estimates/${encodeURIComponent(String(e.sourceId ?? e.id ?? ""))}`,
             ),
+            ...(searchResults.hasMore.estimates ? [moreSearchPath("/estimates")] : []),
             ...searchResults.expenses.map(
               (x) => `/expenses/${encodeURIComponent(String(x.sourceId ?? x.source_id ?? ""))}`,
             ),
+            ...(searchResults.hasMore.expenses ? [moreSearchPath("/expenses")] : []),
           ]
         : [],
-    [searchResults],
+    [searchResults, typed],
   );
-  const [activeResult, setActiveResult] = useState(0);
+  const [highlight, setActiveResult] = useState(0);
+  const activeResult = highlight < resultPaths.length ? highlight : 0;
   useEffect(() => setActiveResult(0), [resultPaths]);
   const resultIdBase = useId();
   /** Props that mark a result as highlighted (and give it an id for aria-activedescendant). */
@@ -1111,12 +1179,18 @@ function TopBar({
     const index = resultPaths.indexOf(to);
     return {
       id: `${resultIdBase}-r${index}`,
+      role: "option",
+      "aria-selected": index === activeResult,
+      onFocus: () => setActiveResult(index),
       className: `global-search-item${index === activeResult ? " is-active" : ""}`,
       onMouseEnter: () => setActiveResult(index),
       onClick: () => go(to),
     };
   };
 
+  const searchError = [clientsQuery, invoicesQuery, estimatesQuery, expensesQuery].some(
+    (query) => query.isEnabled && query.isError,
+  );
   const searchLoading =
     search.trim() !== typed ||
     clientsQuery.isLoading ||
@@ -1127,7 +1201,8 @@ function TopBar({
   const go = (to: string) => {
     setOpen(null);
     setSearch("");
-    navigate({ to });
+    const { path, search: queryParams } = splitInternalLink(to);
+    navigate({ to: path, search: queryParams });
   };
 
   return (
@@ -1154,14 +1229,13 @@ function TopBar({
             onChange={(e) => setSearch(e.target.value)}
             role="combobox"
             aria-expanded={resultPaths.length > 0}
-            aria-controls={`${resultIdBase}-results`}
+            aria-controls={resultPaths.length ? `${resultIdBase}-results` : undefined}
             aria-autocomplete="list"
             aria-activedescendant={
               resultPaths.length > 0 ? `${resultIdBase}-r${activeResult}` : undefined
             }
             onKeyDown={(e) => {
-              if (e.key === "Escape") setOpen(null);
-              else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
                 if (resultPaths.length === 0) return;
                 e.preventDefault();
                 const step = e.key === "ArrowDown" ? 1 : -1;
@@ -1176,10 +1250,12 @@ function TopBar({
           />
           {searchResults ? (
             <div className="global-search-pop topbar-search-pop">
-              {searchResults.clients.length === 0 &&
-              searchResults.invoices.length === 0 &&
-              searchResults.estimates.length === 0 &&
-              searchResults.expenses.length === 0 ? (
+              {searchError && resultPaths.length > 0 && (
+                <div role="alert" style={{ padding: "8px 12px", color: "var(--danger-text)" }}>
+                  Couldn't load search results. Some results may be missing.
+                </div>
+              )}
+              {resultPaths.length === 0 ? (
                 <div
                   style={{
                     padding: 18,
@@ -1188,13 +1264,26 @@ function TopBar({
                     fontSize: 13,
                   }}
                 >
-                  {searchLoading ? "Searching…" : `No matching records for “${search}”`}
+                  {searchLoading ? (
+                    "Searching…"
+                  ) : searchError ? (
+                    <span role="alert">Couldn't load search results. Try again.</span>
+                  ) : (
+                    `No matching records for “${search}”`
+                  )}
                 </div>
               ) : (
-                <div className="global-search-results" id={`${resultIdBase}-results`}>
+                <div
+                  role="listbox"
+                  aria-label="Search results"
+                  className="global-search-results"
+                  id={`${resultIdBase}-results`}
+                >
                   {searchResults.clients.length > 0 ? (
-                    <div>
-                      <div className="global-search-group-lbl">Clients</div>
+                    <div role="group" aria-label="Clients">
+                      <div className="global-search-group-lbl" aria-hidden="true">
+                        Clients
+                      </div>
                       {searchResults.clients.map((c) => {
                         const id = String(c.sourceId ?? c.id ?? "");
                         const name =
@@ -1219,12 +1308,24 @@ function TopBar({
                           </button>
                         );
                       })}
+                      {searchResults.hasMore.clients ? (
+                        <button
+                          type="button"
+                          {...resultProps(moreSearchPath("/clients"))}
+                          style={{ color: "var(--accent)", fontSize: 12.5, fontWeight: 600 }}
+                        >
+                          <span>More matches — view all matching clients</span>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
 
                   {searchResults.invoices.length > 0 ? (
-                    <div>
-                      <div className="global-search-group-lbl">Invoices</div>
+                    <div role="group" aria-label="Invoices">
+                      <div className="global-search-group-lbl" aria-hidden="true">
+                        Invoices
+                      </div>
                       {searchResults.invoices.map((inv) => {
                         const id = String(inv.sourceId ?? inv.id ?? "");
                         const { value, currency } = amountOf(inv);
@@ -1247,12 +1348,24 @@ function TopBar({
                           </button>
                         );
                       })}
+                      {searchResults.hasMore.invoices ? (
+                        <button
+                          type="button"
+                          {...resultProps(moreSearchPath("/invoices"))}
+                          style={{ color: "var(--accent)", fontSize: 12.5, fontWeight: 600 }}
+                        >
+                          <span>More matches — view all matching invoices</span>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
 
                   {searchResults.estimates.length > 0 ? (
-                    <div>
-                      <div className="global-search-group-lbl">Estimates</div>
+                    <div role="group" aria-label={wording("Estimates")}>
+                      <div className="global-search-group-lbl" aria-hidden="true">
+                        {wording("Estimates")}
+                      </div>
                       {searchResults.estimates.map((est) => {
                         const id = String(est.sourceId ?? est.id ?? "");
                         const { value, currency } = amountOf(est);
@@ -1275,12 +1388,24 @@ function TopBar({
                           </button>
                         );
                       })}
+                      {searchResults.hasMore.estimates ? (
+                        <button
+                          type="button"
+                          {...resultProps(moreSearchPath("/estimates"))}
+                          style={{ color: "var(--accent)", fontSize: 12.5, fontWeight: 600 }}
+                        >
+                          <span>More matches — view all matching {wording("estimates")}</span>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
 
                   {searchResults.expenses.length > 0 ? (
-                    <div>
-                      <div className="global-search-group-lbl">Expenses</div>
+                    <div role="group" aria-label="Expenses">
+                      <div className="global-search-group-lbl" aria-hidden="true">
+                        Expenses
+                      </div>
                       {searchResults.expenses.map((exp) => {
                         const id = String(exp.sourceId ?? exp.source_id ?? "");
                         return (
@@ -1303,6 +1428,16 @@ function TopBar({
                           </button>
                         );
                       })}
+                      {searchResults.hasMore.expenses ? (
+                        <button
+                          type="button"
+                          {...resultProps(moreSearchPath("/expenses"))}
+                          style={{ color: "var(--accent)", fontSize: 12.5, fontWeight: 600 }}
+                        >
+                          <span>More matches — view all matching expenses</span>
+                          <ChevronRight size={14} aria-hidden="true" />
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
                 </div>
@@ -1317,6 +1452,7 @@ function TopBar({
       <button
         type="button"
         className="icon-btn"
+        ref={searchButton}
         title="Search"
         aria-label="Search"
         aria-expanded={searching}
@@ -1367,30 +1503,20 @@ function TopBar({
                 <div className="notif-empty">You're all caught up.</div>
               ) : (
                 notifications.map((n) => (
-                  <div key={n.id} className="notif-row">
-                    <button
-                      type="button"
-                      className={`notif-item ${n.read ? "" : "unread"}`}
-                      onClick={() => handleNotificationClick(n)}
-                    >
-                      <span className="notif-title">{n.title}</span>
-                      {n.message ? <span className="notif-msg">{n.message}</span> : null}
-                      {n.createdAt ? (
-                        <span className="faint notif-when">{relativeTime(n.createdAt)}</span>
-                      ) : null}
-                    </button>
-                    {n.action ? (
-                      <button
-                        type="button"
-                        className="btn ghost sm notif-action"
-                        onClick={() => handleNotificationClick({ ...n, to: n.action!.to })}
-                      >
-                        {n.action.label}
-                      </button>
-                    ) : null}
-                  </div>
+                  <BellNotificationRow
+                    key={n.id}
+                    item={n}
+                    toggling={togglingIds.has(n.id)}
+                    onOpen={handleNotificationClick}
+                    onToggleRead={(item) => void toggleRead(item)}
+                  />
                 ))
               )}
+            </div>
+            <div className="notif-foot">
+              <Link to="/notifications" className="notif-view-all" onClick={() => setOpen(null)}>
+                View all notifications
+              </Link>
             </div>
           </div>
         )}
@@ -1452,6 +1578,7 @@ function TopBar({
                 </div>
               </div>
             </div>
+            <ThemeMenuControl />
             <button
               type="button"
               onClick={() => {

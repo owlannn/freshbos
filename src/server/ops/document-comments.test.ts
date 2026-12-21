@@ -287,6 +287,73 @@ describe("comments in the client portal", () => {
   });
 });
 
+describe("a document moved to another client", () => {
+  it("stops the first client's link working and hides their comments from the new client", async () => {
+    const s = await setup();
+    for (const [kind, id, token] of [
+      ["invoice", "a1", s.tokens.a1],
+      ["estimate", "e1", s.tokens.e1],
+    ] as const) {
+      const plural = `${kind}s`;
+      expect(
+        (
+          await s.call("POST", `/api/public/${plural}/${token}/comments`, {
+            body: "Our PO number is on the way.",
+          })
+        ).status,
+      ).toBe(200);
+      await s.staff("POST", `/api/${plural}/${id}/comments`, { body: "Thanks." });
+
+      const moved = await s.staff("PUT", `/api/resources/${plural}/${id}`, {
+        clientSourceId: "c-globex",
+      });
+      expect(moved.status, JSON.stringify(moved.json)).toBe(200);
+
+      // The first client's link no longer opens the document or its thread.
+      expect((await s.call("GET", `/api/public/${plural}/${token}`)).status, kind).toBe(404);
+      expect((await s.call("GET", `/api/public/${plural}/${token}/comments`)).status, kind).toBe(
+        404,
+      );
+      expect(
+        (await s.call("POST", `/api/public/${plural}/${token}/comments`, { body: "Hi" })).status,
+        kind,
+      ).toBe(404);
+
+      // The new client gets a new link, and sees only what was said since the move.
+      const fresh = getOrCreatePublicToken(s.t.sqlite, kind, id);
+      expect(fresh).not.toBe(token);
+      expect((await s.call("GET", `/api/public/${plural}/${fresh}/comments`)).json.data).toEqual(
+        [],
+      );
+      const portal = await s.call(
+        "GET",
+        `/api/portal/comments?kind=${kind}&token=${fresh}`,
+        undefined,
+        { cookie: s.globex },
+      );
+      expect(portal.status).toBe(200);
+      expect(portal.json.data).toEqual([]);
+      await s.staff("POST", `/api/${plural}/${id}/comments`, { body: "Moved to your account." });
+      expect(
+        (await s.call("GET", `/api/public/${plural}/${fresh}/comments`)).json.data.map(
+          (c: { body: string }) => c.body,
+        ),
+      ).toEqual(["Moved to your account."]);
+
+      // The team keeps the whole thread.
+      expect((await s.staff("GET", `/api/${plural}/${id}/comments`)).json.data).toHaveLength(3);
+    }
+  });
+
+  it("keeps the link when a save leaves the client as it was", async () => {
+    const s = await setup();
+    expect(
+      (await s.staff("PUT", "/api/resources/invoices/a1", { clientSourceId: "c-acme" })).status,
+    ).toBe(200);
+    expect((await s.call("GET", `/api/public/invoices/${s.tokens.a1}`)).status).toBe(200);
+  });
+});
+
 describe("comments in the app", () => {
   it("shows the thread to the team with who wrote what, and posts replies", async () => {
     const s = await setup();

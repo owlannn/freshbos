@@ -15,8 +15,9 @@ import { useClientSearch, usePickedClient } from "../../lib/client-picker";
 import { useDebouncedValue } from "../../lib/use-debounced-value";
 import { useToday } from "../../lib/business";
 import { useSession } from "../../lib/session";
+import { invalidateFinancialViews } from "../../lib/api";
 import { money, unitPrice } from "../../lib/format";
-import { hourlyRateProblem } from "../../../shared/money";
+import { hourlyRateProblem, shownQty } from "../../../shared/money";
 import { addMoney } from "../../../shared/business";
 import { RATE_SOURCE_LABEL } from "../../../shared/time-rates";
 import type { RateSource } from "../../../shared/time-rates";
@@ -156,7 +157,7 @@ function ClientStep({
                 borderBottom: "1px solid var(--border)",
                 cursor: "pointer",
                 fontSize: 13.5,
-                background: selected === id ? "#eef5ff" : undefined,
+                background: selected === id ? "var(--accent-soft)" : undefined,
               }}
             >
               <input
@@ -568,8 +569,8 @@ export function GenerateInvoiceModal({
     await Promise.all([
       qc.invalidateQueries({ queryKey: ["resources"] }),
       qc.invalidateQueries({ queryKey: ["expenses"] }),
-      qc.invalidateQueries({ queryKey: ["dashboard"] }),
       qc.invalidateQueries({ queryKey: ["unbilled-summary"] }),
+      invalidateFinancialViews(qc),
     ]);
     const n = preview?.entriesCount ?? 0;
     const x = res.expensesAdded ?? 0;
@@ -746,14 +747,14 @@ function PreviewLines({
     gap: 10,
     fontSize: 12.5,
     padding: "4px 0",
-    borderBottom: "1px solid #e2e8f0",
+    borderBottom: "1px solid var(--border)",
   } as const;
   return (
     <div
       className="gen-preview"
       style={{
         padding: 12,
-        background: "#f8fafc",
+        background: "var(--surface-subtle)",
         border: "1px solid var(--border)",
         borderRadius: 6,
         maxHeight: 240,
@@ -780,7 +781,7 @@ function PreviewLines({
                 ? "flat rate"
                 : l.rateSource === "blended"
                   ? "blended rate"
-                  : `${l.qty} h × ${unitPrice(l.unitCost, currency)}, ${RATE_SOURCE_LABEL[l.rateSource as RateSource] ?? l.rateSource}`}
+                  : `${shownQty(l.qty)} h × ${unitPrice(l.unitCost, currency)}, ${RATE_SOURCE_LABEL[l.rateSource as RateSource] ?? l.rateSource}`}
               )
             </span>
           </span>

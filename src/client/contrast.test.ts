@@ -71,6 +71,7 @@ const TEXT_PAIRS: Array<[string, string]> = [
       "--accent-hover",
       "--red",
       "--amber",
+      "--success",
     ].map((fg): [string, string] => [fg, bg]),
   ),
   // Buttons and the sidebar: white (or dimmed white) text on a coloured fill.

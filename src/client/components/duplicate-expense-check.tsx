@@ -19,6 +19,7 @@ import { reportClientError } from "../lib/error-tracking";
 import { formatDate, money } from "../lib/format";
 import { Modal } from "./form-bits";
 import { useToast } from "./toast";
+import { RefusedAmountError } from "../lib/refused-amount";
 
 /** One look-alike, as /api/expenses/duplicates/check returns it. */
 export type DuplicateHit = {
@@ -102,6 +103,11 @@ export function useDuplicateExpenseCheck() {
       );
       hits = res.data ?? [];
     } catch (err) {
+      // A field that can't be saved as it is (#827): the check stops the save, and says why.
+      if (err instanceof RefusedAmountError) {
+        toast(err.message, "error");
+        return "cancel";
+      }
       if (duplicateCheckFailure(err) === "invalid") {
         console.error("The duplicate expense check refused the expense body", err, body);
         reportClientError(err, { area: "expense-duplicate-check" });

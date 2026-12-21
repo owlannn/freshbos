@@ -2,14 +2,14 @@
  * Refund an online (Stripe or PayPal) payment, as in FreshBooks: Full Refund or Other Amount, with a
  * reason. The refund goes through the gateway; the payment and its invoice update when it confirms.
  */
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   chargeStepDecimals,
   chargeStepMinor,
   refundAmountProblem,
 } from "../../shared/gateway-amounts";
 import { currencyMinor, formatMinor, moneyAmountProblem, storedMoney } from "../../shared/money";
-import { apiGet, apiSend } from "../lib/api";
+import { ApiError, apiGet, apiSend } from "../lib/api";
 import type { GenericRow } from "../lib/api";
 import { useCanRequest } from "../lib/can";
 import { formatDate, money } from "../lib/format";
@@ -116,7 +116,10 @@ export function RefundPaymentModal({
   const toast = useToast();
   const [info, setInfo] = useState<RefundInfo | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  /** Why the refunds made in Stripe or PayPal couldn't be read or recorded: the amounts may be old. */
+  const [warning, setWarning] = useState<string | null>(null);
   const [mode, setMode] = useState<"full" | "other">("full");
+  const modeName = useId();
   const [amount, setAmount] = useState("");
   const [reason, setReason] = useState("requested_by_customer");
   const [saving, setSaving] = useState(false);
@@ -139,6 +142,7 @@ export function RefundPaymentModal({
         const gw = res.gateway === "PayPal" ? "PayPal" : "Stripe";
         setGateway(gw);
         setInfo(res.data);
+        setWarning(res.warning);
         setAmount(stepAmountText(res.data.refundable, res.data.currencyCode, gw));
         // The earlier attempt did refund: say so, and make a new id for the next refund.
         const pending = pendingRefundRequest(payment.sourceId);
@@ -226,8 +230,11 @@ export function RefundPaymentModal({
     } catch (err) {
       if (refundOutcomeUnknown(err)) {
         // Keep the id: sending this refund again returns the first one if it was made.
+        const code = err instanceof ApiError ? (err.body as { code?: unknown } | null)?.code : null;
         toast(
-          `Freshbos couldn't confirm the refund with ${gateway}. Check the refunds below before trying again: trying again here won't refund twice.`,
+          err instanceof ApiError && (code === "refund_in_progress" || code === "refunds_unchecked")
+            ? err.message
+            : `Freshbos couldn't confirm the refund with ${gateway}. Check the refunds below before trying again: trying again here won't refund twice.`,
           "error",
         );
         setInfo(null);
@@ -264,15 +271,32 @@ export function RefundPaymentModal({
       }
     >
       {loadError ? (
-        <p className="muted" style={{ marginTop: 0 }}>
-          {loadError}
-        </p>
+        <div role="alert">
+          <p style={{ marginTop: 0 }}>{loadError}</p>
+          <button
+            type="button"
+            className="btn sm"
+            onClick={(e) => {
+              e.currentTarget.closest<HTMLElement>('[role="dialog"]')?.focus();
+              setLoadError(null);
+              setReload((n) => n + 1);
+            }}
+          >
+            Retry
+          </button>
+        </div>
       ) : !info ? (
         <p className="muted" style={{ marginTop: 0 }}>
           Loading…
         </p>
       ) : (
         <>
+          {warning ? (
+            <div className="notice warn" role="alert" style={{ marginBottom: 12 }}>
+              These amounts may be out of date: Freshbos couldn&apos;t bring this payment&apos;s
+              refunds up to date with {gateway}. {warning}
+            </div>
+          ) : null}
           <p className="muted" style={{ marginTop: 0 }}>
             {gateway === "PayPal"
               ? "The money goes back to the client's PayPal account. PayPal may keep its fee."
@@ -298,11 +322,23 @@ export function RefundPaymentModal({
           ) : null}
           {refundable > 0 ? (
             <>
-              <Field label="Refund">
+              <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
+                <legend
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 700,
+                    color: "var(--text-muted)",
+                    marginBottom: 6,
+                    padding: 0,
+                  }}
+                >
+                  Refund
+                </legend>
                 <div style={{ display: "flex", gap: 16 }}>
                   <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                     <input
                       type="radio"
+                      name={modeName}
                       checked={mode === "full"}
                       onChange={() => setMode("full")}
                     />
@@ -311,22 +347,16 @@ export function RefundPaymentModal({
                   <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
                     <input
                       type="radio"
+                      name={modeName}
                       checked={mode === "other"}
                       onChange={() => setMode("other")}
                     />
                     Other Amount
                   </label>
                 </div>
-              </Field>
+              </fieldset>
               {mode === "other" ? (
-                <Field
-                  label={`Amount (${currency})`}
-                  hint={
-                    amount.trim() && amountError ? (
-                      <span style={{ color: "var(--red)" }}>{amountError}</span>
-                    ) : undefined
-                  }
-                >
+                <Field label={`Amount (${currency})`} error={amountError}>
                   <MoneyInput
                     value={amount}
                     onChange={setAmount}

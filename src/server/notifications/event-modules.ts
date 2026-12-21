@@ -14,6 +14,8 @@ export function moduleForEvent(type: string, payload: Record<string, unknown>): 
   if (type.startsWith("agreements.") || type.startsWith("agreement_templates.")) return "estimates";
   if (type === "checkout_link.paid" || type.startsWith("payments.")) return "payments";
   if (type.startsWith("banking.")) return "banking";
+  // A report emailed with More Actions → Send… (#962).
+  if (type.startsWith("reports.")) return "reports";
   // Comments on a document go to whoever works with that kind of document (#353).
   if (type === "document.comment_added") {
     const entity = String(payload.entityType ?? "");
@@ -36,6 +38,7 @@ export function moduleForEvent(type: string, payload: Record<string, unknown>): 
   if (
     type === "client_portal.login" ||
     type === "clients.merged" ||
+    type === "clients.duplicates_dismissed" ||
     type === "client_portal.team_invited" ||
     type === "client_portal.team_removed"
   )

@@ -50,9 +50,9 @@ export function AccessReviewBanner() {
     <div className="update-banner access-review-banner" role="alert">
       <ShieldAlert size={16} aria-hidden="true" />
       <div className="access-review-body">
-        <strong>Your password was reset and every browser was signed out.</strong> These still have
-        access to your account. If you don&apos;t recognise one, or you didn&apos;t reset your
-        password, revoke them.
+        <strong>Your password was changed and other sessions were signed out.</strong> These still
+        have access to your account. If you don&apos;t recognise one, or you didn&apos;t make this
+        change, revoke them.
         <ul>
           {data.tokens.map((t) => (
             <li key={`t-${t.id}`}>

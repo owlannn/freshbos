@@ -276,7 +276,9 @@ describe("auth-service", () => {
     expect(checkApiEndpointPermission("GET", "/api/files", contractor).allowed).toBe(false);
     expect(checkApiEndpointPermission("GET", "/api/dashboard", contractor).allowed).toBe(false);
     expect(checkApiEndpointPermission("GET", "/api/something-new", contractor).allowed).toBe(false);
-    expect(checkApiEndpointPermission("GET", "/api/something-new", admin).allowed).toBe(true);
+    // An endpoint no rule names is the owner's alone (every real route has a rule).
+    expect(checkApiEndpointPermission("GET", "/api/something-new", admin).allowed).toBe(false);
+    expect(checkApiEndpointPermission("GET", "/api/something-new", owner).allowed).toBe(true);
     expect(checkApiEndpointPermission("GET", "/api/team-members", accountant).allowed).toBe(false);
     expect(
       checkApiEndpointPermission("GET", "/api/resources/timeEntries", contractor).allowed,

@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { LIST_PAGE_ROWS } from "../list-paging";
-import { listResources } from "../repositories/resources";
+import { listResources, rankSearchMatch } from "../repositories/resources";
 import type { ListResourcesOptions } from "../repositories/resources";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 
@@ -210,20 +210,22 @@ describe("invoice search", { timeout: 30_000 }, () => {
         listResources(app.db, "invoices", undefined, { visibilityState: "all" }) as Array<
           Record<string, unknown>
         >
-      ).filter((row) =>
-        [
-          "sourceId",
-          "organization",
-          "invoiceNumber",
-          "notes",
-          "status",
-          "displayStatus",
-          "v3Status",
-          "paymentStatus",
-          "amount",
-          "currencyCode",
-        ].some((k) => row[k] != null && String(row[k]).toLowerCase().includes(q.toLowerCase())),
-      );
+      )
+        .filter((row) =>
+          [
+            "sourceId",
+            "organization",
+            "invoiceNumber",
+            "notes",
+            "status",
+            "displayStatus",
+            "v3Status",
+            "paymentStatus",
+            "amount",
+            "currencyCode",
+          ].some((k) => row[k] != null && String(row[k]).toLowerCase().includes(q.toLowerCase())),
+        )
+        .sort((a, b) => rankSearchMatch(a, q) - rankSearchMatch(b, q));
       expect(
         (listed.json.data as Array<{ sourceId: string }>).map((r) => r.sourceId),
         q,

@@ -292,7 +292,7 @@ export function LateFeeEditor({
             );
           })}
           {fee.compounded_taxes && taxes[0] && taxes[1] ? (
-            <div style={{ fontSize: 11.5, color: "#64748b" }}>
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
               {taxes[1].name} is compound: charged on the fee plus {taxes[0].name}.
             </div>
           ) : null}

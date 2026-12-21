@@ -57,9 +57,7 @@ afterEach(() => {
   t.close();
 });
 
-const BODY =
-  '<p>Acme Inc. builds the site.</p><img data-file-id="img-logo" alt="Site map">' +
-  '<img data-file-id="no-such-file" alt="gone">';
+const BODY = '<p>Acme Inc. builds the site.</p><img data-file-id="img-logo" alt="Site map">';
 
 async function sentAgreement() {
   t.setCookie(owner);
@@ -78,7 +76,13 @@ async function sentAgreement() {
 }
 
 describe("images in agreements", () => {
-  it("keeps stored images, drops unknown ones, and fingerprints the image bytes", async () => {
+  it("keeps stored images, refuses unknown ones, and fingerprints the image bytes", async () => {
+    t.setCookie(owner);
+    const unknown = await t.request("POST", "/api/agreements", {
+      title: "Website agreement",
+      bodyHtml: `${BODY}<img data-file-id="no-such-file" alt="gone">`,
+    });
+    expect(unknown.status).toBe(404);
     const { data } = await sentAgreement();
     expect(data.contentHtml).toBe(
       '<p>Acme Inc. builds the site.</p><img data-file-id="img-logo" alt="Site map">',

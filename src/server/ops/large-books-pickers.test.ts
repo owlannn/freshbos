@@ -179,6 +179,21 @@ describe("Vendors page and bill payment from expenses", () => {
     expect(ids(every.rows)).not.toContain(f1.sourceId);
     expect((await get("/api/bills/vendors?open=1&currency=EUR")).rows).toEqual([]);
   });
+
+  it("treats null-currency bills as the base currency when filtering by currency", async () => {
+    const { app, add, get } = await setup();
+    const paper = await add("billVendors", { name: "Paper & Co." });
+    const b = await add("bills", {
+      vendorSourceId: paper.sourceId,
+      issueDate: "2026-01-01",
+      dueDate: "2999-01-01",
+      currencyCode: "USD",
+      lines: [{ description: "Supplies", amount: 30 }],
+    });
+    app.sqlite.prepare("UPDATE bills SET currency_code = NULL WHERE source_id = ?").run(b.sourceId);
+    expect(ids((await get("/api/bills/vendors?open=1&currency=USD")).rows)).toContain(b.sourceId);
+    expect((await get("/api/bills/vendors?open=1&currency=EUR")).rows).toEqual([]);
+  });
 });
 
 describe("Banking", () => {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LinkedAgreements } from "../components/linked-agreements";
 import type { ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -9,6 +9,7 @@ import {
   apiGet,
   apiSend,
   emailGreetingName,
+  invalidateFinancialViews,
   useCreateResource,
   useExpenses,
   useResource,
@@ -52,7 +53,7 @@ import {
 } from "../../shared/invoice-terms";
 import { PaymentTermsField } from "../components/payment-terms-field";
 import { DecimalInput } from "../components/decimal-input";
-import { DatePicker, MoneyInput, Select, Toggle } from "../components/inputs";
+import { DatePicker, FreeTextCombobox, MoneyInput, Select, Toggle } from "../components/inputs";
 import type { Option } from "../components/inputs";
 import { Loading } from "../components/ui";
 import { useToast } from "../components/toast";
@@ -92,10 +93,18 @@ import { creditRemainingThousandths, thousandthsToAmount } from "./ops/clients";
 import { fileContentUrl, safeReceiptUrl, uploadReceipt } from "./documents/receipt";
 import {
   copiedDocumentFields,
+  copyLine,
   copyLines,
   documentStyle,
   lineTaxPercent,
 } from "./documents/line-taxes";
+import { catalogItemTax } from "./documents/catalog-tax";
+import {
+  CREATE_TAX,
+  CREATE_TAX_OPTION,
+  CreateTaxModal,
+  useInlineCreateTax,
+} from "../components/kit/paper-editor-modals";
 import {
   clearExpenseDraft,
   clientForProject,
@@ -410,31 +419,6 @@ export function computeTaxesFromPaperLines(
   return list;
 }
 
-/**
- * Catalog items flagged as taxable (`tax1`/`tax2` from an import) map to the user's own tax records
- * by name. Never invent a tax name or rate.
- */
-function catalogItemTax(raw: Raw, taxRows: GenericRow[] | undefined): Partial<CatalogItemOption> {
-  // Imported items reference a tax by id (FreshBooks `tax1`) or by name. 0/empty means "no tax".
-  const ref = raw.tax1 ?? raw.taxName1;
-  if (ref === undefined || ref === null || ref === "" || ref === 0 || ref === "0" || ref === false)
-    return {};
-  const key = String(ref);
-  const row = (taxRows ?? []).find((t) => {
-    const tr = (t.rawJson ?? {}) as Raw;
-    return (
-      t.sourceId === key ||
-      String(tr.taxid ?? tr.id ?? "") === key ||
-      String(tr.name ?? t.title ?? "") === key
-    );
-  });
-  if (!row) return {};
-  const tr = (row.rawJson ?? {}) as Raw;
-  const name = String(tr.name ?? row.title ?? "").trim();
-  const percent = amt(tr.amount ?? row.amount);
-  return name && percent ? { taxName1: name, taxPercent1: percent } : {};
-}
-
 /** The editor's client picker: clients matching `q`, searched on the server (#492). */
 async function searchPaperClients(q: string): Promise<PaperClientInfo[]> {
   const qs = new URLSearchParams({ limit: "15" });
@@ -464,8 +448,12 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
       .filter((c): c is PaperClientInfo => Boolean(c));
   }, [clientsQuery.data]);
 
+  // An item picked before the taxes are in would go on the document without its tax, so none are
+  // offered until then.
+  const awaitingTaxes = taxesQuery.isEnabled && !taxesQuery.data;
   const catalogItems = useMemo<CatalogItemOption[]>(() => {
     const list: CatalogItemOption[] = [];
+    if (awaitingTaxes) return list;
     for (const item of itemsQuery.data ?? []) {
       const raw = (item.rawJson ?? {}) as Raw;
       const name = String(raw.name ?? item.title ?? "").trim();
@@ -482,7 +470,7 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
         description: raw.description ? String(raw.description) : undefined,
         rate: amt(raw.unit_cost ?? item.amount ?? 0),
         currencyCode: itemCurrency(raw, item),
-        ...catalogItemTax(raw, taxRowsForCatalog),
+        ...catalogItemTax(raw, taxRowsForCatalog, item as unknown as Raw),
       });
     }
     for (const srv of servicesQuery.data ?? []) {
@@ -494,13 +482,15 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
         name,
         description: raw.description ? String(raw.description) : undefined,
         rate: amt(raw.rate ?? srv.amount ?? 0),
+        ...catalogItemTax(raw, taxRowsForCatalog, srv as unknown as Raw),
       });
     }
     return list;
-  }, [itemsQuery.data, servicesQuery.data, taxRowsForCatalog]);
+  }, [itemsQuery.data, servicesQuery.data, taxRowsForCatalog, awaitingTaxes]);
 
-  const availableTaxes = useMemo<TaxOption[]>(() => {
-    const rows = taxesQuery.data ?? [];
+  const availableTaxes = useMemo<TaxOption[] | undefined>(() => {
+    const rows = taxesQuery.data;
+    if (!rows) return undefined;
     // No built-in defaults: taxes come only from the user's configured tax records.
     const seen = new Set<string>();
     const out: TaxOption[] = [];
@@ -528,10 +518,49 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
     servicesQuery.isLoading ||
     taxesQuery.isLoading;
 
-  // Edit Client and Create Tax from the editor (#519).
+  // What the lines are missing, said above them. A refresh that fails keeps what was loaded.
+  const failed = [itemsQuery, servicesQuery, taxesQuery].filter((q) => q.isLoadingError);
+  const paused = [itemsQuery, servicesQuery, taxesQuery].filter(
+    (q) => q.isPaused && q.data === undefined,
+  );
+  let missing = "";
+  if (taxesQuery.isLoadingError)
+    missing = "Couldn't load taxes, so items and services can't be picked yet.";
+  else if (failed.length > 0)
+    missing = `Couldn't load ${failed.map((q) => (q === itemsQuery ? "items" : "services")).join(" and ")}.`;
+  else if (awaitingTaxes && taxesQuery.isPaused)
+    missing = "You're offline, so taxes haven't loaded and items and services can't be picked yet.";
+  else if (paused.length > 0)
+    missing = `You're offline, so ${paused.map((q) => (q === itemsQuery ? "items" : "services")).join(" and ")} haven't loaded yet.`;
+  else if (!taxesQuery.isEnabled)
+    missing = "You don't have access to taxes, so services are added without their tax.";
+  const linesNotice = missing ? (
+    <div
+      className="notice warn"
+      role={failed.length > 0 ? "alert" : "note"}
+      style={{ marginBottom: 12 }}
+    >
+      {missing}{" "}
+      {failed.length > 0 ? (
+        <button
+          type="button"
+          className="btn sm"
+          onClick={() => failed.forEach((q) => void q.refetch())}
+        >
+          Retry
+        </button>
+      ) : null}
+    </div>
+  ) : null;
+
+  // Edit Client and Create Tax from the editor (#519, #998).
   const updateClient = useUpdateResource<ClientRow>("clients");
-  const createTax = useCreateResource<GenericRow>("taxes");
-  const editorActions: Pick<PaperDocumentEditorProps, "onUpdateClient" | "onCreateTax"> = {
+  const { canCreateTax, createTax } = useInlineCreateTax();
+  const editorActions: Pick<
+    PaperDocumentEditorProps,
+    "linesNotice" | "onUpdateClient" | "onCreateTax"
+  > = {
+    linesNotice,
     onUpdateClient: async (c) => {
       if (!c.id) throw new Error("This client hasn't been saved yet.");
       const res = await updateClient.mutateAsync({
@@ -552,17 +581,7 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
       });
       return mapClientRowToPaperClient(res.data) ?? c;
     },
-    onCreateTax: async (t) => {
-      const res = await createTax.mutateAsync({
-        name: t.name,
-        amount: String(t.percent),
-        ...(t.number ? { number: t.number } : {}),
-        compound: t.compound,
-      });
-      const id = res.data?.sourceId;
-      if (!id) throw new Error("The server didn't return the new tax.");
-      return { id, name: t.name, percent: t.percent, number: t.number, compound: t.compound };
-    },
+    onCreateTax: canCreateTax ? createTax : undefined,
   };
   return {
     editorActions,
@@ -695,7 +714,8 @@ export function paperDocToApiBody(
         : (doc.type ?? "invoice"),
     rich_proposal: isProposal,
     proposalSections: isProposal ? (doc.proposalSections ?? []) : [],
-    // Only a style chosen in the editor is saved on the document; otherwise it follows Settings → Brand Appearance.
+    // Only fields chosen in the editor (or already saved as overrides) are sent, so untouched
+    // fields keep following Settings → Brand Appearance.
     ...(doc.styleOverride
       ? {
           accentColor: doc.accentColor,
@@ -722,8 +742,11 @@ export function paperDocToApiBody(
  * One required field's error: `check(ok, message)` clears it when ok, else shows the message on
  * the field (tied to it by Field), moves focus there and stops the save with that message.
  */
-function useFieldError() {
+function useFieldError(valid?: boolean) {
   const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (valid) setError(null);
+  }, [valid]);
   const check = (ok: boolean, message: string) => {
     if (ok) {
       setError(null);
@@ -1242,6 +1265,7 @@ function useSaveRecurringTemplate() {
           );
       qc.invalidateQueries({ queryKey: ["resources", "recurringProfiles"] });
       qc.invalidateQueries({ queryKey: ["resource", "recurringProfiles"] });
+      void invalidateFinancialViews(qc);
       const id = res.data?.sourceId;
       // Only a template that starts today issues now (a past date is refused above). The schedule
       // may already have issued it in the meantime: that is the same invoice, not a second one.
@@ -1267,6 +1291,7 @@ function useSaveRecurringTemplate() {
           run = { invoiceSourceId: issued.invoiceSourceId, sent: issued.sent === true };
         }
         qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
+        void invalidateFinancialViews(qc);
         const { message, tone } = generateNowMessage(run);
         toast(`Recurring template created. ${message}`, tone);
         const invoiceId = run.invoiceSourceId;
@@ -1339,6 +1364,7 @@ export function templateEditorData(
     discountAmount: Math.abs(amt(tpl.discountTotal ?? 0)) || undefined,
     notes: tpl.notes ?? String(raw.notes ?? ""),
     terms: tpl.terms ?? String(raw.terms ?? ""),
+    ...documentStyle(raw),
     onlinePaymentsEnabled: raw.onlinePaymentsEnabled !== false,
   };
 }
@@ -1423,6 +1449,7 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
       discountAmount: Math.abs(amt(inv.discountTotal ?? 0)) || undefined,
       notes: String(raw.notes ?? ""),
       terms: String(raw.terms ?? ""),
+      ...documentStyle(raw),
       onlinePaymentsEnabled: raw.onlinePaymentsEnabled !== false,
     };
   } else {
@@ -1521,7 +1548,13 @@ export function estimateCopyEditorData(
 ): Partial<PaperDocumentData> {
   const raw = (est.rawJson ?? {}) as Raw;
   const copied = copiedDocumentFields(est, raw);
-  const lines = mapRawLinesToPaperLines({ lines: copyLines(raw.lines) });
+  // The editor's total needs the compound flag until the taxes load (it's not sent to the server).
+  const lines = mapRawLinesToPaperLines({
+    lines: copyLines(raw.lines, (l) => ({
+      ...copyLine(l),
+      compoundedTax: l.compoundedTax ?? l.compounded_tax,
+    })),
+  });
   const proposal =
     raw.documentType === "proposal" ||
     Boolean(raw.rich_proposal) ||
@@ -2054,6 +2087,22 @@ function ClientForm({
   const toast = useToast();
   const [f, setF] = useState<ClientValues>(initial);
   const [errors, setErrors] = useState<ClientFormErrors>({});
+  useEffect(() => {
+    setErrors((prev) => {
+      if (!prev.name && !prev.email && !prev.paymentTermsDays) return prev;
+      const current = clientFormErrors(f);
+      const next: ClientFormErrors = {};
+      if (prev.name && current.name) next.name = current.name;
+      if (prev.email && current.email) next.email = current.email;
+      if (prev.paymentTermsDays && current.paymentTermsDays)
+        next.paymentTermsDays = current.paymentTermsDays;
+      return next.name === prev.name &&
+        next.email === prev.email &&
+        next.paymentTermsDays === prev.paymentTermsDays
+        ? prev
+        : next;
+    });
+  }, [f]);
   const businessTermsDays = useBusinessProfile().paymentTermsDays;
   const set =
     <K extends keyof ClientValues>(k: K) =>
@@ -2185,7 +2234,7 @@ function ClientForm({
                         gridTemplateColumns: "1fr 1fr 1.4fr 1fr auto",
                         gap: 8,
                         padding: 10,
-                        background: "#f8fafc",
+                        background: "var(--surface-subtle)",
                         border: "1px solid var(--border)",
                         borderRadius: 6,
                         alignItems: "center",
@@ -2327,7 +2376,7 @@ function ClientForm({
           style={{
             border: "1px solid var(--border)",
             borderRadius: 8,
-            background: "#f8fafc",
+            background: "var(--surface-subtle)",
             padding: 18,
             display: "grid",
             gap: 16,
@@ -2714,6 +2763,7 @@ export type ExpenseValues = {
   currencyCode: string;
   taxes: ExpenseTaxEntry[];
   billable: boolean;
+  isPersonal: boolean;
   clientSourceId: string;
   projectSourceId: string;
   markupPercent: string;
@@ -2733,6 +2783,7 @@ const emptyExpense = (today: string, amountIncludesTax = false): ExpenseValues =
   currencyCode: defaultCurrency(),
   taxes: [],
   billable: false,
+  isPersonal: false,
   clientSourceId: "",
   projectSourceId: "",
   markupPercent: "0",
@@ -2812,6 +2863,12 @@ function ExpenseForm({
   const [f, setF] = useState<ExpenseValues>(initial);
   // The field the last failed save was about: its message is shown on (and tied to) that field.
   const [problem, setProblem] = useState<ReturnType<typeof expenseFieldProblem>>(null);
+  useEffect(() => {
+    if (!problem) return;
+    const current = expenseFieldProblem(f, allowZero);
+    if (!current || current.field !== problem.field) setProblem(null);
+    else if (current.message !== problem.message) setProblem(current);
+  }, [f, allowZero, problem]);
   const fieldError = (field: ExpenseProblemField) =>
     problem?.field === field ? problem.message : null;
   const [uploading, setUploading] = useState(false);
@@ -2821,6 +2878,7 @@ function ExpenseForm({
   const projects = useResourceList<GenericRow>("projects");
   // A new expense started on a project (its Expenses tab) starts with the project's markup (#578).
   const presetMarkupDone = useRef(allowZero || !initial.projectSourceId);
+  const receiptInputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (presetMarkupDone.current || !projects.data) return;
     presetMarkupDone.current = true;
@@ -2856,7 +2914,10 @@ function ExpenseForm({
   // recent expenses, not every expense of large books (#492).
   const expenseRows = useExpenses({ limit: 1000 });
   const merchants = useMemo(() => expenseMerchants(expenseRows.data ?? []), [expenseRows.data]);
-  const merchantListId = useId();
+  const merchantOptions: Option[] = useMemo(
+    () => merchants.map((m) => ({ value: m, label: m })),
+    [merchants],
+  );
 
   // Only the chosen client's projects, as in FreshBooks.
   const projectOptions: Option[] = useMemo(
@@ -2961,19 +3022,12 @@ function ExpenseForm({
         <div style={{ display: "grid", gap: 20 }}>
           <div className="form-grid">
             <Field label="Merchant / Vendor" required error={fieldError("vendor")}>
-              <input
-                className="input"
+              <FreeTextCombobox
                 value={f.vendor}
-                list={merchantListId}
-                autoComplete="off"
+                options={merchantOptions}
                 placeholder="e.g. Office supply store"
-                onChange={(e) => set("vendor", e.target.value)}
+                onChange={(v) => set("vendor", v)}
               />
-              <datalist id={merchantListId}>
-                {merchants.map((m) => (
-                  <option key={m} value={m} />
-                ))}
-              </datalist>
             </Field>
             <Field label="Category">
               <div style={{ display: "grid", gap: 2 }}>
@@ -3069,7 +3123,7 @@ function ExpenseForm({
             style={{
               padding: 16,
               borderRadius: 8,
-              background: "#f8fafc",
+              background: "var(--surface-subtle)",
               border: "1px solid var(--border)",
               display: "grid",
               gap: 12,
@@ -3233,7 +3287,7 @@ function ExpenseForm({
             style={{
               padding: 16,
               borderRadius: 8,
-              background: "#ffffff",
+              background: "var(--surface)",
               border: "1px solid var(--border)",
               display: "grid",
               gap: 14,
@@ -3284,6 +3338,11 @@ function ExpenseForm({
               onChange={(v) => set("billable", v)}
               label="Mark as billable to the client"
             />
+            <Toggle
+              checked={f.isPersonal}
+              onChange={(v) => set("isPersonal", v)}
+              label="Personal expense (excluded from Profit & Loss and Dashboard Spending)"
+            />
             {f.billable && (
               <div className="form-grid" style={{ paddingTop: 6 }}>
                 <DecimalField
@@ -3302,11 +3361,11 @@ function ExpenseForm({
                       display: "flex",
                       alignItems: "center",
                       padding: "0 12px",
-                      background: "#f0fdf4",
-                      border: "1px solid #bbf7d0",
+                      background: "var(--green-soft)",
+                      border: "1px solid var(--green-border)",
                       borderRadius: 6,
                       fontWeight: 700,
-                      color: "#15803d",
+                      color: "var(--green)",
                     }}
                   >
                     {money(billableTotal, f.currencyCode)}
@@ -3325,7 +3384,7 @@ function ExpenseForm({
             style={{
               border: "1px solid var(--border)",
               borderRadius: 8,
-              background: "#f8fafc",
+              background: "var(--surface-subtle)",
               padding: 18,
               fontSize: 13,
               color: "var(--text-muted)",
@@ -3344,7 +3403,7 @@ function ExpenseForm({
             style={{
               border: "1px solid var(--border)",
               borderRadius: 8,
-              background: "#f8fafc",
+              background: "var(--surface-subtle)",
               padding: 18,
               display: "flex",
               flexDirection: "column",
@@ -3384,18 +3443,34 @@ function ExpenseForm({
               )}
             </div>
 
-            <label
+            <input
+              ref={receiptInputRef}
+              type="file"
+              accept="image/*,application/pdf"
+              hidden
+              disabled={uploading}
+              onChange={(e) => {
+                handleReceiptFileChange(e.target.files?.[0]);
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => receiptInputRef.current?.click()}
               style={{
-                border: "2px dashed #93c5fd",
+                width: "100%",
+                border: "2px dashed var(--accent-border)",
                 borderRadius: 8,
-                background: "#f0f7ff",
+                background: "var(--info-bg)",
                 padding: "20px 16px",
                 textAlign: "center",
-                cursor: "pointer",
+                cursor: uploading ? "default" : "pointer",
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "center",
                 gap: 6,
+                font: "inherit",
               }}
             >
               <Upload size={22} style={{ color: "var(--accent)" }} />
@@ -3409,13 +3484,7 @@ function ExpenseForm({
               <span style={{ fontSize: 12, color: "var(--text-muted)" }}>
                 Supports JPG, PNG, PDF up to 25 MB
               </span>
-              <input
-                type="file"
-                accept="image/*,application/pdf"
-                style={{ display: "none" }}
-                onChange={(e) => handleReceiptFileChange(e.target.files?.[0])}
-              />
-            </label>
+            </button>
             <CameraCaptureButton
               onFile={(file) => void handleReceiptFileChange(file)}
               disabled={uploading}
@@ -3423,7 +3492,7 @@ function ExpenseForm({
             />
 
             {f.receiptUrl && !receiptHref ? (
-              <div role="alert" style={{ fontSize: 12.5, color: "#b91c1c" }}>
+              <div role="alert" style={{ fontSize: 12.5, color: "var(--danger-text)" }}>
                 This receipt link can't be previewed. Upload the file again to replace it.
               </div>
             ) : null}
@@ -3432,7 +3501,7 @@ function ExpenseForm({
                 style={{
                   border: "1px solid var(--border)",
                   borderRadius: 6,
-                  background: "#ffffff",
+                  background: "var(--surface)",
                   overflow: "hidden",
                   display: "flex",
                   flexDirection: "column",
@@ -3447,7 +3516,7 @@ function ExpenseForm({
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    background: "#f1f5f9",
+                    background: "var(--surface-muted)",
                   }}
                 >
                   <span
@@ -3479,7 +3548,7 @@ function ExpenseForm({
                       width: "100%",
                       maxHeight: 360,
                       objectFit: "contain",
-                      background: "#f8fafc",
+                      background: "var(--surface-subtle)",
                     }}
                   />
                 )}
@@ -3493,7 +3562,7 @@ function ExpenseForm({
                   fontSize: 12.5,
                   border: "1px dashed var(--border)",
                   borderRadius: 6,
-                  background: "#ffffff",
+                  background: "var(--surface)",
                 }}
               >
                 <FileText size={28} style={{ opacity: 0.4, marginBottom: 6 }} />
@@ -3598,6 +3667,7 @@ export function expenseValuesToPayload(
     taxPercent2: taxes[1]?.percent || null,
     taxAmount2: taxes[1]?.amount ?? null,
     billable: v.billable,
+    isPersonal: v.isPersonal,
     // Client and project are kept whether or not it's billable (#276): a recurring template
     // with a client but billable off must not lose them on save.
     clientSourceId: v.clientSourceId || null,
@@ -3626,7 +3696,7 @@ function RecurringSettingsBox({
       style={{
         padding: 16,
         borderRadius: 8,
-        background: "#ffffff",
+        background: "var(--surface)",
         border: "1px solid var(--border)",
         display: "grid",
         gap: 14,
@@ -3759,6 +3829,7 @@ export function expenseValuesFromDraft(base: ExpenseValues, d: QuickExpenseDraft
     clientSourceId: d.clientSourceId,
     projectSourceId: d.projectSourceId,
     billable: d.billable,
+    isPersonal: Boolean(d.isPersonal),
     receiptFileSourceId: d.receipt?.fileSourceId ?? "",
     receiptUrl: d.receipt?.url ?? "",
     receiptFilename: d.receipt?.filename ?? "",
@@ -3800,6 +3871,7 @@ function expenseValuesFromTemplate(t: Record<string, unknown>, today: string): E
     currencyCode: templateCurrency,
     taxes,
     billable: Boolean(t.billable),
+    isPersonal: Boolean(t.isPersonal),
     clientSourceId: str(t.clientSourceId),
     projectSourceId: str(t.projectSourceId),
     markupPercent: String(Number(t.markupPercent ?? 0) || 0),
@@ -3909,6 +3981,7 @@ export function ExpenseEditPage() {
     currencyCode: e.currencyCode ?? e.currency_code ?? defaultCurrency(),
     taxes: existingTaxes,
     billable: Boolean(e.billable ?? raw.billable),
+    isPersonal: Boolean(e.isPersonal ?? e.is_personal ?? raw.is_personal),
     clientSourceId: e.clientSourceId ?? e.client_source_id ?? "",
     projectSourceId: e.projectSourceId ?? "",
     markupPercent: String(Number(e.markupPercent ?? raw.markup_percent ?? 0) || 0),
@@ -4010,73 +4083,128 @@ function StockFields({
 export function ItemFormPage() {
   const navigate = useNavigate();
   const toast = useToast();
-  const [nameError, checkName] = useFieldError();
   const create = useCreateResource("items");
+  const { canCreateTax, createTax } = useInlineCreateTax();
+  const [creatingTaxSlot, setCreatingTaxSlot] = useState<1 | 2 | null>(null);
   const [f, setF] = useState({
     name: "",
     description: "",
     sku: "",
     unit_cost: "",
     taxSourceId: "",
+    tax2SourceId: "",
   });
+  const [nameError, checkName] = useFieldError(Boolean(f.name.trim()));
   const [stock, setStock] = useState<StockValues>(NO_STOCK);
   const set = (k: keyof typeof f) => (v: string | boolean) => setF((s) => ({ ...s, [k]: v }));
   const taxesQuery = useResourceList<GenericRow>("taxes");
-  const taxOptions: Option[] = [
+  const baseTaxOptions: Option[] = (taxesQuery.data ?? []).map((t) => {
+    const raw = (t.rawJson ?? {}) as Raw;
+    return {
+      value: t.sourceId,
+      label: `${String(raw.name ?? t.title ?? "Tax")} (${amt(raw.amount ?? t.amount)}%)`,
+    };
+  });
+  const tax1Options: Option[] = [
     { value: "", label: "No tax" },
-    ...(taxesQuery.data ?? []).map((t) => {
-      const raw = (t.rawJson ?? {}) as Raw;
-      return {
-        value: t.sourceId,
-        label: `${String(raw.name ?? t.title ?? "Tax")} (${amt(raw.amount ?? t.amount)}%)`,
-      };
-    }),
+    ...baseTaxOptions.filter((o) => o.value !== f.tax2SourceId),
+    ...(canCreateTax ? [CREATE_TAX_OPTION] : []),
   ];
+  const tax2Options: Option[] = [
+    { value: "", label: "No second tax" },
+    ...baseTaxOptions.filter((o) => o.value !== f.taxSourceId),
+    ...(canCreateTax ? [CREATE_TAX_OPTION] : []),
+  ];
+  const onPickTax = (slot: 1 | 2) => (v: string) => {
+    if (v === CREATE_TAX) {
+      setCreatingTaxSlot(slot);
+      return;
+    }
+    setF((s) =>
+      slot === 1
+        ? {
+            ...s,
+            taxSourceId: v,
+            ...(v && v === s.tax2SourceId ? { tax2SourceId: "" } : {}),
+          }
+        : { ...s, tax2SourceId: v },
+    );
+  };
   return (
-    <FormShell
-      unsavedValues={[f, stock]}
-      title="New Item"
-      onCancel={() => navigate({ to: "/items" })}
-      onSave={guardSave(toast, async () => {
-        checkName(Boolean(f.name.trim()), "Enter an item name.");
-        await create.mutateAsync({
-          ...f,
-          ...stockPayload(stock),
-          title: f.name,
-          type: "item",
-          amount: f.unit_cost,
-          unit_cost: { amount: f.unit_cost || "0.00", code: defaultCurrency() },
-          tax1: f.taxSourceId || 0,
-        });
-        toast("Item created", "success");
-        navigate({ to: "/items" });
-      })}
-      saving={create.isPending}
-    >
-      <div className="form-grid">
-        <TextField label="Name" value={f.name} onChange={set("name")} required error={nameError} />
-        <TextField label="SKU" value={f.sku} onChange={set("sku")} />
-        <TextField label="Description" value={f.description} onChange={set("description")} full />
-        <Field label="Rate / Unit Cost">
-          <MoneyInput
-            currency={defaultCurrency()}
-            value={f.unit_cost}
-            onChange={set("unit_cost")}
-            maxDecimals={UNIT_COST_DECIMALS}
+    <>
+      <FormShell
+        unsavedValues={[f, stock]}
+        title="New Item"
+        onCancel={() => navigate({ to: "/items" })}
+        onSave={guardSave(toast, async () => {
+          checkName(Boolean(f.name.trim()), "Enter an item name.");
+          await create.mutateAsync({
+            ...f,
+            ...stockPayload(stock),
+            title: f.name,
+            type: "item",
+            amount: f.unit_cost,
+            unit_cost: { amount: f.unit_cost || "0.00", code: defaultCurrency() },
+            tax1: f.taxSourceId || 0,
+            tax2: f.tax2SourceId || 0,
+            tax1SourceId: f.taxSourceId || "0",
+            tax2SourceId: f.tax2SourceId || "0",
+          });
+          toast("Item created", "success");
+          navigate({ to: "/items" });
+        })}
+        saving={create.isPending}
+      >
+        <div className="form-grid">
+          <TextField
+            label="Name"
+            value={f.name}
+            onChange={set("name")}
+            required
+            error={nameError}
           />
-        </Field>
-        <StockFields value={stock} onChange={setStock} />
-        <Field label="Tax">
-          {taxOptions.length > 1 ? (
-            <Select value={f.taxSourceId} options={taxOptions} onChange={set("taxSourceId")} />
-          ) : (
-            <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-              No taxes set up yet. <a href="/settings">Add taxes in Settings</a>.
-            </div>
-          )}
-        </Field>
-      </div>
-    </FormShell>
+          <TextField label="SKU" value={f.sku} onChange={set("sku")} />
+          <TextField label="Description" value={f.description} onChange={set("description")} full />
+          <Field label="Rate / Unit Cost">
+            <MoneyInput
+              currency={defaultCurrency()}
+              value={f.unit_cost}
+              onChange={set("unit_cost")}
+              maxDecimals={UNIT_COST_DECIMALS}
+            />
+          </Field>
+          <StockFields value={stock} onChange={setStock} />
+          <Field label="Default Tax">
+            {baseTaxOptions.length > 0 || canCreateTax ? (
+              <Select value={f.taxSourceId} options={tax1Options} onChange={onPickTax(1)} />
+            ) : (
+              <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+                No taxes set up yet. <a href="/settings">Add taxes in Settings</a>.
+              </div>
+            )}
+          </Field>
+          {baseTaxOptions.length > 0 || canCreateTax ? (
+            <Field label="Second Default Tax">
+              <Select value={f.tax2SourceId} options={tax2Options} onChange={onPickTax(2)} />
+            </Field>
+          ) : null}
+        </div>
+      </FormShell>
+      {creatingTaxSlot && canCreateTax ? (
+        <CreateTaxModal
+          onClose={() => setCreatingTaxSlot(null)}
+          onSave={async (tax) => {
+            const created = await createTax(tax);
+            setF((s) =>
+              creatingTaxSlot === 1
+                ? { ...s, taxSourceId: created.id }
+                : { ...s, tax2SourceId: created.id },
+            );
+            setCreatingTaxSlot(null);
+          }}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -4291,8 +4419,6 @@ export function projectSavedMessage(saved: string, res: unknown): [string, "succ
 export function ProjectFormPage() {
   const navigate = useNavigate();
   const toast = useToast();
-  const [nameError, checkName] = useFieldError();
-  const [flatRateError, checkFlatRate] = useFieldError();
   const create = useCreateResource("projects");
 
   const initialProjectType = useMemo(() => {
@@ -4323,14 +4449,21 @@ export function ProjectFormPage() {
     due_date: "",
     description: "",
   });
+  const flat = f.project_type === "fixed_price";
+  const [nameError, checkName] = useFieldError(Boolean(f.title.trim()));
+  const [flatRateError, checkFlatRate] = useFieldError(
+    !flat || (Number.isFinite(Number(f.fixed_price)) && Number(f.fixed_price) > 0),
+  );
   const [applyToRetainer, setApplyToRetainer] = useState(false);
   const [managerId, setManagerId] = useState<string | null>(null);
   const [clientAccess, setClientAccess] = useState(false);
   const [sendInvite, setSendInvite] = useState(true);
   const clientRetainer = useClientRetainer(f.client_id);
+  const canInviteClient = useCanRequest()("POST", "/api/clients/client/portal-invite");
   const currentUserId = useCurrentUser().id;
   // The project's services: Settings → Time Tracking's defaults until picked here.
-  const serviceOptions = useResourceList<GenericRow>("services").data ?? [];
+  const servicesQuery = useResourceList<GenericRow>("services");
+  const serviceOptions = servicesQuery.data ?? [];
   const defaultServiceIds = (useBusinessProfile().defaultProjectServiceIds ?? []).filter((id) =>
     serviceOptions.some((o) => String(o.sourceId) === id),
   );
@@ -4368,7 +4501,9 @@ export function ProjectFormPage() {
           // Left alone, the server makes whoever creates the project its manager.
           ...(managerId !== null ? { projectManagerId: managerId || null } : {}),
           clientAccess: Boolean(f.client_id) && clientAccess,
-          ...(f.client_id && clientAccess && sendInvite ? { sendClientInvite: true } : {}),
+          ...(f.client_id && clientAccess && canInviteClient && sendInvite
+            ? { sendClientInvite: true }
+            : {}),
           // Left alone, the server starts the project with the default services.
           ...(serviceIds !== null ? { serviceIds } : {}),
         });
@@ -4465,6 +4600,9 @@ export function ProjectFormPage() {
           legend="Services"
           hint="The services time on this project is logged to. With none selected, every service is offered."
           services={serviceOptions}
+          loading={servicesQuery.isPending}
+          loadError={servicesQuery.data ? undefined : servicesQuery.error}
+          onRetry={() => void servicesQuery.refetch()}
           value={serviceIds ?? defaultServiceIds}
           onChange={setServiceIds}
         />
@@ -4474,7 +4612,7 @@ export function ProjectFormPage() {
           hasClient={Boolean(f.client_id)}
           clientAccess={clientAccess}
           onClientAccess={setClientAccess}
-          invite={sendInvite}
+          invite={canInviteClient ? sendInvite : null}
           onInvite={setSendInvite}
         />
         <ProjectRetainerField
@@ -4490,8 +4628,10 @@ export function ProjectFormPage() {
 export function VendorFormPage() {
   const navigate = useNavigate();
   const toast = useToast();
-  const [nameError, checkName] = useFieldError();
   const create = useCreateResource("billVendors");
+  const taxesQuery = useResourceList<GenericRow>("taxes");
+  const { canCreateTax, createTax } = useInlineCreateTax();
+  const [creatingTaxSlot, setCreatingTaxSlot] = useState<1 | 2 | null>(null);
   const [f, setF] = useState({
     name: "",
     contactName: "",
@@ -4500,55 +4640,133 @@ export function VendorFormPage() {
     website: "",
     currencyCode: defaultCurrency(),
     accountNumber: "",
+    defaultTax1: "",
+    defaultTax2: "",
   });
+  const [nameError, checkName] = useFieldError(Boolean(f.name.trim()));
+  const [emailError, checkEmail] = useFieldError(!f.email.trim() || isValidEmail(f.email));
   const set = (k: keyof typeof f) => (v: string) => setF((s) => ({ ...s, [k]: v }));
+  const baseTaxOptions: Option[] = (taxesQuery.data ?? [])
+    .map((t) => {
+      const raw = (t.rawJson ?? {}) as Raw;
+      const name = String(raw.name ?? t.title ?? "").trim();
+      return name ? { value: name, label: `${name} (${amt(raw.amount ?? t.amount)}%)` } : null;
+    })
+    .filter((o): o is Option => Boolean(o));
+  const tax1Options: Option[] = [
+    { value: "", label: "No default tax" },
+    ...baseTaxOptions.filter((o) => o.value.toLowerCase() !== f.defaultTax2.toLowerCase()),
+    ...(canCreateTax ? [CREATE_TAX_OPTION] : []),
+  ];
+  const tax2Options: Option[] = [
+    { value: "", label: "No second default tax" },
+    ...baseTaxOptions.filter((o) => o.value.toLowerCase() !== f.defaultTax1.toLowerCase()),
+    ...(canCreateTax ? [CREATE_TAX_OPTION] : []),
+  ];
+  const onPickTax = (slot: 1 | 2) => (v: string) => {
+    if (v === CREATE_TAX) {
+      setCreatingTaxSlot(slot);
+      return;
+    }
+    setF((s) =>
+      slot === 1
+        ? {
+            ...s,
+            defaultTax1: v,
+            ...(v && v.toLowerCase() === s.defaultTax2.toLowerCase() ? { defaultTax2: "" } : {}),
+          }
+        : { ...s, defaultTax2: v },
+    );
+  };
   return (
-    <FormShell
-      unsavedValues={f}
-      title="New Vendor"
-      onCancel={() => navigate({ to: "/vendors" })}
-      onSave={guardSave(toast, async () => {
-        checkName(Boolean(f.name.trim()), "Enter the vendor name.");
-        await create.mutateAsync({
-          ...f,
-          name: f.name.trim(),
-          vendor_name: f.name.trim(),
-          title: f.name.trim(),
-          status: "active",
-        });
-        toast("Vendor created", "success");
-        navigate({ to: "/vendors" });
-      })}
-      saving={create.isPending}
-    >
-      <div className="form-grid">
-        <TextField
-          label="Vendor Name"
-          value={f.name}
-          onChange={set("name")}
-          required
-          full
-          error={nameError}
+    <>
+      <FormShell
+        unsavedValues={f}
+        title="New Vendor"
+        onCancel={() => navigate({ to: "/vendors" })}
+        onSave={guardSave(toast, async () => {
+          checkName(Boolean(f.name.trim()), "Enter the vendor name.");
+          checkEmail(
+            !f.email.trim() || isValidEmail(f.email),
+            "Enter a valid email address, like jane@example.com.",
+          );
+          await create.mutateAsync({
+            ...f,
+            name: f.name.trim(),
+            vendor_name: f.name.trim(),
+            title: f.name.trim(),
+            defaultTax1: f.defaultTax1 || null,
+            defaultTax2: f.defaultTax2 || null,
+            status: "active",
+          });
+          toast("Vendor created", "success");
+          navigate({ to: "/vendors" });
+        })}
+        saving={create.isPending}
+      >
+        <div className="form-grid">
+          <TextField
+            label="Vendor Name"
+            value={f.name}
+            onChange={set("name")}
+            required
+            full
+            error={nameError}
+          />
+          <TextField
+            label="Primary Contact Name"
+            value={f.contactName}
+            onChange={set("contactName")}
+          />
+          <TextField
+            label="Email"
+            value={f.email}
+            onChange={set("email")}
+            type="email"
+            error={emailError}
+          />
+          <TextField label="Phone" value={f.phone} onChange={set("phone")} />
+          <TextField
+            label="Website"
+            value={f.website}
+            onChange={set("website")}
+            placeholder="https://"
+          />
+          <TextField
+            label="Account Number"
+            value={f.accountNumber}
+            onChange={set("accountNumber")}
+          />
+          <Field label="Default Currency">
+            <Select value={f.currencyCode} options={CURRENCIES} onChange={set("currencyCode")} />
+          </Field>
+          {baseTaxOptions.length > 0 || canCreateTax ? (
+            <>
+              <Field label="Default Tax 1">
+                <Select value={f.defaultTax1} options={tax1Options} onChange={onPickTax(1)} />
+              </Field>
+              <Field label="Default Tax 2">
+                <Select value={f.defaultTax2} options={tax2Options} onChange={onPickTax(2)} />
+              </Field>
+            </>
+          ) : null}
+        </div>
+      </FormShell>
+      {creatingTaxSlot && canCreateTax ? (
+        <CreateTaxModal
+          onClose={() => setCreatingTaxSlot(null)}
+          onSave={async (tax) => {
+            const created = await createTax(tax);
+            setF((s) =>
+              creatingTaxSlot === 1
+                ? { ...s, defaultTax1: created.name }
+                : { ...s, defaultTax2: created.name },
+            );
+            setCreatingTaxSlot(null);
+          }}
         />
-        <TextField
-          label="Primary Contact Name"
-          value={f.contactName}
-          onChange={set("contactName")}
-        />
-        <TextField label="Email" value={f.email} onChange={set("email")} type="email" />
-        <TextField label="Phone" value={f.phone} onChange={set("phone")} />
-        <TextField
-          label="Website"
-          value={f.website}
-          onChange={set("website")}
-          placeholder="https://"
-        />
-        <TextField label="Account Number" value={f.accountNumber} onChange={set("accountNumber")} />
-        <Field label="Default Currency">
-          <Select value={f.currencyCode} options={CURRENCIES} onChange={set("currencyCode")} />
-        </Field>
-      </div>
-    </FormShell>
+      ) : null}
+    </>
   );
 }
 
@@ -4594,11 +4812,11 @@ export function ProjectEditPage() {
   const { projectId } = useParams({ from: "/projects/$projectId/edit" });
   const navigate = useNavigate();
   // Project settings are for roles that see every project, and the project's own manager (#758).
-  const canAddProjects = useCanRequest()("POST", "/api/resources/projects");
+  const canRequest = useCanRequest();
+  const canAddProjects = canRequest("POST", "/api/resources/projects");
+  const canInviteClient = canRequest("POST", "/api/clients/client/portal-invite");
   const currentUserId = useCurrentUser().id;
   const toast = useToast();
-  const [nameError, checkName] = useFieldError();
-  const [flatRateError, checkFlatRate] = useFieldError();
   const { data, isLoading, error } = useResource<GenericRow>("projects", projectId);
   const update = useUpdateResource("projects");
   const [f, setF] = useState({
@@ -4618,7 +4836,8 @@ export function ProjectEditPage() {
   const [clientAccess, setClientAccess] = useState(false);
   const [sendInvite, setSendInvite] = useState(true);
   const clientRetainer = useClientRetainer(f.client_id);
-  const serviceOptions = useResourceList<GenericRow>("services").data ?? [];
+  const servicesQuery = useResourceList<GenericRow>("services");
+  const serviceOptions = servicesQuery.data ?? [];
   // The project's services as loaded; sent only when changed.
   const [serviceIds, setServiceIds] = useState<string[]>([]);
   const [loadedServiceIds, setLoadedServiceIds] = useState<string[]>([]);
@@ -4631,6 +4850,14 @@ export function ProjectEditPage() {
   // The rate or price as loaded, and in which currency: a client in another currency doesn't
   // silently relabel it (USD 80/hr is not KWD 80/hr, #682).
   const [loadedRates, setLoadedRates] = useState({ rate: "", fixed_price: "" });
+  const checkEditPrice = needsPositiveFlatPrice(f.project_type, f.fixed_price, {
+    type: loaded.type,
+    fixedPrice: loadedRates.fixed_price,
+  });
+  const [nameError, checkName] = useFieldError(Boolean(f.title.trim()));
+  const [flatRateError, checkFlatRate] = useFieldError(
+    !checkEditPrice || (Number.isFinite(Number(f.fixed_price)) && Number(f.fixed_price) > 0),
+  );
   const [keepRate, setKeepRate] = useState(false);
   const oldClientRow = useResource<GenericRow>("clients", loaded.client || undefined).data?.data;
   const newClientRow = useResource<GenericRow>("clients", f.client_id || undefined).data?.data;
@@ -4752,7 +4979,7 @@ export function ProjectEditPage() {
             retainerId: clientRetainer && applyToRetainer ? clientRetainer.sourceId : null,
             projectManagerId: managerId || null,
             clientAccess: Boolean(f.client_id) && clientAccess,
-            ...(invitesNow && sendInvite ? { sendClientInvite: true } : {}),
+            ...(invitesNow && canInviteClient && sendInvite ? { sendClientInvite: true } : {}),
             ...([...serviceIds].sort().join() !== [...loadedServiceIds].sort().join()
               ? {
                   // A service deleted since it was picked comes off the project.
@@ -4890,6 +5117,9 @@ export function ProjectEditPage() {
           legend="Services"
           hint="The services time on this project is logged to. With none selected, every service is offered."
           services={serviceOptions}
+          loading={servicesQuery.isPending}
+          loadError={servicesQuery.data ? undefined : servicesQuery.error}
+          onRetry={() => void servicesQuery.refetch()}
           value={serviceIds}
           onChange={setServiceIds}
         />
@@ -4899,7 +5129,7 @@ export function ProjectEditPage() {
           hasClient={Boolean(f.client_id)}
           clientAccess={clientAccess}
           onClientAccess={setClientAccess}
-          invite={invitesNow ? sendInvite : null}
+          invite={invitesNow && canInviteClient ? sendInvite : null}
           onInvite={setSendInvite}
         />
         <ProjectRetainerField
@@ -4916,33 +5146,46 @@ export function ItemEditPage() {
   const { itemId } = useParams({ from: "/items/$itemId/edit" });
   const navigate = useNavigate();
   const toast = useToast();
-  const [nameError, checkName] = useFieldError();
   const { data, isLoading, error } = useResource<GenericRow>("items", itemId);
   const update = useUpdateResource("items");
+  const { canCreateTax, createTax } = useInlineCreateTax();
+  const [creatingTaxSlot, setCreatingTaxSlot] = useState<1 | 2 | null>(null);
   const [f, setF] = useState({
     name: "",
     description: "",
     sku: "",
     unit_cost: "",
     taxSourceId: "",
+    tax2SourceId: "",
   });
+  const [nameError, checkName] = useFieldError(Boolean(f.name.trim()));
   const [stock, setStock] = useState<StockValues>(NO_STOCK);
   const [ready, setReady] = useState(false);
   const taxesQuery = useResourceList<GenericRow>("taxes");
-  const taxOptions: Option[] = [
+  const baseTaxOptions: Option[] = (taxesQuery.data ?? []).map((t) => {
+    const raw = (t.rawJson ?? {}) as Raw;
+    return {
+      value: t.sourceId,
+      label: `${String(raw.name ?? t.title ?? "Tax")} (${amt(raw.amount ?? t.amount)}%)`,
+    };
+  });
+  const tax1Options: Option[] = [
     { value: "", label: "No tax" },
-    ...(taxesQuery.data ?? []).map((t) => {
-      const raw = (t.rawJson ?? {}) as Raw;
-      return {
-        value: t.sourceId,
-        label: `${String(raw.name ?? t.title ?? "Tax")} (${amt(raw.amount ?? t.amount)}%)`,
-      };
-    }),
+    ...baseTaxOptions.filter((o) => o.value !== f.tax2SourceId),
+    ...(canCreateTax ? [CREATE_TAX_OPTION] : []),
+  ];
+  const tax2Options: Option[] = [
+    { value: "", label: "No second tax" },
+    ...baseTaxOptions.filter((o) => o.value !== f.taxSourceId),
+    ...(canCreateTax ? [CREATE_TAX_OPTION] : []),
   ];
   if (data?.data && !ready) {
     const r = (data.data.rawJson ?? {}) as Raw;
     const tax1 = String(
       (data.data as { tax1SourceId?: string | null }).tax1SourceId ?? r.tax1 ?? "",
+    );
+    const tax2 = String(
+      (data.data as { tax2SourceId?: string | null }).tax2SourceId ?? r.tax2 ?? "",
     );
     setF({
       name: String(r.name ?? data.data.title ?? ""),
@@ -4950,6 +5193,7 @@ export function ItemEditPage() {
       sku: String(r.sku ?? ""),
       unit_cost: String(amt(r.unit_cost ?? data.data.amount)),
       taxSourceId: tax1 && tax1 !== "0" ? tax1 : "",
+      tax2SourceId: tax2 && tax2 !== "0" ? tax2 : "",
     });
     const inventory = (data.data as { inventory?: string | null }).inventory;
     setStock({
@@ -4974,54 +5218,97 @@ export function ItemEditPage() {
       />
     );
   const set = (k: keyof typeof f) => (v: string) => setF((s) => ({ ...s, [k]: v }));
+  const onPickTax = (slot: 1 | 2) => (v: string) => {
+    if (v === CREATE_TAX) {
+      setCreatingTaxSlot(slot);
+      return;
+    }
+    setF((s) =>
+      slot === 1
+        ? {
+            ...s,
+            taxSourceId: v,
+            ...(v && v === s.tax2SourceId ? { tax2SourceId: "" } : {}),
+          }
+        : { ...s, tax2SourceId: v },
+    );
+  };
   return (
-    <FormShell
-      unsavedValues={[f, stock]}
-      title={`Edit ${f.name || "Item"}`}
-      onCancel={() => navigate({ to: "/items" })}
-      onSave={guardSave(toast, async () => {
-        checkName(Boolean(f.name.trim()), "Enter an item name.");
-        const { taxSourceId, ...rest } = f;
-        await update.mutateAsync({
-          sourceId: itemId,
-          body: {
-            ...rest,
-            ...stockPayload(stock),
-            title: f.name,
-            amount: f.unit_cost,
-            unit_cost: { amount: f.unit_cost, code: defaultCurrency() },
-            tax1SourceId: taxSourceId || "0",
-          },
-        });
-        toast("Item saved", "success");
-        navigate({ to: "/items" });
-      })}
-      saving={update.isPending}
-    >
-      <div className="form-grid">
-        <TextField label="Name" value={f.name} onChange={set("name")} required error={nameError} />
-        <TextField label="SKU" value={f.sku} onChange={set("sku")} />
-        <TextField label="Description" value={f.description} onChange={set("description")} full />
-        <Field label="Rate / Unit Cost">
-          <MoneyInput
-            currency={defaultCurrency()}
-            value={f.unit_cost}
-            onChange={set("unit_cost")}
-            maxDecimals={UNIT_COST_DECIMALS}
+    <>
+      <FormShell
+        unsavedValues={[f, stock]}
+        title={`Edit ${f.name || "Item"}`}
+        onCancel={() => navigate({ to: "/items" })}
+        onSave={guardSave(toast, async () => {
+          checkName(Boolean(f.name.trim()), "Enter an item name.");
+          const { taxSourceId, tax2SourceId, ...rest } = f;
+          await update.mutateAsync({
+            sourceId: itemId,
+            body: {
+              ...rest,
+              ...stockPayload(stock),
+              title: f.name,
+              amount: f.unit_cost,
+              unit_cost: { amount: f.unit_cost, code: defaultCurrency() },
+              tax1SourceId: taxSourceId || "0",
+              tax2SourceId: tax2SourceId || "0",
+            },
+          });
+          toast("Item saved", "success");
+          navigate({ to: "/items" });
+        })}
+        saving={update.isPending}
+      >
+        <div className="form-grid">
+          <TextField
+            label="Name"
+            value={f.name}
+            onChange={set("name")}
+            required
+            error={nameError}
           />
-        </Field>
-        <StockFields value={stock} onChange={setStock} />
-        <Field label="Tax">
-          {taxOptions.length > 1 ? (
-            <Select value={f.taxSourceId} options={taxOptions} onChange={set("taxSourceId")} />
-          ) : (
-            <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-              No taxes set up yet. <a href="/settings">Add taxes in Settings</a>.
-            </div>
-          )}
-        </Field>
-      </div>
-    </FormShell>
+          <TextField label="SKU" value={f.sku} onChange={set("sku")} />
+          <TextField label="Description" value={f.description} onChange={set("description")} full />
+          <Field label="Rate / Unit Cost">
+            <MoneyInput
+              currency={defaultCurrency()}
+              value={f.unit_cost}
+              onChange={set("unit_cost")}
+              maxDecimals={UNIT_COST_DECIMALS}
+            />
+          </Field>
+          <StockFields value={stock} onChange={setStock} />
+          <Field label="Default Tax">
+            {baseTaxOptions.length > 0 || canCreateTax ? (
+              <Select value={f.taxSourceId} options={tax1Options} onChange={onPickTax(1)} />
+            ) : (
+              <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+                No taxes set up yet. <a href="/settings">Add taxes in Settings</a>.
+              </div>
+            )}
+          </Field>
+          {baseTaxOptions.length > 0 || canCreateTax ? (
+            <Field label="Second Default Tax">
+              <Select value={f.tax2SourceId} options={tax2Options} onChange={onPickTax(2)} />
+            </Field>
+          ) : null}
+        </div>
+      </FormShell>
+      {creatingTaxSlot && canCreateTax ? (
+        <CreateTaxModal
+          onClose={() => setCreatingTaxSlot(null)}
+          onSave={async (tax) => {
+            const created = await createTax(tax);
+            setF((s) =>
+              creatingTaxSlot === 1
+                ? { ...s, taxSourceId: created.id }
+                : { ...s, tax2SourceId: created.id },
+            );
+            setCreatingTaxSlot(null);
+          }}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -5048,7 +5335,7 @@ export function TeamMemberModal({ onClose }: { onClose: () => void }) {
   const create = useCreateResource("businessMemberships");
   const toast = useToast();
   const [f, setF] = useState({ name: "", email: "", role: "Employee" });
-  const [emailError, checkEmail] = useFieldError();
+  const [emailError, checkEmail] = useFieldError(isValidEmail(f.email));
   const set = (k: keyof typeof f) => (v: string) => setF((s) => ({ ...s, [k]: v }));
   const save = guardSave(toast, async () => {
     checkEmail(isValidEmail(f.email), "Enter a valid email address.");
@@ -5139,8 +5426,8 @@ export function paymentMethodFilterOptions(
   return out;
 }
 
-/** Returns an error message for an invalid payment amount, or null. Overpayment needs confirmation. */
-function validatePaymentAmount(
+/** Pure field-level check for a payment amount, without the overpayment confirm prompt. */
+function paymentAmountFieldProblem(
   amount: string,
   outstanding: number,
   currency?: string,
@@ -5152,6 +5439,18 @@ function validatePaymentAmount(
   // (a pre-#459 JPY or UGX fraction only when it is exactly what's owed, #508).
   const problem = settleAmountProblem(amount, currency, [outstanding]);
   if (problem) return `${problem}.`;
+  return null;
+}
+
+/** Returns an error message for an invalid payment amount, or null. Overpayment needs confirmation. */
+function validatePaymentAmount(
+  amount: string,
+  outstanding: number,
+  currency?: string,
+): string | null {
+  const fieldProblem = paymentAmountFieldProblem(amount, outstanding, currency);
+  if (fieldProblem) return fieldProblem;
+  const n = Number(amount);
   if (outstanding > 0 && n > outstanding + 0.0001) {
     const ok = window.confirm(
       `This payment (${money(n, currency)}) is more than the ${money(outstanding, currency)} outstanding. Record it anyway?`,
@@ -5199,7 +5498,8 @@ export function PaymentNotificationCheckbox({
 }
 
 export function AddPaymentPickerModal({ onClose }: { onClose: () => void }) {
-  const create = useCreateResource("payments");
+  // One payment per form: Add Payment clicked twice records it once.
+  const create = useCreateResource("payments", { idempotent: true });
   const toast = useToast();
   // Owed invoices are searched on the server as you type (#492).
   const [sel, setSel] = useState<InvoiceRow | undefined>();
@@ -5210,6 +5510,17 @@ export function AddPaymentPickerModal({ onClose }: { onClose: () => void }) {
   useEffect(() => setDate(today), [today]);
   const [type, setType] = useState("Bank Transfer");
   const [amountError, setAmountError] = useState<string | null>(null);
+  useEffect(() => {
+    if (
+      amountError &&
+      !paymentAmountFieldProblem(
+        amount,
+        Number(sel?.outstanding ?? 0),
+        sel?.currencyCode ?? undefined,
+      )
+    )
+      setAmountError(null);
+  }, [amount, amountError, sel?.outstanding, sel?.currencyCode]);
   const [notes, setNotes] = useState("");
   const [notifyClient, setNotifyClient] = useState(false);
   const save = async () => {
@@ -5486,7 +5797,8 @@ export function PaymentModal({
   prefill?: PaymentPrefill;
   onClose: () => void;
 }) {
-  const create = useCreateResource("payments");
+  // One payment per form: Add Payment clicked twice records it once.
+  const create = useCreateResource("payments", { idempotent: true });
   const update = useUpdateResource("payments");
   const editing = Boolean(payment);
   const notesOnly = payment ? isNotesOnlyPayment(payment) : false;
@@ -5507,6 +5819,10 @@ export function PaymentModal({
         ? moneyText(startAmount, currency)
         : "",
   );
+  useEffect(() => {
+    if (amountError && !paymentAmountFieldProblem(amount, outstanding, currency))
+      setAmountError(null);
+  }, [amount, amountError, outstanding, currency]);
   const prefillHint =
     !payment && prefill && prefill.amount > 0
       ? prefill.kind === "deposit"
@@ -5551,6 +5867,7 @@ export function PaymentModal({
       qc.invalidateQueries({ queryKey: ["resources", "payments"] });
       qc.invalidateQueries({ queryKey: ["resources", "creditNotes"] });
       qc.invalidateQueries({ queryKey: ["resources", "clients"] });
+      void invalidateFinancialViews(qc);
       toast(`Applied ${money(thousandthsToAmount(applied), currency)} of credit`, "success");
       onClose();
     } catch (err) {
@@ -5586,6 +5903,7 @@ export function PaymentModal({
       qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
       qc.invalidateQueries({ queryKey: ["resources", "creditNotes"] });
       qc.invalidateQueries({ queryKey: ["resources", "clients"] });
+      void invalidateFinancialViews(qc);
       toast(notesOnly ? "Payment notes updated" : "Payment updated", "success");
       onClose();
     } catch (err) {
@@ -5626,6 +5944,7 @@ export function PaymentModal({
       qc.invalidateQueries({ queryKey: ["resources", "payments"] });
       qc.invalidateQueries({ queryKey: ["resources", "creditNotes"] });
       qc.invalidateQueries({ queryKey: ["resources", "clients"] });
+      void invalidateFinancialViews(qc);
       toast(
         excessCents > 0
           ? `Payment recorded. ${money(thousandthsToAmount(excessCents), currency)} added to the client's credit.`
@@ -5700,7 +6019,7 @@ export function PaymentModal({
         </>
       )}
       {!notesOnly && excessCents > 0 ? (
-        <p role="alert" style={{ margin: "-4px 0 12px", fontSize: 13, color: "#b45309" }}>
+        <p role="alert" style={{ margin: "-4px 0 12px", fontSize: 13, color: "var(--amber)" }}>
           This is {money(thousandthsToAmount(excessCents), currency)} more than the{" "}
           {money(outstanding, currency)} still owed. The extra{" "}
           {money(thousandthsToAmount(excessCents), currency)} becomes credit on the client's

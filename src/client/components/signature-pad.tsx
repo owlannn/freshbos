@@ -158,10 +158,10 @@ export function SignaturePad({
             style={{
               marginTop: 10,
               padding: "6px 10px",
-              borderBottom: "1.5px solid #0f172a",
+              borderBottom: "1.5px solid var(--text)",
               fontFamily: '"Brush Script MT", "Segoe Script", cursive',
               fontSize: 30,
-              color: "#0f172a",
+              color: "var(--text)",
               maxWidth: 420,
             }}
           >
@@ -191,7 +191,7 @@ export function SignaturePad({
                 width: "100%",
                 maxWidth: WIDTH,
                 aspectRatio: `${WIDTH} / ${HEIGHT}`,
-                border: "1px dashed #94a3b8",
+                border: "1px dashed var(--control-border)",
                 borderRadius: 6,
                 background: "#fff",
                 touchAction: "none",

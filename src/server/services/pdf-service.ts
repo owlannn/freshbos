@@ -22,6 +22,7 @@ import {
   resolveDocumentStyle,
 } from "../../shared/document-style";
 import type { DocumentFont, DocumentTemplate } from "../../shared/document-style";
+import { uniqueTaxesByName } from "../repositories/account-mapping";
 import { taxLabel, taxRegistrationNumbers } from "../../shared/document-style";
 import { getBusinessProfile, readSettings } from "../settings-store";
 import type { PdfImage } from "./pdf-image";
@@ -35,10 +36,20 @@ import {
   isCjkChar,
   loadCjkFonts,
   loadEmojiFont,
+  loadShapedFonts,
   setDocumentCjkFonts,
+  shapedFonts,
   standardFont,
 } from "./pdf-font";
 import type { TrueTypeFont } from "./pdf-font";
+import {
+  hasShapedText,
+  keepParagraphDirection,
+  layOutLine,
+  needsLayout,
+  splitThaiWords,
+  spokenLine,
+} from "./pdf-shaper";
 import {
   discountLabel,
   documentTranslator,
@@ -51,15 +62,19 @@ import {
   formatCurrencyMinor,
   formatMinor,
   moneyFractionDigits,
+  shownQty,
 } from "../../shared/money";
 import { agreementTranslator } from "../../shared/agreement-i18n";
 import {
+  computeClientStatement,
   computeClientStatements,
+  statementCurrencies,
   statementLabelsFor,
   statementRowDescription,
   statementRowLabel,
 } from "../../shared/client-statement";
 import type { ClientStatement } from "../../shared/client-statement";
+import type { ReportTable } from "../../shared/report-export";
 import type { InstallmentStatus } from "../../shared/payment-schedule";
 import { invoiceSchedule } from "../repositories/payment-schedule";
 import { splitInvoicePayments } from "../../shared/overpayment";
@@ -111,6 +126,10 @@ type RenderState = {
   cjkWanted: Set<string>;
   /** Emoji the render had no font for. pdfWithFonts loads the emoji fallback font for them. */
   emojiWanted: Set<string>;
+  /** Arabic, Hebrew, Devanagari and Thai characters the render had no font for, likewise. */
+  shapedWanted: Set<string>;
+  /** Characters printed as "?", because no font has them. */
+  placeholders: Set<string>;
   /** The PDF's WinAnsi font family (see pdfFontFor). */
   font: PdfFontFamily;
   /** Brand colour, set by drawSenderHeader. */
@@ -128,6 +147,8 @@ function freshRenderState(): RenderState {
     needsUnicode: false,
     cjkWanted: new Set(),
     emojiWanted: new Set(),
+    shapedWanted: new Set(),
+    placeholders: new Set(),
     font: "helvetica",
     accent: [0.2, 0.255, 0.333], // #334155
   };
@@ -173,6 +194,19 @@ function fmtMoney(amount: unknown, currency = R.currency): string {
 }
 
 /** A date in the business's date format (Settings → Business → Date Format, #586), in R.locale when Automatic. */
+/**
+ * The invoice's payment terms as FreshBooks prints them under the due date (#735, #834): "Net 15",
+ * or "Due on receipt", from the days between its issue and due dates. Null without a due date.
+ */
+function paymentTermsText(inv: { createDate?: string | null; dueDate?: string | null }) {
+  const issued = Date.parse(String(inv.createDate ?? "").slice(0, 10));
+  const due = Date.parse(String(inv.dueDate ?? "").slice(0, 10));
+  if (!Number.isFinite(issued) || !Number.isFinite(due)) return null;
+  const days = Math.round((due - issued) / 86_400_000);
+  if (days < 0 || days > 365) return null;
+  return days === 0 ? R.t("paymentTermsDueOnReceipt") : R.t("paymentTermsNet", { days });
+}
+
 function fmtDate(dateStr: string | null | undefined): string {
   if (!dateStr) return "—";
   return formatBusinessDate(dateStr.slice(0, 10), R.locale, R.dateFormat);
@@ -226,7 +260,17 @@ function getSenderInfo(db: DatabaseClient) {
     taxNumber: brand.showTaxNumber ? bs?.taxNumber || "" : "",
     /** Registration numbers of the user's taxes, by name, printed beside each tax (FreshBooks). */
     taxNumbers: taxRegistrationNumbers(
-      db.select({ name: taxes.name, number: taxes.number }).from(taxes).all(),
+      uniqueTaxesByName(
+        db
+          .select({
+            id: taxes.id,
+            name: taxes.name,
+            number: taxes.number,
+            visibilityState: taxes.visibilityState,
+          })
+          .from(taxes)
+          .all(),
+      ),
       brand.showTaxNumber,
     ),
     primaryColor: brand.accentColor,
@@ -628,11 +672,18 @@ function buildPaperDocumentHtml(opts: {
     .line-name {
       font-weight: 600;
       color: var(--ink);
+      overflow-wrap: anywhere;
     }
     .line-desc {
       color: #475569;
       white-space: pre-wrap;
       margin-top: 2px;
+      overflow-wrap: anywhere;
+    }
+    /* A statement has seven columns: breaking anywhere would split its ordinary words. */
+    .statement-table .line-name,
+    .statement-table .line-desc {
+      overflow-wrap: normal;
     }
     .totals-wrap {
       display: flex;
@@ -688,6 +739,7 @@ function buildPaperDocumentHtml(opts: {
       color: #334155;
       white-space: pre-wrap;
       font-size: 12.5px;
+      overflow-wrap: anywhere;
     }
     /* Proposal sections: sanitised rich text (src/shared/rich-text.ts). */
     .rich-text { white-space: normal; line-height: 1.6; }
@@ -857,7 +909,7 @@ function invoicePaperParts(db: DatabaseClient, sourceId: string): PaperParts | n
   );
   const totalAmount = num(inv.amount ?? subtotal - discountTotal + taxTotal);
   const paidAmount = num(inv.paidAmount ?? totalAmount - num(inv.outstanding));
-  const paidSplit = splitInvoicePayments(paidAmount, totalAmount);
+  const paidSplit = splitInvoicePayments(paidAmount, totalAmount, currency);
   const outstandingAmount = num(inv.outstanding ?? Math.max(0, totalAmount - paidAmount));
 
   const clientOrg = inv.organization || client?.organization || "";
@@ -898,6 +950,14 @@ function invoicePaperParts(db: DatabaseClient, sourceId: string): PaperParts | n
           <div class="meta-label">${esc(R.t("dueDate"))}</div>
           <div class="meta-value">${esc(fmtDate(inv.dueDate || inv.createDate))}</div>
         </div>
+        ${
+          paymentTermsText(inv)
+            ? `<div class="meta-sub">
+          <div class="meta-label">${esc(R.t("paymentTermsLabel"))}</div>
+          <div class="meta-value">${esc(paymentTermsText(inv)!)}</div>
+        </div>`
+            : ""
+        }
       </div>
       <div>
         <div class="meta-label">${esc(R.t("invoiceNumber"))}</div>
@@ -934,7 +994,7 @@ function invoicePaperParts(db: DatabaseClient, sourceId: string): PaperParts | n
               ${l.description ? `<div class="line-desc">${esc(l.description)}</div>` : ""}
             </td>
             <td class="num">${esc(fmtRate(l.unitCost, currency))}</td>
-            <td class="num">${esc(l.qty)}</td>
+            <td class="num">${esc(shownQty(l.qty))}</td>
             <td class="num">${esc(fmtMoney(l.amount, currency))}</td>
           </tr>`,
           )
@@ -1203,7 +1263,7 @@ export function renderEstimatePdfHtml(
               ${l.description ? `<div class="line-desc">${esc(l.description)}</div>` : ""}
             </td>
             <td class="num">${esc(fmtRate(l.unitCost, currency))}</td>
-            <td class="num">${esc(l.qty)}</td>
+            <td class="num">${esc(shownQty(l.qty))}</td>
             <td class="num">${esc(fmtMoney(l.amount, currency))}</td>
           </tr>`,
           )
@@ -1276,7 +1336,7 @@ export function loadClientStatement(
   db: DatabaseClient,
   clientSourceId: string,
   currency: string,
-  opts?: { start?: string | null; end?: string | null },
+  opts?: StatementOptions,
 ): ClientStatement {
   return loadClientStatements(db, clientSourceId, currency, opts)[0];
 }
@@ -1289,22 +1349,70 @@ export function loadClientStatements(
   db: DatabaseClient,
   clientSourceId: string,
   currency: string,
-  opts?: { start?: string | null; end?: string | null },
+  opts?: StatementOptions,
 ): ClientStatement[] {
+  const input = clientStatementInput(db, clientSourceId, currency, opts);
+  // The Currency filter (#968): that one currency's statement, in place of all of them.
+  const only = opts?.currency?.trim().toUpperCase();
+  if (only)
+    return [computeClientStatement({ ...input, currency: only, defaultCurrency: currency })];
+  return computeClientStatements(input);
+}
+
+/** A statement's period, and optionally the one currency to show (#968). */
+export type StatementOptions = {
+  start?: string | null;
+  end?: string | null;
+  currency?: string | null;
+};
+
+function clientStatementInput(
+  db: DatabaseClient,
+  clientSourceId: string,
+  currency: string,
+  opts?: StatementOptions,
+) {
   const rows = <T extends { clientSourceId: unknown; visibilityState: unknown }>(table: any) =>
     db
       .select()
       .from(table)
       .where(and(eq(table.clientSourceId, clientSourceId), sql`${table.visibilityState} IS NOT 1`))
       .all() as T[];
-  return computeClientStatements({
+  return {
     currency,
     start: opts?.start,
     end: opts?.end,
     invoices: rows<typeof invoices.$inferSelect>(invoices),
     payments: rows<typeof payments.$inferSelect>(payments),
     credits: rows<typeof creditNotes.$inferSelect>(creditNotes),
-  });
+  };
+}
+
+/**
+ * Why a statement can't be shown in `currency` (the Currency filter, #968), or null when it can:
+ * it must be one of the currencies the client has records in (or their own). Blank means all.
+ */
+export function statementCurrencyProblem(
+  db: DatabaseClient,
+  client: { sourceId: string; currencyCode: string | null } | undefined,
+  currency: string | null | undefined,
+): string | null {
+  const wanted = (currency ?? "").trim().toUpperCase();
+  if (!wanted || !client) return null;
+  if (!/^[A-Z]{3}$/.test(wanted)) return "currency must be a three-letter currency code";
+  const own = (client.currencyCode || getBusinessProfile(db).currency || "USD").toUpperCase();
+  if (!loadStatementCurrencies(db, client.sourceId, own).includes(wanted))
+    return `This client has no invoices, payments or credits in ${wanted}`;
+  return null;
+}
+
+/** The currencies a client's statement can be shown in: their own first (#968). */
+export function loadStatementCurrencies(
+  db: DatabaseClient,
+  clientSourceId: string,
+  currency: string,
+): string[] {
+  return statementCurrencies(clientStatementInput(db, clientSourceId, currency));
 }
 
 /** "Jan 1, 2026 – Dec 31, 2026"; open ends show as "…". */
@@ -1316,7 +1424,7 @@ function statementPeriodText(st: ClientStatement): string | null {
 export function renderClientStatementHtml(
   db: DatabaseClient,
   clientSourceId: string,
-  opts?: { start?: string; end?: string; print?: boolean },
+  opts?: StatementOptions & { print?: boolean },
 ): string | null {
   R = freshRenderState();
   const client = findClient(db, clientSourceId);
@@ -1325,9 +1433,14 @@ export function renderClientStatementHtml(
   const effectiveClientId = client.sourceId;
   const sender = getSenderInfo(db);
   applyClientLanguage(sender, client);
-  const currency = client.currencyCode || sender.currency;
-
-  const [st, ...others] = loadClientStatements(db, effectiveClientId, currency, opts);
+  const [st, ...others] = loadClientStatements(
+    db,
+    effectiveClientId,
+    client.currencyCode || sender.currency,
+    opts,
+  );
+  // The statement's currency: the client's, or the one the Currency filter chose (#968).
+  const currency = st.currency;
   const L = statementLabelsFor(R.t);
   // Minor units of the statement's currency: cents, or fils for KWD (#481).
   const fromMinorNum = (m: number, cur: string) => Number(formatCurrencyMinor(m, cur));
@@ -1344,12 +1457,13 @@ export function renderClientStatementHtml(
 
   // One currency's rows and totals: the client's own currency, then each other one.
   const sectionHtml = (x: ClientStatement) => `
-    <table class="line-table">
+    <table class="line-table statement-table">
       <thead>
         <tr>
-          <th style="width: 14%;">${esc(R.t("date"))}</th>
-          <th style="width: 22%;">${esc(R.t("document"))}</th>
-          <th style="width: 28%;">${esc(R.t("description"))}</th>
+          <th style="width: 12%;">${esc(R.t("date"))}</th>
+          <th style="width: 20%;">${esc(R.t("document"))}</th>
+          <th style="width: 12%;">${esc(R.t("invoiceDue"))}</th>
+          <th style="width: 20%;">${esc(R.t("description"))}</th>
           <th class="num" style="width: 12%;">${esc(R.t("amount"))}</th>
           <th class="num" style="width: 12%;">${esc(R.t("paymentCredit"))}</th>
           <th class="num" style="width: 12%;">${esc(R.t("balance"))}</th>
@@ -1360,7 +1474,7 @@ export function renderClientStatementHtml(
           x.start
             ? `<tr>
             <td>${esc(fmtDate(x.start))}</td>
-            <td colspan="4"><div class="line-name">${esc(R.t("openingBalance"))}</div></td>
+            <td colspan="5"><div class="line-name">${esc(R.t("openingBalance"))}</div></td>
             <td class="num">${esc(fmtMoney(fromMinorNum(x.openingMinor, x.currency), x.currency))}</td>
           </tr>`
             : ""
@@ -1373,6 +1487,7 @@ export function renderClientStatementHtml(
           <tr>
             <td>${esc(fmtDate(r.date))}</td>
             <td><div class="line-name">${esc(statementRowLabel(r, L))}</div></td>
+            <td>${r.dueDate ? esc(fmtDate(r.dueDate)) : ""}</td>
             <td><div class="line-desc">${esc(statementRowDescription(r, L))}</div></td>
             <td class="num">${r.chargeMinor > 0 ? esc(fmtMoney(fromMinorNum(r.chargeMinor, x.currency), x.currency)) : "—"}</td>
             <td class="num">${r.creditMinor > 0 ? esc(fmtMoney(fromMinorNum(r.creditMinor, x.currency), x.currency)) : r.infoMinor > 0 ? `(${esc(fmtMoney(fromMinorNum(r.infoMinor, x.currency), x.currency))})` : "—"}</td>
@@ -1380,7 +1495,7 @@ export function renderClientStatementHtml(
           </tr>`,
                 )
                 .join("")
-            : `<tr><td colspan="6" style="text-align:center;color:#64748b;padding:24px;">${esc(R.t("noActivity"))}</td></tr>`
+            : `<tr><td colspan="7" style="text-align:center;color:#64748b;padding:24px;">${esc(R.t("noActivity"))}</td></tr>`
         }
       </tbody>
     </table>
@@ -1406,7 +1521,7 @@ export function renderClientStatementHtml(
         ${
           x.creditedMinor !== 0
             ? `<tr>
-          <td class="label">${esc(R.t("creditNote"))}</td>
+          <td class="label">${esc(R.t("creditsIssued"))}</td>
           <td class="val">${esc(fmtMoney(fromMinorNum(x.creditedMinor, x.currency), x.currency))}</td>
         </tr>`
             : ""
@@ -1415,6 +1530,14 @@ export function renderClientStatementHtml(
           <td class="label">${esc(R.t("balanceDue"))} (${esc(x.currency)})</td>
           <td class="val">${esc(fmtMoney(fromMinorNum(x.closingMinor, x.currency), x.currency))}</td>
         </tr>
+        ${
+          x.creditBalanceMinor !== 0
+            ? `<tr>
+          <td class="label">${esc(R.t("creditBalance"))} (${esc(x.currency)})</td>
+          <td class="val">${esc(fmtMoney(fromMinorNum(x.creditBalanceMinor, x.currency), x.currency))}</td>
+        </tr>`
+            : ""
+        }
       </table>
     </div>
   `;
@@ -1546,8 +1669,13 @@ function canDraw(text: string): boolean {
   return R.unicode ? embeddedFontCanDraw(text) : isWinAnsiEncodable(text);
 }
 
+/** True for a line that is shaped and put in order (pdf-shaper.ts), not drawn a character at a time. */
+function isShapedLine(text: string): boolean {
+  return R.unicode && shapedFonts().size > 0 && needsLayout(text);
+}
+
 /**
- * The CJK fallback fonts pdfWithFonts loaded for the render it is about to run: set and cleared
+ * The fallback fonts pdfWithFonts loaded for the render it is about to run: set and cleared
  * synchronously around that one render, never across an await.
  */
 let NEXT_CJK_FONTS: TrueTypeFont[] = [];
@@ -1556,6 +1684,9 @@ let NEXT_CJK_FONTS: TrueTypeFont[] = [];
 function noteUnicode(text: string): void {
   if (isWinAnsiEncodable(text)) return;
   for (const ch of text) if (isCjkChar(ch) && !embeddedFontCanDraw(ch)) R.cjkWanted.add(ch);
+  if (hasShapedText(text))
+    for (const ch of text)
+      if (hasShapedText(ch) && !embeddedFontCanDraw(ch)) R.shapedWanted.add(ch);
   for (const [base] of text.matchAll(EMOJI_SEQUENCE_RE)) {
     const ch = String.fromCodePoint(base.codePointAt(0) ?? 0);
     if (!embeddedFontCanDraw(ch)) R.emojiWanted.add(ch);
@@ -1583,6 +1714,7 @@ function withPdfFonts<A extends unknown[]>(
       const standard = render(...args);
       if (!standard || !R.needsUnicode) return standard;
       R.unicode = true;
+      R.placeholders.clear();
       return render(...args);
     } finally {
       R.unicode = false;
@@ -1594,29 +1726,50 @@ function withPdfFonts<A extends unknown[]>(
 
 /**
  * Runs a PDF render (generateInvoicePdfBuffer and the others) and, when the document has Japanese,
- * Chinese or Korean text or emoji, loads the CJK or emoji fallback fonts (static assets, see
- * pdf-font.ts) and renders it again with them. Without those fonts (not deployed, or unreachable)
- * CJK characters print as "?" and emoji are left out, and a warning is logged.
+ * Chinese, Korean, Arabic, Hebrew, Devanagari or Thai text or emoji, loads the fallback fonts for it
+ * (static assets, see pdf-font.ts) and renders it again with them. Without those fonts (not deployed,
+ * or unreachable) that text prints as "?" and emoji are left out, and a warning is logged.
  */
 export async function pdfWithFonts<T>(render: () => T): Promise<T> {
   NEXT_CJK_FONTS = [];
   const first = render();
-  if ((R.cjkWanted.size === 0 && R.emojiWanted.size === 0) || !first) return first;
-  const emojiWanted = [...R.emojiWanted];
-  const fonts = R.cjkWanted.size ? await loadCjkFonts([...R.cjkWanted]) : [];
+  // Read before the first await: another document may be rendered while the fonts load.
+  const { cjkWanted, emojiWanted, shapedWanted, placeholders } = R;
+  if (!first) return first;
+  const fonts = cjkWanted.size ? await loadCjkFonts(cjkWanted) : [];
+  if (shapedWanted.size) fonts.push(...(await loadShapedFonts(shapedWanted)));
   const emoji = await loadEmojiFont(emojiWanted);
   if (emoji) fonts.push(emoji);
-  if (fonts.length === 0) return first;
+  if (fonts.length === 0) {
+    warnPlaceholders(placeholders);
+    return first;
+  }
   NEXT_CJK_FONTS = fonts;
   try {
-    return render();
+    const second = render();
+    warnPlaceholders(R.placeholders);
+    return second;
   } finally {
     NEXT_CJK_FONTS = [];
   }
 }
 
+/** One warning for a document that has "?" in place of characters no font has. */
+function warnPlaceholders(chars: ReadonlySet<string>): void {
+  if (chars.size === 0) return;
+  // By code point, not in the order of the text, which may be somebody's name.
+  const codes = Array.from(chars, (ch) => ch.codePointAt(0)!)
+    .sort((a, b) => a - b)
+    .map((cp) => `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`);
+  const more = codes.length > 10 ? ` and ${codes.length - 10} more` : "";
+  console.warn(
+    `[Freshbos] The PDF fonts can't draw ${codes.slice(0, 10).join(", ")}${more}: printed as "?"`,
+  );
+}
+
+// A joiner after an Arabic or Devanagari letter or mark picks that letter's form: it isn't an emoji's.
 const EMOJI_RE =
-  /\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}]|[\u{1F3FB}-\u{1F3FF}]|\u{200D}|\u{FE0E}|\u{FE0F}|\u{20E3}/gu;
+  /\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}]|[\u{1F3FB}-\u{1F3FF}]|(?<![\p{Script=Arabic}\u0600-\u06FF\p{Script=Devanagari}])\u{200D}|\u{FE0E}|\u{FE0F}|\u{20E3}/gu;
 const PUNCTUATION_FALLBACK: Record<string, string> = {
   "\u2010": "-",
   "\u2011": "-",
@@ -1659,21 +1812,41 @@ function withoutEmoji(text: string, draw: (text: string) => boolean = canDraw): 
     .replaceAll(EMOJI_RE, (m) => (/^\p{Extended_Pictographic}$/u.test(m) && draw(m) ? m : ""));
 }
 
+/** `ch` without its accents, or `ch` itself when nothing is left. */
+function withoutAccents(ch: string): string {
+  return ch.normalize("NFD").replaceAll(/\p{M}+/gu, "") || ch;
+}
+
+/** True for a character the PDF prints as "?": no font has it, nor a stand-in, and it isn't invisible. */
+function printsAsPlaceholder(ch: string): boolean {
+  if (canDraw(ch)) return false;
+  if (isCjkChar(ch)) return true;
+  if (ch in PUNCTUATION_FALLBACK || withoutEmoji(ch) === "") return false;
+  if (/[\p{M}\p{Z}\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/u.test(ch)) return false;
+  const base = withoutAccents(ch);
+  return base === ch || !canDraw(base);
+}
+
 /**
  * The text the PDF's fonts can draw (the standard fonts, or Noto Sans when the document embeds it).
  * Emoji print with the emoji fallback font when pdfWithFonts loaded it (a sequence as its base
  * emoji) and are otherwise left out, accented letters the fonts lack lose their accent ("ő" → "o"
- * in the standard fonts), a few symbols get an ASCII stand-in, and anything else is dropped, so
- * without the emoji font "Maple 🍁 Studio" prints as "Maple Studio" instead of "Maple ? Studio". Text in a script the fonts don't have at all (e.g. Japanese) keeps
- * "?" placeholders rather than vanishing.
+ * in the standard fonts), and a few symbols get an ASCII stand-in, so without the emoji font
+ * "Maple 🍁 Studio" prints as "Maple Studio" instead of "Maple ? Studio". Any other character the
+ * fonts don't have prints as "?" rather than vanishing; only invisible ones and accents are dropped.
  */
 export function pdfDisplayText(value: unknown): string {
   const text = String(value ?? "").normalize("NFC");
   if (canDraw(text)) return text;
+  const shaped = isShapedLine(text);
   let out = "";
-  let dropped = false;
   for (const ch of withoutEmoji(text)) {
     if (canDraw(ch) || ch === "\n" || ch === "\r" || ch === "\t") {
+      out += ch;
+      continue;
+    }
+    // Joiners and direction marks: never drawn, but the layout of the line follows them.
+    if (shaped && /\p{Default_Ignorable_Code_Point}/u.test(ch)) {
       out += ch;
       continue;
     }
@@ -1681,21 +1854,16 @@ export function pdfDisplayText(value: unknown): string {
       out += PUNCTUATION_FALLBACK[ch];
       continue;
     }
-    const base = ch.normalize("NFD").replaceAll(/\p{M}+/gu, "");
-    if (base && base !== ch && canDraw(base)) {
+    const base = withoutAccents(ch);
+    if (base !== ch && canDraw(base)) {
       out += base;
       continue;
     }
-    // Japanese, Chinese or Korean without the CJK fonts: a visible "?" rather than nothing.
-    if (isCjkChar(ch)) {
+    if (printsAsPlaceholder(ch)) {
+      R.placeholders.add(ch);
       out += "?";
-      continue;
     }
-    dropped = true;
   }
-  // Nothing readable left (a name written only in another script): fall back to placeholders.
-  if (dropped && !/[\p{L}\p{N}]/u.test(out))
-    return withoutEmoji(text).replaceAll(/[^\u0020-\u007e\u00a0-\u00ff]/g, "?");
   return out.replaceAll(/ {2,}/g, " ").replaceAll(/^ +| +$/g, (m) => (out.trim() ? "" : m));
 }
 
@@ -1807,7 +1975,12 @@ function pdfFontFor(font: DocumentFont | undefined): PdfFontFamily {
 }
 
 function glyphWidth(ch: string, bold: boolean): number {
-  if (R.unicode) return embeddedGlyphWidth(ch === "\t" ? " " : ch, bold) ?? 0;
+  if (R.unicode) {
+    const w = embeddedGlyphWidth(ch === "\t" ? " " : ch, bold);
+    if (w !== null) return w;
+    // Match pdfDisplayText: a character no font has prints as "?".
+    return printsAsPlaceholder(ch) ? (embeddedGlyphWidth("?", bold) ?? 556) : 0;
+  }
   if (R.font === "courier") return 600;
   const table =
     R.font === "times"
@@ -1825,19 +1998,54 @@ function glyphWidth(ch: string, bold: boolean): number {
   );
 }
 
+/** The smallest size drawText's `maxWidth` shrinks text to. */
+const MIN_PDF_FONT_SIZE = 6;
+
 /** Width in points of `text` in the current PDF font (Helvetica unless the brand font or the text says otherwise) at `fontSize`. */
 export function pdfTextWidth(text: string, fontSize: number, bold = false): number {
+  const line = String(text ?? "");
   let units = 0;
-  for (const ch of String(text ?? "")) units += glyphWidth(ch, bold);
+  if (isShapedLine(line)) units = layOutPdfLine(line, bold).width;
+  else for (const ch of line) units += glyphWidth(ch, bold);
   return (units / 1000) * fontSize;
+}
+
+/** A line with Arabic, Hebrew, Devanagari or Thai text, shaped and in the order it is drawn. */
+function layOutPdfLine(line: string, bold: boolean) {
+  return layOutLine(line, shapedFonts(), (ch) => glyphWidth(ch, bold));
 }
 
 /**
  * `text` as lines no wider than `maxWidthPt` (in the bold font with `bold`), broken between words. A
  * single word wider than that stays whole: draw it with drawText's `maxWidth` so it shrinks to fit.
+ * One too wide even at drawText's smallest size (a pasted link) is broken anywhere instead.
  */
 function wrapPdfText(text: string, maxWidthPt: number, fontSize: number, bold = false): string[] {
-  return wrapPdfWords(text, maxWidthPt, fontSize, bold);
+  return wrapPdfWords(text, maxWidthPt, fontSize, bold).flatMap((line) =>
+    pdfTextWidth(line, MIN_PDF_FONT_SIZE, bold) > maxWidthPt
+      ? breakPdfWord(line, maxWidthPt, fontSize, bold)
+      : [line],
+  );
+}
+
+/** A word in pieces that fit `maxWidthPt`, broken anywhere and without hyphens, like the page's `overflow-wrap: anywhere`. */
+function breakPdfWord(word: string, maxWidthPt: number, fontSize: number, bold: boolean) {
+  const out: string[] = [];
+  let piece = "";
+  let width = 0;
+  // By grapheme, so an accented letter is never split from its accent; summed, so a long word stays linear.
+  for (const { segment } of new Intl.Segmenter().segment(word)) {
+    const w = pdfTextWidth(segment, fontSize, bold);
+    if (piece && width + w > maxWidthPt) {
+      out.push(piece);
+      piece = "";
+      width = 0;
+    }
+    piece += segment;
+    width += w;
+  }
+  out.push(piece);
+  return out;
 }
 
 /** A word wider than `maxWidthPt` in pieces that fit, each but the last ending in a hyphen. */
@@ -1876,18 +2084,22 @@ function wrapPdfWords(text: string, maxWidthPt: number, fontSize: number, bold: 
       result.push("");
       continue;
     }
-    const words = trimmed.split(/\s+/);
+    const lines: string[] = [];
     let current = "";
-    for (const word of words) {
-      const candidate = current ? `${current} ${word}` : word;
-      if (pdfTextWidth(candidate, fontSize, bold) <= maxWidthPt || !current) {
-        current = candidate;
-      } else {
-        result.push(current);
-        current = word;
+    for (const word of trimmed.split(/\s+/)) {
+      // Thai words follow each other without a space, and a line may end between any two.
+      for (const [i, piece] of splitThaiWords(word).entries()) {
+        const candidate = current ? `${current}${i === 0 ? " " : ""}${piece}` : piece;
+        if (pdfTextWidth(candidate, fontSize, bold) <= maxWidthPt || !current) {
+          current = candidate;
+        } else {
+          lines.push(current);
+          current = piece;
+        }
       }
     }
-    if (current) result.push(current);
+    if (current) lines.push(current);
+    result.push(...(shapedFonts().size > 0 ? keepParagraphDirection(lines) : lines));
   }
   return result.length > 0 ? result : [""];
 }
@@ -1907,6 +2119,8 @@ type StructElem = {
   alt?: string;
   /** Attribute dictionary (/A), e.g. a header cell's scope. */
   attrs?: string;
+  /** Its text in reading order (/ActualText) and language, when it is drawn in another order (Span). */
+  spoken?: ReturnType<typeof spokenLine>;
 };
 
 /** Structure types that hold other elements, never text of their own. */
@@ -1952,6 +2166,9 @@ class PdfDocumentBuilder {
         R.unicode ? documentFallbackFonts() : [],
       ),
   );
+  /** Page size in points: US Letter portrait unless a report asks for landscape (#962). */
+  pageWidth = 612;
+  pageHeight = 792;
   private currentY = 740;
   /** Root of the structure tree; `current` is the element new content goes into. */
   private readonly root: StructElem = { type: "Document", kids: [], parent: null };
@@ -2017,13 +2234,19 @@ class PdfDocumentBuilder {
   /**
    * `content` as marked content: an artifact, or tagged with an MCID in the current structure
    * element. Text drawn straight into a grouping element (a table row, the document) gets a P.
+   * Content that is read otherwise than it is drawn (`spoken`) gets a Span that says how.
    */
-  private mark(content: string): string {
+  private mark(content: string, spoken?: StructElem["spoken"]): string {
     if (this.artifactType) return `/Artifact <</Type /${this.artifactType}>> BDC ${content} EMC`;
     let el = this.current;
     if (GROUPING_TYPES.has(el.type)) {
       el = { type: "P", kids: [], parent: el };
       this.current.kids.push(el);
+    }
+    if (spoken) {
+      const span: StructElem = { type: "Span", kids: [], parent: el, spoken };
+      el.kids.push(span);
+      el = span;
     }
     const page = this.pages.length - 1;
     const mcid = this.mcids[page].push(el) - 1;
@@ -2043,7 +2266,7 @@ class PdfDocumentBuilder {
   newPage() {
     this.pages.push([]);
     this.mcids.push([]);
-    this.currentY = 748;
+    this.currentY = this.pageHeight - 44;
     // The running title and the repeated table header are pagination artifacts.
     this.artifact(() => {
       if (this.runningTitle) {
@@ -2058,7 +2281,10 @@ class PdfDocumentBuilder {
     });
   }
 
-  /** Draws wrapped lines, starting a new page whenever the next line doesn't fit. */
+  /**
+   * Draws lines wrapped to the right margin, starting a new page whenever the next line doesn't fit.
+   * Only a word wider than that shrinks to fit.
+   */
   drawParagraph(
     lines: string[],
     x: number,
@@ -2067,7 +2293,11 @@ class PdfDocumentBuilder {
     for (const line of lines) {
       this.ensureSpace(opts.lineHeight);
       if (line)
-        this.drawText(line, x, this.currentY, { fontSize: opts.fontSize, color: opts.color });
+        this.drawText(line, x, this.currentY, {
+          fontSize: opts.fontSize,
+          color: opts.color,
+          maxWidth: this.pageWidth - 48 - x,
+        });
       this.currentY -= opts.lineHeight;
     }
   }
@@ -2125,7 +2355,8 @@ class PdfDocumentBuilder {
     let fontSize = opts?.fontSize ?? 10;
     if (opts?.maxWidth) {
       const width = pdfTextWidth(String(text ?? ""), fontSize, bold);
-      if (width > opts.maxWidth) fontSize = Math.max(6, (fontSize * opts.maxWidth) / width);
+      if (width > opts.maxWidth)
+        fontSize = Math.max(MIN_PDF_FONT_SIZE, (fontSize * opts.maxWidth) / width);
     }
     const [r, g, b] = opts?.color ?? [0.118, 0.161, 0.231];
     noteUnicode(String(text ?? ""));
@@ -2138,12 +2369,28 @@ class PdfDocumentBuilder {
     }
     const fontRef = bold ? "/F2" : "/F1";
     if (opts?.tag) this.begin(opts.tag, opts.attrs ? { attrs: opts.attrs } : undefined);
+    const shaped = isShapedLine(clean);
+    const string = shaped ? this.encodeShapedLine(clean, bold) : this.encodeText(clean, bold);
     this.pushCmd(
       this.mark(
-        `BT ${fontRef} ${fontSize.toFixed(1)} Tf ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg ${drawX.toFixed(2)} ${y.toFixed(2)} Td ${this.encodeText(clean, bold)} Tj ET`,
+        `BT ${fontRef} ${fontSize.toFixed(1)} Tf ${r.toFixed(3)} ${g.toFixed(3)} ${b.toFixed(3)} rg ${drawX.toFixed(2)} ${y.toFixed(2)} Td ${string} Tj ET`,
+        shaped ? spokenLine(clean) : null,
       ),
     );
     if (opts?.tag) this.end();
+  }
+
+  /**
+   * A line with shaped text as a PDF string, from left to right: PDF readers expect that of
+   * right-to-left text too, and put it back in reading order when they copy it.
+   */
+  private encodeShapedLine(line: string, bold: boolean): string {
+    const strings = layOutPdfLine(line, bold).pieces.map((piece) =>
+      typeof piece === "string"
+        ? this.encodeText(piece, bold)
+        : this.embedded[bold ? 1 : 0].encodeShaped(piece.font, piece.clusters),
+    );
+    return `<${strings.map((hex) => hex.slice(1, -1)).join("")}>`;
   }
 
   /**
@@ -2240,7 +2487,7 @@ class PdfDocumentBuilder {
       pageObjIds.push(pageObjId);
 
       objects.push(
-        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>${xobjects} >> /Contents ${streamObjId} 0 R /StructParents ${pageIndex} /Tabs /S >>`,
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${this.pageWidth} ${this.pageHeight}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >>${xobjects} >> /Contents ${streamObjId} 0 R /StructParents ${pageIndex} /Tabs /S >>`,
       );
       objects.push(`<< /Length ${streamByteLen} >>\nstream\n${streamContent}\nendstream`);
     }
@@ -2272,8 +2519,10 @@ class PdfDocumentBuilder {
         return [`<< /Type /MCR /Pg ${pageObjIds[kid.page]} 0 R /MCID ${kid.mcid} >>`];
       });
       const parentId = el.parent ? ids.get(el.parent) : structRootId;
+      const { text, lang } = el.spoken ?? {};
+      const spoken = `${lang ? ` /Lang (${lang})` : ""}${text ? ` /ActualText ${pdfTextString(text)}` : ""}`;
       elems[id - structRootId - 1] =
-        `<< /Type /StructElem /S /${el.type} /P ${parentId} 0 R${page === null ? "" : ` /Pg ${pageObjIds[page]} 0 R`} /K [${kids.join(" ")}]${el.alt ? ` /Alt ${pdfTextString(el.alt)}` : ""}${el.attrs ? ` /A ${el.attrs}` : ""} >>`;
+        `<< /Type /StructElem /S /${el.type}${spoken} /P ${parentId} 0 R${page === null ? "" : ` /Pg ${pageObjIds[page]} 0 R`} /K [${kids.join(" ")}]${el.alt ? ` /Alt ${pdfTextString(el.alt)}` : ""}${el.attrs ? ` /A ${el.attrs}` : ""} >>`;
     }
     const parentTree = this.mcids
       .map((list, i) => `${i} [${list.map((el) => `${ids.get(el)} 0 R`).join(" ")}]`)
@@ -2390,7 +2639,11 @@ function drawSenderHeader(pdf: PdfDocumentBuilder, sender: SenderInfo, docLabel:
   } else if (name && template === "modern") {
     // Modern: company initial monogram in the brand colour.
     pdf.drawRect(48, 718, 34, 34, R.accent);
-    const initial = pdfDisplayText(name).trim().charAt(0).toUpperCase();
+    // The first grapheme that shows: a direction mark doesn't, and a letter keeps its vowel signs.
+    const visible = /[^\s\p{Default_Ignorable_Code_Point}]/u;
+    const graphemes = new Intl.Segmenter().segment(pdfDisplayText(name));
+    const first = Array.from(graphemes, (g) => g.segment).find((g) => visible.test(g));
+    const initial = (first ?? "").toUpperCase();
     // The monogram repeats the name next to it: decoration, not content.
     pdf.artifact(
       () =>
@@ -2622,6 +2875,102 @@ function drawLineTableHeader(pdf: PdfDocumentBuilder) {
   pdf.y -= 14;
 }
 
+/** One line-item row; a row taller than a page continues on the next page instead of clipping. */
+function drawLineItemRow(
+  pdf: PdfDocumentBuilder,
+  line: { name: string; description: string; qty: number; unitCost: number; amount: number },
+  currency: string,
+) {
+  const [descX, descWidth] = LINE_COLUMNS.description;
+  const nameLines = line.name ? wrapPdfText(line.name, descWidth, 10, true) : [];
+  const descLines = wrapPdfText(line.description || "", descWidth, 9.5);
+  const rowHeight = (nameLines.length ? nameLines.length * 13 + 1 : 0) + descLines.length * 12 + 10;
+  const items = [
+    ...nameLines.map((text) => ({
+      text,
+      h: 13,
+      fontSize: 10,
+      bold: true,
+      color: INK_RGB,
+    })),
+    ...descLines
+      .filter(Boolean)
+      .map((text) => ({ text, h: 12, fontSize: 9.5, bold: false, color: MUTED_RGB })),
+  ];
+  const drawItems = (slice: typeof items) => {
+    for (const item of slice) {
+      pdf.drawText(item.text, descX, pdf.y, {
+        fontSize: item.fontSize,
+        bold: item.bold,
+        color: item.color,
+        maxWidth: descWidth,
+      });
+      pdf.y -= item.h;
+    }
+  };
+  const drawNumbers = (rowTop: number) => {
+    pdf.drawText(pdfRate(line.unitCost, currency), LINE_COLUMNS.rate[0], rowTop, {
+      fontSize: 9.5,
+      color: INK_RGB,
+      align: "right",
+      maxWidth: LINE_COLUMNS.rate[1],
+      tag: "TD",
+    });
+    pdf.drawText(String(shownQty(line.qty)), LINE_COLUMNS.qty[0], rowTop, {
+      fontSize: 9.5,
+      color: INK_RGB,
+      align: "right",
+      maxWidth: LINE_COLUMNS.qty[1],
+      tag: "TD",
+    });
+    pdf.drawText(pdfMoney(line.amount, currency), LINE_COLUMNS.total[0], rowTop, {
+      fontSize: 9.5,
+      bold: true,
+      color: INK_RGB,
+      align: "right",
+      maxWidth: LINE_COLUMNS.total[1],
+      tag: "TD",
+    });
+  };
+  // Usable height on a continuation page after the running title (22pt), table header (22pt) and footer margin (64pt).
+  if (rowHeight + 20 <= pdf.pageHeight - 152) {
+    pdf.ensureSpace(rowHeight + 20);
+    const rowTop = pdf.y;
+    pdf.begin("TR");
+    pdf.tag("TD", () => drawItems(items));
+    drawNumbers(rowTop);
+    pdf.end();
+  } else {
+    pdf.ensureSpace(40);
+    let idx = 0;
+    let first = true;
+    while (idx < items.length || first) {
+      if (!first) pdf.newPage();
+      const rowTop = pdf.y;
+      let used = 0;
+      const start = idx;
+      while (idx < items.length && (idx === start || rowTop - used - items[idx].h >= 64)) {
+        used += items[idx].h;
+        idx += 1;
+      }
+      pdf.begin("TR");
+      // A continued row has no numbers, so its text spans the table's four columns.
+      pdf.tag(
+        "TD",
+        () => drawItems(items.slice(start, idx)),
+        first ? undefined : { attrs: "<< /O /Table /ColSpan 4 >>" },
+      );
+      if (first) drawNumbers(rowTop);
+      pdf.end();
+      first = false;
+    }
+  }
+
+  pdf.y -= 4;
+  pdf.drawLine(48, pdf.y, 564, pdf.y, 0.5, BORDER_RGB);
+  pdf.y -= 14;
+}
+
 /** A headed block of wrapped text (notes, terms, proposal sections) that can flow across pages. */
 function drawTextSection(pdf: PdfDocumentBuilder, heading: string, text: string) {
   const lines = wrapPdfText(text, 510, 9);
@@ -2700,11 +3049,16 @@ function drawRichTextBody(
       continue;
     }
     if (block.kind === "heading") {
-      const lines = wrapPdfText(block.text, 510, 10.5);
+      const lines = wrapPdfText(block.text, 510, 10.5, true);
       pdf.ensureSpace(lines.length * 14 + 4);
       pdf.tag("H3", () => {
         for (const line of lines) {
-          pdf.drawText(line, 48, pdf.y, { fontSize: 10.5, bold: true, color: INK_RGB });
+          pdf.drawText(line, 48, pdf.y, {
+            fontSize: 10.5,
+            bold: true,
+            color: INK_RGB,
+            maxWidth: 510,
+          });
           pdf.y -= 14;
         }
       });
@@ -2904,7 +3258,7 @@ function renderInvoicePdfBuffer(
   );
   const totalAmount = num(inv.amount ?? subtotal - discountTotal + taxTotal);
   const paidAmount = num(inv.paidAmount ?? totalAmount - num(inv.outstanding));
-  const paidSplit = splitInvoicePayments(paidAmount, totalAmount);
+  const paidSplit = splitInvoicePayments(paidAmount, totalAmount, currency);
   const outstandingAmount = num(inv.outstanding ?? Math.max(0, totalAmount - paidAmount));
 
   const clientOrg = inv.organization || client?.organization || "";
@@ -2939,6 +3293,12 @@ function renderInvoicePdfBuffer(
         { label: upper("dueDate"), value: fmtDate(inv.dueDate || inv.createDate) },
         inv.poNumber ? { label: upper("poNumber"), value: inv.poNumber } : null,
       ],
+      [
+        paymentTermsText(inv)
+          ? { label: upper("paymentTermsLabel"), value: paymentTermsText(inv)! }
+          : null,
+        null,
+      ],
     ],
     {
       label: `${upper("amountDue")} (${currency})`,
@@ -2959,60 +3319,7 @@ function renderInvoicePdfBuffer(
 
   // Line items
   for (const line of lines) {
-    const [descX, descWidth] = LINE_COLUMNS.description;
-    const nameLines = line.name ? wrapPdfText(line.name, descWidth, 10, true) : [];
-    const descLines = wrapPdfText(line.description || "", descWidth, 9.5);
-    const rowHeight =
-      (nameLines.length ? nameLines.length * 13 + 1 : 0) + descLines.length * 12 + 10;
-    pdf.ensureSpace(rowHeight + 20);
-
-    const rowTop = pdf.y;
-    pdf.begin("TR");
-    pdf.tag("TD", () => {
-      for (const nl of nameLines) {
-        pdf.drawText(nl, descX, pdf.y, {
-          fontSize: 10,
-          bold: true,
-          color: INK_RGB,
-          maxWidth: descWidth,
-        });
-        pdf.y -= 13;
-      }
-      for (const dl of descLines) {
-        if (dl) {
-          pdf.drawText(dl, descX, pdf.y, { fontSize: 9.5, color: MUTED_RGB, maxWidth: descWidth });
-          pdf.y -= 12;
-        }
-      }
-    });
-
-    pdf.drawText(pdfRate(line.unitCost, currency), LINE_COLUMNS.rate[0], rowTop, {
-      fontSize: 9.5,
-      color: INK_RGB,
-      align: "right",
-      maxWidth: LINE_COLUMNS.rate[1],
-      tag: "TD",
-    });
-    pdf.drawText(String(line.qty), LINE_COLUMNS.qty[0], rowTop, {
-      fontSize: 9.5,
-      color: INK_RGB,
-      align: "right",
-      maxWidth: LINE_COLUMNS.qty[1],
-      tag: "TD",
-    });
-    pdf.drawText(pdfMoney(line.amount, currency), LINE_COLUMNS.total[0], rowTop, {
-      fontSize: 9.5,
-      bold: true,
-      color: INK_RGB,
-      align: "right",
-      maxWidth: LINE_COLUMNS.total[1],
-      tag: "TD",
-    });
-    pdf.end();
-
-    pdf.y -= 4;
-    pdf.drawLine(48, pdf.y, 564, pdf.y, 0.5, BORDER_RGB);
-    pdf.y -= 14;
+    drawLineItemRow(pdf, line, currency);
   }
   pdf.tableHeader = null;
   pdf.end();
@@ -3338,60 +3645,7 @@ function renderEstimatePdfBuffer(
   pdf.tableHeader = drawLineTableHeader;
 
   for (const line of lines) {
-    const [descX, descWidth] = LINE_COLUMNS.description;
-    const nameLines = line.name ? wrapPdfText(line.name, descWidth, 10, true) : [];
-    const descLines = wrapPdfText(line.description || "", descWidth, 9.5);
-    const rowHeight =
-      (nameLines.length ? nameLines.length * 13 + 1 : 0) + descLines.length * 12 + 10;
-    pdf.ensureSpace(rowHeight + 20);
-
-    const rowTop = pdf.y;
-    pdf.begin("TR");
-    pdf.tag("TD", () => {
-      for (const nl of nameLines) {
-        pdf.drawText(nl, descX, pdf.y, {
-          fontSize: 10,
-          bold: true,
-          color: INK_RGB,
-          maxWidth: descWidth,
-        });
-        pdf.y -= 13;
-      }
-      for (const dl of descLines) {
-        if (dl) {
-          pdf.drawText(dl, descX, pdf.y, { fontSize: 9.5, color: MUTED_RGB, maxWidth: descWidth });
-          pdf.y -= 12;
-        }
-      }
-    });
-
-    pdf.drawText(pdfRate(line.unitCost, currency), LINE_COLUMNS.rate[0], rowTop, {
-      fontSize: 9.5,
-      color: INK_RGB,
-      align: "right",
-      maxWidth: LINE_COLUMNS.rate[1],
-      tag: "TD",
-    });
-    pdf.drawText(String(line.qty), LINE_COLUMNS.qty[0], rowTop, {
-      fontSize: 9.5,
-      color: INK_RGB,
-      align: "right",
-      maxWidth: LINE_COLUMNS.qty[1],
-      tag: "TD",
-    });
-    pdf.drawText(pdfMoney(line.amount, currency), LINE_COLUMNS.total[0], rowTop, {
-      fontSize: 9.5,
-      bold: true,
-      color: INK_RGB,
-      align: "right",
-      maxWidth: LINE_COLUMNS.total[1],
-      tag: "TD",
-    });
-    pdf.end();
-
-    pdf.y -= 4;
-    pdf.drawLine(48, pdf.y, 564, pdf.y, 0.5, BORDER_RGB);
-    pdf.y -= 14;
+    drawLineItemRow(pdf, line, currency);
   }
   pdf.tableHeader = null;
   pdf.end();
@@ -3514,7 +3768,7 @@ function renderEstimatePdfBuffer(
 function renderClientStatementPdfBuffer(
   db: DatabaseClient,
   clientSourceId: string,
-  opts?: { start?: string; end?: string },
+  opts?: StatementOptions,
   options: PdfOptions = {},
 ): Buffer | null {
   const client = findClient(db, clientSourceId);
@@ -3523,9 +3777,14 @@ function renderClientStatementPdfBuffer(
   const effectiveClientId = client.sourceId;
   const sender = withLogo(getSenderInfo(db), options);
   applyClientLanguage(sender, client);
-  const currency = client.currencyCode || sender.currency;
-
-  const [st, ...others] = loadClientStatements(db, effectiveClientId, currency, opts);
+  const [st, ...others] = loadClientStatements(
+    db,
+    effectiveClientId,
+    client.currencyCode || sender.currency,
+    opts,
+  );
+  // The statement's currency: the client's, or the one the Currency filter chose (#968).
+  const currency = st.currency;
   const L = statementLabelsFor(R.t);
   // Minor units of the statement's currency: cents, or fils for KWD (#481).
   const fromMinorNum = (m: number, cur: string) => Number(formatCurrencyMinor(m, cur));
@@ -3583,7 +3842,8 @@ function renderClientStatementPdfBuffer(
     // Each column's edge (left for date and document, right for the amounts) and width, 8pt apart.
     const col = {
       date: [48, 64],
-      document: [118, 202],
+      document: [118, 128],
+      due: [254, 66],
       amount: [410, 82],
       payment: [485, 67],
       balance: [564, 71],
@@ -3595,6 +3855,7 @@ function renderClientStatementPdfBuffer(
         ...th,
         maxWidth: col.document[1],
       });
+      pdf.drawText(upper("invoiceDue"), col.due[0], pdf.y, { ...th, maxWidth: col.due[1] });
       for (const key of ["amount", "payment", "balance"] as const) {
         pdf.drawText(upper(key), col[key][0], pdf.y, {
           ...th,
@@ -3613,6 +3874,7 @@ function renderClientStatementPdfBuffer(
       charge: string,
       credit: string,
       balance: number,
+      due = "",
     ) => {
       pdf.ensureSpace(26);
       pdf.tag("TR", () => {
@@ -3622,11 +3884,19 @@ function renderClientStatementPdfBuffer(
           maxWidth: col.date[1],
           tag: "TD",
         });
-        pdf.drawText(label.slice(0, 40), col.document[0], pdf.y, {
+        // By grapheme, so a letter keeps its vowel signs and an emoji isn't cut in half.
+        const shown = Array.from(new Intl.Segmenter().segment(label), (g) => g.segment);
+        pdf.drawText(shown.slice(0, 40).join(""), col.document[0], pdf.y, {
           fontSize: 9.5,
           bold: true,
           color: INK_RGB,
           maxWidth: col.document[1],
+          tag: "TD",
+        });
+        pdf.drawText(due, col.due[0], pdf.y, {
+          fontSize: 9,
+          color: MUTED_RGB,
+          maxWidth: col.due[1],
           tag: "TD",
         });
         pdf.drawText(charge, col.amount[0], pdf.y, {
@@ -3672,7 +3942,7 @@ function renderClientStatementPdfBuffer(
           fontSize: 9.5,
           color: MUTED_RGB,
           tag: "TD",
-          attrs: "<< /O /Table /ColSpan 5 >>",
+          attrs: "<< /O /Table /ColSpan 6 >>",
         }),
       );
       pdf.y -= 19;
@@ -3688,16 +3958,42 @@ function renderClientStatementPdfBuffer(
             ? `(${pdfMoney(fromMinorNum(r.infoMinor, x.currency), x.currency)})`
             : "-",
         fromMinorNum(r.balanceMinor, x.currency),
+        r.dueDate ? fmtDate(r.dueDate) : "",
       );
     }
 
     pdf.end();
 
-    pdf.ensureSpace(80);
+    pdf.ensureSpace(140);
     pdf.y -= 6;
     const labelX = 450;
     const valX = 564;
+    const drawSummaryRow = (label: string, minor: number) => {
+      pdf.begin("TR");
+      pdf.drawText(label, labelX, pdf.y, {
+        fontSize: 9.5,
+        color: MUTED_RGB,
+        align: "right",
+        maxWidth: labelX - 48,
+        tag: "TH",
+        attrs: ROW_HEADER,
+      });
+      pdf.drawText(pdfMoney(fromMinorNum(minor, x.currency), x.currency), valX, pdf.y, {
+        fontSize: 9.5,
+        bold: true,
+        color: INK_RGB,
+        align: "right",
+        maxWidth: valX - labelX - 8,
+        tag: "TD",
+      });
+      pdf.end();
+      pdf.y -= 15;
+    };
     pdf.begin("Table");
+    if (x.start) drawSummaryRow(R.t("openingBalance"), x.openingMinor);
+    drawSummaryRow(R.t("totalInvoiced"), x.invoicedMinor);
+    drawSummaryRow(R.t("totalPaymentsReceived"), x.paidMinor);
+    if (x.creditedMinor !== 0) drawSummaryRow(R.t("creditsIssued"), x.creditedMinor);
     pdf.drawLine(320, pdf.y, 564, pdf.y, 1.0, INK_RGB);
     pdf.y -= 15;
     pdf.begin("TR");
@@ -3722,7 +4018,13 @@ function renderClientStatementPdfBuffer(
     pdf.y -= 6;
     pdf.drawLine(320, pdf.y, 564, pdf.y, 1.0, INK_RGB);
     pdf.drawLine(320, pdf.y - 2.5, 564, pdf.y - 2.5, 1.0, INK_RGB);
-    pdf.y -= 24;
+    if (x.creditBalanceMinor !== 0) {
+      pdf.y -= 18;
+      drawSummaryRow(`${R.t("creditBalance")} (${x.currency})`, x.creditBalanceMinor);
+      pdf.y -= 9;
+    } else {
+      pdf.y -= 24;
+    }
     pdf.end();
   };
   drawSection(st);
@@ -3757,6 +4059,233 @@ function renderClientStatementPdfBuffer(
 }
 
 /** The invoice (or credit note) as a binary PDF, or null when there is no such invoice. */
+/** A report as the Send… email attaches it (#962): the report page's table, on paper. */
+export type ReportPdfInput = ReportTable & {
+  currency: string;
+  subtitle?: string;
+  dateRangeLabel?: string;
+  footnotes?: string[];
+  summaryCards?: Array<{
+    label: string;
+    value: string | number;
+    isMoney?: boolean;
+    currency?: string;
+  }>;
+};
+
+/** `text` cut to fit `width` at `fontSize`, with an ellipsis when it was cut. */
+function fitPdfText(text: string, width: number, fontSize: number, bold = false): string {
+  if (pdfTextWidth(text, fontSize, bold) <= width) return text;
+  // Shaped text is cut between graphemes, so a letter keeps its vowel signs.
+  const units = hasShapedText(text)
+    ? Array.from(new Intl.Segmenter().segment(text), (g) => g.segment)
+    : text.split("");
+  const cut = (n: number) => `${units.slice(0, n).join("")}…`;
+  let lo = 0;
+  let hi = units.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (pdfTextWidth(cut(mid), fontSize, bold) <= width) lo = mid;
+    else hi = mid - 1;
+  }
+  return cut(lo);
+}
+
+function renderReportPdfBuffer(db: DatabaseClient, report: ReportPdfInput): Buffer | null {
+  const sender = getSenderInfo(db);
+  const pdf = startPdf(sender);
+  // More than five columns (12 months and a total, a comparison) print landscape, like the
+  // report page's own print (#962).
+  const n = Math.max(1, report.columns.length);
+  const landscape = n > 5;
+  if (landscape) {
+    pdf.pageWidth = 792;
+    pdf.pageHeight = 612;
+  }
+  const left = 48;
+  const usable = pdf.pageWidth - 96;
+  const right = left + usable;
+  R.accent = hexToRgb(sender.primaryColor);
+  const company = report.companyName || sender.companyName;
+  pdf.title = company ? `${report.title} — ${company}` : report.title;
+  pdf.runningTitle = report.title;
+  // Each row in its own currency's decimals (All Currencies, #969): 3 for KWD, 2 for USD.
+  const numberFormats = new Map<string, Intl.NumberFormat>();
+  const numberFormatFor = (currency: string): Intl.NumberFormat => {
+    let format = numberFormats.get(currency);
+    if (!format) {
+      const decimals = Math.max(2, moneyFractionDigits(currency).maximumFractionDigits);
+      format = new Intl.NumberFormat(R.locale || "en-US", {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      });
+      numberFormats.set(currency, format);
+    }
+    return format;
+  };
+  const countFormat = new Intl.NumberFormat(R.locale || "en-US", { maximumFractionDigits: 2 });
+  const cellText = (
+    cell: string | number | undefined,
+    num: boolean,
+    currency: string = report.currency,
+    hours = false,
+  ): string => {
+    if (cell === "" || cell === null || cell === undefined) return "";
+    // Hours read "8.02h", as on screen, whatever the currency's decimals (#974).
+    if (hours && typeof cell === "number") return `${cell.toFixed(2)}h`;
+    if (num && typeof cell === "number") return numberFormatFor(currency).format(cell);
+    const s = String(cell);
+    return /^\d{4}-\d{2}-\d{2}$/.test(s) ? fmtDate(s) : s;
+  };
+
+  pdf.y = pdf.pageHeight - 48;
+  pdf.drawText(report.title, left, pdf.y, { fontSize: 18, bold: true, color: R.accent, tag: "H1" });
+  pdf.y -= 18;
+  for (const line of [company, report.subtitle, report.dateRangeLabel]) {
+    if (!line) continue;
+    pdf.drawText(fitPdfText(line, usable, 9.5), left, pdf.y, { fontSize: 9.5, color: MUTED_RGB });
+    pdf.y -= 13;
+  }
+  pdf.y -= 6;
+
+  // The Summary figures, two to a line. Counts stay whole numbers ("Active Clients: 3").
+  const cards = report.summaryCards ?? [];
+  const half = usable / 2;
+  for (let i = 0; i < cards.length; i += 2) {
+    pdf.ensureSpace(16);
+    for (const [j, card] of cards.slice(i, i + 2).entries()) {
+      const value =
+        card.isMoney && card.value !== "" && Number.isFinite(Number(card.value))
+          ? pdfMoney(card.value, card.currency ?? report.currency)
+          : typeof card.value === "number"
+            ? countFormat.format(card.value)
+            : cellText(card.value, false);
+      pdf.drawText(fitPdfText(`${card.label}: ${value}`, half - 16, 9), left + j * half, pdf.y, {
+        fontSize: 9,
+        color: INK_RGB,
+      });
+    }
+    pdf.y -= 14;
+  }
+  if (cards.length) pdf.y -= 6;
+  pdf.drawRect(left, pdf.y, usable, 2, R.accent);
+  pdf.y -= 16;
+
+  // Column widths: each column as wide as its widest value (per point of font size), the label
+  // and text columns capped so a long name is cut rather than squeezing the numbers. The font
+  // shrinks until every number fits whole.
+  const PAD = 8;
+  const natural = report.columns.map((col, i) => {
+    const num = i > 0 && Boolean(col.num);
+    let w = pdfTextWidth(col.label, 1, true);
+    for (const row of report.rows) {
+      const strong = row.kind !== "line" && row.kind !== undefined;
+      const text =
+        i === 0
+          ? cellText(row.label, false)
+          : cellText(row.cells[i - 1], num, row.currency ?? report.currency, Boolean(col.hours));
+      const indent = i === 0 ? (row.indentLevel ?? (row.indent ? 1 : 0)) * 1.4 : 0;
+      w = Math.max(w, pdfTextWidth(text, 1, strong) + indent);
+    }
+    return num ? w : Math.min(w, i === 0 ? 22 : 20);
+  });
+  const baseSize = landscape ? 8 : 8.5;
+  let size = baseSize;
+  const needed = (sz: number) => natural.reduce((sum, w) => sum + w * sz + PAD, 0);
+  while (size > 6 && needed(size) > usable) size = Math.round((size - 0.25) * 100) / 100;
+  // Room left over goes to the label column, so names are cut as little as possible.
+  const widths = natural.map((w) => w * size + PAD);
+  const spare = usable - widths.reduce((a, b) => a + b, 0);
+  if (spare > 0) widths[0] += spare;
+  const xs: number[] = [];
+  widths.reduce((x, w, i) => ((xs[i] = x), x + w), left);
+  const lineH = Math.max(10, size * 1.75);
+  const indentStep = size * 1.2;
+
+  const drawHeader = (p: PdfDocumentBuilder) => {
+    p.tag("TR", () => {
+      report.columns.forEach((col, i) => {
+        const num = i > 0 && Boolean(col.num);
+        // A hair of slack: the column was sized to this label, and rounding mustn't cut it (#974).
+        const w = widths[i] - PAD + 0.01;
+        p.drawText(fitPdfText(col.label, w, size, true), num ? xs[i] + widths[i] - 4 : xs[i], p.y, {
+          fontSize: size,
+          bold: true,
+          color: R.accent,
+          align: num ? "right" : "left",
+          tag: "TH",
+          attrs: thScope("Column"),
+        });
+      });
+    });
+    p.y -= 6;
+    p.drawLine(left, p.y, right, p.y, 1.2, R.accent);
+    p.y -= lineH - 2;
+  };
+  pdf.begin("Table");
+  drawHeader(pdf);
+  pdf.tableHeader = drawHeader;
+  for (const row of report.rows) {
+    const strong = row.kind === "section" || row.kind === "subtotal" || row.kind === "total";
+    if (row.kind === "section") pdf.y -= 4;
+    pdf.ensureSpace(lineH + 4);
+    if (row.kind === "subtotal" || row.kind === "total") {
+      pdf.drawLine(left, pdf.y + lineH - 4, right, pdf.y + lineH - 4, 0.6, MUTED_RGB);
+    }
+    const indent = (row.indentLevel ?? (row.indent ? 1 : 0)) * indentStep;
+    pdf.tag("TR", () => {
+      pdf.drawText(
+        fitPdfText(cellText(row.label, false), widths[0] - PAD - indent, size, strong),
+        left + indent,
+        pdf.y,
+        {
+          fontSize: size,
+          bold: strong,
+          color: INK_RGB,
+          tag: row.kind === "subtotal" || row.kind === "total" ? "TH" : "TD",
+          ...(row.kind === "subtotal" || row.kind === "total" ? { attrs: ROW_HEADER } : {}),
+        },
+      );
+      for (let i = 1; i < n; i++) {
+        const num = Boolean(report.columns[i]?.num);
+        const raw = cellText(
+          row.cells[i - 1],
+          num,
+          row.currency ?? report.currency,
+          Boolean(report.columns[i]?.hours),
+        );
+        // Numbers are never cut: their column is as wide as the widest one.
+        const text = num ? raw : fitPdfText(raw, widths[i] - PAD, size, strong);
+        pdf.drawText(text, num ? xs[i] + widths[i] - 4 : xs[i], pdf.y, {
+          fontSize: size,
+          bold: strong,
+          color: INK_RGB,
+          align: num ? "right" : "left",
+          maxWidth: widths[i] - PAD + 0.5,
+          tag: "TD",
+        });
+      }
+    });
+    pdf.y -= lineH;
+  }
+  pdf.tableHeader = null;
+  pdf.end();
+
+  const notes = report.footnotes ?? [];
+  if (notes.length) {
+    pdf.y -= 10;
+    for (const note of notes)
+      pdf.drawParagraph(wrapPdfText(note, usable, 8), left, {
+        fontSize: 8,
+        color: MUTED_RGB,
+        lineHeight: 11,
+      });
+  }
+  return pdf.toBuffer();
+}
+
+export const generateReportPdfBuffer = withPdfFonts(renderReportPdfBuffer);
+
 export const generateInvoicePdfBuffer = withPdfFonts(renderInvoicePdfBuffer);
 /** The estimate (or proposal) as a binary PDF, or null when there is no such estimate. */
 export const generateEstimatePdfBuffer = withPdfFonts(renderEstimatePdfBuffer);
@@ -3834,9 +4363,9 @@ function renderAgreementPdfBuffer(
   pdf.title = `${input.title} — ${pdf.runningTitle}`;
 
   pdf.tag("H2", () => {
-    for (const line of wrapPdfText(input.title, 516, 16)) {
+    for (const line of wrapPdfText(input.title, 516, 16, true)) {
       pdf.ensureSpace(20);
-      pdf.drawText(line, 48, pdf.y, { fontSize: 16, bold: true, color: INK_RGB });
+      pdf.drawText(line, 48, pdf.y, { fontSize: 16, bold: true, color: INK_RGB, maxWidth: 516 });
       pdf.y -= 20;
     }
   });
@@ -3979,12 +4508,12 @@ function renderAgreementPdfBuffer(
       pdf.drawText(utcStamp(ev.at), 48, y, { fontSize: 8.5, color: INK_RGB, tag: "TD" });
       pdf.tag("TD", () =>
         what.forEach((line, i) =>
-          pdf.drawText(line, 150, y - i * 11, { fontSize: 8.5, color: INK_RGB }),
+          pdf.drawText(line, 150, y - i * 11, { fontSize: 8.5, color: INK_RGB, maxWidth: 180 }),
         ),
       );
       pdf.tag("TD", () =>
         details.forEach((line, i) =>
-          pdf.drawText(line, 340, y - i * 11, { fontSize: 8, color: MUTED_RGB }),
+          pdf.drawText(line, 340, y - i * 11, { fontSize: 8, color: MUTED_RGB, maxWidth: 224 }),
         ),
       );
     });

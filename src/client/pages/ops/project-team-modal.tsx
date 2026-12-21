@@ -3,7 +3,6 @@
 // team picker has Select All, a search box, a filter by role and an invite for a new team member.
 import { useId, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { EmailSetupNeededNotice } from "../../components/email-setup-notice";
 import { Modal } from "../../components/form-bits";
 import { useToast } from "../../components/toast";
 import { useSession } from "../../lib/session";
@@ -33,8 +32,6 @@ type InviteResult = {
   inviteUrl?: string;
   emailSent?: boolean;
   emailError?: string | null;
-  existingAccount?: boolean;
-  emailSetupNeeded?: boolean;
 };
 
 export function ProjectTeamModal({
@@ -63,12 +60,7 @@ export function ProjectTeamModal({
   const [search, setSearch] = useState("");
   const [role, setRole] = useState("");
   const [inviting, setInviting] = useState(false);
-  const [inviteLink, setInviteLink] = useState<{
-    name: string;
-    url: string;
-    existingAccount?: boolean;
-    emailSetupNeeded?: boolean;
-  } | null>(null);
+  const [inviteLink, setInviteLink] = useState<{ name: string; url: string } | null>(null);
   const ids = { search: useId(), role: useId(), list: useId() };
 
   const shown = filterTeamMembers(members, search, role);
@@ -133,13 +125,7 @@ export function ProjectTeamModal({
         onInvited={async (result, name) => {
           await invited(result.data?.userSourceId);
           if (result.emailSent) toast(`Invited ${name} to ${projectTitle}`, "success");
-          else if (result.inviteUrl)
-            setInviteLink({
-              name,
-              url: result.inviteUrl,
-              existingAccount: result.existingAccount,
-              emailSetupNeeded: result.emailSetupNeeded,
-            });
+          else if (result.inviteUrl) setInviteLink({ name, url: result.inviteUrl });
           else toast(`Added ${name} to ${projectTitle}`, "success");
           setInviting(false);
         }}
@@ -179,12 +165,8 @@ export function ProjectTeamModal({
         <div role="status" className="card pad" style={{ marginBottom: 12, fontSize: 13 }}>
           <p style={{ marginTop: 0 }}>
             {inviteLink.name} is on the project. The invite email wasn't sent: share this link with
-            them yourself.{" "}
-            {inviteLink.existingAccount
-              ? "They sign in and accept from the business menu."
-              : "It works once and expires in 7 days."}
+            them yourself: it opens their invitation, and expires in 7 days.
           </p>
-          {inviteLink.emailSetupNeeded ? <EmailSetupNeededNotice name={inviteLink.name} /> : null}
           <input
             className="input"
             readOnly

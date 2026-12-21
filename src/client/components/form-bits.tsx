@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { UnsavedChangesGuard, useUnsavedChanges } from "./unsaved-changes";
-import type { HTMLAttributes, KeyboardEvent, ReactNode } from "react";
+import type { HTMLAttributes, KeyboardEvent, ReactNode, TextareaHTMLAttributes } from "react";
 import { X } from "lucide-react";
 import { DecimalInput } from "./decimal-input";
 import type { DecimalRules } from "./decimal-input";
@@ -132,6 +132,35 @@ export function focusFirstInvalid(root?: ParentNode | null) {
     const scope = root ?? document;
     scope.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
   });
+}
+
+/**
+ * A time entry's note (the entry form, the timer): one line that grows as you type, as in
+ * FreshBooks. Shift+Enter starts a new line; Enter adds none, as in the one-line field it replaces.
+ */
+export function NoteField(props: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  // Browsers without field-sizing: content (Firefox < 152, Safari < 26.2) keep a 1-row textarea
+  // at one line unless height follows scrollHeight.
+  useIsoLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || (typeof CSS !== "undefined" && CSS.supports("field-sizing", "content"))) return;
+    el.style.height = "auto";
+    const border = el.offsetHeight - el.clientHeight;
+    el.style.height = `${Math.min(216, Math.max(36, el.scrollHeight + border))}px`;
+  }, [props.value]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      {...props}
+      className="input note-input"
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229)
+          e.preventDefault();
+      }}
+    />
+  );
 }
 
 export function TextField({

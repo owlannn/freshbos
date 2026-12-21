@@ -37,9 +37,9 @@ import {
 } from "../../shared/document-math";
 import { isDiscountableLine } from "../../shared/late-payments";
 import { lineAmountIn, moneyScale, percentOfMinor } from "../../shared/money";
-import { loadPrepaymentRule } from "./account-mapping";
+import { loadPrepaymentRule, uniqueTaxesByName } from "./account-mapping";
 import type { TaxRules } from "./account-mapping";
-import { billTaxBases, billTaxes } from "./bill-tax";
+import { billTaxBases, billTaxedNetMinor, billTaxes } from "./bill-tax";
 import { loadReportBusinessInfo } from "./business-info";
 
 export type TaxLineSource = "invoice" | "credit-note" | "other-income" | "expense" | "bill";
@@ -62,8 +62,17 @@ export type TaxLine = {
 } &
   /** Amount the tax was worked out on (negative for credits). Purchases may lack a split. */
   (
-    | { source: "expense"; taxableMinor: number | null }
-    | { source: "bill"; taxableMinor: number | null }
+    | { source: "bill"; taxableMinor: number | null; docTaxedMinor: number }
+    | {
+        source: "expense";
+        taxableMinor: number | null;
+        /**
+         * The document's taxed amount before tax (#970): the lines that carry any of its
+         * recoverable taxes, each once. The total of Taxable Expenses counts this per document,
+         * so two taxes on one line count it once and taxes on different lines add up.
+         */
+        docTaxedMinor: number;
+      }
     | { source: Exclude<TaxLineSource, "expense" | "bill">; taxableMinor: number }
   );
 
@@ -98,8 +107,6 @@ const num = (v: unknown): number => {
     return num((v as Record<string, unknown>).amount);
   return 0;
 };
-
-const rateOf = (v: unknown): number => num(v);
 
 /** An amount in minor units of its currency (moneyScale): cents, or fils for KWD (#481). */
 export const minorIn = (v: unknown, currency?: string | null): number =>
@@ -161,8 +168,9 @@ export function invoiceTaxLines(
       [l.taxName2, l.taxRate2, l.taxAmount2],
     ];
     for (const [name, rate, amount] of slots) {
-      // A named tax with a rate counts toward the taxable base even when it rounds to nothing.
-      if (minorIn(amount, currency) === 0 && !(name?.trim() && rateOf(rate) > 0)) continue;
+      // A named tax counts toward the taxable base even when it comes to nothing: a 0% tax
+      // (zero-rated sales) or one that rounds to zero (#970). The ledger posts no $0 lines.
+      if (minorIn(amount, currency) === 0 && !name?.trim()) continue;
       out.push({
         source: "invoice",
         sourceId: inv.sourceId,
@@ -216,7 +224,8 @@ export function creditNoteTaxLines(db: DatabaseClient, baseCurrency: string): Ta
     ];
     for (const [name, amount] of slots) {
       const minor = minorIn(amount, currency);
-      if (minor === 0) continue;
+      // A named 0% tax still takes the credited sales off its taxable amount (#970).
+      if (minor === 0 && !name?.trim()) continue;
       out.push({
         source: "credit-note",
         sourceId: cn.sourceId,
@@ -238,14 +247,22 @@ export function otherIncomeTaxes(
   taxesJson: unknown,
   currency?: string | null,
 ): Array<{ name: string; rate: string | null; amountMinor: number }> {
-  return (Array.isArray(taxesJson) ? (taxesJson as Array<Record<string, unknown>>) : [])
-    .map((t) => ({
-      name: String(t.name ?? t.taxName ?? "Tax").trim() || "Tax",
-      rate: t.percent ?? t.rate ?? t.taxPercent ?? null,
-      amountMinor: minorIn(t.amount ?? t.taxAmount, currency),
-    }))
-    .map((t) => ({ ...t, rate: t.rate === null ? null : String(t.rate) }))
-    .filter((t) => t.amountMinor !== 0);
+  return (
+    (Array.isArray(taxesJson) ? (taxesJson as Array<Record<string, unknown>>) : [])
+      .map((t) => ({
+        named: String(t.name ?? t.taxName ?? "").trim() !== "",
+        name: String(t.name ?? t.taxName ?? "Tax").trim() || "Tax",
+        rate: t.percent ?? t.rate ?? t.taxPercent ?? null,
+        amountMinor: minorIn(t.amount ?? t.taxAmount, currency),
+      }))
+      // A named 0% tax stays: its taxable amount counts in the Sales Tax Summary (#970).
+      .filter((t) => t.amountMinor !== 0 || t.named)
+      .map(({ name, rate, amountMinor }) => ({
+        name,
+        rate: rate === null ? null : String(rate),
+        amountMinor,
+      }))
+  );
 }
 
 /**
@@ -255,7 +272,17 @@ export function otherIncomeTaxes(
 export function otherIncomeTaxLines(db: DatabaseClient, baseCurrency: string): TaxLine[] {
   const out: TaxLine[] = [];
   const isCompound = compoundTaxLookup(
-    db.select({ name: taxes.name, compound: taxes.compound }).from(taxes).all(),
+    uniqueTaxesByName(
+      db
+        .select({
+          id: taxes.id,
+          name: taxes.name,
+          compound: taxes.compound,
+          visibilityState: taxes.visibilityState,
+        })
+        .from(taxes)
+        .all(),
+    ),
   );
   for (const oi of db.select().from(otherIncomes).all()) {
     if (oi.visibilityState === 1 || !oi.date) continue;
@@ -402,20 +429,32 @@ export function expenseTaxLines(
 ): TaxLine[] {
   const split = loadExpenseTaxSplit(db, rules);
   const isCompound = compoundTaxLookup(
-    db.select({ name: taxes.name, compound: taxes.compound }).from(taxes).all(),
+    uniqueTaxesByName(
+      db
+        .select({
+          id: taxes.id,
+          name: taxes.name,
+          compound: taxes.compound,
+          visibilityState: taxes.visibilityState,
+        })
+        .from(taxes)
+        .all(),
+    ),
   );
   const out: TaxLine[] = [];
   for (const e of db
     .select({
       sourceId: expenses.sourceId,
       visibilityState: expenses.visibilityState,
+      isPersonal: expenses.isPersonal,
       date: expenses.date,
       amount: expenses.amount,
       currencyCode: expenses.currencyCode,
     })
     .from(expenses)
     .all()) {
-    if (e.visibilityState === 1 || !e.date) continue;
+    // Personal expenses (#1008) are not business expenses and do not claim recoverable input tax credits.
+    if (e.visibilityState === 1 || e.isPersonal || !e.date) continue;
     const s = split.get(e.sourceId);
     if (!s) continue;
     const currency = (e.currencyCode || baseCurrency).toUpperCase();
@@ -432,6 +471,7 @@ export function expenseTaxLines(
         owedMinor: -t.amountMinor,
         // An explicit amount can cover only part of an aggregate expense.
         taxableMinor: percentOfMinor(base, t.rate) === t.amountMinor ? base : null,
+        docTaxedMinor: net,
         lineKey: `expense:${e.sourceId}`,
       });
     }
@@ -454,8 +494,13 @@ export function billTaxLines(db: DatabaseClient, rules: TaxRules, baseCurrency: 
     const currency = (b.currencyCode || baseCurrency).toUpperCase();
     const taxes = billTaxes(b.rawJson, currency);
     const bases = billTaxBases(b.rawJson, currency);
-    for (const t of taxes) {
-      if (!rules.recoverable(t.name, b.issueDate)) continue;
+    const recoverable = taxes.filter((t) => rules.recoverable(t.name, b.issueDate));
+    const docTaxedMinor = billTaxedNetMinor(
+      b.rawJson,
+      currency,
+      new Set(recoverable.map((t) => t.name.trim().toLowerCase())),
+    );
+    for (const t of recoverable) {
       out.push({
         source: "bill",
         sourceId: b.sourceId,
@@ -465,6 +510,7 @@ export function billTaxLines(db: DatabaseClient, rules: TaxRules, baseCurrency: 
         rate: t.percent,
         owedMinor: -t.amountMinor,
         taxableMinor: bases.get(t.name) ?? null,
+        docTaxedMinor,
         lineKey: `bill:${b.sourceId}`,
       });
     }

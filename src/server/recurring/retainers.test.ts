@@ -429,6 +429,10 @@ describe("usage per period, rollover and overage", () => {
     expect(() =>
       updateTypedResource(deps.db, "timeEntries", e.sourceId, { duration: 5 * HOUR }),
     ).toThrow(/excess hours billed on invoice/);
+    // Taking its client off would take it off the retainer: refused too.
+    expect(() =>
+      updateTypedResource(deps.db, "timeEntries", e.sourceId, { clientSourceId: null }),
+    ).toThrow(/excess hours billed on invoice .* client can't change/);
     expect(() => deleteTypedResource(deps.db, "timeEntries", e.sourceId)).toThrow(
       /excess hours billed on invoice/,
     );

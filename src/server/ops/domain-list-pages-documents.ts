@@ -15,8 +15,16 @@ import {
   sortEstimateList,
 } from "../../shared/estimate-list";
 import type { EstimateListRow } from "../../shared/estimate-list";
-import { billListTotals, filterBillList, sortBillList } from "../../shared/bill-list";
+import {
+  billListCurrency,
+  billListOutstandingMills,
+  billListTotals,
+  filterBillList,
+  sortBillList,
+} from "../../shared/bill-list";
 import type { BillListRow } from "../../shared/bill-list";
+import { AGING_RANGES } from "../../shared/receivables";
+import type { AgingKey } from "../../shared/receivables";
 import { billPaymentsToReview } from "../repositories/bill-tax";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
 import { getResource } from "../repositories/resources";
@@ -25,6 +33,11 @@ import { defineOp } from "./types";
 import type { OpContext } from "./types";
 
 const text = z.string().trim().max(200).optional();
+const isoDate = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .optional();
 const view = z.enum(["active", "archived", "deleted"]).optional();
 const paging = {
   dir: z.enum(["asc", "desc"]).optional(),
@@ -240,6 +253,11 @@ export const BillsPageInput = z.object({
   view,
   q: text,
   status: text,
+  vendor: text,
+  aging: z.enum(AGING_RANGES.map((r) => r.key) as [string, ...string[]]).optional(),
+  from: isoDate,
+  to: isoDate,
+  currency: z.string().trim().max(10).optional(),
   sort: z.enum(["vendor", "date", "amount"]).optional(),
   ...paging,
 });
@@ -363,21 +381,33 @@ export const billsPage = defineOp({
         .map((v) => [v.sourceId, v.name ?? ""]),
     );
     const every = billColumns(ctx);
-    const listed: BillListRow[] = every.map((b) => ({
-      sourceId: b.sourceId,
-      vendorName:
-        vendorNames.get(b.vendorSourceId ?? "") ||
-        (typeof b.rawVendor === "string" ? b.rawVendor : "") ||
-        "No vendor",
-      billNumber: String(b.rawNumber ?? b.billNumber ?? ""),
-      notes: String(b.rawNotes ?? b.notes ?? ""),
-      status: String(b.status ?? "unpaid"),
-      amount: b.amount,
-      issueDate: b.issueDate,
-      visibilityState: Number(b.visibilityState ?? 0),
-    }));
+    const listed: BillListRow[] = every.map((b) => {
+      const like = billLike(b);
+      return {
+        sourceId: b.sourceId,
+        vendorSourceId: b.vendorSourceId ?? null,
+        vendorName:
+          vendorNames.get(b.vendorSourceId ?? "") ||
+          (typeof b.rawVendor === "string" ? b.rawVendor : "") ||
+          "No vendor",
+        billNumber: String(b.rawNumber ?? b.billNumber ?? ""),
+        notes: String(b.rawNotes ?? b.notes ?? ""),
+        status: String(b.status ?? "unpaid"),
+        amount: b.amount,
+        outstandingMills: billListOutstandingMills(like),
+        currencyCode: billListCurrency(like, base).toUpperCase(),
+        issueDate: b.issueDate,
+        dueDate: b.dueDate || (typeof b.rawDue === "string" ? b.rawDue : null) || null,
+        visibilityState: Number(b.visibilityState ?? 0),
+      };
+    });
     const matching = sortBillList(
-      filterBillList(listed, input),
+      filterBillList(listed, {
+        ...input,
+        aging: (input.aging ?? "") as AgingKey | "",
+        today,
+        defaultCurrency: base,
+      }),
       input.sort ?? "date",
       input.dir === "asc" ? 1 : -1,
     );
@@ -424,11 +454,15 @@ export const billsPage = defineOp({
     const page = matching.slice(offset, offset + (input.limit ?? 30)).map((r) => r.sourceId);
     // Totals over every active bill the member may see, kept per currency (thousandths, #460).
     const active = every.filter((b) => Number(b.visibilityState ?? 0) === 0).map(billLike);
+    const currencies = Array.from(
+      new Set([base, ...listed.map((r) => (r.currencyCode || base).toUpperCase())]),
+    ).sort();
     return {
       data: {
         rows: billsByIds(ctx, page, review),
         total: matching.length,
         totals: billListTotals(active, today, base),
+        currencies,
         review: {
           payments: reviewPayments,
           bills: billsByIds(ctx, openBillIds, review),
@@ -507,7 +541,7 @@ export const vendorBills = defineOp({
             Number(b.visibilityState ?? 0) !== 1 &&
             status !== "draft" &&
             status !== "paid" &&
-            (!currency || String(b.currencyCode || currency).toUpperCase() === currency) &&
+            (!currency || String(b.currencyCode || base).toUpperCase() === currency) &&
             Number(b.outstandingAmount ?? b.amount ?? 0) > 0 &&
             (wanted === null || (wanted !== "" && normName(billVendor) === wanted))
           );

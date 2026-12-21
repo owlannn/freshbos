@@ -171,8 +171,21 @@ export function HoursLoggedChart({
             >
               {[0, max / 2, max].map((t) => (
                 <g key={t}>
-                  <line x1={left} x2={W} y1={y(t)} y2={y(t)} stroke="#e2e8f0" strokeWidth={1} />
-                  <text x={left - 6} y={y(t) + 4} fontSize={10} textAnchor="end" fill="#64748b">
+                  <line
+                    x1={left}
+                    x2={W}
+                    y1={y(t)}
+                    y2={y(t)}
+                    stroke="var(--border-subtle)"
+                    strokeWidth={1}
+                  />
+                  <text
+                    x={left - 6}
+                    y={y(t) + 4}
+                    fontSize={10}
+                    textAnchor="end"
+                    fill="var(--text-muted)"
+                  >
                     {t}h
                   </text>
                 </g>
@@ -191,7 +204,7 @@ export function HoursLoggedChart({
                       y={8}
                       width={slot}
                       height={plotH}
-                      fill={hover === i ? "#f1f5f9" : "transparent"}
+                      fill={hover === i ? "var(--surface-hover)" : "transparent"}
                     />
                     {bill > 0 ? (
                       <rect
@@ -219,7 +232,7 @@ export function HoursLoggedChart({
                         y={H - 6}
                         fontSize={10}
                         textAnchor="middle"
-                        fill="#64748b"
+                        fill="var(--text-muted)"
                       >
                         {granularity === "month"
                           ? periodLabel(b, granularity)

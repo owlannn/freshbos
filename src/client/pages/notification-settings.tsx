@@ -182,17 +182,20 @@ export function NotificationSettings({ emailConfigured }: { emailConfigured: boo
         borderBottom: "1px solid var(--border)",
       }}
     >
-      <span style={{ fontSize: 13.5, color: "#213343" }}>{label}</span>
-      <Toggle checked={values[key]} onChange={(v) => update(key, v)} />
+      <span style={{ fontSize: 13.5, color: "var(--text)" }}>{label}</span>
+      {/* Named by its row's text, so a screen reader says which switch it is. */}
+      <Toggle checked={values[key]} onChange={(v) => update(key, v)} ariaLabel={label} />
     </div>
   );
 
   const heading = (title: string, desc?: string) => (
     <>
-      <h3 style={{ fontSize: 16, fontWeight: 700, color: "#18294a", margin: "0 0 4px" }}>
+      <h3 style={{ fontSize: 16, fontWeight: 700, color: "var(--text)", margin: "0 0 4px" }}>
         {title}
       </h3>
-      {desc ? <p style={{ fontSize: 13, color: "#556b82", margin: "0 0 12px" }}>{desc}</p> : null}
+      {desc ? (
+        <p style={{ fontSize: 13, color: "var(--text-muted)", margin: "0 0 12px" }}>{desc}</p>
+      ) : null}
     </>
   );
 
@@ -203,11 +206,11 @@ export function NotificationSettings({ emailConfigured }: { emailConfigured: boo
           role="status"
           style={{
             padding: "10px 14px",
-            background: "#fff7e6",
-            border: "1px solid #f5c26b",
+            background: "var(--warning-bg)",
+            border: "1px solid var(--warning-border)",
             borderRadius: 6,
             fontSize: 13.5,
-            color: "#7a4b00",
+            color: "var(--warning-text)",
           }}
         >
           Email isn't set up, so no notification emails are sent.{" "}
@@ -230,7 +233,7 @@ export function NotificationSettings({ emailConfigured }: { emailConfigured: boo
         )}
         {row("enabled", "Turn on/off all email notifications")}
         {!values.enabled ? (
-          <p role="status" style={{ fontSize: 13, color: "#556b82", margin: "8px 0 0" }}>
+          <p role="status" style={{ fontSize: 13, color: "var(--text-muted)", margin: "8px 0 0" }}>
             Notification emails are off. The switches below still choose your push notifications.
           </p>
         ) : null}
@@ -242,7 +245,7 @@ export function NotificationSettings({ emailConfigured }: { emailConfigured: boo
                 fontWeight: 700,
                 textTransform: "uppercase",
                 letterSpacing: 0.4,
-                color: "#556b82",
+                color: "var(--text-muted)",
               }}
             >
               {w(group.title)}

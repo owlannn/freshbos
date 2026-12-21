@@ -32,6 +32,7 @@ import {
   claimSavedCharge,
   forgetMethodWithoutMandate,
   getSavedCard,
+  isSameSavedCharge,
   isSavedCardExpired,
   paypalCaptureUnknown,
   savedCardDto,
@@ -61,6 +62,7 @@ import {
   getStripePaymentIntentFull,
   savedMethodFromPaymentIntent,
 } from "../stripe";
+import { isDraftInvoice } from "../repositories/resources";
 import { sessionOf } from "./domain-shared";
 import {
   getStripeCheckoutConfig,
@@ -104,12 +106,23 @@ function loadInvoice(ctx: OpContext, sourceId: string) {
   return inv;
 }
 
+function draftChargeMessage(inv: InvoiceRow): string {
+  return `Invoice #${inv.invoiceNumber || inv.sourceId} is a draft. Send or mark the invoice as sent first, then charge a card.`;
+}
+
+function assertNotDraftForCharge(inv: InvoiceRow) {
+  if (isDraftInvoice(inv))
+    throw new OpError(409, draftChargeMessage(inv), { code: "invoice_draft" });
+}
+
 export const info = defineOp({
   access: "session",
   input: ChargeInfoInput,
   run: (ctx, { sourceId }) => {
     requireAdmin(ctx);
     const inv = loadInvoice(ctx, sourceId);
+    const draft = isDraftInvoice(inv);
+    const draftReason = draft ? draftChargeMessage(inv) : null;
     const stripe = getStripeCheckoutConfig(ctx);
     // The Stripe account can't charge the invoice's currency (#461): Charge card isn't offered.
     const currencyProblem = stripeCurrencyProblem(
@@ -125,18 +138,21 @@ export const info = defineOp({
       ok: true as const,
       data: {
         // A saved method can be charged without Stripe.js, so without the publishable key too.
-        available: Boolean(stripe && (key || saved)) && !currencyProblem,
-        reason: !stripe
-          ? "Set up Stripe in Settings → Payments first."
-          : currencyProblem
-            ? currencyProblem
-            : !key && !saved
-              ? "Add your Stripe publishable key in Settings → Payments to charge cards here."
-              : null,
+        available: !draft && Boolean(stripe && (key || saved)) && !currencyProblem,
+        reason: draftReason
+          ? draftReason
+          : !stripe
+            ? "Set up Stripe in Settings → Payments first."
+            : currencyProblem
+              ? currencyProblem
+              : !key && !saved
+                ? "Add your Stripe publishable key in Settings → Payments to charge cards here."
+                : null,
         /** A new card can be typed in (Stripe Elements needs the publishable key). */
-        canEnterCard: Boolean(stripe && key),
-        enterCardReason:
-          stripe && !key
+        canEnterCard: !draft && Boolean(stripe && key),
+        enterCardReason: draftReason
+          ? draftReason
+          : stripe && !key
             ? "Add your Stripe publishable key in Settings → Payments to enter a new card."
             : null,
         /** The client's card or bank account on file (FreshBooks: saved under the client's details). */
@@ -166,7 +182,7 @@ export const create = defineOp({
   input: ChargeInput,
   run: async (ctx, input) => {
     requireAdmin(ctx);
-    loadInvoice(ctx, input.sourceId);
+    assertNotDraftForCharge(loadInvoice(ctx, input.sourceId));
     // One charge at a time per invoice, with Checkout, the portal and AutoPay (#558).
     return oneAtATime(ctx.db, input.sourceId, () => createCharge(ctx, input));
   },
@@ -176,6 +192,7 @@ async function createCharge(ctx: OpContext, input: z.infer<typeof ChargeInput>) 
   const { sourceId, amount, saveCard, requestId } = input;
   // Read inside the hold: a charge or payment queued before this one may have changed it.
   const inv = loadInvoice(ctx, sourceId);
+  assertNotDraftForCharge(inv);
   const stripe = getStripeCheckoutConfig(ctx);
   // The Stripe account can't charge the invoice's currency (#461): say so before asking Stripe.
   const currencyProblem = stripeCurrencyProblem(
@@ -298,7 +315,8 @@ function chargeAmountMinor(
   if (amountMinor > outstandingMinor)
     throw new OpError(
       400,
-      `You can charge up to ${formatCurrencyMinor(outstandingMinor, inv.currencyCode)} on this invoice`,
+      // Also a dialog opened before another payment (#829): it shows what's due now.
+      `This invoice has ${formatCurrencyMinor(outstandingMinor, inv.currencyCode)} ${inv.currencyCode || currency} due now. Check the amount and try again.`,
     );
   // Staff get the next step (record the fraction, or charge the whole units first), not the client's
   // "contact the business" (#545).
@@ -476,6 +494,7 @@ export async function chargeSavedMethod(
   // Read fresh: the caller's row may be from before an await.
   const inv =
     ctx.db.select().from(invoices).where(eq(invoices.sourceId, invoice.sourceId)).get() ?? invoice;
+  assertNotDraftForCharge(inv);
   const found = getSavedCard(ctx.db, inv.clientSourceId);
   if (!found)
     throw new OpError(
@@ -488,19 +507,27 @@ export async function chargeSavedMethod(
       409,
       `${cardLabel(card)} has expired. Use a different card, or ask the client to update it.`,
     );
-  const prior = cardChargeStateOf(inv);
-  const sameRequest = prior?.status === "pending" && prior.requestId === requestId;
-  const busy = () =>
-    new OpError(
-      409,
-      "The client's saved payment method is already being charged for this invoice.",
-    );
-  // A charge waiting on Stripe's answer (a double click): one request at a time per invoice.
-  const inFlight = inFlightOf(ctx.db);
-  if (inFlight.has(inv.sourceId) || (savedChargePending(inv) && !sameRequest)) throw busy();
   const currency = (inv.currencyCode || settingsOf(ctx).business?.currency || "USD").toUpperCase();
   // What Stripe charges (KWD 24.696 → 24.700): what staff see and what the debit's state says.
   const { amountMinor, chargeText: amountText } = chargeAmountMinor(inv, amount, currency);
+  const prior = cardChargeStateOf(inv);
+  // A retried request continues its own charge only for the same amount: Stripe's key carries the
+  // amount, so another amount would be a second charge while the first may have gone through (#895).
+  const sameRequest = isSameSavedCharge(inv, { requestId, amount: amountText });
+  const busy = () =>
+    prior?.status === "pending" && prior.requestId === requestId && !sameRequest
+      ? new OpError(
+          409,
+          `The charge of ${prior.amount} from this form isn't settled yet, so another amount can't be charged. Use Check with Stripe in Charge Card first, or charge ${prior.amount} again.`,
+          { code: "payment_in_progress" },
+        )
+      : new OpError(
+          409,
+          "The client's saved payment method is already being charged for this invoice.",
+        );
+  // A charge waiting on Stripe's answer (a double click): one request at a time per invoice.
+  const inFlight = inFlightOf(ctx.db);
+  if (inFlight.has(inv.sourceId) || (savedChargePending(inv) && !sameRequest)) throw busy();
   const label = cardLabel(card);
   const method = isBankMethodType(card.methodType) ? ("bank" as const) : ("card" as const);
   const state = {
@@ -572,8 +599,10 @@ export async function chargeSavedMethod(
       // Still unknown: it stays pending (no pay link, no second charge) until Stripe's webhook says,
       // or the alarm asks Stripe about it (../payments/saved-charge-reconcile.ts). Stripe said it
       // was still making it: it's never cleared for not being found.
-      if (result.stripeHasIt)
-        updateOwnCardCharge(ctx.db, inv.sourceId, requestId, { stripeHasIt: true });
+      updateOwnCardCharge(ctx.db, inv.sourceId, requestId, {
+        stripeHasIt: result.stripeHasIt === true,
+        replay: result.replay ?? null,
+      });
       await ctx.services.scheduleAlarm?.(Date.now() + SAVED_CHARGE_FIRST_CHECK_MS);
       throw new OpError(
         502,

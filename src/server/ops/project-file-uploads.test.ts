@@ -382,6 +382,27 @@ describe("project files up to 50 MB, streamed to R2", () => {
 });
 
 describe("files on project discussion posts", () => {
+  it("rolls back a post and its first file if linking the second fails", async () => {
+    const s = await setup();
+    const path = `/api/projects/${s.id}`;
+    const first = await s.upload(`${path}/files`, PDF, "brief.pdf");
+    const second = await s.upload(`${path}/files`, PDF, "notes.pdf");
+    const fileSourceIds = [first.json.data.fileSourceId, second.json.data.fileSourceId];
+    const files = await s.call("GET", `${path}/files`);
+    s.t.sqlite
+      .prepare(`CREATE TRIGGER fail_link BEFORE UPDATE OF raw_json ON files
+      WHEN EXISTS (SELECT 1 FROM files WHERE json_extract(raw_json, '$.commentSourceId') IS NOT NULL)
+      BEGIN SELECT RAISE(ABORT, 'link failed'); END`)
+      .run();
+    const res = await s.call("POST", `${path}/comments`, { body: "Attached", fileSourceIds });
+    expect(res.status).toBe(500);
+    expect((await s.call("GET", `${path}/comments`)).json.data).toEqual([]);
+    expect((await s.call("GET", `${path}/files`)).json.data).toEqual(files.json.data);
+    expect(
+      s.t.sqlite.prepare("SELECT 1 FROM app_events WHERE type = 'document.comment_added'").all(),
+    ).toEqual([]);
+  });
+
   it("shares the team's files with a post; the client sees and downloads them", async () => {
     const s = await setup();
     const fileId = (await s.upload(`/api/projects/${s.id}/files`, PDF, "brief.pdf")).json.data
@@ -493,5 +514,85 @@ describe("files on project discussion posts", () => {
     );
     expect(res.status).toBe(403);
     expect((await s.call("GET", `/api/projects/${s.id}/comments`)).json.data).toEqual([]);
+  });
+});
+
+describe("a project moved to another client", () => {
+  it("turns Client Access off, and keeps the first client's posts and files from the new client", async () => {
+    const s = await setup();
+    const clientFile = (
+      await s.upload(`/api/portal/projects/${s.id}/files`, PDF, "acme-brief.pdf", s.acme)
+    ).json.file.fileSourceId;
+    const teamFile = (await s.upload(`/api/projects/${s.id}/files`, PDF, "plan.pdf")).json.data
+      .fileSourceId;
+    const acmePost = await s.call(
+      "POST",
+      `/api/portal/projects/${s.id}/comments`,
+      { body: "Our door code is in the brief." },
+      s.acme,
+    );
+    expect(acmePost.status, JSON.stringify(acmePost.json)).toBe(200);
+    const acmePostId = acmePost.json.data[0].id;
+    await s.call("POST", `/api/projects/${s.id}/comments`, { body: "Thanks, noted." });
+
+    const moved = await s.call("PUT", `/api/resources/projects/${s.id}`, {
+      clientSourceId: "c-globex",
+    });
+    expect(moved.status, JSON.stringify(moved.json)).toBe(200);
+    expect(moved.json.data.clientAccess).toBe(false);
+    for (const cookie of [s.acme, s.globex])
+      expect(
+        (await s.call("GET", `/api/portal/projects/${s.id}/comments`, undefined, cookie)).status,
+      ).toBe(404);
+
+    // Staff invite the new client again: Globex sees the project, but not Acme's posts or uploads.
+    expect(
+      (await s.call("PUT", `/api/resources/projects/${s.id}`, { clientAccess: true })).status,
+    ).toBe(200);
+    const thread = await s.call(
+      "GET",
+      `/api/portal/projects/${s.id}/comments`,
+      undefined,
+      s.globex,
+    );
+    expect(thread.status).toBe(200);
+    expect(thread.json.data).toEqual([]);
+    const docs = await s.call("GET", "/api/portal/documents", undefined, s.globex);
+    const project = docs.json.data.projects.find((p: { id: string }) => p.id === s.id);
+    expect(project.files.map((f: { fileSourceId: string }) => f.fileSourceId)).toEqual([teamFile]);
+    const filePath = (id: string) => `/api/portal/projects/${s.id}/files/${encodeURIComponent(id)}`;
+    expect((await s.call("GET", filePath(clientFile), undefined, s.globex)).status).toBe(404);
+    expect((await s.call("GET", filePath(teamFile), undefined, s.globex)).status).toBe(200);
+    // Nor reply under a post they can't see.
+    expect(
+      (
+        await s.call(
+          "POST",
+          `/api/portal/projects/${s.id}/comments`,
+          { body: "Hello", parentSourceId: acmePostId },
+          s.globex,
+        )
+      ).status,
+    ).toBe(400);
+    // Their own posts, and the team's from now on, they see.
+    await s.call(
+      "POST",
+      `/api/portal/projects/${s.id}/comments`,
+      { body: "Glad to start." },
+      s.globex,
+    );
+    await s.call("POST", `/api/projects/${s.id}/comments`, { body: "Welcome aboard." });
+    const after = await s.call("GET", `/api/portal/projects/${s.id}/comments`, undefined, s.globex);
+    expect(after.json.data.map((c: { body: string }) => c.body)).toEqual([
+      "Glad to start.",
+      "Welcome aboard.",
+    ]);
+    // The team keeps the whole history and every file.
+    const team = await s.call("GET", `/api/projects/${s.id}/comments`);
+    expect(team.json.data).toHaveLength(4);
+    const files = await s.call("GET", `/api/projects/${s.id}/files`);
+    const fileIds = files.json.data.map((f: { fileSourceId: string }) => f.fileSourceId);
+    expect(fileIds).toHaveLength(2);
+    expect(fileIds).toEqual(expect.arrayContaining([clientFile, teamFile]));
   });
 });

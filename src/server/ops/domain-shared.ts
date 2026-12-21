@@ -61,6 +61,17 @@ export function requirePermission(ctx: OpContext, method: string, path: string):
   if (!check.allowed) throw new OpError(403, check.reason || "Access denied for your role");
 }
 
+/**
+ * Whether the signed-in member could read `path` themselves: aggregates (the dashboard) carry a
+ * figure only when the member's modules open its source, so they never show what those routes
+ * refuse. No session (the app's own background work) reads everything.
+ */
+export function mayRead(ctx: OpContext, path: string): boolean {
+  const perms = ctx.session?.member.permissions;
+  if (!perms) return true;
+  return checkApiEndpointPermission("GET", path, perms).allowed;
+}
+
 /** HTTP status carried by a repository error (404/409), else 400. */
 function clientErrorStatus(err: unknown): 400 | 404 | 409 {
   const status = (err as { status?: unknown } | null)?.status;

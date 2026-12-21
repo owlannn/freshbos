@@ -102,12 +102,14 @@ function books(app: App, currency: string, asOf = "2026-12-31") {
     end: "2025-12-31",
     currency,
   });
-  const taxColumn = (cell: number) =>
-    Object.fromEntries(
+  const taxColumn = (key: string) => {
+    const cell = tax.columns.findIndex((c) => c.key === key) - 1;
+    return Object.fromEntries(
       tax.rows
         .filter((r) => /^(GST|PST|QST)/.test(r.label))
         .map((r) => [r.label.split(/[ :]/)[0]!, cents(r.cells[cell])]),
     );
+  };
   return {
     debits: card(tb, "Total Debits"),
     credits: card(tb, "Total Credits"),
@@ -121,8 +123,8 @@ function books(app: App, currency: string, asOf = "2026-12-31") {
     clientCredits: row(bs, "Client Credits"),
     retained: row(bs, "Retained Earnings"),
     profit2025: card(pl, "Net Profit"),
-    taxCollected: taxColumn(2),
-    taxPaid: taxColumn(3),
+    taxCollected: taxColumn("taxesBilled"),
+    taxPaid: taxColumn("taxesPaid"),
   };
 }
 

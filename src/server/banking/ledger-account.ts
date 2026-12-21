@@ -6,7 +6,8 @@
  */
 import { eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { bankConnections } from "../../db/schema";
+import { bankConnections, journalEntrySubAccounts } from "../../db/schema";
+import { accountUsage } from "../repositories/chart-account-usage";
 
 import {
   loadChart,
@@ -101,4 +102,46 @@ export function createBankLedgerAccount(db: DatabaseClient, connectionSourceId: 
       .run();
     return getResource(db, "bankConnections", connectionSourceId);
   });
+}
+
+/**
+ * A new bank account or card gets its own ledger account straight away, as in FreshBooks (#832):
+ * a bank account under Cash, a card or loan under a liability. It isn't done when that can't be
+ * (no Cash account, say): the account then posts to Cash, and "Add an account for it" stays.
+ */
+export function giveNewBankAccountLedgerAccount(db: DatabaseClient, connectionSourceId: string) {
+  try {
+    createBankLedgerAccount(db, connectionSourceId);
+  } catch (err) {
+    if (!(err instanceof Error && "status" in err)) throw err;
+  }
+}
+
+/**
+ * The sub-account a bank account was given, when nothing but that bank account uses it (no journal
+ * lines, no locked period): it can then make way for one of another kind when a bank account turns
+ * out to be a card, or the other way round. Null when it can't.
+ */
+export function replaceableBankLedgerAccount(
+  db: DatabaseClient,
+  connectionSourceId: string,
+  accountSourceId: string | null,
+): string | null {
+  if (!accountSourceId?.startsWith(SUB_ACCOUNT_PREFIX)) return null;
+  const subSourceId = accountSourceId.slice(SUB_ACCOUNT_PREFIX.length);
+  const usage = accountUsage(db, subSourceId, "sub");
+  const others = db
+    .select({ sourceId: bankConnections.sourceId })
+    .from(bankConnections)
+    .where(eq(bankConnections.accountSourceId, accountSourceId))
+    .all()
+    .filter((c) => c.sourceId !== connectionSourceId);
+  if (usage.journalLines > 0 || usage.lockedMappings > 0 || others.length > 0) return null;
+  if (usage.mappedBy.length > 1) return null;
+  return subSourceId;
+}
+
+/** Removes a sub-account replaceableBankLedgerAccount found unused. */
+export function removeBankLedgerAccount(db: DatabaseClient, subSourceId: string) {
+  db.delete(journalEntrySubAccounts).where(eq(journalEntrySubAccounts.sourceId, subSourceId)).run();
 }

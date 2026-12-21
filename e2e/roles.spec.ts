@@ -1,12 +1,12 @@
 import type { Browser, Page } from "@playwright/test";
-import { api, create, createClient, createInvoice, expect, test } from "./helpers";
+import { OWNER, api, create, createClient, createInvoice, expect, test, uniq } from "./helpers";
 
 /** Invites a team member (as the owner), accepts the invite in a fresh browser and signs them in. */
-async function signInAs(owner: Page, browser: Browser, role: "employee" | "accountant") {
+async function signInAs(owner: Page, browser: Browser, role: "employee" | "accountant" | "admin") {
   const email = `${role}-${Math.random().toString(36).slice(2, 10)}@example.com`;
   const password = `e2e-${role}-password-1`;
   const invite = await api(owner, "POST", "/api/team-members", {
-    firstName: role === "employee" ? "Emma" : "Alex",
+    firstName: role === "employee" ? "Emma" : role === "admin" ? "Ada" : "Alex",
     lastName: "Member",
     email,
     role,
@@ -29,7 +29,7 @@ async function signInAs(owner: Page, browser: Browser, role: "employee" | "accou
     await page.getByRole("button", { name: "Sign in" }).click();
   }
   await expect(menu).toBeVisible();
-  return { page, context };
+  return { page, context, email, password };
 }
 
 test("an employee can't see or use invoices, reports or settings", async ({ page, browser }) => {
@@ -111,5 +111,61 @@ test("an accountant sees the books but can't manage clients, the team or setting
     { financialLockDate: "" },
     { expectStatus: 403 },
   );
+  await context.close();
+});
+
+test("someone signing in on a tab whose session ended doesn't see the last person's records", async ({
+  page,
+  browser,
+}) => {
+  const vendor = uniq("Owner only vendor");
+  await create(page, "expenses", { vendor, amount: 123 });
+  const employee = await signInAs(page, browser, "employee");
+  await employee.context.close();
+
+  // The owner in a session of their own (ending it leaves the other tests' session alone).
+  const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  const tab = await context.newPage();
+  await api(tab, "POST", "/api/auth/login", { identifier: OWNER.email, password: OWNER.password });
+  await tab.goto("/expenses");
+  await expect(tab.getByText(vendor).first()).toBeVisible();
+
+  // Their session ends without this tab's Sign out (it expired, or was revoked elsewhere).
+  await api(tab, "POST", "/api/auth/logout");
+  const nav = tab.getByRole("navigation", { name: "Main" });
+  await nav.getByRole("link", { name: "Clients" }).click();
+  await tab.getByLabel("Email or username").fill(employee.email);
+  await tab.getByLabel("Password").fill(employee.password);
+  await tab.getByRole("button", { name: "Sign in" }).click();
+  await expect(tab.getByRole("button", { name: "Account menu" })).toBeVisible();
+  await nav.getByRole("link", { name: "Expenses" }).click();
+  await expect(tab.getByRole("heading", { name: "All Expenses" })).toBeVisible();
+  await expect(tab.getByText(vendor)).toHaveCount(0);
+  await context.close();
+});
+
+test("an admin sees email sending fields disabled and can still save reply-to and signature", async ({
+  page,
+  browser,
+}) => {
+  const { page: admin, context } = await signInAs(page, browser, "admin");
+  await admin.goto("/settings/emails");
+  await expect(admin.getByRole("heading", { name: "Email Customization" })).toBeVisible();
+  await expect(
+    admin.getByText("Only an owner can change how this business sends email"),
+  ).toBeVisible();
+
+  await expect(admin.getByRole("button", { name: /^Provider/ })).toBeDisabled();
+  await expect(admin.getByLabel("From Email Address")).toBeDisabled();
+
+  const replyTo = admin.getByLabel("Reply-To Email Address");
+  const signature = admin.getByLabel(/Email Signature/);
+  await expect(replyTo).toBeEnabled();
+  await expect(signature).toBeEnabled();
+
+  await replyTo.fill("support@example.com");
+  await admin.getByRole("button", { name: "Save Changes" }).click();
+  await expect(admin.getByText("Email Customization saved")).toBeVisible();
+
   await context.close();
 });

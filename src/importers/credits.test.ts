@@ -81,3 +81,22 @@ describe("importing FreshBooks overpayment credits", () => {
     expect(JSON.parse(row.raw).overpayment_invoice_source_id).toBeUndefined();
   });
 });
+
+describe("importing a credit's remaining amount", () => {
+  // Intl reports no decimals for HUF and IQD; invoices keep 2 and 3 (src/shared/currencies.ts).
+  it.each([
+    ["HUF", "1000.40", "0.10", "1000.30"],
+    ["IQD", "1000.400", "0.100", "1000.300"],
+  ])("keeps the decimals invoices keep in %s", (code, amount, paid, remaining) => {
+    const c = ctx();
+    importDomainRecord(c, "creditNotes", {
+      ...credit,
+      credit_type: "Goodwill",
+      amount: { amount, code },
+      paid: { amount: paid, code },
+    });
+    expect(
+      sqlite!.prepare("SELECT remaining_amount AS r FROM credit_notes WHERE source_id = '7'").get(),
+    ).toEqual({ r: remaining });
+  });
+});

@@ -60,6 +60,7 @@ async function paid(currency: string, unitCost: string, chargedStripe: number, t
         payment_intent: "pi_1",
         metadata: {
           freshbos_kind: "invoice",
+          freshbos_business: "primary",
           invoice_source_id: String(inv.sourceId),
           ...(tip ? { tip_amount: tip } : {}),
         },

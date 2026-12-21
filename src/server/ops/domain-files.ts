@@ -20,7 +20,7 @@ import {
   linkFileToEntity,
 } from "../repositories/files";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
-import { assertClientRefsVisible, assertVisible, scopeOf } from "./record-scope";
+import { assertClientRefsVisible, assertVisible, canSeeClient, scopeOf } from "./record-scope";
 import { canSeeProject, ownsExpense } from "../services/record-scope";
 import { asClientError, PathId, stringOrNull } from "./domain-shared";
 import { deleteDocumentLogoCopy } from "../services/document-logo";
@@ -154,13 +154,26 @@ function linksAllowed(ctx: OpContext, links: LinkRef[], access: FileAccess): boo
     } else if (link.entityType === "bill") {
       const path = `/api/bills/${encodeURIComponent(link.entitySourceId)}/files`;
       if (!checkApiEndpointPermission(ACCESS_METHOD[access], path, perms).allowed) return false;
+    } else if (link.entityType === "agreement" || link.entityType === "agreement_template") {
+      // An image in an agreement's (or template's) text: the permission to open the agreement.
+      if (!checkApiEndpointPermission(ACCESS_METHOD[access], "/api/agreements", perms).allowed)
+        return false;
+      if (link.entityType === "agreement") {
+        const row = ctx.sqlite
+          .prepare("SELECT client_source_id FROM agreements WHERE source_id = ?")
+          .get(link.entitySourceId) as { client_source_id: string | null } | undefined;
+        if (!row || !canSeeClient(ctx, row.client_source_id)) return false;
+      }
     } else if (link.entityType === "business" || link.entityType === "logo") {
       // The business profile and its logo: anyone on the team reads them (the logo is on every
       // document); only those who may change Settings (owners and admins) attach or change them.
       if (access !== "read" && !mayChangeBusinessProfile(ctx)) return false;
     } else if (link.entityType === "client") {
-      // A client's files: members who see only the clients they work with (employees) read the
+      // A client's files: the Clients permission, as for the client itself (reading also opens
+      // through Invoices, as the client record does). Then members who see only the clients they work with (employees) read the
       // files of those clients, and change none (their clients are read-only to them).
+      const path = `/api/clients/${encodeURIComponent(link.entitySourceId)}`;
+      if (!checkApiEndpointPermission(ACCESS_METHOD[access], path, perms).allowed) return false;
       projectScope ??= scopeOf(ctx);
       if (projectScope.clients === "related") {
         if (access !== "read") return false;
@@ -183,7 +196,7 @@ function linksAllowed(ctx: OpContext, links: LinkRef[], access: FileAccess): boo
       }
       if (!ownedExpense(link.entitySourceId)) return false;
     }
-    // Client Access: files of a hidden client's invoice, estimate, expense or client record.
+    // Client Access: files of a hidden client's invoice, estimate, expense, project or client record.
     const parentKey =
       link.entityType === "invoice"
         ? "invoiceSourceId"
@@ -193,7 +206,9 @@ function linksAllowed(ctx: OpContext, links: LinkRef[], access: FileAccess): boo
             ? "expenseSourceId"
             : link.entityType === "client"
               ? "clientSourceId"
-              : null;
+              : link.entityType === "project"
+                ? "projectSourceId"
+                : null;
     if (parentKey) {
       try {
         assertClientRefsVisible(ctx, { [parentKey]: link.entitySourceId });
@@ -287,6 +302,12 @@ export function assertFileAllowed(ctx: OpContext, fileSourceId: string, access: 
     if (row && !unlinkedAllowed(ctx, rawJsonOf(row.raw_json), access, false))
       throw new OpError(404, "File not found");
   }
+}
+
+/** A receipt picked by id (receiptFileSourceId) is linked like POST /api/files/:id/link: the member must be able to open it. */
+export function assertReceiptAllowed(ctx: OpContext, body: Record<string, unknown>): void {
+  const id = body.receiptFileSourceId;
+  if (id != null && id !== "") assertFileAllowed(ctx, String(id), "read");
 }
 
 export const ListFilesInput = z.object({

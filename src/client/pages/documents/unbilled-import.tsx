@@ -8,6 +8,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Modal } from "../../components/form-bits";
 import type { PaperLineItem } from "../../components/kit/PaperDocument";
 import { money } from "../../lib/format";
+import { shownQty } from "../../../shared/money";
 import { useToday } from "../../lib/business";
 import { runGenerateInvoice } from "../ops/projects";
 import { ReviewFields, reviewProjects } from "../ops/generate-invoice-modal";
@@ -137,7 +138,7 @@ function UnbilledImportModal({
         {c.kind === "time" && c.line.rateSource !== "flat" ? (
           <span className="muted">
             {" "}
-            ({c.line.qty} h × {money(c.line.unitCost, currencyCode)})
+            ({shownQty(c.line.qty)} h × {money(c.line.unitCost, currencyCode)})
           </span>
         ) : null}
       </span>
@@ -181,13 +182,13 @@ function UnbilledImportModal({
         idPrefix="unbilled"
       />
       {reviewProblem ? (
-        <p className="error" role="alert">
+        <p className="field-error" role="alert">
           {reviewProblem}
         </p>
       ) : query.isLoading ? (
         <p className="muted">Looking for unbilled time and expenses…</p>
       ) : error ? (
-        <p className="error" role="alert">
+        <p className="field-error" role="alert">
           {error}
         </p>
       ) : candidates.length === 0 ? (

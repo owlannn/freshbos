@@ -36,7 +36,7 @@ import { businessToday, loadReportBusinessInfo } from "../repositories/business-
 import { isDateLocked } from "../repositories/lock-date";
 import { addLockedSkip } from "./locked-skips";
 import type { LockedSkip } from "./locked-skips";
-import { createTypedResource, withStoredAmounts } from "../repositories/resources";
+import { createTypedResource, inTransaction, withStoredAmounts } from "../repositories/resources";
 import type { ResourceActor } from "../repositories/resources";
 import {
   claimRun,
@@ -111,10 +111,10 @@ export function recurringExpensesPendingAt(db: DatabaseClient, now = Date.now())
 
 /**
  * Where a template the owner paused picks up when it's resumed: the first schedule date on or after
- * `today`, so the dates that fell due while it was paused aren't back-filled (FreshBooks resumes from
- * the next date). Null when the next date isn't in the past, or the schedule ends before today.
+ * `today`, so the dates that fell due while it was paused aren't back-filled. The caller checks the
+ * end date, which may change in the same edit.
  */
-export function resumeNextDate(r: Schedule, today: string): string | null {
+export function resumeNextDate(r: Schedule, today: string) {
   if (!r.nextDate || r.nextDate >= today || !parseFrequency(r.frequency)) return null;
   const anchorDay = scheduleAnchorDay(r);
   let next: string | null = r.nextDate;
@@ -122,7 +122,7 @@ export function resumeNextDate(r: Schedule, today: string): string | null {
   for (let i = 0; next && next < today && i < 40_000; i++) {
     next = nextIssueDate(next, r.frequency, anchorDay);
   }
-  return next;
+  return next ? { nextDate: next, anchorDay } : null;
 }
 
 /** The member each expense is logged as: the template's owner. */
@@ -295,13 +295,17 @@ export function stopRecurringExpensesOf(
     .where(inJsonArray(recurringExpenses.staffSourceId, ids))
     .all()
     .map((r) => r.sourceId);
-  if (!removed.length) return [];
-  deps.db.delete(recurringExpenses).where(inJsonArray(recurringExpenses.sourceId, removed)).run();
-  deps.db
-    .delete(recurringExpenseRuns)
-    .where(inJsonArray(recurringExpenseRuns.profileSourceId, removed))
-    .run();
+  if (removed.length) deleteRecurringExpenses(deps.db, removed);
   return removed;
+}
+
+export function deleteRecurringExpenses(db: DatabaseClient, ids: string[]): void {
+  inTransaction(db, () => {
+    db.delete(recurringExpenses).where(inJsonArray(recurringExpenses.sourceId, ids)).run();
+    db.delete(recurringExpenseRuns)
+      .where(inJsonArray(recurringExpenseRuns.profileSourceId, ids))
+      .run();
+  });
 }
 
 /**

@@ -31,6 +31,7 @@ import * as paymentRefunds from "./payment-refunds";
 import * as paymentThankYou from "./payment-thank-you";
 import * as savedCards from "./saved-cards";
 import * as taxPayments from "./domain-tax-payments";
+import * as timer from "./domain-timer";
 import * as virtualTerminal from "./virtual-terminal";
 
 export const domainOps = {
@@ -49,6 +50,9 @@ export const domainOps = {
   "onlinePayments.listPage": listPages.onlinePaymentsPage,
   "expenses.listPage": listPages.expensesPage,
   "timeEntries.listPage": listPages.timeEntriesPage,
+  "timer.get": timer.get,
+  "timer.save": timer.save,
+  "timer.clear": timer.clear,
   "estimates.listPage": documentListPages.estimatesPage,
   "estimates.recent": documentListPages.estimatesRecent,
   "estimates.nextNumber": documentNumbers.nextEstimateNumber,
@@ -66,6 +70,7 @@ export const domainOps = {
   "dashboard.resetLayout": dashboardLayout.resetDashboardLayout,
   "dashboard.revenueExpenses": dashboardRevenueExpenses.dashboardRevenueExpenses,
   "reports.run": reporting.report,
+  "reports.send": reporting.sendReport,
   "documents.invoice": reporting.invoiceDocument,
   "documents.invoicesPrint": reporting.invoicesPrintDocument,
   "documents.estimate": reporting.estimateDocument,
@@ -92,6 +97,7 @@ export const domainOps = {
   "emails.send": activity.sendEmailOp,
   "notifications.list": activity.listNotifications,
   "notifications.markRead": activity.markRead,
+  "notifications.setRead": activity.setNotificationRead,
   "notifications.markSeen": activity.markSeen,
   "notifications.preferences": activity.getPreferences,
   "notifications.updatePreferences": activity.updatePreferences,

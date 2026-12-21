@@ -219,7 +219,7 @@ function BankExpenseForm({
             style={{
               gridColumn: "1 / -1",
               fontSize: 12.5,
-              background: "#f8fafc",
+              background: "var(--surface-subtle)",
               border: "1px solid var(--border)",
               borderRadius: 6,
               padding: "8px 10px",
@@ -322,12 +322,22 @@ function BankExpenseForm({
             ) : null}
           </>
         ) : null}
+        <Field label="Personal expense" full>
+          <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13 }}>
+            <input
+              type="checkbox"
+              checked={v.isPersonal}
+              onChange={(e) => set("isPersonal", e.target.checked)}
+            />
+            Personal expense (excluded from Profit &amp; Loss and Dashboard Spending)
+          </label>
+        </Field>
         <Field label="Notes" full>
           <input className="input" value={v.notes} onChange={(e) => set("notes", e.target.value)} />
         </Field>
       </div>
       {error ? (
-        <div role="alert" style={{ color: "var(--danger, #b91c1c)", fontSize: 13 }}>
+        <div role="alert" style={{ color: "var(--danger)", fontSize: 13 }}>
           {error}
         </div>
       ) : null}

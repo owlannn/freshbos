@@ -61,7 +61,7 @@ describe("audit log details", () => {
       (await app.request("PUT", `/api/resources/invoices/${id}`, { notes: "Net 30, please" }))
         .status,
     ).toBe(200);
-    const details = auditRows().find((r) => r[0] === "invoices.update")?.[3] ?? "";
+    const details = auditRows().find((r) => r[5] === "invoices.update")?.[4] ?? "";
     expect(details).toContain('Notes: "Thanks for your business" → "Net 30, please"');
   });
 
@@ -85,14 +85,14 @@ describe("audit log details", () => {
     await app.request("PUT", "/api/settings/time-tracking", { roundTo: "15" });
 
     const rows = auditRows();
-    const detail = (type: string) => rows.find((r) => r[0] === type)?.[3] ?? "";
+    const detail = (type: string) => rows.find((r) => r[5] === type)?.[4] ?? "";
     expect(detail("clients.update")).toContain("Email: old@example.com → jane@example.com");
     expect(detail("team_members.update")).toContain("Role: manager → accountant");
     expect(detail("team_members.update")).toContain(
       "Client access: All clients → Only specific clients (1)",
     );
     expect(detail("settings.time-tracking.update")).toContain("→ 15");
-    for (const r of rows) expect(r[3]).not.toMatch(/^\{"/);
+    for (const r of rows) expect(r[4]).not.toMatch(/^\{"/);
   });
 
   it("marks changes made with an API token or over MCP", async () => {
@@ -116,8 +116,8 @@ describe("audit log details", () => {
       { ...auth, Accept: "application/json, text/event-stream" },
     );
     expect(mcp.status).toBe(200);
-    const creates = auditRows().filter((r) => r[0] === "clients.create");
-    const actors = creates.map((r) => r[2]);
+    const creates = auditRows().filter((r) => r[5] === "clients.create");
+    const actors = creates.map((r) => r[3]);
     expect(actors).toContain('Jane Doe (via API token "Assistant")');
     expect(actors).toContain('Jane Doe (via MCP, API token "Assistant")');
   });

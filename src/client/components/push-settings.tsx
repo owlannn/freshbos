@@ -114,7 +114,8 @@ export function PushSettings() {
           ? "Get a notification on this phone or computer when you're added to a project or someone posts in one of your projects. Payment and client notifications go to owners and admins."
           : w(
               "Get a notification on your phone or computer when a client pays, an automatic charge fails, an estimate is accepted, a recurring invoice goes out or a client comments. Choose which in Settings → Notifications (your own switches).",
-            )}
+            )}{" "}
+        Signing out turns off push notifications on that device.
       </p>
       {error ? (
         <div className="auth-error" role="alert">

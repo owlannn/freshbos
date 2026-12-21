@@ -5,7 +5,7 @@
  * (src/server/ops/client-portal-saved-pay.ts); a bank that wants the cardholder to confirm sends the
  * client to Stripe Checkout instead.
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Translate } from "../../../shared/document-i18n";
 import { clientPayError, publicGet, publicPost } from "./portal-data";
 
@@ -44,6 +44,49 @@ export function useSavedMethod(enabled: boolean, token?: string, version = 0): S
     };
   }, [enabled, token, version]);
   return method;
+}
+
+/**
+ * Back from Stripe Checkout or PayPal with the browser's Back button, the page can come back from the
+ * back/forward cache as it was left ("Opening secure checkout…", disabled): `reset` puts it right
+ * (#701).
+ */
+function useResetOnBack(reset: () => void) {
+  const latest = useRef(reset);
+  useEffect(() => {
+    latest.current = reset;
+  }, [reset]);
+  useEffect(() => {
+    const onShow = (event: PageTransitionEvent) => {
+      if (event.persisted) latest.current();
+    };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, []);
+}
+
+/** A saved payment and Checkout compete for the same balance, even before React paints. */
+export function usePaymentAction() {
+  const inFlight = useRef(false);
+  const [pending, setPending] = useState<"saved" | "checkout" | null>(null);
+
+  const begin = (action: "saved" | "checkout") => {
+    if (inFlight.current) return false;
+    inFlight.current = true;
+    setPending(action);
+    return true;
+  };
+  const finish = () => {
+    inFlight.current = false;
+    setPending(null);
+  };
+
+  // A successful redirect stays pending until Back restores the page from the browser cache.
+  useResetOnBack(() => {
+    if (pending === "checkout") finish();
+  });
+
+  return { pending, begin, finish };
 }
 
 export type SavedPayOutcome =

@@ -17,20 +17,6 @@ export type MoneyInput = string | number | bigint | null | undefined;
 
 const DECIMAL_RE = /^([+-])?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i;
 
-/** Minor-unit exponent for an ISO 4217 currency (JPY → 0, KWD → 3, default 2). */
-export function currencyDecimals(currencyCode?: string | null): number {
-  if (!currencyCode) return 2;
-  try {
-    const digits = new Intl.NumberFormat("en", {
-      style: "currency",
-      currency: currencyCode,
-    }).resolvedOptions().maximumFractionDigits;
-    return typeof digits === "number" ? digits : 2;
-  } catch {
-    return 2;
-  }
-}
-
 /**
  * The decimals Freshbos keeps for an amount in a currency, from the one currency table
  * (src/shared/currencies.ts): 0 for whole-unit currencies (JPY, UGX, and MGA, which Stripe charges in
@@ -160,6 +146,8 @@ export function parseScaled(value: MoneyInput, decimals = 2): bigint | null {
   const [, sign, intPart = "", fracPart = "", expPart] = match;
   if (!intPart && !fracPart) return null;
   const exponent = expPart ? Number(expPart) : 0;
+  // Every finite number's own exponent (5e-324 to 1.8e308) fits; "1e99999999" would take seconds.
+  if (Math.abs(exponent) > 324) return null;
   const digits = BigInt(`${intPart}${fracPart}` || "0");
   // digits × 10^(exponent - fracPart.length) × 10^decimals
   const scale = exponent - fracPart.length + decimals;
@@ -256,6 +244,15 @@ export function lineTaxesMinor(
 export const UNIT_COST_DECIMALS = 4;
 /** Precision used for quantities when computing a line amount. */
 export const QTY_DECIMALS = 6;
+
+/**
+ * A quantity as shown, to at most four decimals like FreshBooks: a minute's 0.016667 h is 0.0167.
+ * Only for display: a line priced from it would be off (0.0167 h × $150 is $2.51, not $2.50). One
+ * too small for four decimals is shown whole rather than as 0.
+ */
+export function shownQty(qty: number): number {
+  return parseMinor(qty, 4) / 10_000 || qty;
+}
 
 /**
  * Hourly billable rates (team members, projects, services and the Generate Invoice override) are

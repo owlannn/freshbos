@@ -67,7 +67,12 @@ async function setup() {
     amount_total: 11000,
     currency: "usd",
     payment_intent: "pi_1",
-    metadata: { freshbos_kind: "invoice", invoice_source_id: invoiceSourceId, tip_amount: "10.00" },
+    metadata: {
+      freshbos_kind: "invoice",
+      freshbos_business: "primary",
+      invoice_source_id: invoiceSourceId,
+      tip_amount: "10.00",
+    },
   });
   expect(paid.status, JSON.stringify(paid.json)).toBe(200);
   const payment = () =>

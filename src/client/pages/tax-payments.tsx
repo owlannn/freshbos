@@ -6,7 +6,13 @@ import { useMemo, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Edit2, Plus, Trash2 } from "lucide-react";
-import { apiGet, apiSend, errorMessage, useResourceList } from "../lib/api";
+import {
+  apiGet,
+  apiSend,
+  errorMessage,
+  invalidateFinancialViews,
+  useResourceList,
+} from "../lib/api";
 import type { GenericRow } from "../lib/api";
 import { EmptyState, Loading, PageHeader } from "../components/ui";
 import { Field, Modal } from "../components/form-bits";
@@ -25,6 +31,8 @@ type TaxPayment = {
   currencyCode: string;
   periodStart: string | null;
   periodEnd: string | null;
+  /** The filing due date, for information (#970). */
+  dueDate?: string | null;
   reference: string | null;
   notes: string | null;
   matched: boolean;
@@ -49,11 +57,15 @@ export function TaxPaymentsPage() {
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: QUERY_KEY });
-    void qc.invalidateQueries({ queryKey: ["report"] });
+    void invalidateFinancialViews(qc);
   };
 
   const remove = async (p: TaxPayment) => {
-    if (!window.confirm(`Delete this ${p.taxName} payment of ${money(p.amount, p.currencyCode)}?`))
+    if (
+      !window.confirm(
+        `Delete this ${p.taxName} payment of ${money(p.amount, p.currencyCode)}? This cannot be undone.`,
+      )
+    )
       return;
     try {
       await apiSend(`/api/tax-payments/${encodeURIComponent(p.sourceId)}`, "DELETE");
@@ -202,6 +214,7 @@ function TaxPaymentModal({
   const [currency, setCurrency] = useState(payment?.currencyCode ?? profile.currency);
   const [periodStart, setPeriodStart] = useState(payment?.periodStart ?? "");
   const [periodEnd, setPeriodEnd] = useState(payment?.periodEnd ?? "");
+  const [dueDate, setDueDate] = useState(payment?.dueDate ?? "");
   const [reference, setReference] = useState(payment?.reference ?? "");
   const [notes, setNotes] = useState(payment?.notes ?? "");
   const [busy, setBusy] = useState(false);
@@ -234,6 +247,7 @@ function TaxPaymentModal({
         currencyCode: currency,
         periodStart: periodStart || null,
         periodEnd: periodEnd || null,
+        dueDate: dueDate || null,
         reference: reference || null,
         notes: notes || null,
       };
@@ -312,6 +326,9 @@ function TaxPaymentModal({
           hint="The filing period this pays for, kept for your records. Reports count the payment on its date, so a closed period stays as it was."
         >
           <DatePicker value={periodEnd} onChange={(v) => setPeriodEnd(v)} />
+        </Field>
+        <Field label="Due date" hint="When the return and payment were due, kept for your records.">
+          <DatePicker value={dueDate} onChange={(v) => setDueDate(v)} />
         </Field>
         <Field label="Reference">
           <input

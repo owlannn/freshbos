@@ -1,6 +1,6 @@
 import { moneyDecimals } from "../../shared/money";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { Check, ChevronDown, Upload } from "lucide-react";
 import { defaultCurrency, defaultLocale } from "../lib/format";
 import { DecimalInput } from "./decimal-input";
@@ -18,7 +18,13 @@ export function useOutside(open: boolean, close: () => void) {
   return ref;
 }
 
-export type Option = { value: string; label: string; group?: string; sublabel?: string };
+export type Option = {
+  value: string;
+  label: string;
+  group?: string;
+  sublabel?: string;
+  id?: string;
+};
 
 /**
  * Keyboard support shared by Select and Combobox (WAI-ARIA listbox pattern):
@@ -125,12 +131,14 @@ export function Select({
   onChange,
   placeholder = "Select…",
   searchable,
+  disabled,
 }: {
   value: string;
   options: Option[];
   onChange: (v: string) => void;
   placeholder?: string;
   searchable?: boolean;
+  disabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
@@ -176,7 +184,7 @@ export function Select({
   }, [open, searchable, kb.listRef]);
 
   return (
-    <div className="ctl" ref={ref} onKeyDown={kb.onKeyDown}>
+    <div className="ctl" ref={ref} onKeyDown={disabled ? undefined : kb.onKeyDown}>
       <button
         type="button"
         ref={kb.triggerRef}
@@ -184,7 +192,10 @@ export function Select({
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
-        onClick={() => setOpen(!open)}
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) setOpen(!open);
+        }}
       >
         <span className={`val ${selected ? "" : "placeholder"}`}>
           {selected ? selected.label : placeholder}
@@ -364,6 +375,231 @@ export function Combobox({
               </div>
             )}
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------- FreeTextCombobox (editable type-ahead) ----------------
+export function filterFreeTextOptions(options: Option[], query: string, filtering: boolean) {
+  const s = filtering ? query.trim().toLowerCase() : "";
+  if (!s) return options;
+  return options.filter(
+    (o) =>
+      o.label.toLowerCase().includes(s) ||
+      o.value.toLowerCase().includes(s) ||
+      o.sublabel?.toLowerCase().includes(s),
+  );
+}
+
+export function handleFreeTextKey<T>(
+  e: {
+    key: string;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean };
+    preventDefault: () => void;
+    stopPropagation: () => void;
+  },
+  s: {
+    open: boolean;
+    active: number;
+    items: T[];
+    selectedIndex: number;
+    setOpen: (v: boolean) => void;
+    setActive: (v: number) => void;
+    onPick: (item: T) => void;
+  },
+) {
+  if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+  const n = s.items.length;
+  if (!s.open) {
+    if (n === 0 || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+    e.preventDefault();
+    s.setOpen(true);
+    s.setActive(e.key === "ArrowUp" ? n - 1 : s.selectedIndex >= 0 ? s.selectedIndex : 0);
+    return;
+  }
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    s.setActive(s.active < 0 ? 0 : Math.min(n - 1, s.active + 1));
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    s.setActive(s.active < 0 ? n - 1 : s.active === 0 ? -1 : s.active - 1);
+  } else if ((e.key === "Home" || e.key === "End") && s.active >= 0) {
+    e.preventDefault();
+    s.setActive(e.key === "Home" ? 0 : n - 1);
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    s.setOpen(false);
+    s.setActive(-1);
+    if (s.active >= 0 && s.items[s.active] !== undefined) s.onPick(s.items[s.active]);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    s.setOpen(false);
+    s.setActive(-1);
+  } else if (e.key === "Tab") {
+    s.setOpen(false);
+    s.setActive(-1);
+  }
+}
+
+export function FreeTextCombobox(props: {
+  value: string;
+  options: Option[];
+  onChange: (v: string) => void;
+  onPick?: (option: Option) => void;
+  selectedId?: string;
+  placeholder?: string;
+  id?: string;
+  ariaLabel?: string;
+  style?: CSSProperties;
+  inputStyle?: CSSProperties;
+  autoFocus?: boolean;
+}) {
+  const { value, options, onChange, onPick, selectedId, ariaLabel } = props;
+  const [open, setOpen] = useState(false);
+  const [filtering, setFiltering] = useState(false);
+  const [active, setActive] = useState(-1);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const listId = useListboxId();
+  const close = () => {
+    setOpen(false);
+    setFiltering(false);
+  };
+  const ref = useOutside(open, close);
+
+  const filtered = useMemo(
+    () => filterFreeTextOptions(options, value, filtering),
+    [options, value, filtering],
+  );
+  const showList = open && filtered.length > 0;
+  const trimmed = value.trim().toLowerCase();
+  const selectedIndex =
+    selectedId !== undefined
+      ? filtered.findIndex((o) => o.id === selectedId)
+      : trimmed
+        ? filtered.findIndex((o) => o.value.trim().toLowerCase() === trimmed)
+        : -1;
+
+  useEffect(() => {
+    if (!showList) setActive(-1);
+    else if (active >= filtered.length) setActive(filtered.length - 1);
+    else if (active >= 0)
+      listRef.current
+        ?.querySelector<HTMLElement>(`[data-idx="${active}"]`)
+        ?.scrollIntoView({ block: "nearest" });
+  }, [showList, active, filtered.length]);
+
+  const pick = (o: Option) => {
+    close();
+    if (onPick) onPick(o);
+    else onChange(o.value);
+    inputRef.current?.focus();
+  };
+
+  return (
+    <div
+      className="ctl"
+      style={props.style}
+      ref={ref}
+      onBlur={(e) => {
+        if (!ref.current?.contains(e.relatedTarget as Node | null)) close();
+      }}
+    >
+      <div className={`ctl-combo ${options.length > 0 ? "has-options" : ""}`}>
+        <input
+          ref={inputRef}
+          id={props.id}
+          type="text"
+          className="input"
+          style={props.inputStyle}
+          value={value}
+          placeholder={props.placeholder}
+          autoComplete="off"
+          autoFocus={props.autoFocus}
+          role="combobox"
+          aria-label={ariaLabel}
+          aria-autocomplete="list"
+          aria-expanded={showList}
+          aria-controls={showList ? listId : undefined}
+          aria-activedescendant={showList && active >= 0 ? `${listId}-${active}` : undefined}
+          onClick={() => {
+            if (options.length === 0 || open) return;
+            setFiltering(
+              Boolean(trimmed) && !options.some((o) => o.value.trim().toLowerCase() === trimmed),
+            );
+            setOpen(true);
+          }}
+          onChange={(e) => {
+            setFiltering(true);
+            setOpen(true);
+            setActive(-1);
+            onChange(e.target.value);
+          }}
+          onKeyDown={(e) =>
+            handleFreeTextKey(e, {
+              open: showList,
+              active,
+              items: filtered,
+              selectedIndex,
+              setOpen,
+              setActive,
+              onPick: pick,
+            })
+          }
+        />
+        {options.length > 0 && (
+          <button
+            type="button"
+            tabIndex={-1}
+            className={`ctl-combo-btn ${showList ? "open" : ""}`}
+            aria-label={showList ? "Hide suggestions" : "Show suggestions"}
+            aria-expanded={showList}
+            aria-controls={showList ? listId : undefined}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              inputRef.current?.focus();
+              if (showList) close();
+              else {
+                setFiltering(false);
+                setOpen(true);
+              }
+            }}
+          >
+            <ChevronDown size={15} className="chev" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      {showList && (
+        <div
+          id={listId}
+          role="listbox"
+          aria-label={ariaLabel ? `${ariaLabel} suggestions` : "Suggestions"}
+          className="ctl-pop"
+          ref={listRef}
+        >
+          {filtered.map((o, idx) => (
+            <div
+              key={o.id ?? `${o.value}\0${idx}`}
+              id={`${listId}-${idx}`}
+              data-idx={idx}
+              role="option"
+              aria-selected={idx === selectedIndex}
+              className={`ctl-opt ${idx === selectedIndex ? "selected" : ""} ${idx === active ? "active" : ""}`}
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => setActive(idx)}
+              onClick={() => pick(o)}
+            >
+              <span className="ctl-opt-text">
+                <span>{o.label}</span>
+                {o.sublabel && <span className="ctl-opt-sub">{o.sublabel}</span>}
+              </span>
+              {idx === selectedIndex && <Check size={15} className="check" aria-hidden="true" />}
+            </div>
+          ))}
         </div>
       )}
     </div>

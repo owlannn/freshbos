@@ -1,8 +1,8 @@
 /**
  * Receipt scanning (FreshBooks parity: "uploading a receipt fills in the merchant, date, total and
- * tax"). Every model call goes to a fake Workers AI binding; no test talks to a real provider.
+ * tax"). Tests use a fake Workers AI binding or stub the provider's HTTP response.
  */
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { ensureDefaultExpenseCategories } from "../repositories/expense-categories";
 import { createTeamMemberRecord } from "../services/auth-service";
 import { writeSettingsSection } from "../settings-store";
@@ -64,7 +64,10 @@ function fakeBinding(opts: { fail?: string; reply?: unknown } = {}) {
   return { calls, markdown };
 }
 
-afterEach(() => configureAiBinding(null));
+afterEach(() => {
+  configureAiBinding(null);
+  vi.unstubAllGlobals();
+});
 
 function app(ai: Record<string, unknown> = {}) {
   const t = createTestApp();
@@ -197,7 +200,7 @@ describe("scanReceipt", () => {
   });
 });
 
-describe("POST /api/expenses/scan-receipt", () => {
+describe("receipt and bill scan endpoints", () => {
   async function owner(ai: Record<string, unknown>) {
     const t = createTestApp();
     expect(
@@ -207,18 +210,122 @@ describe("POST /api/expenses/scan-receipt", () => {
     ensureDefaultExpenseCategories(t.db);
     writeSettingsSection(t.db, "ai", ai);
     const call = opCaller(t);
-    const upload = async () =>
+    const upload = async (bill = false, pdf = false) =>
       (
         await call("POST", "/api/files/upload", "files.upload", {
-          filename: "receipt.png",
-          bytes: PNG,
-          entityType: "expense",
+          filename: pdf ? "scan.pdf" : "scan.png",
+          bytes: pdf ? PDF : PNG,
+          entityType: bill ? "bill" : "expense",
           entitySourceId: null,
-          relation: "receipt",
+          relation: bill ? "attachment" : "receipt",
         })
       ).json.data.sourceId as string;
     return { t, call, upload };
   }
+
+  describe.each(["openai", "gemini", "openrouter"])("%s", (provider) => {
+    it.each([
+      ["receipt", "png"],
+      ["receipt", "pdf"],
+      ["bill", "png"],
+      ["bill", "pdf"],
+    ])("reads a %s (%s) with a 2000-token limit and low reasoning", async (kind, format) => {
+      const bill = kind === "bill";
+      const pdf = format === "pdf";
+      const { t, upload } = await owner({ provider, apiKey: "test-key", receiptScanning: true });
+      const payload = JSON.stringify(
+        bill
+          ? { ...RECEIPT, billNumber: "B-101", dueDate: "2026-12-02" }
+          : { ...RECEIPT, vendor: null },
+      );
+      const sent: Record<string, any>[] = [];
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init);
+        const body = (await request.json()) as Record<string, any>;
+        sent.push(body);
+        const stream = (chunk: unknown, event = "") =>
+          new Response(
+            `${event}data: ${JSON.stringify(chunk)}\n\n${provider === "openrouter" ? "data: [DONE]\n\n" : ""}`,
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        if (provider === "gemini")
+          return stream({
+            candidates: [
+              { content: { role: "model", parts: [{ text: payload }] }, finishReason: "STOP" },
+            ],
+          });
+        if (request.url.endsWith("/responses"))
+          return stream(
+            {
+              type: "response.completed",
+              sequence_number: 1,
+              response: {
+                id: "resp_1",
+                object: "response",
+                status: "completed",
+                model: body.model,
+                created_at: 1800000000,
+                completed_at: 1800000001,
+                error: null,
+                incomplete_details: null,
+                instructions: null,
+                metadata: {},
+                parallel_tool_calls: false,
+                tools: [],
+                tool_choice: "auto",
+                temperature: 1,
+                top_p: 1,
+                frequency_penalty: 0,
+                presence_penalty: 0,
+                output: [
+                  {
+                    type: "message",
+                    id: "msg_1",
+                    status: "completed",
+                    role: "assistant",
+                    content: [{ type: "output_text", text: payload, annotations: [] }],
+                  },
+                ],
+              },
+            },
+            "event: response.completed\n",
+          );
+        return stream({
+          id: "gen-1",
+          object: "chat.completion.chunk",
+          created: 1800000000,
+          model: body.model,
+          choices: [
+            { index: 0, delta: { role: "assistant", content: payload }, finish_reason: "stop" },
+          ],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        });
+      });
+      const path = bill ? "/api/bills/scan" : "/api/expenses/scan-receipt";
+      const res = await t.request("POST", path, { fileSourceId: await upload(bill, pdf) });
+      expect(res.json, JSON.stringify(res.json)).toMatchObject({
+        scanned: true,
+        provider,
+        fields: {
+          total: "54.12",
+          currency: "USD",
+          ...(bill ? { billNumber: "B-101", dueDate: "2026-12-02" } : { date: "2026-11-02" }),
+        },
+      });
+      expect(sent).toHaveLength(1);
+      const [body] = sent;
+      expect(JSON.stringify(body)).toContain(`Extract these fields from the ${kind}`);
+      expect(JSON.stringify(body)).toContain(btoa(String.fromCharCode(...(pdf ? PDF : PNG))));
+      if (provider === "gemini") {
+        expect(body.generationConfig.maxOutputTokens).toBe(2000);
+        expect(body.generationConfig.thinkingConfig).toMatchObject({ thinkingLevel: "LOW" });
+      } else {
+        if (provider === "openai" || pdf) expect(body.max_output_tokens).toBe(2000);
+        else expect(body.max_completion_tokens).toBe(2000);
+        expect(body.reasoning).toEqual({ effort: "low" });
+      }
+    });
+  });
 
   it("returns the fields and a category to prefill the new expense, and saves nothing", async () => {
     fakeBinding();

@@ -8,6 +8,8 @@ import {
   sortTablesForRestore,
 } from "../scripts/lib/backup-file";
 import type { ParsedBackup, Row } from "../scripts/lib/backup-file";
+import path from "node:path";
+import { fileDestination } from "../scripts/lib/backup-download";
 import { appTables, exportTablePage, listExportTables, MAX_SQL_STATEMENT_BYTES } from "./ops/admin";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "./test-utils";
 
@@ -395,6 +397,18 @@ describe("backup export and restore", () => {
     });
   });
 
+  it("leaves the sign-in secret out of the backup", async () => {
+    const t = app();
+    await setUp(t);
+    // An install from before the directory keeps the secret it handed over to it.
+    t.sqlite
+      .prepare("INSERT INTO app_meta (key, value) VALUES ('better_auth_secret', 'secret-value-1')")
+      .run();
+    const backup = JSON.stringify(await backUp(t, 500));
+    expect(backup).toContain("app_meta");
+    expect(backup).not.toContain("secret-value-1");
+  });
+
   it("refuses raw seed SQL statements over the Durable Object limit", async () => {
     const t = app();
     const big = `INSERT INTO seed_check VALUES ('${"x".repeat(MAX_SQL_STATEMENT_BYTES)}')`;
@@ -466,6 +480,40 @@ describe("BACKUP_TOKEN", () => {
     expect(login.status).toBe(200);
   });
 
+  it("checks the token before reading a restore, seed or set-password body", async () => {
+    const t = app();
+    await setUp(t);
+    for (const path of ["/api/admin/restore", "/api/admin/seed-sql", "/api/admin/set-password"]) {
+      let pulled = false;
+      const body = new ReadableStream(
+        {
+          pull(controller) {
+            pulled = true;
+            controller.enqueue(new TextEncoder().encode("{not json"));
+            controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const res = await t.app.request(`https://books.example.com${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://books.example.com" },
+        body,
+        // @ts-expect-error Node's fetch needs this for a streamed body.
+        duplex: "half",
+      });
+      expect(res.status, path).toBe(401);
+      expect(pulled, path).toBe(false);
+    }
+    // With the token, a bad body is still refused as before.
+    const bad = await t.app.request("https://books.example.com/api/admin/restore", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/json" },
+      body: "{not json",
+    });
+    expect(bad.status).toBe(400);
+  });
+
   it("refuses a wrong token, and the export doesn't exist with neither token", async () => {
     const t = app({ backupToken: BACKUP });
     await setUp(t);
@@ -476,5 +524,205 @@ describe("BACKUP_TOKEN", () => {
     expect((await bare.request("GET", "/api/admin/export", undefined, backupAuth)).status).toBe(
       404,
     );
+  });
+
+  it("caps authenticated raw-text seed-sql bodies at the seed limit", async () => {
+    const t = app();
+    await setUp(t);
+    const chunk = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          if (sent >= 27) {
+            controller.close();
+            return;
+          }
+          sent += 1;
+          controller.enqueue(chunk);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const res = await t.app.request("https://books.example.com/api/admin/seed-sql", {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain" },
+      body,
+      // @ts-expect-error Node's fetch needs this for a streamed body.
+      duplex: "half",
+    });
+    expect(res.status).toBe(413);
+    expect(sent).toBeLessThan(27);
+  });
+
+  describe("export-file", () => {
+    const addFileRow = (t: TestApp, key: string) =>
+      t.sqlite
+        .prepare(
+          "INSERT INTO files (source_id, local_path, storage_status, raw_json) VALUES (?, ?, 'stored', '{}')",
+        )
+        .run(`file-${key}`, key);
+    const fetchFile = (t: TestApp, key: string, headers: Record<string, string>) =>
+      t.app.request(
+        `https://books.example.com/api/admin/export-file?key=${encodeURIComponent(key)}`,
+        { headers },
+      );
+
+    it("streams a file from R2 with the backup token", async () => {
+      const t = app({ backupToken: BACKUP });
+      await setUp(t);
+      addFileRow(t, "receipts/r-1.pdf");
+      const asked: string[] = [];
+      const bytes = new TextEncoder().encode("%PDF-1.4 receipt");
+      t.backend.bindings = {
+        FILES: {
+          get: async (key: string) => {
+            asked.push(key);
+            return key === "receipts/r-1.pdf"
+              ? { body: new Response(bytes).body, size: bytes.byteLength }
+              : null;
+          },
+        },
+      };
+      const res = await fetchFile(t, "receipts/r-1.pdf", backupAuth);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("application/octet-stream");
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes);
+      expect(asked).toEqual(["receipts/r-1.pdf"]);
+    });
+
+    it("returns a file kept in the database", async () => {
+      const t = app({ backupToken: BACKUP, fileStorage: "database" });
+      await setUp(t);
+      addFileRow(t, "logos/logo.png");
+      const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+      await t.backend.services.storage.put("logos/logo.png", bytes, "image/png");
+      const res = await fetchFile(t, "logos/logo.png", backupAuth);
+      expect(res.status).toBe(200);
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(bytes);
+    });
+
+    it("refuses keys no file record names, and other businesses' keys", async () => {
+      const t = app({ backupToken: BACKUP });
+      await setUp(t);
+      addFileRow(t, "b/biz_0123456789/receipts/theirs.pdf");
+      let reads = 0;
+      t.backend.bindings = {
+        FILES: {
+          get: async () => {
+            reads++;
+            return { body: new Response("secret").body, size: 6 };
+          },
+        },
+      };
+      for (const key of [
+        "receipts/unknown.pdf",
+        "../etc/passwd",
+        "/receipts/r-1.pdf",
+        "b/biz_0123456789/receipts/theirs.pdf",
+      ])
+        expect([400, 404], key).toContain((await fetchFile(t, key, backupAuth)).status);
+      expect(reads).toBe(0);
+    });
+
+    it("needs the backup or admin token", async () => {
+      const t = app({ backupToken: BACKUP, fileStorage: "database" });
+      await setUp(t);
+      addFileRow(t, "logos/logo.png");
+      await t.backend.services.storage.put("logos/logo.png", new Uint8Array([1]), "image/png");
+      expect((await fetchFile(t, "logos/logo.png", {})).status).toBe(401);
+      expect(
+        (await fetchFile(t, "logos/logo.png", { Authorization: `Bearer ${BACKUP}x` })).status,
+      ).toBe(401);
+      expect((await fetchFile(t, "logos/logo.png", auth)).status).toBe(200);
+      // Signed in as the owner isn't enough: it's a token-only endpoint.
+      await signIn(t);
+      expect((await t.request("GET", "/api/admin/export-file?key=logos%2Flogo.png")).status).toBe(
+        401,
+      );
+    });
+  });
+
+  describe("backup download destinations", () => {
+    it("keeps every file key inside the backup folder", () => {
+      const dir = path.resolve("/tmp/backup/files");
+      expect(fileDestination(dir, "receipts/a.pdf")).toBe(path.join(dir, "receipts/a.pdf"));
+      for (const key of ["../a.pdf", "receipts/../../a.pdf", "/etc/passwd", ""])
+        expect(() => fileDestination(dir, key), key).toThrow(/outside the backup folder/);
+    });
+  });
+
+  describe("seed-r2", () => {
+    const streamOfMb = (count: number) => {
+      const chunk = new Uint8Array(1024 * 1024);
+      let sent = 0;
+      const body = new ReadableStream(
+        {
+          pull(controller) {
+            if (sent >= count) {
+              controller.close();
+              return;
+            }
+            sent += 1;
+            controller.enqueue(chunk);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      return { body, sent: () => sent };
+    };
+
+    it("rejects a malformed percent-encoded key with 400", async () => {
+      const t = app();
+      await setUp(t);
+      const res = await t.app.request(
+        "https://books.example.com/api/admin/seed-r2/%25E0%25A4%25A",
+        {
+          method: "PUT",
+          headers: auth,
+          body: "hi",
+        },
+      );
+      expect(res.status).toBe(400);
+    });
+
+    it("caps uploads at MAX_UPLOAD_BYTES when R2 is not bound", async () => {
+      const t = app();
+      await setUp(t);
+      const noR2 = streamOfMb(12);
+      const res = await t.app.request("https://books.example.com/api/admin/seed-r2/big.bin", {
+        method: "PUT",
+        headers: auth,
+        body: noR2.body,
+        // @ts-expect-error Node's fetch needs this for a streamed body.
+        duplex: "half",
+      });
+      expect(res.status).toBe(413);
+      expect(noR2.sent()).toBeLessThan(12);
+    });
+
+    it("streams and caps R2 uploads at 5 * MAX_UPLOAD_BYTES", async () => {
+      const t = app();
+      await setUp(t);
+      let putCalled = false;
+      t.backend.bindings = {
+        FILES: {
+          put: async () => {
+            putCalled = true;
+          },
+        },
+      };
+      const withR2 = streamOfMb(52);
+      const res = await t.app.request("https://books.example.com/api/admin/seed-r2/huge.bin", {
+        method: "PUT",
+        headers: auth,
+        body: withR2.body,
+        // @ts-expect-error Node's fetch needs this for a streamed body.
+        duplex: "half",
+      });
+      expect(res.status).toBe(413);
+      expect(withR2.sent()).toBeLessThan(52);
+      expect(putCalled).toBe(false);
+    });
   });
 });

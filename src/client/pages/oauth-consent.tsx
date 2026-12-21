@@ -19,6 +19,17 @@ import { AuthLayout, FormError } from "./login";
 
 const READ = "mcp:read";
 const WRITE = "mcp:write";
+/** OpenID scopes that let the app read the member's name and email from userinfo. */
+const IDENTITY_SCOPES = ["openid", "profile", "email"];
+
+/**
+ * Only scopes originally requested at /oauth2/authorize can be approved on /oauth2/consent
+ * (Better Auth rejects unrequested scopes with invalid_request). Drop mcp:write when the member
+ * chooses read-only; never append scopes the client didn't ask for (#1111).
+ */
+export function resolveConsentScopes(requested: string[], readOnly: boolean): string[] {
+  return requested.filter((s) => !(readOnly && s === WRITE));
+}
 
 type PublicClient = { client_id: string; client_name?: string; client_uri?: string };
 
@@ -64,8 +75,11 @@ export function OAuthConsentPage() {
   const clientId = query.get("client_id") ?? "";
   const redirectUri = query.get("redirect_uri") ?? "";
   const requested = (query.get("scope") ?? "").split(/\s+/).filter(Boolean);
-  // A client that names no MCP scope gets both, as if it asked for what the server offers.
-  const writeRequested = requested.includes(WRITE) || !requested.includes(READ);
+  // Only offer Read & write when the client actually requested mcp:write (Better Auth rejects
+  // unrequested scopes at consent, and fills default scopes when the client omits scope altogether).
+  const writeRequested = requested.includes(WRITE);
+  const booksRequested = writeRequested || requested.includes(READ);
+  const identityRequested = requested.some((s) => IDENTITY_SCOPES.includes(s));
   const { state: session } = useSession();
   const businesses = useMyBusinesses(Boolean(session?.user));
   const business = consentBusiness(query.get("resource"), businesses.data?.data ?? []);
@@ -79,7 +93,7 @@ export function OAuthConsentPage() {
     enabled: Boolean(clientId),
     retry: false,
   });
-  const [readOnly, setReadOnly] = useState(false);
+  const [accessLevel, setAccessLevel] = useState<"read" | "write" | null>(null);
   const [submitting, setSubmitting] = useState<"approve" | "deny" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -88,11 +102,14 @@ export function OAuthConsentPage() {
   }, []);
 
   const decide = async (accept: boolean) => {
+    if (accept && writeRequested && accessLevel === null) {
+      setError("Choose Read-only or Read & write access before allowing this app.");
+      return;
+    }
     setSubmitting(accept ? "approve" : "deny");
     setError(null);
-    const scopes = requested.filter((s) => !(readOnly && s === WRITE));
-    if (!requested.includes(READ) && !requested.includes(WRITE))
-      scopes.push(READ, ...(readOnly ? [] : [WRITE]));
+    const readOnly = !writeRequested || accessLevel === "read";
+    const scopes = resolveConsentScopes(requested, readOnly);
     try {
       const res = await apiSend<{ url: string }>("/api/auth/oauth2/consent", "POST", {
         accept,
@@ -160,7 +177,7 @@ export function OAuthConsentPage() {
   const publishedBy = clientId.startsWith("https://") ? hostOf(clientId) : null;
   const native = !/^https?:/.test(redirectUri);
   const loopback = isLoopback(redirectUri);
-  const writeAllowed = writeRequested && !readOnly;
+  const writeAllowed = writeRequested && accessLevel === "write";
   const member = session?.user;
 
   return (
@@ -227,38 +244,74 @@ export function OAuthConsentPage() {
 
       <p style={{ margin: "0 0 6px", fontSize: 13.5 }}>It will be able to:</p>
       <ul style={{ margin: "0 0 14px", paddingLeft: 20, fontSize: 13.5, display: "grid", gap: 4 }}>
-        <li>Read clients, invoices, estimates, expenses, payments, time and reports</li>
+        {booksRequested ? (
+          <li>Read clients, invoices, estimates, expenses, payments, time and reports</li>
+        ) : null}
         {writeAllowed ? <li>Create and change records</li> : null}
+        {identityRequested ? <li>See your name and email address</li> : null}
         <li>Only what your role allows; you can disconnect it any time in Settings</li>
       </ul>
 
       {writeRequested ? (
-        <label
+        <fieldset
           style={{
-            display: "flex",
-            alignItems: "flex-start",
+            border: "1px solid var(--border)",
+            borderRadius: 8,
+            padding: "10px 12px 12px",
+            margin: "0 0 16px",
+            display: "grid",
             gap: 8,
-            fontSize: 13.5,
-            marginBottom: 16,
-            cursor: "pointer",
           }}
         >
-          <input
-            type="checkbox"
-            checked={readOnly}
-            onChange={(e) => setReadOnly(e.target.checked)}
-            style={{ marginTop: 3 }}
-          />
-          <span>
-            <strong>Read-only</strong>: let it look things up and run reports, but not create, edit
-            or delete anything
-          </span>
-        </label>
+          <legend style={{ fontSize: 13, fontWeight: 600, padding: "0 4px" }}>Access level</legend>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 13.5 }}>
+            <input
+              id="oauth-access-read"
+              type="radio"
+              name="oauthAccessLevel"
+              value="read"
+              checked={accessLevel === "read"}
+              onChange={() => {
+                setAccessLevel("read");
+                setError(null);
+              }}
+              style={{ marginTop: 3 }}
+            />
+            <label htmlFor="oauth-access-read" style={{ cursor: "pointer" }}>
+              <strong>Read-only</strong> — let it look things up and run reports, but not create,
+              edit or delete anything
+            </label>
+          </div>
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 13.5 }}>
+            <input
+              id="oauth-access-write"
+              type="radio"
+              name="oauthAccessLevel"
+              value="write"
+              checked={accessLevel === "write"}
+              onChange={() => {
+                setAccessLevel("write");
+                setError(null);
+              }}
+              style={{ marginTop: 3 }}
+            />
+            <label htmlFor="oauth-access-write" style={{ cursor: "pointer" }}>
+              <strong>Read &amp; write</strong> — let it look things up and create, edit or delete
+              records within your role's permissions
+            </label>
+          </div>
+        </fieldset>
       ) : (
         <p className="muted" style={{ fontSize: 13.5, margin: "0 0 16px" }}>
           This app asked for read-only access.
         </p>
       )}
+
+      {writeRequested && accessLevel === null ? (
+        <p className="muted" style={{ fontSize: 12.5, margin: "-8px 0 14px" }}>
+          Choose Read-only or Read &amp; write to continue.
+        </p>
+      ) : null}
 
       <FormError message={error} />
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -266,7 +319,7 @@ export function OAuthConsentPage() {
           type="button"
           className="btn primary auth-submit"
           onClick={() => decide(true)}
-          disabled={submitting !== null}
+          disabled={submitting !== null || (writeRequested && accessLevel === null)}
           style={{ flex: 1 }}
         >
           {submitting === "approve" ? "Connecting…" : "Allow"}

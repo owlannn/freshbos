@@ -22,6 +22,7 @@ import { cimd } from "@better-auth/cimd";
 import type { DatabaseClient } from "../../db/d1-adapter";
 import * as schema from "../../db/schema";
 import { APP_NAME } from "../../shared/app-info";
+import { MAX_PASSWORD_LENGTH } from "../../shared/password-policy";
 import { hashPassword } from "../security/passwords";
 import { SESSION_COOKIE_NAME, SESSION_TTL_MS, verifyStoredPassword } from "../services/auth-store";
 import type { SqlLike } from "../services/auth-store";
@@ -47,6 +48,7 @@ export const betterAuthSchema = {
 export const MCP_READ_SCOPE = "mcp:read";
 export const MCP_WRITE_SCOPE = "mcp:write";
 export const MCP_SCOPES = [MCP_READ_SCOPE, MCP_WRITE_SCOPE];
+const OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", ...MCP_SCOPES];
 
 /** Where Better Auth sends the browser to sign in and to approve an app (one page does both). */
 export const CONSENT_PAGE = "/oauth/consent";
@@ -174,7 +176,9 @@ export function createFreshbosAuth(deps: AuthDeps) {
       window: 60,
       max: 120,
       customRules: {
-        "/sign-in/email": { window: 60, max: 10 },
+        // A backstop per IP that counts every sign-in, right or wrong: wide enough for an office
+        // behind one address (#833). Wrong passwords are limited by the login op (failures only).
+        "/sign-in/email": { window: 60, max: 60 },
         "/two-factor/verify-totp": { window: 300, max: 10 },
         "/two-factor/verify-backup-code": { window: 300, max: 10 },
         "/two-factor/enable": { window: 300, max: 10 },
@@ -186,6 +190,7 @@ export function createFreshbosAuth(deps: AuthDeps) {
       enabled: true,
       // Team members are created by first-run setup and invites, never by self sign-up.
       disableSignUp: true,
+      maxPasswordLength: MAX_PASSWORD_LENGTH,
       password: {
         hash: async (password) => hashPassword(password),
         verify: async ({ hash, password }) => verifyStoredPassword(deps.sqlite, hash, password),
@@ -202,13 +207,16 @@ export function createFreshbosAuth(deps: AuthDeps) {
         // member approves (and is a member of) the business it is for. Without this, an app
         // registered before a business existed couldn't connect to it.
         enforcePerClientResources: false,
-        scopes: ["openid", "profile", "email", "offline_access", ...MCP_SCOPES],
+        scopes: OAUTH_SCOPES,
         // Connected apps act for the member who approved them; no client_credentials (#510).
         grantTypes: ["authorization_code", "refresh_token"],
-        // Claude registers itself (DCR) when it can't use its metadata document.
+        // Claude and ChatGPT register themselves (DCR) when they don't use a metadata document.
         allowDynamicClientRegistration: true,
         allowUnauthenticatedClientRegistration: true,
         clientRegistrationDefaultScopes: [...MCP_SCOPES, "offline_access"],
+        // Allow dynamically registered and CIMD clients to request any scope the server advertises,
+        // including OIDC scopes (openid, profile, email) that clients like ChatGPT ask for (#1111).
+        clientRegistrationAllowedScopes: OAUTH_SCOPES,
         clientRegistrationDefaultApplicationType: "infer",
       }),
       cimd({

@@ -15,7 +15,7 @@
  * amount that can be charged exactly (1,234 UGX + 18% is 1,456, never 1,456.12). Amounts stay in
  * cents (multiples of 100), so storage and the rest of the books don't change.
  */
-import { lineAmountMinor, minorStep, moneyDecimals, parseMinor } from "./money";
+import { lineAmountMinor, minorStep, moneyDecimals, parseMinor, percentOfMinor } from "./money";
 import type { MoneyInput } from "./money";
 
 export type DocumentMathLine = {
@@ -48,8 +48,7 @@ function finite(v: unknown): number {
 
 /** Tax on a base in minor units at a percent rate, rounded half away from zero. */
 export function lineTaxMinor(baseMinor: number, ratePercent: number): number {
-  const v = (baseMinor * ratePercent) / 100;
-  return Math.sign(v) * Math.round(Math.abs(v));
+  return percentOfMinor(baseMinor, ratePercent);
 }
 
 /**
@@ -142,7 +141,7 @@ export function computeDocumentMath(
   );
   const discountUnits = Math.min(
     Math.max(0, discountableUnits),
-    discountRate > 0 ? Math.round((discountableUnits * discountRate) / 100) : explicitUnits,
+    discountRate > 0 ? percentOfMinor(discountableUnits, discountRate) : explicitUnits,
   );
   const discountMinor = discountUnits * step;
 

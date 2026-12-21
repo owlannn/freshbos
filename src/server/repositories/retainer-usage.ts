@@ -16,7 +16,8 @@
 import { and, eq, isNotNull } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { invoices, projects, retainerPeriods, retainers, timeEntries } from "../../db/schema";
-import { entryHours, timeEntryValue } from "../../shared/time-rates";
+import { entryHours } from "../../shared/time-rates";
+import { lineAmountMinor, moneyDecimals } from "../../shared/money";
 
 type Retainer = typeof retainers.$inferSelect;
 type TimeEntry = typeof timeEntries.$inferSelect;
@@ -202,11 +203,20 @@ export type RetainerUsage = {
   excessAmount: number;
 };
 
+/** Excess time at the excess rate, rounded once to the currency's minor unit (as an invoice line). */
+function excessValue(seconds: number, rate: number, currencyCode?: string | null): number {
+  if (!(rate > 0)) return 0;
+  const decimals = moneyDecimals(currencyCode);
+  return lineAmountMinor(entryHours(seconds), rate, decimals) / 10 ** decimals;
+}
+
 /** Draws `usedSeconds` down against a period's included hours. */
 export function retainerUsage(
   includedHours: number | null,
   excessRate: number | null,
   usedSeconds: number,
+  /** The period's currency: the excess amount is rounded to its decimals (KWD keeps 3). */
+  currencyCode?: string | null,
 ): RetainerUsage {
   const used = Math.max(0, Math.round(usedSeconds));
   const budget =
@@ -223,7 +233,7 @@ export function retainerUsage(
     remainingHours: entryHours(remaining),
     excessSeconds: excess,
     excessHours: entryHours(excess),
-    excessAmount: timeEntryValue(excess, Number(excessRate) || 0),
+    excessAmount: excessValue(excess, Number(excessRate) || 0, currencyCode),
   };
 }
 
@@ -316,6 +326,7 @@ export function retainerPeriodsWithUsage(
       p.hoursBudget !== null && p.hoursBudget !== "" ? Number(p.hoursBudget) : null,
       p.excessRate !== null && p.excessRate !== "" ? Number(p.excessRate) : null,
       entries.reduce((s, te) => s + (te.duration ?? 0), 0),
+      p.currencyCode,
     );
     const ended = p.periodEnd <= today;
     const excessInvoice = p.excessInvoiceSourceId
@@ -348,6 +359,28 @@ export function retainerPeriodsWithUsage(
   }
   for (const list of out.values()) list.sort((a, b) => b.periodStart.localeCompare(a.periodStart));
   return out;
+}
+
+/**
+ * The time a retainer period draws down (logged, billable, not running, applied to the retainer,
+ * from `periodStart` up to the day before `periodEnd`): what its usage adds up, entry by entry.
+ */
+export function retainerPeriodEntries(
+  db: DatabaseClient,
+  retainerSourceId: string,
+  periodStart: string,
+  periodEnd: string,
+): TimeEntry[] {
+  return db
+    .select()
+    .from(timeEntries)
+    .where(eq(timeEntries.retainerId, retainerSourceId))
+    .all()
+    .filter((te) => {
+      if (!countsAgainstRetainer(te)) return false;
+      const d = entryDate(te);
+      return d >= periodStart && d < periodEnd;
+    });
 }
 
 /** The period today falls in, else the latest one. */

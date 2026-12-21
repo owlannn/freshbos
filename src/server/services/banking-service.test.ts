@@ -158,6 +158,158 @@ describe("statement import", () => {
       .join("") +
     `</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
 
+  it.each([
+    ["-45.00 DR", "USD", "45.00"],
+    ["-123,45", "EUR", "123.45"],
+    ["-1234,567", "KWD", "1234.567"],
+    ["-1 234,567", "KWD", "1234.567"],
+    ["-012,345", "KWD", "12.345"],
+    ["-0,005", "KWD", "0.005"],
+  ])("previews and posts %s %s once across statement formats", (cell, currency, amount) => {
+    seedSettings();
+    const files = [
+      `Date,Description,Amount\n2024-02-29,Shop,"${cell}"`,
+      `Date\tDescription\tAmount\n2024-02-29\tShop\t${cell}`,
+      ofx("1111", [["a", "20240229120000", cell, "Shop"]]).replace("USD", currency),
+    ];
+    for (const [i, content] of files.entries()) {
+      const input = { content, defaultCurrency: currency, bankConnectionSourceId: "bank-" + i };
+      expect(parseStatementRaw(db, input).transactions[0]).toMatchObject({
+        date: "2024-02-29",
+        amount: Number(amount),
+        isCharge: true,
+        currencyCode: currency,
+      });
+      expect(parseAndImportBankStatement(db, input)).toMatchObject({
+        importedTransactionsCount: 1,
+        createdExpensesCount: 1,
+      });
+      expect(parseAndImportBankStatement(db, input).skippedDuplicatesCount).toBe(1);
+    }
+    for (const table of ["bank_transactions", "expenses"]) {
+      expect(sqlite.prepare(`SELECT amount FROM ${table}`).pluck().all()).toEqual([
+        amount,
+        amount,
+        amount,
+      ]);
+    }
+  });
+
+  it("imports a grouped US deposit and a debit marked twice from a tab-separated file", () => {
+    const input = {
+      content: "Date\tDescription\tAmount\n2026-12-01\tDeposit\t1,234\n2026-12-02\tShop\t-45.00 DR",
+      defaultCurrency: "USD",
+    };
+    expect(parseAndImportBankStatement(db, input).createdExpensesCount).toBe(1);
+    expect(parseAndImportBankStatement(db, input).skippedDuplicatesCount).toBe(2);
+    expect(
+      sqlite.prepare("SELECT amount FROM bank_transactions ORDER BY id").pluck().all(),
+    ).toEqual(["-1234.00", "45.00"]);
+    expect(sqlite.prepare("SELECT amount FROM expenses").pluck().all()).toEqual(["45.00"]);
+  });
+
+  function rejectsStatement(content: string, error: RegExp) {
+    const input = { content, defaultCurrency: "KWD" };
+    expect(() => parseStatementRaw(db, input)).toThrow(error);
+    expect(() => parseAndImportBankStatement(db, input)).toThrow(error);
+    for (const table of ["bank_connections", "bank_transactions", "expenses"]) {
+      expect(sqlite.prepare(`SELECT count(*) FROM ${table}`).pluck().get()).toBe(0);
+    }
+  }
+
+  it.each([
+    'Date,Description,Amount\n2026-01-01,Shop,"-12,345"',
+    'Date,Description,Amount\n2026-01-01,Shop,"KD. 12,345 CR."',
+    "Date\tDebit\tCredit\n2026-01-01\t12,345 DR.\tN.A.",
+    "Date\tAmount\n2026-01-01\t12,345\n2026-01-02\t1.234",
+    "Date\tAmount\n2026-01-01\t12,34\n2026-01-02\t1.23",
+    "Date\tDescription\tDebit\tCredit\tCurrency\n2026-01-01\tShop\t12,345\t\tKWD",
+    ofx("1111", [["a", "20260101", "-12,345", "Shop"]]).replace("USD", "KWD"),
+  ])("flags an ambiguous dinar amount before posting (%#)", (content) => {
+    rejectsStatement(content, /ambiguous/i);
+  });
+
+  it.each(["45.00 DR", "(45.00)", "45.00-"])("uses the parsed OFX sign of %s", (debit) => {
+    const content = ofx("1111", [
+      ["a", "20260101", debit, "Shop"],
+      ["b", "20260102", "100.00 CR", "Deposit"],
+    ]);
+    expect(parseStatementRaw(db, { content }).transactions.map((tx) => tx.isCharge)).toEqual([
+      true,
+      false,
+    ]);
+    expect(parseAndImportBankStatement(db, { content }).createdExpensesCount).toBe(1);
+  });
+
+  it.each([
+    ["20260415[-5:EST]", "2026-04-15"],
+    ["202604151200", "2026-04-15"],
+    ["20260415120000.000[-5:EST]", "2026-04-15"],
+    ["12/04/2026 09:15:00", "2026-12-04"],
+    ["02.12.2026 14:30", "2026-12-02"],
+    ["2026-12-04 9:15:00", "2026-12-04"],
+    ["2026.02.28", "2026-02-28"],
+    ["15-Jan-26", "2026-01-15"],
+    ["04-Dec-26", "2026-12-04"],
+    ["Feb 29, 24", "2024-02-29"],
+    ["15/Jan/2026", "2026-01-15"],
+    ["Feb. 29, 2024", "2024-02-29"],
+    ["Sept 15, 2026", "2026-09-15"],
+    ["15 Sept 2026", "2026-09-15"],
+    ["Tue, 15 Sep 2026 12:00:00 GMT", "2026-09-15"],
+    ["2026-Jan-15", "2026-01-15"],
+    ["15-Jan-99", "1999-01-15"],
+  ])("keeps the posting day %s in CSV and OFX", (date, expected) => {
+    for (const content of [
+      'Date,Description,Amount\n"' + date + '",Shop,-1',
+      ofx("1111", [["a", date, "-1", "Shop"]]),
+    ]) {
+      expect(parseStatementRaw(db, { content }).transactions[0].date).toBe(expected);
+    }
+  });
+
+  it.each([
+    "2026-02-31",
+    "31.02.2026",
+    "02/31/2026",
+    "2026/02/31",
+    "Feb 31 2026",
+    "31 February 2026",
+    "29-Feb-26",
+    "2026.02.29 9:15",
+    "31 Sept 2026",
+    "31/02/2026",
+  ])("rejects invalid date %s before writing any rows", (date) => {
+    rejectsStatement(
+      `Date,Description,Amount\n2026-01-01,Shop,-2\n${date},Supplies,-1`,
+      /invalid date/i,
+    );
+  });
+
+  it.each([
+    ["an empty-date footer", ",Total debits,-120.00"],
+    ["a Pending row", "Pending,Card hold,-9.99"],
+  ])("skips %s instead of failing the import", (_label, row) => {
+    const input = { content: `Date,Description,Amount\n2026-01-05,Shop,-2\n${row}` };
+    expect(parseStatementRaw(db, input).transactions).toHaveLength(1);
+    expect(parseAndImportBankStatement(db, input).importedTransactionsCount).toBe(1);
+    expect(sqlite.prepare("SELECT count(*) FROM bank_transactions").pluck().get()).toBe(1);
+  });
+
+  it("rejects impossible OFX days", () => {
+    rejectsStatement(ofx("1111", [["a", "20260231", "-1", "Shop"]]), /invalid date/i);
+  });
+
+  it.each(["29.02.24", "02/29/2024", "2024/02/29", "Feb 29 2024", "29 February 2024"])(
+    "keeps leap day %s",
+    (date) => {
+      const input = { content: `Date,Description,Amount\n${date},Shop,-1` };
+      expect(parseStatementRaw(db, input).transactions[0].date).toBe("2024-02-29");
+      parseAndImportBankStatement(db, input);
+      expect(sqlite.prepare("SELECT date FROM bank_transactions").pluck().get()).toBe("2024-02-29");
+    },
+  );
+
   // Was a bug (critical): bank_transactions.source_id was the bare FITID, which is only unique per
   // account. A second account's statement reusing a FITID was "matched" to the first account's
   // expense, the insert hit onConflictDoNothing, and the summary still counted it as imported.
@@ -232,6 +384,35 @@ describe("statement import", () => {
       bankConnectionSourceId: "conn-a",
     });
     expect(runExpenseCategorizer(db, { dryRun: true }).bankTransactionsCategorized).toBe(0);
+  });
+
+  it("the categorizer dry run says what the run then does to bank transactions", () => {
+    seedSettings();
+    // Imported without making expenses: a charge, a transfer (held for review) and a deposit.
+    parseAndImportBankStatement(db, {
+      content: ofx("1111", [
+        ["QA0001", "20261210", "-4.50", "ACME COFFEE"],
+        ["QA0002", "20261211", "-200.00", "ONLINE TRANSFER TO SAVINGS"],
+        ["QA0003", "20261212", "75.00", "DEPOSIT"],
+      ]),
+      filename: "a.ofx",
+      bankConnectionSourceId: "conn-a",
+      autoConvertExpenses: false,
+    });
+    const amounts = () =>
+      sqlite.prepare("SELECT amount FROM bank_transactions ORDER BY id").pluck().all();
+    const before = amounts();
+    const counts = { categorizedCount: 0, bankTransactionsCategorized: 1, createdExpensesCount: 1 };
+    expect(runExpenseCategorizer(db, { dryRun: true })).toMatchObject(counts);
+    expect(sqlite.prepare("SELECT count(*) FROM expenses").pluck().get()).toBe(0);
+    expect(runExpenseCategorizer(db)).toMatchObject(counts);
+    expect(sqlite.prepare("SELECT vendor, amount FROM expenses").all()).toHaveLength(1);
+    expect(amounts()).toEqual(before);
+    // The transfer still waits for review, but there's nothing left to apply.
+    expect(runExpenseCategorizer(db, { dryRun: true })).toMatchObject({
+      bankTransactionsCategorized: 0,
+      createdExpensesCount: 0,
+    });
   });
 
   const typedOfx = (rows: Array<[type: string, amount: string, name: string]>) =>

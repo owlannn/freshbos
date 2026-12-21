@@ -2,6 +2,14 @@ import { describe, expect, it } from "vite-plus/test";
 import { splitInvoicePayments } from "./overpayment";
 
 describe("splitInvoicePayments", () => {
+  it("keeps a fils either side of the invoice total", () => {
+    expect(splitInvoicePayments(10.004, 10.005, "KWD")).toEqual({ applied: 10.004, overpaid: 0 });
+    expect(splitInvoicePayments(10.006, 10.005, "KWD")).toEqual({
+      applied: 10.005,
+      overpaid: 0.001,
+    });
+  });
+
   it("shows the total as paid and the rest as overpaid", () => {
     expect(splitInvoicePayments(250, 200)).toEqual({ applied: 200, overpaid: 50 });
   });

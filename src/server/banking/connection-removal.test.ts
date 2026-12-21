@@ -16,6 +16,13 @@ import {
   planBankConnectionRemoval,
   removeBankConnection,
 } from "./connection-removal";
+import { createBankLedgerAccount, giveNewBankAccountLedgerAccount } from "./ledger-account";
+import { ensureDefaultChartOfAccounts } from "../repositories/chart-of-accounts";
+import {
+  loadChart,
+  resolveRoleAccounts,
+  SUB_ACCOUNT_PREFIX,
+} from "../repositories/account-mapping";
 
 let sqlite: Database.Database;
 let db: DatabaseClient;
@@ -130,6 +137,137 @@ describe("removing a bank account", () => {
     await expect(removeBankConnection(db, "bank-1")).rejects.toMatchObject({ status: 409 });
     expect(count("SELECT COUNT(*) AS n FROM bank_transactions")).toBe(4);
     expect(count("SELECT COUNT(*) AS n FROM expenses WHERE visibility_state = 0")).toBe(3);
+  });
+
+  it("removes an unused Chart of Accounts sub-account when its bank account is removed (#1077)", async () => {
+    sqlite
+      .prepare(
+        `INSERT INTO bank_connections (source_id, institution_name, account_name, account_type, currency_code, status, raw_json) VALUES ('bank-unused', 'Acme Bank', 'Operating', 'checking', 'USD', 'manual', '{"provider":"manual"}')`,
+      )
+      .run();
+    giveNewBankAccountLedgerAccount(db, "bank-unused");
+
+    const conn = sqlite
+      .prepare("SELECT account_source_id FROM bank_connections WHERE source_id = 'bank-unused'")
+      .get() as { account_source_id: string | null };
+    expect(conn.account_source_id).toMatch(/^sub:/);
+    const subId = conn.account_source_id!.slice(SUB_ACCOUNT_PREFIX.length);
+    expect(
+      count(`SELECT COUNT(*) AS n FROM journal_entry_sub_accounts WHERE source_id = '${subId}'`),
+    ).toBe(1);
+
+    expect(planBankConnectionRemoval(db, "bank-unused")).toMatchObject({
+      ledgerAccountRemoved: true,
+      ledgerAccountKept: false,
+      ledgerAccountName: "Operating",
+      blockedReason: null,
+    });
+
+    const result = await removeBankConnection(db, "bank-unused");
+    expect(result).toMatchObject({
+      ledgerAccountRemoved: true,
+      ledgerAccountKept: false,
+      ledgerAccountName: "Operating",
+    });
+    expect(
+      count(`SELECT COUNT(*) AS n FROM journal_entry_sub_accounts WHERE source_id = '${subId}'`),
+    ).toBe(0);
+    expect(
+      count("SELECT COUNT(*) AS n FROM bank_connections WHERE source_id = 'bank-unused'"),
+    ).toBe(0);
+  });
+
+  it("keeps the Chart of Accounts sub-account when it has posted journal lines (#1077)", async () => {
+    sqlite
+      .prepare(
+        `INSERT INTO bank_connections (source_id, institution_name, account_name, account_type, currency_code, status, raw_json) VALUES ('bank-posted', 'Acme Bank', 'Payroll', 'checking', 'USD', 'manual', '{"provider":"manual"}')`,
+      )
+      .run();
+    createBankLedgerAccount(db, "bank-posted");
+
+    const conn = sqlite
+      .prepare("SELECT account_source_id FROM bank_connections WHERE source_id = 'bank-posted'")
+      .get() as { account_source_id: string };
+    const subId = conn.account_source_id.slice(SUB_ACCOUNT_PREFIX.length);
+    const sub = sqlite
+      .prepare(
+        "SELECT parent_account_source_id FROM journal_entry_sub_accounts WHERE source_id = ?",
+      )
+      .get(subId) as { parent_account_source_id: string };
+
+    // Post a journal line directly to this sub-account.
+    sqlite
+      .prepare(
+        `INSERT INTO journal_entry_details (source_id, account_source_id, sub_account_source_id, description, user_entered_date, debit_amount, credit_amount, currency_code, raw_json) VALUES ('jed-1', ?, ?, 'Manual adjustment', '2026-12-01', '100.00', '0.00', 'USD', '{}')`,
+      )
+      .run(sub.parent_account_source_id, subId);
+
+    expect(planBankConnectionRemoval(db, "bank-posted")).toMatchObject({
+      ledgerAccountRemoved: false,
+      ledgerAccountKept: true,
+      ledgerAccountName: "Payroll",
+    });
+
+    const result = await removeBankConnection(db, "bank-posted");
+    expect(result).toMatchObject({
+      ledgerAccountRemoved: false,
+      ledgerAccountKept: true,
+      ledgerAccountName: "Payroll",
+    });
+    expect(
+      count(`SELECT COUNT(*) AS n FROM journal_entry_sub_accounts WHERE source_id = '${subId}'`),
+    ).toBe(1);
+    expect(
+      count("SELECT COUNT(*) AS n FROM bank_connections WHERE source_id = 'bank-posted'"),
+    ).toBe(0);
+  });
+
+  it("never deletes a sub-account shared by another bank account or a core system account (#1077)", async () => {
+    // 1. Sub-account shared by two bank connections.
+    sqlite
+      .prepare(
+        `INSERT INTO bank_connections (source_id, institution_name, account_name, account_type, currency_code, status, raw_json) VALUES ('bank-a', 'Acme Bank', 'Shared Checking', 'checking', 'USD', 'manual', '{"provider":"manual"}')`,
+      )
+      .run();
+    createBankLedgerAccount(db, "bank-a");
+    const shared = sqlite
+      .prepare("SELECT account_source_id FROM bank_connections WHERE source_id = 'bank-a'")
+      .get() as { account_source_id: string };
+    const sharedSubId = shared.account_source_id.slice(SUB_ACCOUNT_PREFIX.length);
+    sqlite
+      .prepare(
+        `INSERT INTO bank_connections (source_id, institution_name, account_name, account_type, currency_code, status, account_source_id, raw_json) VALUES ('bank-b', 'Acme Bank', 'Shared Checking 2', 'checking', 'USD', 'manual', ?, '{"provider":"manual"}')`,
+      )
+      .run(shared.account_source_id);
+
+    expect(planBankConnectionRemoval(db, "bank-a")).toMatchObject({
+      ledgerAccountRemoved: false,
+      ledgerAccountKept: true,
+    });
+    await removeBankConnection(db, "bank-a");
+    expect(
+      count(
+        `SELECT COUNT(*) AS n FROM journal_entry_sub_accounts WHERE source_id = '${sharedSubId}'`,
+      ),
+    ).toBe(1);
+
+    // 2. Bank connection pointing directly to the core Cash system account.
+    ensureDefaultChartOfAccounts(db, "USD");
+    const cashId = resolveRoleAccounts(loadChart(db)).cash.accountSourceId!;
+    sqlite
+      .prepare(
+        `INSERT INTO bank_connections (source_id, institution_name, account_name, account_type, currency_code, status, account_source_id, raw_json) VALUES ('bank-cash', 'Acme Bank', 'Direct Cash', 'checking', 'USD', 'manual', ?, '{"provider":"manual"}')`,
+      )
+      .run(cashId);
+
+    expect(planBankConnectionRemoval(db, "bank-cash")).toMatchObject({
+      ledgerAccountRemoved: false,
+      ledgerAccountKept: true,
+    });
+    await removeBankConnection(db, "bank-cash");
+    expect(
+      count(`SELECT COUNT(*) AS n FROM journal_entry_accounts WHERE source_id = '${cashId}'`),
+    ).toBe(1);
   });
 });
 

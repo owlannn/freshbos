@@ -221,6 +221,7 @@ describe("matching one bank transaction to several records", () => {
     const client = await add("clients", { organization: "Acme Co." });
     const invoice = await add("invoices", {
       clientSourceId: client.sourceId,
+      status: "sent",
       createDate: "2026-03-01",
       lines: [{ name: "Work", quantity: 1, unitCost: "80.00" }],
     });

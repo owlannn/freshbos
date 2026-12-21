@@ -10,13 +10,14 @@
  * (a charge, or a payment from checking), negative is money in (a deposit, a credit card payment
  * received). So the two sides of a transfer always add up to zero.
  */
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { bankConnections, bankTransactionMatches, bankTransactions } from "../../db/schema";
-import { currencyDecimals, formatMinor, parseMinor } from "../../shared/money";
+import { moneyDecimals, formatMinor, parseMinor } from "../../shared/money";
+import { nonExpenseMatchedTransactionIds } from "../repositories/reconciliation-lock";
 import { inTransaction } from "../repositories/resources";
 import { getBusinessProfile } from "../settings-store";
-import { matchBankTransaction, unmatchBankTransaction } from "../services/reconciliation-service";
+import { matchBankTransaction } from "../services/reconciliation-service";
 
 /** How far apart the two sides may be dated (banks post a transfer's sides a day or two apart). */
 export const TRANSFER_WINDOW_DAYS = 5;
@@ -51,13 +52,7 @@ export function accountLabel(conn: Pick<Conn, "accountName" | "institutionName" 
 
 /** Bank transactions that aren't matched to anything (no expense, no record, not marked). */
 function unmatchedTransactions(db: DatabaseClient): Tx[] {
-  const matched = new Set(
-    db
-      .select({ id: bankTransactionMatches.bankTransactionSourceId })
-      .from(bankTransactionMatches)
-      .all()
-      .map((r) => r.id),
-  );
+  const matched = nonExpenseMatchedTransactionIds(db);
   return db
     .select()
     .from(bankTransactions)
@@ -89,7 +84,7 @@ export function suggestTransfers(db: DatabaseClient): TransferSuggestion[] {
       conns.get(tx.bankConnectionSourceId)?.currencyCode ||
       base
     ).toUpperCase();
-    const minor = parseMinor(tx.amount ?? 0, currencyDecimals(currency));
+    const minor = parseMinor(tx.amount ?? 0, moneyDecimals(currency));
     if (!minor) continue;
     const key = `${currency}|${Math.abs(minor)}`;
     const list = groups.get(key) ?? [];
@@ -153,7 +148,7 @@ export function recordTransfer(
     const currencyOf = (tx: Tx) => (tx.currencyCode || base).toUpperCase();
     if (currencyOf(a) !== currencyOf(b))
       throw fail(400, `The transactions are in ${currencyOf(a)} and ${currencyOf(b)}`);
-    const decimals = currencyDecimals(currencyOf(a));
+    const decimals = moneyDecimals(currencyOf(a));
     const minorA = parseMinor(a.amount ?? 0, decimals);
     if (!minorA || minorA + parseMinor(b.amount ?? 0, decimals) !== 0)
       throw fail(400, "A transfer's two sides must be equal and opposite amounts");
@@ -169,43 +164,6 @@ export function recordTransfer(
         .where(eq(bankTransactionMatches.bankTransactionSourceId, id))
         .run();
     return { transactionSourceId: a.sourceId, counterpartSourceId: b.sourceId };
-  });
-}
-
-/** The other side of a transfer recorded with recordTransfer, or null. */
-export function transferCounterpart(db: DatabaseClient, txSourceId: string): string | null {
-  const row = db
-    .select({ other: bankTransactionMatches.matchSourceId })
-    .from(bankTransactionMatches)
-    .where(
-      and(
-        eq(bankTransactionMatches.bankTransactionSourceId, txSourceId),
-        eq(bankTransactionMatches.matchType, "transfer"),
-      ),
-    )
-    .get();
-  if (!row?.other) return null;
-  // Only while the other side still points back (it may have been matched to something else since).
-  const back = db
-    .select({ other: bankTransactionMatches.matchSourceId })
-    .from(bankTransactionMatches)
-    .where(
-      and(
-        eq(bankTransactionMatches.bankTransactionSourceId, row.other),
-        eq(bankTransactionMatches.matchType, "transfer"),
-      ),
-    )
-    .get();
-  return back?.other === txSourceId ? row.other : null;
-}
-
-/** Unmatches a transaction, and the other side too when it was recorded as a transfer pair. */
-export function unmatchWithTransferPair(db: DatabaseClient, txSourceId: string) {
-  return inTransaction(db, () => {
-    const other = transferCounterpart(db, txSourceId);
-    const result = unmatchBankTransaction(db, txSourceId);
-    if (other) unmatchBankTransaction(db, other);
-    return { ...result, counterpartSourceId: other };
   });
 }
 
@@ -250,7 +208,7 @@ export function transferCandidates(db: DatabaseClient, txSourceId: string): Tran
       base
     ).toUpperCase();
   const currency = currencyOf(tx);
-  const decimals = currencyDecimals(currency);
+  const decimals = moneyDecimals(currency);
   const minor = parseMinor(tx.amount ?? 0, decimals);
   if (!minor) return [];
   const best = suggestTransfers(db).find((s) => s.transactionSourceId === tx.sourceId);
