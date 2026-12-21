@@ -76,6 +76,7 @@ import {
   UNIT_COST_DECIMALS,
 } from "../../../shared/money";
 import { DecimalInput } from "../decimal-input";
+import { GrowingTextarea } from "../form-bits";
 import { splitInvoicePayments } from "../../../shared/overpayment";
 import "../../pages/documents/documents.css";
 import { RichTextEditor, RichTextView } from "./RichText";
@@ -2545,14 +2546,18 @@ export function PaperDocumentEditor({
                         onPick={(opt) => applyCatalogChoice(idx, line, opt.value, opt.id)}
                         onChange={(val) => applyCatalogChoice(idx, line, val)}
                       />
-                      <input
-                        type="text"
+                      <GrowingTextarea
                         className="input"
+                        aria-label="Line item description"
                         placeholder="Optional line item description..."
+                        minHeight={30}
                         style={{
                           fontSize: 12.5,
                           color: "#475569",
-                          height: 30,
+                          padding: "5px 12px",
+                          lineHeight: "18px",
+                          fontFamily: "inherit",
+                          display: "block",
                           minWidth: 0,
                           width: "100%",
                           maxWidth: "100%",
@@ -3247,9 +3252,11 @@ export function PaperDocumentEditor({
           <div className="ui-paper-footer">
             <div>
               <div className="ui-paper-label">Notes</div>
-              <textarea
+              <GrowingTextarea
                 className="textarea"
-                style={{ minHeight: 58, fontSize: 13 }}
+                minHeight={58}
+                maxHeight={600}
+                style={{ fontSize: 13 }}
                 placeholder={
                   docType === "estimate" || docType === "proposal"
                     ? "Enter notes or project details visible to client..."
@@ -3263,9 +3270,11 @@ export function PaperDocumentEditor({
             </div>
             <div>
               <div className="ui-paper-label">Terms</div>
-              <textarea
+              <GrowingTextarea
                 className="textarea"
-                style={{ minHeight: 58, fontSize: 13 }}
+                minHeight={58}
+                maxHeight={600}
+                style={{ fontSize: 13 }}
                 placeholder={
                   docType === "proposal"
                     ? "Enter proposal terms, deposit or validity period..."

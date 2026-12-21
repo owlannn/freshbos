@@ -3228,6 +3228,11 @@ body:has(.ui-floating-timer:not(.ui-floating-timer-popout)) main.content {
   padding: 7px 12px;
   line-height: 20px;
 }
+/* GrowingTextarea: its height follows its text, so no drag handle. */
+textarea.grow-textarea {
+  resize: none;
+  overflow-y: auto;
+}
 /* A time entry's note in the lists: a long link wraps instead of widening the row, and the note's
    line breaks show. */
 .tt-note {
