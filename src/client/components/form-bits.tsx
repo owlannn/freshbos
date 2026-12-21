@@ -163,6 +163,52 @@ export function NoteField(props: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   );
 }
 
+/**
+ * A textarea that grows with its text as you type, as in FreshBooks, from `minHeight` up to
+ * `maxHeight` (then it scrolls). Enter starts a new line. Used for an estimate's or invoice's line
+ * description, Notes and Terms.
+ */
+export function GrowingTextarea({
+  minHeight,
+  maxHeight = 400,
+  style,
+  className,
+  ...props
+}: TextareaHTMLAttributes<HTMLTextAreaElement> & { minHeight: number; maxHeight?: number }) {
+  const ref = useRef<HTMLTextAreaElement>(null);
+  const fit = () => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const border = el.offsetHeight - el.clientHeight;
+    el.style.height = `${Math.min(maxHeight, Math.max(minHeight, el.scrollHeight + border))}px`;
+  };
+  useIsoLayoutEffect(fit, [props.value, minHeight, maxHeight]);
+  // A narrower box wraps more lines: fit again when its width changes.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let width = el.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      fit();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [minHeight, maxHeight]);
+  return (
+    <textarea
+      ref={ref}
+      rows={1}
+      {...props}
+      className={className ? `${className} grow-textarea` : "grow-textarea"}
+      style={{ ...style, minHeight, maxHeight }}
+    />
+  );
+}
+
 export function TextField({
   label,
   value,
