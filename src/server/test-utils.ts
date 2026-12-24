@@ -18,7 +18,7 @@ import { createSqliteFileStorage } from "./storage/sqlite-file-storage";
 import { startFetch } from "./start-test-harness";
 import type { StartBackend, TestWorld } from "./start-test-harness";
 import { createTestDirectory } from "./directory/test-directory";
-import { identityProfile, PRIMARY_DO_NAME } from "./directory/identity";
+import { identityProfile, PRIMARY_DO_NAME, recordMemberAuthEvent } from "./directory/identity";
 import type { TestDirectory } from "./directory/test-directory";
 import { SESSION_COOKIE_NAME } from "./services/auth-store";
 
@@ -74,7 +74,7 @@ export function createTestApp(
      * the Worker). See createSecondBusiness.
      */
     world?: TestWorld;
-    /** This business's id when it isn't business #1: its requests name it (X-Freshbos-Business). */
+    /** This business's id when it isn't business #1: its requests name it (X-BosBooks-Business). */
     businessId?: string;
     /**
      * An existing database to start on (another app's), as the Durable Object starts again on its
@@ -132,6 +132,10 @@ export function createTestApp(
     businessDoName: doName,
     stopPushIn: async (name, userSourceId, endpoint) =>
       stopPush(world.backends.get(name)!.services.db, userSourceId, endpoint),
+    recordAuthEventIn: async (name, event) => {
+      const other = world.backends.get(name);
+      if (other) recordMemberAuthEvent(other.services, event);
+    },
   };
   configureEmailRuntime({ runtime: env.runtime, env: env.vars });
   // Process-wide, like the Durable Object's startup: an app without the key really has no encryption.
@@ -143,6 +147,18 @@ export function createTestApp(
   const vars: Record<string, string> = env.production ? {} : { ENVIRONMENT: "development" };
   if (env.appUrl) vars.APP_URL = env.appUrl;
   if (env.allowedOrigins.length) vars.ALLOWED_ORIGINS = env.allowedOrigins.join(",");
+  if (env.demo) {
+    const { ttlMs, maxActive, maxPerIpPerDay, turnstile } = env.demo;
+    Object.assign(vars, {
+      DEMO_MODE: "1",
+      DEMO_TTL_HOURS: String(ttlMs / 3_600_000),
+      DEMO_MAX_ACTIVE: String(maxActive),
+      DEMO_MAX_PER_IP_PER_DAY: String(maxPerIpPerDay),
+      ...(turnstile
+        ? { TURNSTILE_SITE_KEY: turnstile.siteKey, TURNSTILE_SECRET_KEY: turnstile.secretKey }
+        : {}),
+    });
+  }
   // The Worker reads the same secret (refuseWrongAdminToken) as the Durable Object.
   if (options.adminToken) vars.ADMIN_SEED_TOKEN = options.adminToken;
   const backend: StartBackend = {
@@ -173,8 +189,10 @@ export function createTestApp(
           ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
           ...(cookie ? { Cookie: cookie } : {}),
           ...(options.businessId &&
-          !Object.keys(headers).some((h) => h.toLowerCase() === "x-freshbos-business")
-            ? { "X-Freshbos-Business": options.businessId }
+          !Object.keys(headers).some((h) =>
+            ["x-bosbooks-business", "x-freshbos-business"].includes(h.toLowerCase()),
+          )
+            ? { "X-BosBooks-Business": options.businessId }
             : {}),
           ...headers,
         },
@@ -204,7 +222,7 @@ export function createTestApp(
   }
 
   /**
-   * A `freshbos_session` cookie for a member, as if they had signed in (the member must exist in
+   * A `bosbooks_session` cookie for a member, as if they had signed in (the member must exist in
    * the business's `users`). Synchronous: it talks to the in-process directory directly.
    */
   function sessionCookie(userSourceId: string): string {
@@ -326,7 +344,7 @@ export async function signAgreement(app: ReturnType<typeof createTestApp>) {
 
 /**
  * Another business in `app`'s install: created in the directory, with its own database, served by
- * the same Worker (requests name it with X-Freshbos-Business). Not yet set up.
+ * the same Worker (requests name it with X-BosBooks-Business). Not yet set up.
  */
 export function createSecondBusiness(
   app: ReturnType<typeof createTestApp>,

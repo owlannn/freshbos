@@ -4,6 +4,7 @@
  */
 import { z } from "zod";
 import type { AuthInfo } from "../app-context";
+import { unwrapBody } from "../repositories/resources";
 import type { ResourceActor } from "../repositories/resources";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { invalidDateMessage, isRealIsoDay } from "../../shared/iso-date";
@@ -100,8 +101,12 @@ export async function asClientError<T>(fn: () => T | Promise<T>): Promise<T> {
 /** Keys clients may never set through the generic resources API. */
 const PROTECTED_WRITE_KEYS = ["rawJson", "raw_json", "locallyCreated", "locallyUpdated", "id"];
 
-export function stripProtectedKeys(body: Record<string, unknown>): Record<string, unknown> {
-  const out = { ...body };
+/** The body flat (see unwrapBody), so every check after this reads the fields the write will use. */
+export function stripProtectedKeys(
+  body: Record<string, unknown>,
+  resource?: string,
+): Record<string, unknown> {
+  const out = { ...unwrapBody(body, resource) };
   for (const k of PROTECTED_WRITE_KEYS) delete out[k];
   return out;
 }

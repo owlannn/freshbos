@@ -52,7 +52,9 @@ describe("dashboard widgets", () => {
     await invoice({ status: "draft", createDate: "2023-01-01" });
     await invoice({ currencyCode: "EUR", createDate: "2023-05-01", dueDate: "2023-06-01" });
 
-    const categories = (await app.request("GET", "/api/resources/expenseCategories")).json.data;
+    const categories = (
+      await app.request("GET", "/api/resources/expenseCategories")
+    ).json.data.filter((c: { parentSourceId?: string | null }) => !c.parentSourceId);
     const spend = (categorySourceId: string | undefined, amount: number, date: string) =>
       app.request("POST", "/api/expenses", {
         categorySourceId,

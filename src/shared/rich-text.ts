@@ -76,6 +76,8 @@ export type RichTextOptions = {
   allowFileId?: (fileId: string) => boolean;
   /** When given, images get a `src` from it (null drops the image). Used only for rendering. */
   imageSrc?: (fileId: string) => string | null;
+  /** Told the file id of every image the output keeps, as it is written. */
+  onImage?: (fileId: string) => void;
 };
 
 const NAMED: Record<string, string> = {
@@ -161,6 +163,66 @@ function parseAttrs(source: string): Attrs {
   return attrs;
 }
 
+/** Maximum depth of nested open tags kept by `sanitizeRichText`. */
+const MAX_NESTING_DEPTH = 32;
+
+const DROP_CLOSE_RE = new Map<string, RegExp>(
+  [...DROP_WITH_CONTENT].map((name) => [name, new RegExp(`</${name}\\s*>`, "gi")]),
+);
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isTagNameChar(code: number): boolean {
+  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45;
+}
+
+/**
+ * Linear-time scan for an HTML tag starting at `<` (`source[start] === "<"`).
+ * Stops at an unquoted `<` or end of string so malformed markup cannot backtrack.
+ */
+function scanTag(
+  source: string,
+  start: number,
+): { end: number; closing: boolean; rawName: string; rawAttrs: string } | null {
+  const n = source.length;
+  let pos = start + 1;
+  if (pos >= n) return null;
+  const closing = source.charCodeAt(pos) === 47; // '/'
+  if (closing) pos += 1;
+  if (pos >= n || !isAsciiLetter(source.charCodeAt(pos))) return null;
+  const nameStart = pos;
+  pos += 1;
+  while (pos < n && isTagNameChar(source.charCodeAt(pos))) pos += 1;
+  const rawName = source.slice(nameStart, pos).toLowerCase();
+  const attrStart = pos;
+  while (pos < n) {
+    const ch = source.charCodeAt(pos);
+    if (ch === 62) {
+      // '>'
+      return {
+        end: pos + 1,
+        closing,
+        rawName,
+        rawAttrs: source.slice(attrStart, pos),
+      };
+    }
+    if (ch === 60) {
+      // Unquoted '<' starts a new token rather than continuing attributes.
+      return null;
+    }
+    if (ch === 34 || ch === 39) {
+      const close = source.indexOf(ch === 34 ? '"' : "'", pos + 1);
+      if (close < 0) return null;
+      pos = close + 1;
+      continue;
+    }
+    pos += 1;
+  }
+  return null;
+}
+
 /**
  * Sanitises rich text to the allowlist above. Plain text (no tags) becomes paragraphs.
  * Never throws; returns "" for non-strings.
@@ -176,6 +238,7 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
   const stack: string[] = [];
   let i = 0;
   const n = source.length;
+  const lastGt = source.lastIndexOf(">");
 
   const text = (s: string) => {
     if (s) out.push(escapeHtml(decodeEntities(s)));
@@ -187,8 +250,12 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
   };
 
   while (i < n) {
+    if (lastGt < i) {
+      text(source.slice(i));
+      break;
+    }
     const lt = source.indexOf("<", i);
-    if (lt < 0) {
+    if (lt < 0 || lt > lastGt) {
       text(source.slice(i));
       break;
     }
@@ -207,23 +274,22 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
       continue;
     }
 
-    const m = /^<(\/?)([a-zA-Z][a-zA-Z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/.exec(source.slice(i));
-    if (!m) {
-      // A lone "<" is text.
+    const tag = scanTag(source, i);
+    if (!tag) {
+      // A lone or unclosed "<" is text.
       text("<");
       i += 1;
       continue;
     }
-    i += m[0].length;
-    const closing = m[1] === "/";
-    const rawName = m[2].toLowerCase();
+    i = tag.end;
+    const { closing, rawName, rawAttrs } = tag;
 
     if (DROP_WITH_CONTENT.has(rawName)) {
-      if (!closing && !/\/\s*$/.test(m[3])) {
-        const endRe = new RegExp(`</${rawName}\\s*>`, "i");
-        const rest = source.slice(i);
-        const end = endRe.exec(rest);
-        i = end ? i + end.index + end[0].length : n;
+      if (!closing && !rawAttrs.trimEnd().endsWith("/")) {
+        const endRe = DROP_CLOSE_RE.get(rawName)!;
+        endRe.lastIndex = i;
+        const end = endRe.exec(source);
+        i = end ? end.index + end[0].length : n;
       }
       continue;
     }
@@ -236,7 +302,7 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
       continue;
     }
 
-    const attrs = parseAttrs(m[3]);
+    const attrs = parseAttrs(rawAttrs);
     if (name === "br") {
       out.push("<br>");
       continue;
@@ -249,10 +315,12 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
       if (options.imageSrc) {
         const src = options.imageSrc(fileId);
         if (!src) continue;
+        options.onImage?.(fileId);
         out.push(
           `<img src="${escapeHtml(src)}" data-file-id="${escapeHtml(fileId)}" alt="${alt}">`,
         );
       } else {
+        options.onImage?.(fileId);
         out.push(`<img data-file-id="${escapeHtml(fileId)}" alt="${alt}">`);
       }
       continue;
@@ -262,6 +330,7 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
       if (!href) continue;
       // Links don't nest.
       close("a");
+      if (stack.length >= MAX_NESTING_DEPTH) continue;
       out.push(`<a href="${escapeHtml(href)}" rel="noopener noreferrer" target="_blank">`);
       stack.push("a");
       continue;
@@ -273,6 +342,7 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
       close("h2");
       close("h3");
     }
+    if (stack.length >= MAX_NESTING_DEPTH) continue;
     out.push(`<${name}>`);
     stack.push(name);
   }
@@ -289,15 +359,13 @@ export function sanitizeRichText(input: unknown, options: RichTextOptions = {}):
 
 /**
  * The ids of the stored files a section's images refer to: the ones the text keeps once
- * sanitised, whatever quoting the input used (the sanitiser writes them back double-quoted).
+ * sanitised. Collected by the sanitiser as it writes each image, never by reading its output
+ * again, so what is checked is exactly what is kept (an alt text can't hide an image).
  */
 export function richTextFileIds(html: unknown): string[] {
   if (typeof html !== "string") return [];
   const ids = new Set<string>();
-  for (const m of sanitizeRichText(html).matchAll(/<img\b[^>]*\bdata-file-id="([^"]+)"/gi)) {
-    const id = decodeEntities(m[1]);
-    if (FILE_ID.test(id)) ids.add(id);
-  }
+  sanitizeRichText(html, { onImage: (id) => ids.add(id) });
   return [...ids];
 }
 
@@ -494,8 +562,8 @@ export function normalizeProposalSections(
 /** Every file id referenced by images in the sections. */
 export function proposalSectionFileIds(value: unknown): string[] {
   const ids = new Set<string>();
-  for (const s of normalizeProposalSections(value)) {
-    for (const id of richTextFileIds(s.content)) ids.add(id);
-  }
+  // Collected while the sections are sanitised the way they're saved: sanitising the output a
+  // second time could cut it at the length limit and miss the images past the cut.
+  normalizeProposalSections(value, { onImage: (id) => ids.add(id) });
   return [...ids];
 }

@@ -27,6 +27,10 @@ beforeEach(async () => {
     },
     owner: TEST_OWNER,
   });
+  // Start without the seeded starter Uncategorized Expenses so each migration test controls its exact rows.
+  app.sqlite
+    .prepare("DELETE FROM expense_categories WHERE lower(category) LIKE 'uncategori%'")
+    .run();
 });
 afterEach(() => app.close());
 

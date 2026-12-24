@@ -102,14 +102,14 @@ test("AutoPay: the card saved with a Checkout payment pays the next recurring in
   expect(unpaid.outstanding).toBe("90.00");
   expect(unpaid.paymentStatus).not.toBe("paid");
 
-  // A refund made in the Stripe dashboard reaches Freshbos through charge.refunded.
+  // A refund made in the Stripe dashboard reaches BosBooks through charge.refunded.
   await mockControl(page, "refunds", { payment_intent: firstIntent.id, amount: 2000 });
   await expect.poll(async () => (await invoiceRow(page, first.sourceId)).outstanding).toBe("20.00");
   expect((await onlyPayment(page, first.sourceId)).amount).toBe("100.00");
   expect((await invoiceRow(page, first.sourceId)).paymentStatus).toBe("partial");
 });
 
-test("a client saves a card in the client portal without paying; Charge Card uses it; removing it detaches it in Stripe", async ({
+test("a client saves cards in the client portal without paying; Charge Card and AutoPay use the one picked; removing one detaches it in Stripe", async ({
   page,
   browser,
 }) => {
@@ -127,11 +127,21 @@ test("a client saves a card in the client portal without paying; Charge Card use
   await portal.page.getByRole("button", { name: "Save card" }).click();
   await expect(portal.page).toHaveURL(/\/portal/);
   await expect(main).toContainText(/ending 4242/i);
-  await expect(main.getByRole("button", { name: "Update payment method" })).toBeVisible();
+
+  // A second card, kept next to the first, which stays the default (#1252).
+  await main.getByLabel("Make this my default").uncheck();
+  await main.getByRole("button", { name: "Add another payment method" }).click();
+  await expect(portal.page.getByRole("heading", { name: "Mock Stripe Checkout" })).toBeVisible();
+  await portal.page.getByRole("button", { name: "Save Mastercard" }).click();
+  await expect(portal.page).toHaveURL(/\/portal/);
+  await expect(main.getByTestId("portal-saved-method")).toHaveCount(2);
+  await expect(main).toContainText(/ending 4444/i);
   await portal.context.close();
 
   const saved = await api(page, "GET", `/api/clients/${client.sourceId}/saved-card`);
-  expect(saved.data).toMatchObject({ kind: "card", last4: "4242" });
+  expect(saved.data).toMatchObject({ kind: "card", last4: "4242", isDefault: true });
+  expect(saved.methods.map((m: { last4: string }) => m.last4)).toEqual(["4242", "4444"]);
+  const mastercard = saved.methods[1] as { id: string };
   // Saved in setup mode: nothing was charged.
   const state = await mockState(page);
   expect(state.checkoutSessions.some((s) => s.mode === "setup" && s.status === "complete")).toBe(
@@ -144,13 +154,41 @@ test("a client saves a card in the client portal without paying; Charge Card use
   await page.getByRole("button", { name: "More Actions" }).first().click();
   await page.getByRole("menuitem", { name: "Charge Card" }).click();
   const dialog = page.getByRole("dialog", { name: "Charge Card" });
-  await expect(dialog).toContainText(/on file/);
+  await expect(dialog.getByTestId("charge-saved-method")).toHaveCount(2);
   await expect(dialog).toContainText("4242");
+  // Pick the Mastercard instead of the default Visa.
+  await dialog.getByRole("radio", { name: /ending 4444/ }).check();
   await dialog.getByRole("button", { name: "Charge $60.00" }).click();
   await expect
     .poll(async () => (await invoiceRow(page, invoice.sourceId)).paymentStatus)
     .toBe("paid");
   expect((await onlyPayment(page, invoice.sourceId)).amount).toBe("60.00");
+  const charged = (await mockState(page)).paymentIntents.find(
+    (pi) => pi.metadata.invoice_source_id === invoice.sourceId,
+  )!;
+  const cardOf = async (pmId: string | null) =>
+    (await mockState(page)).paymentMethods.find((pm) => pm.id === pmId)?.card?.last4;
+  expect(await cardOf(charged.payment_method)).toBe("4444");
+
+  // A recurring template that charges the Mastercard; the client's default stays the Visa.
+  const template = await autoPayTemplate(page, client.sourceId, 30);
+  await api(page, "PUT", `/api/resources/recurringProfiles/${template.sourceId}`, {
+    savedPaymentMethodId: mastercard.id,
+  });
+  const issued = await generateNow(page, template.sourceId);
+  expect(issued.autoBill?.status).toBe("charging");
+  await expect
+    .poll(async () => (await invoiceRow(page, issued.invoiceSourceId)).paymentStatus)
+    .toBe("paid");
+  const autoIntent = (await mockState(page)).paymentIntents.find(
+    (pi) => pi.metadata.invoice_source_id === issued.invoiceSourceId,
+  )!;
+  expect(await cardOf(autoIntent.payment_method)).toBe("4444");
+
+  // The template's card is removed: its editor says AutoPay charges the default instead.
+  await api(page, "DELETE", `/api/clients/${client.sourceId}/saved-cards/${mastercard.id}`);
+  await page.goto(`/recurring-templates/${template.sourceId}/edit`);
+  await expect(page.getByText(/card chosen for this template was removed/)).toBeVisible();
 
   // Removing the saved card detaches it from the Stripe customer.
   const { paymentMethods: before } = await mockState(page);
@@ -203,7 +241,7 @@ test("a Checkout paid while the webhook was down is recorded when the client com
   await page.waitForTimeout(500);
   expect((await invoiceRow(page, invoice.sourceId)).outstanding).toBe("75.00");
 
-  // Back on the invoice (Checkout's success page, or opening it again): Freshbos reads the session
+  // Back on the invoice (Checkout's success page, or opening it again): BosBooks reads the session
   // from Stripe, finds it paid and records it, once (#830), so there's nothing left to pay.
   await checkout.page.goto(checkout.shareUrl);
   await expect

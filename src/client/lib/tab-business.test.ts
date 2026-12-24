@@ -13,13 +13,26 @@ const storageOf = (store: Map<string, string>) => ({
 function tab(business: string | null, local = new Map<string, string>()) {
   vi.stubGlobal("window", {
     location: { href: "https://books.example.com/invoices", origin: "https://books.example.com" },
-    sessionStorage: storageOf(new Map(business ? [["freshbos.business", business]] : [])),
+    sessionStorage: storageOf(new Map(business ? [["bosbooks.business", business]] : [])),
     localStorage: storageOf(local),
   });
   return storageOf(local);
 }
 
 afterEach(() => vi.unstubAllGlobals());
+
+describe("a tab opened before the rename to BosBooks", () => {
+  it("keeps its business, moved to the new sessionStorage key", () => {
+    const session = new Map([["freshbos.business", "biz_abcdef0123"]]);
+    vi.stubGlobal("window", {
+      location: { href: "https://books.example.com/", origin: "https://books.example.com" },
+      sessionStorage: storageOf(session),
+      localStorage: storageOf(new Map()),
+    });
+    expect(tabBusiness()).toBe("biz_abcdef0123");
+    expect([...session]).toEqual([["bosbooks.business", "biz_abcdef0123"]]);
+  });
+});
 
 describe("links name the tab's business (#747)", () => {
   it("adds ?business= to downloads, prints and files of the tab's business", () => {
@@ -73,7 +86,7 @@ describe("what the browser remembers is kept per business", () => {
   });
 
   it("still finds an unanswered refund kept before ids were per business", () => {
-    const store = tab(FIRST, new Map([["freshbos:refund-request:5", "req-old"]]));
+    const store = tab(FIRST, new Map([["bosbooks:refund-request:5", "req-old"]]));
     expect(pendingRefundRequest("5", store)).toBe("req-old");
     forgetRefundRequest("5", store);
     expect(pendingRefundRequest("5", store)).toBeNull();

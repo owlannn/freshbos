@@ -23,6 +23,7 @@ import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import {
   autoBillInvoice,
   autoBillStateOf,
+  listSavedCards,
   setCardChargeState,
   storeSavedCard,
 } from "./saved-cards";
@@ -280,6 +281,18 @@ function fakeStripe() {
         const known = key ? byKey.get(key) : undefined;
         if (known) {
           const pi = intents.get(known)!;
+          // Stripe refuses a key that comes back with other parameters than its first request had.
+          if (pi.requestedMethod !== params.get("payment_method"))
+            return Response.json(
+              {
+                error: {
+                  type: "idempotency_error",
+                  message:
+                    "Keys for idempotent requests can only be used with the same parameters they were first used with.",
+                },
+              },
+              { status: 400 },
+            );
           return Response.json({ ...pi, client_secret: `${pi.id}_secret` });
         }
         const id = `pi_${intents.size + 1}`;
@@ -291,6 +304,7 @@ function fakeStripe() {
           amount: Number(params.get("amount")),
           currency: params.get("currency"),
           customer: params.get("customer"),
+          requestedMethod: params.get("payment_method"),
           created: Math.floor(Date.now() / 1000),
           status: offSession ? mode.offSession : "requires_payment_method",
           metadata: metadataOf(params),
@@ -592,7 +606,7 @@ async function setup() {
       payment_status: "unpaid",
       amount_total: 10000,
       currency: "usd",
-      metadata: { freshbos_kind: "invoice", invoice_source_id: sourceId },
+      metadata: { bosbooks_kind: "invoice", invoice_source_id: sourceId },
       payment_intent: null,
     });
     t.db
@@ -664,7 +678,7 @@ describe("Charge Card with a typed card and the client's own payment (#558)", ()
     const s = await setup();
     const stripe = fakeStripe();
     const typed = await s.charge("a1", { requestId: "req-typed003" });
-    // Confirmed in Stripe, but the browser closed before it told Freshbos.
+    // Confirmed in Stripe, but the browser closed before it told BosBooks.
     expect(stripe.confirmTyped(typed.json.data.paymentIntentId)).toBe(true);
     const co = await s.shareCheckout(s.tokens.a1);
     expect(co.status).toBe(409);
@@ -819,7 +833,7 @@ describe("An AutoPay retry and the client portal (#597)", () => {
       amount: 10000,
       currency: "usd",
       status: "requires_payment_method",
-      metadata: { freshbos_kind: "autobill", invoice_source_id: "a1" },
+      metadata: { bosbooks_kind: "autobill", invoice_source_id: "a1" },
     });
     s.t.db
       .update(schema.invoices)
@@ -1251,6 +1265,43 @@ describe("A slow or lost answer is never taken for a decline (#659, second round
     expect(s.paymentsOf("a1")).toHaveLength(1);
   }, 10000);
 
+  it("a retry from the same form with another saved card waits until it's checked with Stripe", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    storeSavedCard(
+      s.t.db,
+      "c-acme",
+      { ...visa, paymentMethodId: "pm_other", brand: "mastercard", last4: "4444" },
+      { makeDefault: false },
+    );
+    const other = listSavedCards(s.t.db, "c-acme").find((m) => m.paymentMethodId === "pm_other")!;
+    GATEWAY_TIMEOUT_MS.stripe = 50;
+    stripe.hooks.slowCharge = true;
+    stripe.hooks.inProgressAnswers = 99;
+    const form = { useSavedMethod: true, requestId: "req-card0001", amount: "100.00" };
+    expect((await s.charge("a1", form)).status).toBe(502);
+    stripe.inProgress.clear();
+    // Stripe refuses the key with another card. Taken for a decline, that let the invoice go, and the
+    // next press charged the other card as well.
+    const switched = await s.charge("a1", { ...form, savedMethodId: other.id });
+    expect(switched.status, JSON.stringify(switched.json)).toBe(409);
+    expect(JSON.stringify(switched.json)).toMatch(/Visa.*Check with Stripe/);
+    expect(s.raw("a1").card_charge).toMatchObject({ status: "pending", requestId: "req-card0001" });
+    const next = await s.charge("a1", {
+      ...form,
+      requestId: "req-card0002",
+      savedMethodId: other.id,
+    });
+    expect(next.status).toBe(409);
+    expect(stripe.taken()).toBe(10000);
+    // The same card again is the same charge.
+    const same = await s.charge("a1", form);
+    expect(same.status, JSON.stringify(same.json)).toBe(200);
+    expect(same.json.data.status).toBe("succeeded");
+    expect(stripe.taken()).toBe(10000);
+    expect(s.paymentsOf("a1")).toHaveLength(1);
+  }, 10000);
+
   it("the portal's charge for several invoices too", async () => {
     const s = await setup();
     const stripe = fakeStripe();
@@ -1318,7 +1369,7 @@ describe("Charges left 'not known yet' are settled with Stripe (#659, second rou
       created: Math.floor(Date.now() / 1000) - 20 * 60,
       status: "succeeded",
       metadata: {
-        freshbos_kind: "virtual_terminal",
+        bosbooks_kind: "virtual_terminal",
         invoice_source_id: "a1",
         saved_method: "1",
         payment_method_type: "card",
@@ -1653,7 +1704,7 @@ describe("Settling a charge whose answer was lost (#659, fourth round)", () => {
       created: Math.floor(Date.now() / 1000) - 20 * 60,
       status: "processing",
       metadata: {
-        freshbos_kind: "virtual_terminal",
+        bosbooks_kind: "virtual_terminal",
         invoice_source_id: "a2",
         saved_method: "1",
         request_id: "req-four0001",

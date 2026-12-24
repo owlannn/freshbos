@@ -106,9 +106,43 @@ export function markAppUsed(sqlite: SqlLike, userSourceId: string, clientId: str
     .run(userSourceId, clientId, now);
 }
 
+type PendingAuthCodeValue = {
+  type?: unknown;
+  userId?: unknown;
+  query?: { client_id?: unknown };
+};
+
+/** Deletes pending OAuth authorization codes in auth_verification for `(userId, clientId)`. */
+export function revokePendingAuthorizationCodesIn(
+  sqlite: SqlLike,
+  userSourceId: string,
+  clientId: string,
+): void {
+  const rows = sqlite
+    .prepare("SELECT id, value FROM auth_verification WHERE value LIKE '{%'")
+    .all() as Array<{ id: string; value: string }>;
+  for (const row of rows) {
+    let parsed: PendingAuthCodeValue | null = null;
+    try {
+      parsed = JSON.parse(row.value) as PendingAuthCodeValue;
+    } catch {
+      continue;
+    }
+    if (
+      parsed &&
+      parsed.type === "authorization_code" &&
+      parsed.userId === userSourceId &&
+      parsed.query?.client_id === clientId
+    ) {
+      sqlite.prepare("DELETE FROM auth_verification WHERE id = ?").run(row.id);
+    }
+  }
+}
+
 /** Deletes the member's consent for an app and revokes its tokens, which stops it at once. */
 export function disconnectAppIn(sqlite: SqlLike, userSourceId: string, clientId: string): void {
   const now = Date.now();
+  revokePendingAuthorizationCodesIn(sqlite, userSourceId, clientId);
   sqlite
     .prepare("DELETE FROM oauth_consent WHERE user_id = ? AND client_id = ?")
     .run(userSourceId, clientId);

@@ -49,7 +49,9 @@ export function restrictsClients(access: ClientAccess): boolean {
 
 /** Whether a client is visible under `access`. */
 export function clientAccessAllows(access: ClientAccess, clientSourceId: string): boolean {
-  const listed = access.clientIds.includes(clientSourceId);
+  const id = clientSourceId.trim();
+  if (!id) return true;
+  const listed = access.clientIds.includes(id);
   return access.mode === "specific" ? listed : !listed;
 }
 

@@ -78,8 +78,8 @@ async function setup(opts: { status?: number } = {}) {
           currency: "usd",
           payment_intent: `pi_${id}`,
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: invoiceId,
           },
         },

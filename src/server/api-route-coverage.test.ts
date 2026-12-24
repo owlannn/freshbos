@@ -52,6 +52,9 @@ const PUBLIC_ROUTES: Record<string, string> = {
   "auth/oidc/status": "public OIDC sign-in button state (enabled and provider name only)",
   "auth/oidc/start": "initiates OIDC sign-in (or account linking when signed in)",
   "auth/oidc/callback": "completes OIDC authorization code + PKCE callback",
+  "demo/start": "public demo: Turnstile and the demo limits (404 on other installs)",
+  "demo/end": "public demo: ends the demo the session cookie names",
+  "demo/status": "public demo: what the landing page shows",
   health: "liveness probe",
   "portal/agreements": "client portal session (its own auth)",
   "portal/agreements/$sourceId": "client portal session (its own auth)",
@@ -71,6 +74,8 @@ const PUBLIC_ROUTES: Record<string, string> = {
   "portal/projects/$projectSourceId/files/$fileSourceId": "client portal session (its own auth)",
   "portal/request-link": "signed-out portal sign-in link request (rate limited)",
   "portal/saved-card": "client portal session (its own auth)",
+  "portal/saved-cards/$methodId": "client portal session (its own auth)",
+  "portal/saved-cards/$methodId/default": "client portal session (its own auth)",
   "portal/pay-saved": "client portal session (its own auth); GET answers null without one",
   "portal/session": "client portal session (its own auth)",
   "portal/team": "client portal session (its own auth)",
@@ -170,7 +175,7 @@ describe("browser preflight", () => {
   const headers = {
     Origin: origin,
     "Access-Control-Request-Method": "POST",
-    "Access-Control-Request-Headers": "content-type, x-freshbos-business",
+    "Access-Control-Request-Headers": "content-type, x-bosbooks-business",
   };
 
   it.for(["/api/expenses", "/api/auth/two-factor/verify-totp"])(
@@ -182,7 +187,7 @@ describe("browser preflight", () => {
       expect(res.status).toBe(204);
       expect(res.headers.get("Access-Control-Allow-Origin")).toBe(origin);
       expect(res.headers.get("Access-Control-Allow-Credentials")).toBe("true");
-      expect(res.headers.get("Access-Control-Allow-Headers")).toMatch(/x-freshbos-business/i);
+      expect(res.headers.get("Access-Control-Allow-Headers")).toMatch(/x-bosbooks-business/i);
       expect(res.headers.get("Vary")).toContain("Origin");
 
       const other = await app.request("OPTIONS", path, undefined, {

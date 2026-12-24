@@ -10,15 +10,15 @@ import { CHARGE_RETRY_BACKOFF_MS } from "./server/stripe";
 
 const proto = Database.prototype as unknown as {
   prepare: (source: string) => unknown;
-  __freshbosParameterLimit?: boolean;
+  __bosbooksParameterLimit?: boolean;
 };
-if (!proto.__freshbosParameterLimit) {
+if (!proto.__bosbooksParameterLimit) {
   const prepare = proto.prepare;
   proto.prepare = function (this: unknown, source: string) {
     assertSqlParameterLimit(source);
     return prepare.call(this, source);
   };
-  proto.__freshbosParameterLimit = true;
+  proto.__bosbooksParameterLimit = true;
 }
 
 // A saved-method charge whose answer is lost is asked again after a pause (src/server/stripe.ts):

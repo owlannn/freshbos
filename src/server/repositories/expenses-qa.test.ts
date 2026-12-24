@@ -14,6 +14,7 @@ import {
   listResources,
   updateTypedResource,
 } from "./resources";
+import { ensureDefaultExpenseCategories } from "./expense-categories";
 
 let t: ReturnType<typeof createTestApp> | undefined;
 afterEach(() => {
@@ -396,6 +397,108 @@ describe("expense categories", () => {
         categorySourceId: unused.sourceId,
       }),
     ).toThrow(/category not found/i);
+  });
+
+  it("allows the same category name under different parents or COGS groups, but not siblings (#1179)", () => {
+    const db = setup();
+    const opOther = any(
+      createTypedResource(db, "expenseCategories", { category: "Other Expenses", isCogs: false }),
+    );
+    const cogsOther = any(
+      createTypedResource(db, "expenseCategories", { category: "Other Expenses", isCogs: true }),
+    );
+    expect(opOther.sourceId).not.toBe(cogsOther.sourceId);
+    expect(opOther.isCogs).toBe(false);
+    expect(cogsOther.isCogs).toBe(true);
+
+    // Duplicate within the same top-level group is still refused.
+    expect(() =>
+      createTypedResource(db, "expenseCategories", { category: "other expenses", isCogs: false }),
+    ).toThrow(/already exists/);
+    expect(() =>
+      createTypedResource(db, "expenseCategories", { category: "Other Expenses", isCogs: true }),
+    ).toThrow(/already exists/);
+
+    // Flipping COGS Other Expenses to Operating collides with Operating Other Expenses.
+    expect(() =>
+      updateTypedResource(db, "expenseCategories", cogsOther.sourceId, { isCogs: false }),
+    ).toThrow(/already exists/);
+
+    // Same subcategory name under two different parents is allowed; duplicate sibling is refused.
+    const car = any(createTypedResource(db, "expenseCategories", { category: "Car & Truck" }));
+    const rent = any(createTypedResource(db, "expenseCategories", { category: "Rent or Lease" }));
+    const carRepairs = any(
+      createTypedResource(db, "expenseCategories", {
+        category: "Repairs",
+        parentSourceId: car.sourceId,
+      }),
+    );
+    const rentRepairs = any(
+      createTypedResource(db, "expenseCategories", {
+        category: "Repairs",
+        parentSourceId: rent.sourceId,
+      }),
+    );
+    expect(carRepairs.sourceId).not.toBe(rentRepairs.sourceId);
+    expect(() =>
+      createTypedResource(db, "expenseCategories", {
+        category: "repairs",
+        parentSourceId: car.sourceId,
+      }),
+    ).toThrow(/already exists/);
+
+    // A subcategory under a COGS parent inherits isCogs when not explicitly passed.
+    const cogsSub = any(
+      createTypedResource(db, "expenseCategories", {
+        category: "Direct Freight",
+        parentSourceId: cogsOther.sourceId,
+      }),
+    );
+    expect(cogsSub.isCogs).toBe(true);
+  });
+
+  it("seeds FreshBooks' 17 main + 43 subcategories for new businesses, leaving existing ones untouched (#1179)", () => {
+    const freshDb = setup();
+    expect(ensureDefaultExpenseCategories(freshDb)).toBe(60);
+    const seeded = listResources(freshDb, "expenseCategories") as Array<{
+      sourceId: string;
+      category: string;
+      parentSourceId: string | null;
+      isCogs: boolean;
+    }>;
+    expect(seeded).toHaveLength(60);
+    const mains = seeded.filter((c) => !c.parentSourceId);
+    const subs = seeded.filter((c) => Boolean(c.parentSourceId));
+    expect(mains).toHaveLength(17);
+    expect(subs).toHaveLength(43);
+
+    // Operating + COGS both have "Other Expenses".
+    const otherRows = mains.filter((c) => c.category === "Other Expenses");
+    expect(otherRows.map((c) => c.isCogs).sort((a, b) => Number(a) - Number(b))).toEqual([
+      false,
+      true,
+    ]);
+
+    // Subcategories point to their main category (e.g. Travel -> Airfare, COGS -> Cost of Billed Expenses).
+    const travel = mains.find((c) => c.category === "Travel")!;
+    expect(subs.filter((c) => c.parentSourceId === travel.sourceId).map((c) => c.category)).toEqual(
+      ["Airfare", "Hotel/Lodging/Accommodation", "Taxi & Parking"],
+    );
+    const cogs = mains.find((c) => c.category === "Cost of Goods Sold" && c.isCogs)!;
+    const cogsSubs = subs.filter((c) => c.parentSourceId === cogs.sourceId);
+    expect(cogsSubs.map((c) => c.category)).toEqual([
+      "Cost of Billed Expenses",
+      "Cost of Shipping & Handling",
+    ]);
+    expect(cogsSubs.every((c) => c.isCogs)).toBe(true);
+
+    // Existing business with its own categories: ensureDefaultExpenseCategories is a no-op.
+    const existingDb = setup();
+    createTypedResource(existingDb, "expenseCategories", { category: "Legacy Studio Costs" });
+    expect(ensureDefaultExpenseCategories(existingDb)).toBe(0);
+    expect(listResources(existingDb, "expenseCategories").map((c: any) => c.category)).toEqual([
+      "Legacy Studio Costs",
+    ]);
   });
 });
 

@@ -57,6 +57,37 @@ const cashIncome = (end: string, start = "2026-11-01") =>
 const refund = (creditId: string, amount: number, date: string) =>
   api("POST", "resources/creditNotes/" + creditId + "/actions/refund_credit", { amount, date });
 
+it.each(["accrual", "cash"])("credits only discounted taxable sales on %s", async (method) => {
+  const client = await add("clients", { organization: "Example Buyer", currencyCode: "CAD" });
+  const credit = await add("creditNotes", {
+    clientSourceId: client.sourceId,
+    currencyCode: "CAD",
+    date: nov,
+    discountPercent: 20,
+    lines: [
+      {
+        name: "Service",
+        qty: 1,
+        unitCost: 100,
+        taxName1: "Local",
+        taxPercent1: 5,
+        taxName2: "City",
+        taxPercent2: 2,
+      },
+      { name: "Goods", qty: 1, unitCost: 50, taxName1: "Zero", taxPercent1: 0 },
+      { name: "Other", qty: 1, unitCost: 25 },
+    ],
+  });
+  await refund(credit.sourceId, 72.8, dec);
+  const rows = report("tax-summary", dec, method).rows;
+  const factor = method === "cash" ? 0.5 : 1;
+  const row = (label: string) => rows.find((r) => r.label === label)?.cells.slice(0, 3);
+  expect.soft(row("Local")).toEqual(["5%", -80 * factor, -4 * factor]);
+  expect.soft(row("City")).toEqual(["2%", -80 * factor, -1.6 * factor]);
+  expect.soft(row("Zero")).toEqual(["0%", -40 * factor, 0]);
+  expect(rows.at(-1)?.cells[1]).toBe(-120 * factor);
+});
+
 /** The whole cycle, the sum of adjacent months, tax and the ledger, all expected to be zero. */
 function cycle() {
   return {

@@ -1,7 +1,7 @@
 // Regression test for #171, contributed with the issue by its reporter (prepared with Codex) and
 // kept as written apart from its diagnostic console output: a changed amount and a save of the
 // same amount must be told apart in the Audit Log's stored events, with the values before and after.
-// Freshbos v0.4.0. Only the in-memory test app and fictional CAD data.
+// BosBooks v0.4.0. Only the in-memory test app and fictional CAD data.
 import { afterEach, beforeEach, expect, it } from "vite-plus/test";
 import { createTestApp, TEST_OWNER } from "./test-utils";
 import { runReport } from "./repositories/reports";

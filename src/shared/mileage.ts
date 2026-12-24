@@ -4,7 +4,7 @@
  *
  * FreshBooks parity: FreshBooks' mileage tracking values business trips at the official allowance
  * rate for the business's country, in kilometres for Canada and miles for the US and UK
- * (support.freshbooks.com/hc/en-us/articles/360046621792). Freshbos ships those rates and lets
+ * (support.freshbooks.com/hc/en-us/articles/360046621792). BosBooks ships those rates and lets
  * owners and admins edit them (Expenses → Mileage → Rates), since the authorities change them every
  * year. A trip can also use a custom rate.
  *
@@ -20,7 +20,14 @@
  *   2026-11); 70¢ in 2025.
  */
 import { isRealIsoDay } from "./iso-date";
-import { formatMinor, lineAmountMinor, parseScaled } from "./money";
+import {
+  formatCurrencyMinor,
+  lineAmountMinor,
+  minorStep,
+  moneyDecimals,
+  parseScaled,
+  roundShift,
+} from "./money";
 
 export type MileageUnit = "km" | "mi";
 
@@ -134,7 +141,7 @@ export function yearEndFor(yearStart: string, date: string): string {
 }
 
 export type MileageCalculation = {
-  /** Total, as a 2-decimal string. */
+  /** Total, as stored in the rate table's currency. */
   amount: string;
   /** Rate per unit for the distance at the first rate ("0.73"). */
   rate: string;
@@ -150,13 +157,14 @@ export function formatDistance(value: number): string {
 /**
  * The amount a trip of `distance` units is worth at `period`'s rates, when `priorDistance` units
  * were already driven in the same year (the CRA and HMRC lower rate starts past a yearly threshold).
- * Rounded to the cent once, from exact decimals.
+ * Rounded once to the currency's smallest unit, from exact decimals.
  */
 export function mileageAmount(
   period: Pick<MileageRatePeriod, "rate" | "threshold" | "rateAfter">,
   distance: number,
   priorDistance: number,
   unit: MileageUnit,
+  currency?: string | null,
 ): MileageCalculation {
   const parts: Array<{ distance: number; rate: string }> = [];
   if (period.threshold !== null && period.rateAfter !== null) {
@@ -169,14 +177,14 @@ export function mileageAmount(
     parts.push({ distance, rate: period.rate });
   }
   if (parts.length === 0) parts.push({ distance: 0, rate: period.rate });
-  // Exact: Σ distance × rate in 10^-6 units, rounded to the cent once.
+  // Two distance decimals and four rate decimals. Round only after adding all tiers.
   const micro = parts.reduce(
     (sum, p) => sum + BigInt(lineAmountMinor(formatDistance(p.distance), p.rate, 6)),
     0n,
   );
-  const cents = (micro + (micro >= 0n ? 5000n : -5000n)) / 10000n;
+  const units = roundShift(micro, 6 - moneyDecimals(currency));
   return {
-    amount: formatMinor(cents, 2),
+    amount: formatCurrencyMinor(units * BigInt(minorStep(currency)), currency),
     rate: parts[0]!.rate,
     breakdown: parts
       .map((p) => `${formatDistance(p.distance)} ${UNIT_LABELS[unit]} × ${p.rate}`)

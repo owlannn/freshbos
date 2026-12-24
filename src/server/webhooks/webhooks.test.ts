@@ -248,7 +248,16 @@ describe("webhook delivery", () => {
     expect(init.method).toBe("POST");
     expect(init.redirect).toBe("manual");
     const headers = init.headers as Record<string, string>;
-    expect(headers["Freshbos-Event"]).toBe("client.create");
+    expect(SIGNATURE_HEADER).toBe("BosBooks-Signature");
+    expect(headers["BosBooks-Event"]).toBe("client.create");
+    // The names from before the rename to BosBooks still come along, with the same values.
+    for (const name of ["Signature", "Event", "Event-Id", "Delivery"]) {
+      expect(headers[`BosBooks-${name}`]).toBeTruthy();
+      expect(headers[`Freshbos-${name}`]).toBe(headers[`BosBooks-${name}`]);
+    }
+    expect(verifyWebhookSignature(secret, headers["Freshbos-Signature"]!, String(init.body))).toBe(
+      true,
+    );
     expect(verifyWebhookSignature(secret, headers[SIGNATURE_HEADER]!, String(init.body))).toBe(
       true,
     );

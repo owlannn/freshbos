@@ -89,6 +89,8 @@ describe("Quotes for English (UK) accounts", () => {
     const owner = t!.getCookie();
     t!.setCookie("");
     const accepted = await t!.request("POST", `/api/public/estimates/${share.json.token}/accept`, {
+      contentHash: (await t!.request("GET", `/api/public/estimates/${share.json.token}`)).json.data
+        .contentHash,
       signerName: "Jane Doe",
     });
     expect(accepted.status).toBe(200);

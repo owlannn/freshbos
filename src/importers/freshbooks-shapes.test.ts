@@ -39,6 +39,28 @@ function ctx(): ImportContext {
 }
 
 const endpoint = (id: string) => allFreshBooksEndpoints.find((e) => e.id === id)!;
+
+it.each([
+  ["invoices", "invoice_lines", "JPY", "1010", "1061", "51"],
+  ["estimates", "estimate_lines", "KWD", "1.010", "1.061", "0.051"],
+  ["creditNotes", "credit_note_lines", "KWD", "1.010", "1.061", "0.051"],
+])(
+  "uses the document currency for %s with unlabelled amounts",
+  (id, table, code, net, gross, tax) => {
+    const c = ctx();
+    const doc = {
+      id: 1,
+      currency_code: code,
+      amount: id === "invoices" ? { amount: gross, code } : gross,
+      lines: [{ amount: net, taxName1: "GST", taxAmount1: "5" }],
+    };
+    expect(importRecordBatch(c, { exportId: "x", mode: "merge" }, id, [doc]).imported).toBe(1);
+    expect(c.sqlite.prepare(`SELECT tax_amount_1 FROM ${table}`).all()).toEqual([
+      { tax_amount_1: tax },
+    ]);
+  },
+);
+
 const list = (key: string, items: unknown[]) => ({
   response: { result: { [key]: items, page: 1, pages: 1, per_page: 100, total: items.length } },
 });
@@ -76,7 +98,7 @@ describe("ids", () => {
 });
 
 describe("statuses", () => {
-  it("maps FreshBooks invoice v3_status and numeric statuses onto Freshbos' statuses", () => {
+  it("maps FreshBooks invoice v3_status and numeric statuses onto BosBooks' statuses", () => {
     const s = (raw: Record<string, unknown>) => normalizeInvoiceStatus(raw);
     expect(s({ v3_status: "autopaid" })).toBe("paid");
     expect(s({ v3_status: "auto-paid" })).toBe("paid");
@@ -108,7 +130,7 @@ describe("starter expense categories", () => {
     insert.run("2", "Meals & Entertainment");
     insert.run("3", "Travel");
     insert.run("4", "My own category");
-    // An expense made in Freshbos before the import, in a starter category.
+    // An expense made in BosBooks before the import, in a starter category.
     c.sqlite
       .prepare(
         "INSERT INTO expenses (source_id, category_source_id, amount, currency_code, date, raw_json) VALUES ('900', '2', '10.00', 'USD', '2025-01-01', '{}')",
@@ -140,6 +162,27 @@ describe("starter expense categories", () => {
     expect(
       sqlite!.prepare("SELECT category_source_id AS c FROM expenses WHERE source_id = '900'").get(),
     ).toEqual({ c: "5003" });
+  });
+
+  it("folds Operating and COGS starter categories named Other Expenses independently (#1179)", () => {
+    const c = ctx();
+    const insert = c.sqlite.prepare(
+      "INSERT INTO expense_categories (source_id, category, is_cogs, raw_json) VALUES (?, ?, ?, '{}')",
+    );
+    insert.run("1", "Other Expenses", 0);
+    insert.run("2", "Other Expenses", 1);
+    const result = importRecordBatch(c, { exportId: "x", mode: "merge" }, "expenseCategories", [
+      { id: 7001, categoryid: 7001, category: "Other Expenses", is_cogs: true, vis_state: 0 },
+    ]);
+    expect(result).toMatchObject({ imported: 1, conflicts: [] });
+    expect(
+      sqlite!
+        .prepare("SELECT source_id, category, is_cogs FROM expense_categories ORDER BY is_cogs")
+        .all(),
+    ).toEqual([
+      { source_id: "1", category: "Other Expenses", is_cogs: 0 },
+      { source_id: "7001", category: "Other Expenses", is_cogs: 1 },
+    ]);
   });
 });
 

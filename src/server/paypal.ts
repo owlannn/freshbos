@@ -6,7 +6,7 @@
  * - verify a webhook with PayPal's verify-webhook-signature API.
  * Every POST carries a PayPal-Request-Id, PayPal's idempotency key, so a retried request never
  * creates, captures or refunds twice. Payments are recorded from PayPal's own answers (the capture
- * Freshbos made) or verified webhooks, never from what the browser says.
+ * BosBooks made) or verified webhooks, never from what the browser says.
  */
 import { gatewayFetch } from "./gateway-fetch";
 import { sha256Hex } from "./security/passwords";
@@ -159,7 +159,7 @@ export function parsePayPalCustomId(customId: unknown): {
 
 export type PayPalRefund = {
   id: string;
-  /** What the refund was made with: Freshbos sets its refund form's request id. */
+  /** What the refund was made with: BosBooks sets its refund form's request id. */
   customId?: string | null;
   captureId: string | null;
   amountMinor: number;

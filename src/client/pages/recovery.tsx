@@ -1,17 +1,25 @@
 /**
- * /recovery: shown when the database couldn't start after an update (recovery mode,
- * src/server/backups/recovery.ts). It needs the SETUP_TOKEN secret, or the one-time code printed
- * in the Worker log, then shows the error and offers one thing: restore the database to the
- * restore point saved before the update. The Worker must be rolled back to the matching version
- * too (Cloudflare dashboard → Deployments).
+ * /recovery: shown when the database couldn't start (recovery mode, src/server/backups/recovery.ts).
+ * It needs the SETUP_TOKEN secret, or the one-time code printed in the Worker log, then shows the
+ * error and offers one thing. After a failed update: restore the database to the restore point
+ * saved before it (the Worker must be rolled back to the matching version too, Cloudflare
+ * dashboard → Deployments). Otherwise: try again. At Cloudflare's free daily limit it needs no
+ * code and only says when the limit resets.
  */
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { APP_NAME, FEEDBACK_URL } from "../../shared/app-info";
 import { apiGet, ApiError, errorMessage } from "../lib/api";
+import { DailyLimitNotice } from "../components/daily-limit-notice";
 import { AuthLayout, FormError } from "./login";
 
-type PublicStatus = { recovery: boolean; codeKind: "token" | "code" | null; docsUrl: string };
+type PublicStatus = {
+  recovery: boolean;
+  updateFailed: boolean;
+  dailyLimit: boolean;
+  codeKind: "token" | "code" | null;
+  docsUrl: string;
+};
 
 type Details = {
   ok: boolean;
@@ -80,7 +88,7 @@ export function RecoveryPage() {
       action === "restore"
         ? "Restore the whole database to the restore point from before the update? Anything entered since the update started is lost."
         : "Try the update again? If it fails again you'll be back here.";
-    if (!window.confirm(question)) return;
+    if (details?.updateFailed && !window.confirm(question)) return;
     setBusy(true);
     setError(null);
     try {
@@ -116,15 +124,24 @@ export function RecoveryPage() {
         </p>
       </AuthLayout>
     );
+  if (status.dailyLimit)
+    return (
+      <AuthLayout>
+        <DailyLimitNotice onRetry={() => window.location.assign("/")} />
+      </AuthLayout>
+    );
 
   if (!details)
     return (
       <AuthLayout>
         <form onSubmit={unlock} className="auth-form" noValidate>
-          <h1 className="auth-title">{APP_NAME} couldn't start after an update</h1>
+          <h1 className="auth-title">
+            {APP_NAME} couldn't start{status.updateFailed ? " after an update" : ""}
+          </h1>
           <p className="auth-hint">
-            The database couldn't be updated, so {APP_NAME} is in recovery mode. To see what went
-            wrong and restore the database,{" "}
+            {status.updateFailed
+              ? `The database couldn't be updated, so ${APP_NAME} is in recovery mode. To see what went wrong and restore the database,`
+              : `${APP_NAME} is in recovery mode. To see what went wrong and try again,`}{" "}
             {status.codeKind === "token" ? (
               <>
                 enter the <code>SETUP_TOKEN</code> secret you set on the server.
@@ -156,7 +173,9 @@ export function RecoveryPage() {
           </button>
           <p className="auth-hint">
             <a href={status.docsUrl} target="_blank" rel="noopener noreferrer">
-              What to do when an update fails
+              {status.updateFailed
+                ? "What to do when an update fails"
+                : `What to do when ${APP_NAME} can't start`}
             </a>
           </p>
         </form>
@@ -201,6 +220,7 @@ export function RecoveryPage() {
           <>
             <h2 style={{ fontSize: 15, margin: "8px 0 0" }}>What to do</h2>
             <ol style={{ margin: 0, paddingLeft: 20, fontSize: 13.5, lineHeight: 1.6 }}>
+              <li>Try again, in case the problem has passed.</li>
               <li>
                 If this started after deploying a new version, roll the Worker back to the previous
                 version: Cloudflare dashboard → Workers &amp; Pages → your Worker →{" "}
@@ -219,6 +239,20 @@ export function RecoveryPage() {
                 with the error, without any of your data.
               </li>
             </ol>
+            {done ? (
+              <a className="btn primary auth-submit" href="/">
+                Open {APP_NAME}
+              </a>
+            ) : (
+              <button
+                type="button"
+                className="btn primary auth-submit"
+                disabled={busy}
+                onClick={() => act("retry")}
+              >
+                {busy ? "Starting…" : "Try again"}
+              </button>
+            )}
           </>
         ) : (
           <>

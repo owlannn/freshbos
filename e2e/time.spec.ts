@@ -318,8 +318,10 @@ test.describe("on a phone", () => {
     // Not inside the week table, which is wider than the screen and scrolls sideways.
     await expect(page.locator("table").getByRole("alert")).toHaveCount(0);
     const retry = failed.getByRole("button", { name: "Retry" });
+    await retry.scrollIntoViewIfNeeded();
     await expect(retry).toBeInViewport({ ratio: 1 });
     const box = await retry.boundingBox();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
     expect(box!.x + box!.width).toBeLessThanOrEqual(390);
   });
 

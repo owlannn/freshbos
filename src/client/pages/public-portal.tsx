@@ -57,12 +57,8 @@ import {
 } from "./documents/portal-data";
 import type { Raw } from "./documents/portal-data";
 import { documentDeposit, documentStyle } from "./documents/line-taxes";
-import {
-  payWithSavedMethod,
-  savedMethodName,
-  usePaymentAction,
-  useSavedMethod,
-} from "./documents/saved-method-pay";
+import { payWithSavedMethod, SavedMethodPay, usePaymentAction } from "./documents/saved-method-pay";
+import type { SavedMethod } from "./documents/saved-method-pay";
 import { storedDocumentTotals } from "./documents/totals";
 import { DecimalInput } from "../components/decimal-input";
 import { Field } from "../components/form-bits";
@@ -165,7 +161,9 @@ export function PortalShell({
           ) : null}
           <strong style={{ fontSize: 16, color: "var(--text)" }}>{company?.name}</strong>
         </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{actions}</div>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {actions}
+        </div>
       </header>
       <main style={{ maxWidth: 920, margin: "0 auto", padding: "24px 16px 0" }}>
         {title && !ownHeading ? <h1 className="sr-only">{title}</h1> : null}
@@ -391,13 +389,27 @@ export function depositBannerKey(
 }
 
 export function PublicInvoicePortalPage() {
-  const token = useToken("invoiceId");
+  return <InvoicePortal token={useToken("invoiceId")} />;
+}
+
+/**
+ * /invoices/:id/client-view: the same page for a signed-in member who may read the invoice but not
+ * hold its client link (#1223). It has no token, so nothing on it can pay, comment or mark it viewed.
+ */
+export function InvoiceClientViewPage() {
+  return <InvoicePortal token="" previewOf={useToken("invoiceId")} />;
+}
+
+function InvoicePortal({ token, previewOf }: { token: string; previewOf?: string }) {
+  const preview = Boolean(previewOf);
   const q = useQuery({
-    enabled: Boolean(token),
-    queryKey: ["public-invoice", token],
+    enabled: Boolean(token || previewOf),
+    queryKey: previewOf ? ["invoice-client-view", previewOf] : ["public-invoice", token],
     queryFn: () =>
       publicGet<{ data?: PublicInvoicePayload }>(
-        `/api/public/invoices/${encodeURIComponent(token)}`,
+        previewOf
+          ? `/api/invoices/${encodeURIComponent(previewOf)}/client-view`
+          : `/api/public/invoices/${encodeURIComponent(token)}`,
       ),
     retry: false,
   });
@@ -417,7 +429,6 @@ export function PublicInvoicePortalPage() {
   const [savedVersion, setSavedVersion] = useState(0);
   const payment = usePaymentAction();
   const [savedNotice, setSavedNotice] = useState<{ paid: boolean; message: string } | null>(null);
-  const savedMethod = useSavedMethod(Boolean(token), token, savedVersion);
   useMarkViewed("invoices", token, Boolean(q.data?.data?.invoice));
   // Back from PayPal (?paypal=return&token=<order id>): capture the approved order, then reload.
   const paypalOrder = searchParam("paypal") === "return" ? searchParam("token") : null;
@@ -437,7 +448,7 @@ export function PublicInvoicePortalPage() {
     staleTime: Infinity,
   });
 
-  if (!token) return <PortalMessage title="Invoice not found" />;
+  if (!token && !preview) return <PortalMessage title="Invoice not found" />;
   if (q.isLoading) return <Loading />;
   // Paid while the invoice was being withdrawn: the money is the client's credit, not lost.
   const paidAsCredit =
@@ -462,7 +473,9 @@ export function PublicInvoicePortalPage() {
   if (q.isError || !q.data?.data?.invoice) {
     return (
       <PortalMessage title={errorTitle(q.error, "Invoice")}>
-        This link may have expired or been revoked. Contact the sender for a new link.
+        {preview
+          ? "It may have been deleted, or you don't have access to it."
+          : "This link may have expired or been revoked. Contact the sender for a new link."}
       </PortalMessage>
     );
   }
@@ -561,7 +574,8 @@ export function PublicInvoicePortalPage() {
   const payableWhole = Number(formatCurrencyMinor(wholeMinor, currency));
   const wholePartOnline =
     balanceBlocked && allowPartial && wholeMinor > 0 && payableWhole >= minimum - 1e-9;
-  const canPayOnline = onlineOffered && (!balanceBlocked || wholePartOnline);
+  const clientPaysOnline = onlineOffered && (!balanceBlocked || wholePartOnline);
+  const canPayOnline = clientPaysOnline && !preview;
   // The most that can be paid online: the balance, or its whole units.
   const maxPayable = wholePartOnline ? payableWhole : outstanding;
   // Rounded to the cent once, the way the server reads it: the button shows what is charged.
@@ -686,15 +700,9 @@ export function PublicInvoicePortalPage() {
     }
   };
 
-  const canPaySaved =
-    canPayOnline &&
-    !autoBillCard &&
-    payProvider === "stripe" &&
-    Boolean(savedMethod) &&
-    tipToAdd === 0 &&
-    !amountProblem;
-  const payWithSaved = async () => {
-    if (!savedMethod || !payment.begin("saved")) return;
+  const canPaySaved = canPayOnline && !autoBillCard && payProvider === "stripe";
+  const payWithSaved = async (savedMethod: SavedMethod) => {
+    if (!payment.begin("saved")) return;
     setPayError("");
     setSavedNotice(null);
     const outcome = await payWithSavedMethod(t, savedMethod, {
@@ -754,12 +762,16 @@ export function PublicInvoicePortalPage() {
               : t("payAmount", { amount: fmtMoney(charged(chosenAmount), currency) })}
         </button>
       ) : null}
-      {canPaySaved && savedMethod ? (
-        <button type="button" className="btn" disabled={!!payment.pending} onClick={payWithSaved}>
-          {payment.pending === "saved"
-            ? t("payingWithSaved", { method: savedMethodName(t, savedMethod) })
-            : t("payWithSaved", { method: savedMethodName(t, savedMethod) })}
-        </button>
+      {canPaySaved ? (
+        <SavedMethodPay
+          t={t}
+          locale={documentLocale?.locale}
+          token={token}
+          version={savedVersion}
+          hidden={tipToAdd !== 0 || !!amountProblem}
+          pending={payment.pending}
+          onPay={payWithSaved}
+        />
       ) : null}
     </>
   );
@@ -772,6 +784,11 @@ export function PublicInvoicePortalPage() {
       title={`Invoice ${number}${company.name ? ` from ${company.name}` : ""}`}
     >
       <div className="no-print" style={{ marginBottom: 14, display: "grid", gap: 10 }}>
+        {preview ? (
+          <div className="muted" style={{ fontSize: 13.5 }}>
+            Preview of what your client sees, without the payment and comment controls.
+          </div>
+        ) : null}
         {returnedFromCheckout && status !== "Paid" ? (
           <DocumentStatusBanner
             status={checkoutReceived ? "paid" : "sent"}
@@ -830,7 +847,7 @@ export function PublicInvoicePortalPage() {
                     amount: fmtMoney(num(deposit.amount), currency),
                     remaining: fmtMoney(outstanding, currency),
                   })
-                : t(depositBannerKey(canPayOnline, deposit.status), {
+                : t(depositBannerKey(clientPaysOnline, deposit.status), {
                     amount: fmtMoney(depositDue, currency),
                     deposit: fmtMoney(num(deposit.amount), currency),
                     total: fmtMoney(outstanding, currency),
@@ -942,7 +959,7 @@ export function PublicInvoicePortalPage() {
           />
         ) : null}
         {paypalError ? <DocumentStatusBanner status="overdue" message={paypalError} /> : null}
-        {onlineOffered && !autoBillCard && providers.length > 1 ? (
+        {onlineOffered && !preview && !autoBillCard && providers.length > 1 ? (
           <div
             className="card pad"
             role="radiogroup"
@@ -1034,7 +1051,7 @@ export function PublicInvoicePortalPage() {
             )}
           />
         ) : null}
-        {outstanding > 0 && !canPayOnline && !autoBillCard ? (
+        {outstanding > 0 && !clientPaysOnline && !autoBillCard ? (
           <div className="card pad" style={{ fontSize: 13.5, lineHeight: 1.6 }}>
             <strong>{t("howToPay")}</strong>
             <div style={{ whiteSpace: "pre-line", overflowWrap: "anywhere", marginTop: 4 }}>
@@ -1047,13 +1064,15 @@ export function PublicInvoicePortalPage() {
 
       <PaperDocumentSheet data={docData} documentLocale={documentLocale} />
       <PortalAttachments attachments={payload.attachments} t={t} />
-      <ClientComments
-        t={t}
-        locale={documentLocale?.locale}
-        business={company.name || t("theSender")}
-        listUrl={`/api/public/invoices/${encodeURIComponent(token)}/comments`}
-        postUrl={`/api/public/invoices/${encodeURIComponent(token)}/comments`}
-      />
+      {preview ? null : (
+        <ClientComments
+          t={t}
+          locale={documentLocale?.locale}
+          business={company.name || t("theSender")}
+          listUrl={`/api/public/invoices/${encodeURIComponent(token)}/comments`}
+          postUrl={`/api/public/invoices/${encodeURIComponent(token)}/comments`}
+        />
+      )}
     </PortalShell>
   );
 }
@@ -1061,6 +1080,7 @@ export function PublicInvoicePortalPage() {
 // ============================ Estimate / proposal portal ============================
 
 type PublicEstimatePayload = {
+  contentHash: string;
   estimate?: Raw;
   lines?: unknown[];
   client?: unknown;
@@ -1093,7 +1113,7 @@ export function PublicEstimatePortalPage() {
   });
   const formRef = useRef<HTMLDivElement | null>(null);
   const [signerName, setSignerName] = useState("");
-  const [consent, setConsent] = useState(false);
+  const [consentFor, setConsentFor] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const payment = usePaymentAction();
@@ -1102,6 +1122,7 @@ export function PublicEstimatePortalPage() {
 
   const payload = q.data?.data;
   const est = (payload?.estimate ?? {}) as Raw;
+  const consent = Boolean(consentFor && consentFor === payload?.contentHash);
   const sections = useMemo(() => proposalSections(est), [est]);
 
   if (!token) return <PortalMessage title="Estimate not found" />;
@@ -1169,15 +1190,18 @@ export function PublicEstimatePortalPage() {
     setError("");
     try {
       const res = await publicPost(`/api/public/estimates/${encodeURIComponent(token)}/accept`, {
+        contentHash: payload.contentHash,
         signerName: name,
         // Older servers read signatureName.
         signatureName: name,
       });
       if (!res.ok) {
         // Refused (expired, or no longer open since the page loaded): reload so the page says why.
-        if (res.status === 409)
+        if (res.status === 409) {
+          setConsentFor("");
           await qc.invalidateQueries({ queryKey: ["public-estimate", token] });
-        setError(t("acceptError"));
+        }
+        setError(t(res.data.code === "estimate_changed" ? "documentChanged" : "acceptError"));
         return;
       }
       await qc.invalidateQueries({ queryKey: ["public-estimate", token] });
@@ -1379,7 +1403,7 @@ export function PublicEstimatePortalPage() {
             <input
               type="checkbox"
               checked={consent}
-              onChange={(e) => setConsent(e.target.checked)}
+              onChange={(e) => setConsentFor(e.target.checked ? payload.contentHash : "")}
               style={{ marginTop: 3 }}
             />
             <span>{t("signConsent")}</span>

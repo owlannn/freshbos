@@ -1,6 +1,6 @@
 /**
- * The one currency table (#460): every currency Freshbos offers, with its ISO 4217 minor units, the
- * decimals Freshbos keeps (input, storage, display, emails, PDFs), and how Stripe and PayPal want
+ * The one currency table (#460): every currency BosBooks offers, with its ISO 4217 minor units, the
+ * decimals BosBooks keeps (input, storage, display, emails, PDFs), and how Stripe and PayPal want
  * amounts written. money.ts (moneyDecimals), gateway-amounts.ts, the inputs and the validators all
  * read it. Shared by the API and the client. A static list,
  * so every runtime agrees (Intl.supportedValuesOf("currency") differs between engines and includes
@@ -98,7 +98,7 @@ export type CurrencyInfo = {
   /** ISO 4217 minor units (JPY 0, USD 2, KWD 3). */
   isoDecimals: number;
   /**
-   * The decimals Freshbos keeps for amounts in it: ISO's, except that a currency Stripe charges in
+   * The decimals BosBooks keeps for amounts in it: ISO's, except that a currency Stripe charges in
    * whole units only (MGA) is whole units too, so what is owed can always be charged exactly.
    */
   decimals: number;
@@ -131,7 +131,7 @@ const TABLE = new Map<string, CurrencyInfo>([
   ...THREE_DECIMAL.map((c) => [c, info(c, 3)] as const),
 ]);
 
-/** Every currency code Freshbos accepts, sorted. */
+/** Every currency code BosBooks accepts, sorted. */
 export const CURRENCY_CODES: readonly string[] = [...TABLE.keys()].sort();
 
 /** The table entry for a currency code (any case), or null for an unknown code. */
@@ -163,7 +163,7 @@ export function currencyMinorUnits(code: string): number | null {
 
 /** The API's message for a currency code it doesn't know. */
 export function unknownCurrencyMessage(code: string): string {
-  return `${code} isn't a currency code Freshbos knows. Use an ISO 4217 code, such as USD or EUR.`;
+  return `${code} isn't a currency code BosBooks knows. Use an ISO 4217 code, such as USD or EUR.`;
 }
 
 /**

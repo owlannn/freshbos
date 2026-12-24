@@ -159,6 +159,11 @@ describe("Server-synced timer (/api/timer, #695)", () => {
       app.sqlite.prepare("SELECT count(*) AS n FROM time_entries WHERE active_timer = 1").get(),
     ).toEqual({ n: 1 });
 
+    // A clear meant for an earlier timer leaves this one alone.
+    const { updatedAtMs } = (await app.request("GET", "/api/timer")).json.data;
+    await app.request("DELETE", `/api/timer?updatedAtMs=${updatedAtMs - 1}`);
+    expect((await app.request("GET", "/api/timer")).json.data.updatedAtMs).toBe(updatedAtMs);
+
     // Discard via DELETE /api/timer removes the scratch row.
     const cleared = await app.request("DELETE", "/api/timer");
     expect(cleared.status).toBe(200);
@@ -457,7 +462,7 @@ describe("Server-synced timer (/api/timer, #695)", () => {
 
     // Business B has no active timer.
     const inB = await appA.request("GET", "/api/timer", undefined, {
-      "X-Freshbos-Business": bizBId,
+      "X-BosBooks-Business": bizBId,
     });
     expect(inB.status).toBe(200);
     expect(inB.json.data).toBeNull();

@@ -3,6 +3,8 @@ import { useEstimateWording } from "../lib/estimate-wording";
 import { LinkedAgreements } from "../components/linked-agreements";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
+import { useOpenNewParam } from "../lib/new-document-search";
+import { changedFields } from "../lib/changed-fields";
 import {
   Archive,
   ChevronLeft,
@@ -78,7 +80,7 @@ import { clientCsvRowToBody, unknownClientCsvHeaders } from "../lib/client-csv";
 import { fetchClientsNamed, useClientsByIds } from "../lib/client-picker";
 import { clientCsvRow } from "../lib/client-csv";
 import { ClientCreditBar, ClientCreditsPanel } from "./client-credits";
-import { SavedCardBar } from "./saved-card";
+import { SavedCardBar, savedMethodWords, useSavedMethodKind } from "./saved-card";
 import {
   dismissDuplicatesPath,
   MergeClientsModal,
@@ -1490,7 +1492,7 @@ export function ClientDetailPage() {
   // Modals
   const [statementOpen, setStatementOpen] = useState(false);
   const [addContactOpen, setAddContactOpen] = useState(false);
-  const [editingContact, setEditingContact] = useState<ContactFields & { id: string }>();
+  const [editingContact, setEditingContact] = useState<ContactRow>();
   const [newCreditOpen, setNewCreditOpen] = useState(false);
   const [newRetainerOpen, setNewRetainerOpen] = useState(false);
 
@@ -1515,22 +1517,27 @@ export function ClientDetailPage() {
   const [mergeIntoId, setMergeIntoId] = useState<string | null>(null);
 
   // Relationship form state
-  const [relNote, setRelNote] = useState<string | null>(null);
-  const [relVatName, setRelVatName] = useState<string | null>(null);
-  const [relVatNumber, setRelVatNumber] = useState<string | null>(null);
-  const [relStreet, setRelStreet] = useState<string | null>(null);
-  const [relCity, setRelCity] = useState<string | null>(null);
-  const [relProvince, setRelProvince] = useState<string | null>(null);
-  const [relPostal, setRelPostal] = useState<string | null>(null);
-  const [relCountry, setRelCountry] = useState<string | null>(null);
-  const [relShipStreet, setRelShipStreet] = useState<string | null>(null);
-  const [relShipCity, setRelShipCity] = useState<string | null>(null);
-  const [relShipProvince, setRelShipProvince] = useState<string | null>(null);
-  const [relShipPostal, setRelShipPostal] = useState<string | null>(null);
-  const [relShipCountry, setRelShipCountry] = useState<string | null>(null);
+  const [relationship, setRelationship] = useState<Partial<Record<string, string>>>({});
+  const editRelationship = (key: string) => (value: string) =>
+    setRelationship((current) => ({ ...current, [key]: value }));
   const today = useToday();
   const currentUser = useCurrentUser();
   const userNames = useUserNameMap();
+  // What AutoPay charges: "saved bank account" when it's one (#363).
+  const savedKind = useSavedMethodKind(clientId);
+
+  // ?new=retainer (the retainers to set up after a FreshBooks import, #435) opens Set Up Retainer.
+  // Then it's taken off the address, so a reload doesn't open it again.
+  const search = useSearch({ strict: false }) as Record<string, unknown>;
+  const openRetainer = useOpenNewParam("retainer");
+  const clientLoaded = Boolean(client);
+  useEffect(() => {
+    if (!openRetainer || !clientLoaded) return;
+    setSubTab("retainer");
+    if (can("POST", "/api/resources/retainers")) setNewRetainerOpen(true);
+    const { new: _drop, ...rest } = search;
+    void navigate({ to: ".", search: rest as never, replace: true });
+  }, [openRetainer, clientLoaded]); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (isLoading) return <Loading />;
   if (!client) return <PageHeader title="Client not found" />;
@@ -1582,14 +1589,7 @@ export function ClientDetailPage() {
 
   // Contacts for this client (primary contact + contacts in raw.contacts + /api/resources/clientContacts)
   const contactsList = (() => {
-    const rows: Array<{
-      id: string;
-      firstName: string;
-      lastName: string;
-      email: string;
-      phone: string;
-      isPrimary: boolean;
-    }> = [];
+    const rows: ContactRow[] = [];
 
     if (client.firstName || client.lastName || client.email) {
       rows.push({
@@ -1614,7 +1614,8 @@ export function ClientDetailPage() {
         firstName: String(row.firstName ?? cr.fname ?? ""),
         lastName: String(row.lastName ?? cr.lname ?? ""),
         email: String(row.email ?? cr.email ?? ""),
-        phone: String(row.phone ?? row.mobilePhone ?? ""),
+        phone: String(row.phone || row.mobilePhone || ""),
+        phoneIsMobile: !row.phone && Boolean(row.mobilePhone),
         isPrimary: false,
       });
     }
@@ -1756,19 +1757,19 @@ export function ClientDetailPage() {
     .filter(Boolean)
     .join(", ");
 
-  const effectiveNote = relNote ?? clientNote(client);
-  const effectiveVatName = relVatName ?? String(raw.vat_name ?? "VAT / GST");
-  const effectiveVatNumber = relVatNumber ?? String(raw.vat_number ?? "");
-  const effectiveStreet = relStreet ?? String(raw.p_street ?? "");
-  const effectiveCity = relCity ?? String(raw.p_city ?? "");
-  const effectiveProvince = relProvince ?? String(raw.p_province ?? "");
-  const effectivePostal = relPostal ?? String(raw.p_code ?? "");
-  const effectiveCountry = relCountry ?? String(raw.p_country ?? "");
-  const effectiveShipStreet = relShipStreet ?? String(raw.s_street ?? "");
-  const effectiveShipCity = relShipCity ?? String(raw.s_city ?? "");
-  const effectiveShipProvince = relShipProvince ?? String(raw.s_province ?? "");
-  const effectiveShipPostal = relShipPostal ?? String(raw.s_code ?? "");
-  const effectiveShipCountry = relShipCountry ?? String(raw.s_country ?? "");
+  const effectiveNote = relationship.note ?? clientNote(client);
+  const effectiveVatName = relationship.vat_name ?? String(raw.vat_name ?? "VAT / GST");
+  const effectiveVatNumber = relationship.vat_number ?? String(raw.vat_number ?? "");
+  const effectiveStreet = relationship.p_street ?? String(raw.p_street ?? "");
+  const effectiveCity = relationship.p_city ?? String(raw.p_city ?? "");
+  const effectiveProvince = relationship.p_province ?? String(raw.p_province ?? "");
+  const effectivePostal = relationship.p_code ?? String(raw.p_code ?? "");
+  const effectiveCountry = relationship.p_country ?? String(raw.p_country ?? "");
+  const effectiveShipStreet = relationship.s_street ?? String(raw.s_street ?? "");
+  const effectiveShipCity = relationship.s_city ?? String(raw.s_city ?? "");
+  const effectiveShipProvince = relationship.s_province ?? String(raw.s_province ?? "");
+  const effectiveShipPostal = relationship.s_code ?? String(raw.s_code ?? "");
+  const effectiveShipCountry = relationship.s_country ?? String(raw.s_country ?? "");
 
   // FreshBooks vis_state: 0 active, 1 deleted, 2 archived. Archived and deleted clients offer Restore (#691).
   const clientVisibility = mergedIntoId ? 0 : Number(client.visibilityState ?? 0);
@@ -2102,24 +2103,20 @@ export function ClientDetailPage() {
               type="button"
               className="btn primary"
               onClick={async () => {
-                await updateClient.mutateAsync({
+                const saved = await updateClient.mutateAsync({
                   sourceId: clientId,
                   body: {
-                    note: effectiveNote,
-                    vat_name: effectiveVatName,
-                    vat_number: effectiveVatNumber,
-                    p_street: effectiveStreet,
-                    p_city: effectiveCity,
-                    p_province: effectiveProvince,
-                    p_code: effectivePostal,
-                    p_country: effectiveCountry,
-                    s_street: effectiveShipStreet,
-                    s_city: effectiveShipCity,
-                    s_province: effectiveShipProvince,
-                    s_code: effectiveShipPostal,
-                    s_country: effectiveShipCountry,
+                    ...relationship,
+                    ...(relationship.vat_number &&
+                    raw.vat_name == null &&
+                    relationship.vat_name == null
+                      ? { defaultVatName: effectiveVatName }
+                      : {}),
                   },
                 });
+                qc.setQueryData(["resource", "clients", clientId], saved);
+                // Keep anything typed while saving, but never resend the previous save.
+                setRelationship((current) => changedFields(relationship, current));
                 toast("Saved relationship details", "success");
               }}
             >
@@ -2135,17 +2132,21 @@ export function ClientDetailPage() {
                 className="input"
                 placeholder="Add private notes about this client relationship..."
                 value={effectiveNote}
-                onChange={(e) => setRelNote(e.target.value)}
+                onChange={(e) => editRelationship("note")(e.target.value)}
               />
             </div>
 
-            <TextField label="Tax / VAT Name" value={effectiveVatName} onChange={setRelVatName} />
+            <TextField
+              label="Tax / VAT Name"
+              value={effectiveVatName}
+              onChange={editRelationship("vat_name")}
+            />
 
             <TextField
               label="Tax / VAT ID Number"
               placeholder="e.g. tax registration number"
               value={effectiveVatNumber}
-              onChange={setRelVatNumber}
+              onChange={editRelationship("vat_number")}
             />
 
             {/* Billing Address */}
@@ -2158,20 +2159,28 @@ export function ClientDetailPage() {
                   label="Street Address"
                   full
                   value={effectiveStreet}
-                  onChange={setRelStreet}
+                  onChange={editRelationship("p_street")}
                 />
-                <TextField label="City" value={effectiveCity} onChange={setRelCity} />
+                <TextField
+                  label="City"
+                  value={effectiveCity}
+                  onChange={editRelationship("p_city")}
+                />
                 <TextField
                   label="Province / State"
                   value={effectiveProvince}
-                  onChange={setRelProvince}
+                  onChange={editRelationship("p_province")}
                 />
                 <TextField
                   label="Postal / ZIP Code"
                   value={effectivePostal}
-                  onChange={setRelPostal}
+                  onChange={editRelationship("p_code")}
                 />
-                <TextField label="Country" value={effectiveCountry} onChange={setRelCountry} />
+                <TextField
+                  label="Country"
+                  value={effectiveCountry}
+                  onChange={editRelationship("p_country")}
+                />
               </div>
             </div>
 
@@ -2185,23 +2194,27 @@ export function ClientDetailPage() {
                   label="Street Address"
                   full
                   value={effectiveShipStreet}
-                  onChange={setRelShipStreet}
+                  onChange={editRelationship("s_street")}
                 />
-                <TextField label="City" value={effectiveShipCity} onChange={setRelShipCity} />
+                <TextField
+                  label="City"
+                  value={effectiveShipCity}
+                  onChange={editRelationship("s_city")}
+                />
                 <TextField
                   label="Province / State"
                   value={effectiveShipProvince}
-                  onChange={setRelShipProvince}
+                  onChange={editRelationship("s_province")}
                 />
                 <TextField
                   label="Postal / ZIP Code"
                   value={effectiveShipPostal}
-                  onChange={setRelShipPostal}
+                  onChange={editRelationship("s_code")}
                 />
                 <TextField
                   label="Country"
                   value={effectiveShipCountry}
-                  onChange={setRelShipCountry}
+                  onChange={editRelationship("s_country")}
                 />
               </div>
             </div>
@@ -2572,7 +2585,7 @@ export function ClientDetailPage() {
                       r.sourceNumber ||
                       r.sourceId
                     }
-                    secondary={t.autoBill ? "Charges the saved card" : name}
+                    secondary={t.autoBill ? `Charges the ${savedMethodWords(savedKind)}` : name}
                   />
                 );
               },
@@ -2681,7 +2694,7 @@ export function ClientDetailPage() {
                           <button
                             type="button"
                             className="btn ghost sm"
-                            aria-label={`Edit ${fullName(c.firstName, c.lastName) || c.email}`}
+                            aria-label={`Edit ${fullName(c.firstName, c.lastName) || c.email || c.phone}`}
                             onClick={() => setEditingContact(c)}
                           >
                             <Edit2 size={14} /> Edit
@@ -2689,10 +2702,10 @@ export function ClientDetailPage() {
                           <button
                             type="button"
                             className="btn ghost sm"
-                            aria-label={`Delete ${fullName(c.firstName, c.lastName) || c.email}`}
+                            aria-label={`Delete ${fullName(c.firstName, c.lastName) || c.email || c.phone}`}
                             disabled={deleteContact.isPending}
                             onClick={async () => {
-                              const label = fullName(c.firstName, c.lastName) || c.email;
+                              const label = fullName(c.firstName, c.lastName) || c.email || c.phone;
                               if (!window.confirm(`Delete the contact ${label}?`)) return;
                               try {
                                 await deleteContact.mutateAsync(c.id);
@@ -2759,7 +2772,7 @@ export function ClientDetailPage() {
                 {clientRetainers.map((r) => (
                   <tr key={r.sourceId}>
                     <td style={{ fontWeight: 600 }}>{r.title || "Monthly Retainer"}</td>
-                    <td>{formatDate(r.issueDate)}</td>
+                    <td>{formatDate(r.startDate)}</td>
                     <td className="num">{money(r.amount, r.currencyCode ?? defaultCur)}</td>
                     <td>
                       <StatusBadge status={r.status ?? "Active"} />
@@ -3080,7 +3093,10 @@ export function ClientDetailPage() {
               title: fullName(contact.firstName, contact.lastName) || contact.email,
               ...contact,
             });
-            toast(`Added contact ${fullName(contact.firstName, contact.lastName)}`, "success");
+            toast(
+              `Added contact ${fullName(contact.firstName, contact.lastName) || contact.email || contact.phone}`,
+              "success",
+            );
             setAddContactOpen(false);
           }}
         />
@@ -3092,16 +3108,20 @@ export function ClientDetailPage() {
           initial={editingContact}
           onClose={() => setEditingContact(undefined)}
           onSave={async (contact) => {
+            const bodyOf = (c: ContactFields) => ({
+              firstName: c.firstName,
+              lastName: c.lastName,
+              email: c.email,
+              [editingContact.phoneIsMobile ? "mobilePhone" : "phone"]: c.phone,
+            });
             await updateContact.mutateAsync({
               sourceId: editingContact.id,
-              body: {
-                firstName: contact.firstName,
-                lastName: contact.lastName,
-                email: contact.email,
-                phone: contact.phone,
-              },
+              body: changedFields(bodyOf(editingContact), bodyOf(contact)),
             });
-            toast(`Updated contact ${fullName(contact.firstName, contact.lastName)}`, "success");
+            toast(
+              `Updated contact ${fullName(contact.firstName, contact.lastName) || contact.email || contact.phone}`,
+              "success",
+            );
             setEditingContact(undefined);
           }}
         />
@@ -3152,7 +3172,7 @@ export function ClientDetailPage() {
               title: ret.title,
               amount: ret.amount,
               currencyCode: ret.currencyCode,
-              issueDate: ret.startDate,
+              startDate: ret.startDate,
               status: "Active",
             });
             toast(`Created retainer for ${name}`, "success");
@@ -3676,6 +3696,7 @@ function ClientStatementModal({ client, onClose }: { client: ClientRow; onClose:
 }
 
 type ContactFields = { firstName: string; lastName: string; email: string; phone: string };
+type ContactRow = ContactFields & { id: string; isPrimary: boolean; phoneIsMobile?: boolean };
 
 /** Adds a contact, or edits one when `initial` is given. */
 function AddContactModal({
@@ -3694,6 +3715,7 @@ function AddContactModal({
   const [email, setEmail] = useState(initial?.email ?? "");
   const [phone, setPhone] = useState(initial?.phone ?? "");
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
   // Each input is named by its label (screen readers, and getByLabelText in tests).
   const id = useId();
 
@@ -3712,8 +3734,11 @@ function AddContactModal({
           onSubmit={async (e) => {
             e.preventDefault();
             setSaving(true);
+            setError("");
             try {
               await onSave({ firstName, lastName, email, phone, isPrimary: false });
+            } catch (err) {
+              setError(errorMessage(err, "Couldn't save contact"));
             } finally {
               setSaving(false);
             }
@@ -3722,13 +3747,10 @@ function AddContactModal({
           <div className="modal-body">
             <div className="form-grid">
               <div className="field">
-                <label htmlFor={`${id}-first`} className="req">
-                  First Name
-                </label>
+                <label htmlFor={`${id}-first`}>First Name</label>
                 <input
                   id={`${id}-first`}
                   className="input"
-                  required
                   value={firstName}
                   onChange={(e) => setFirstName(e.target.value)}
                 />
@@ -3743,14 +3765,11 @@ function AddContactModal({
                 />
               </div>
               <div className="field full">
-                <label htmlFor={`${id}-email`} className="req">
-                  Email
-                </label>
+                <label htmlFor={`${id}-email`}>Email</label>
                 <input
                   id={`${id}-email`}
                   className="input"
                   type="email"
-                  required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                 />
@@ -3767,6 +3786,11 @@ function AddContactModal({
               </div>
             </div>
           </div>
+          {error && (
+            <div className="field-error" role="alert">
+              {error}
+            </div>
+          )}
           <div className="modal-foot">
             <button type="button" className="btn" onClick={onClose}>
               Cancel

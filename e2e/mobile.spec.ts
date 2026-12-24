@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import {
   api,
   create,
@@ -105,6 +105,33 @@ test("the client's invoice page works at 390px wide", async ({ page, browser }) 
   await context.close();
 });
 
+test("an invoice line of a million fits a 320px phone, for the owner and the client", async ({
+  page,
+  browser,
+}) => {
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 1234567.89);
+  const { url } = await api(page, "GET", `/api/invoices/${invoice.sourceId}/share-link`);
+  const viewport = { width: 320, height: 800 };
+  const context = await browser.newContext({
+    storageState: { cookies: [], origins: [] },
+    viewport,
+    isMobile: true,
+    hasTouch: true,
+  });
+  const clientPage = await context.newPage();
+  await page.setViewportSize(viewport);
+  await page.goto(`/invoices/${invoice.sourceId}`);
+  await clientPage.goto(url);
+  for (const shown of [page, clientPage]) {
+    const cells = shown.locator(".ui-paper-lines-table tbody tr").first().getByRole("cell");
+    await expect(cells).toHaveText(["Consulting", "$1,234,567.89", "1", "$1,234,567.89"]);
+    await expectOnScreen(shown, cells.last());
+    await expectNoSideScroll(shown);
+  }
+  await context.close();
+});
+
 test("an open expense fits a phone: its details, then the receipt, with Save in reach", async ({
   page,
 }) => {
@@ -128,6 +155,11 @@ test("an open expense fits a phone: its details, then the receipt, with Save in 
   for (const control of await dialog.locator("button, a, input, select, textarea").all())
     if (await control.isVisible()) await expectOnScreen(page, control);
 
+  // The receipt's buttons are on one line.
+  const first = (await dialog.getByTitle("Zoom Out").boundingBox())!;
+  const last = (await dialog.getByTitle("Download Original").boundingBox())!;
+  expect(Math.abs(first.y - last.y)).toBeLessThan(5);
+
   // Scrolling to the receipt moves the details away (one page, not two halves), and the buttons at
   // the top stay.
   await receipt.scrollIntoViewIfNeeded();
@@ -140,6 +172,206 @@ test("an open expense fits a phone: its details, then the receipt, with Save in 
   await expect(page.getByText("Expense updated")).toBeVisible();
   await dialog.getByRole("button", { name: "Close" }).tap();
   await expect(dialog).toBeHidden();
+});
+
+/** Every field and button of a form is on the screen, wide enough to use, and none covers another. */
+async function expectFormFits(page: Page, form: Locator, name: string) {
+  await expect(form, name).toBeVisible();
+  const problems = await form.evaluate((root) => {
+    const width = document.documentElement.clientWidth;
+    const found: string[] = [];
+    const fields: Array<[string, DOMRect]> = [];
+    for (const el of root.querySelectorAll<HTMLElement>("input, select, textarea, button")) {
+      const box = el.getBoundingClientRect();
+      const cell = el.closest("td");
+      // A table inside the form scrolls sideways in its own box.
+      if (!box.width || (cell && root.contains(cell))) continue;
+      const label = `${el.tagName.toLowerCase()} ${el.id || el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.textContent}`;
+      if (box.left < -1 || box.right > width + 1) found.push(`${label} is off the screen`);
+      if (!el.matches("select, textarea, input:not([type=checkbox], [type=file])")) continue;
+      if (box.width < 55) found.push(`${label} is ${Math.round(box.width)}px wide`);
+      for (const [other, b] of fields)
+        if (
+          Math.min(box.right, b.right) - Math.max(box.left, b.left) > 1 &&
+          Math.min(box.bottom, b.bottom) - Math.max(box.top, b.top) > 1
+        )
+          found.push(`${label} overlaps ${other}`);
+      fields.push([label, box]);
+    }
+    return found;
+  });
+  expect.soft(problems, name).toEqual([]);
+}
+
+test("forms fit a phone: no field is cut off, squeezed or covered", async ({ page }) => {
+  test.setTimeout(120_000);
+  const client = await createClient(page);
+  const project = await create(page, "projects", {
+    title: uniq("Website redesign"),
+    clientSourceId: client.sourceId,
+  });
+  const button = (name: string | RegExp) => page.getByRole("button", { name }).first();
+  const dialog = page.getByRole("dialog");
+
+  await page.goto("/payments");
+  await button("Add a new payment").tap();
+  await expectFormFits(
+    page,
+    page.getByText("Record New Invoice Payment").locator("xpath=../.."),
+    "Record New Invoice Payment",
+  );
+
+  await page.goto("/clients/new");
+  await button("Add Contact").tap();
+  const contact = page.getByPlaceholder("Email address").locator("xpath=..");
+  await expectFormFits(page, contact, "Secondary contact");
+  expect
+    .soft((await contact.getByPlaceholder("Email address").boundingBox())?.width)
+    .toBeGreaterThan(200);
+
+  await page.goto("/journal-entries");
+  await button("New Journal Entry").tap();
+  await expectFormFits(page, dialog, "New Journal Entry");
+  // Its lines scroll in their own box; the dialog itself doesn't.
+  expect.soft(await dialog.evaluate((d) => d.scrollWidth - d.clientWidth)).toBeLessThanOrEqual(1);
+
+  await page.goto(`/projects/${project.sourceId}`);
+  await button("New Time Entry").tap();
+  await expectFormFits(page, page.locator(".time-entry-fields"), "Project, New Time Entry");
+
+  await page.goto("/mileage");
+  await button("Log Trip").tap();
+  await page.locator("#trip-rate").selectOption({ label: "Custom rate" });
+  await expectFormFits(page, dialog, "Log Trip");
+
+  await page.goto("/invoices");
+  await button("More Actions").tap();
+  await page.getByRole("menuitem", { name: "Import Invoices" }).tap();
+  await dialog
+    .locator("textarea")
+    .fill(
+      "client,description,amount,currency,dueDate\nAcme Inc.,Consulting,1200.00,USD,2026-01-31",
+    );
+  await expect(dialog.locator("select").first()).toBeVisible();
+  await expectFormFits(page, dialog, "Import Invoices");
+
+  await page.setViewportSize({ width: 320, height: 640 });
+  await page.goto("/projects");
+  const row = page.getByRole("row").filter({ hasText: project.title });
+  await row.getByRole("button", { name: "More Actions" }).tap();
+  await page.getByRole("menuitem", { name: "Log Time" }).tap();
+  await expectFormFits(page, dialog, "Log Time at 320px");
+});
+
+test("the weekly timesheet's buttons and Add Row fit a phone", async ({ page }) => {
+  await page.goto("/time-tracking");
+  await page.getByText("Week", { exact: true }).first().tap();
+  await page.getByRole("button", { name: "Add Row" }).tap();
+  await expectFormFits(
+    page,
+    page.locator("#add-row-project").locator("xpath=../.."),
+    "Weekly timesheet, Add Row",
+  );
+  expect((await page.locator("#add-row-project").boundingBox())!.width).toBeGreaterThan(200);
+  await expectNoSideScroll(page);
+});
+
+test("AI settings fit a phone when expenses failed", async ({ page }) => {
+  await page.route(/\/api\/(expenses\/ai\/status|settings\/ai)$/, async (route) => {
+    const res = await route.fetch();
+    const json = await res.json();
+    const data = json.data ?? json;
+    Object.assign(data, { enabled: true, provider: "cloudflare", model: "demo", problem: null });
+    if (data.counts) data.counts.failed = 3;
+    await route.fulfill({ response: res, json });
+  });
+  await page.goto("/settings/ai");
+  await expect(page.getByRole("button", { name: "Retry 3 failed" })).toBeVisible();
+  await expectNoSideScroll(page);
+});
+
+test("a zoomed receipt can be scrolled to every edge", async ({ page }) => {
+  const vendor = uniq("Harbor Print Shop");
+  const { sourceId } = await create(page, "expenses", { vendor, amount: 48.6, date: today() });
+  await page.goto(`/expenses/${sourceId}`);
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel("Merchant / Vendor")).toHaveValue(vendor);
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "receipt.png",
+    mimeType: "image/png",
+    buffer: await page.screenshot(),
+  });
+  const receipt = dialog.getByRole("img", { name: "receipt.png" });
+  await expect(receipt).toHaveJSProperty("complete", true);
+  const before = (await receipt.boundingBox())!.width;
+  for (let i = 0; i < 4; i++) await dialog.getByTitle("Zoom In").tap();
+  await expect.poll(async () => (await receipt.boundingBox())!.width).toBeGreaterThan(before * 1.9);
+
+  // How far each edge stays outside the scrolling box, with the box scrolled to that edge.
+  const hidden = await receipt.evaluate((img) => {
+    let box = img.parentElement!;
+    while (getComputedStyle(box).overflowX !== "auto") box = box.parentElement!;
+    const past = (left: number, side: (i: DOMRect, b: DOMRect) => number) => {
+      box.scrollLeft = left;
+      return Math.max(
+        0,
+        Math.round(side(img.getBoundingClientRect(), box.getBoundingClientRect())),
+      );
+    };
+    return {
+      left: past(0, (i, b) => b.left - i.left),
+      right: past(box.scrollWidth, (i, b) => i.right - b.right),
+    };
+  });
+  expect(hidden).toEqual({ left: 0, right: 0 });
+});
+
+test.describe("on a computer", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, isMobile: false, hasTouch: false });
+
+  test("a receipt's name and buttons share one line, whatever the name", async ({ page }) => {
+    const image = await page.screenshot();
+    for (const [file, mimeType, buffer] of [
+      ["a.png", "image/png", image],
+      ["IMG_20261218_142233_harbor_print_shop_business_cards.png", "image/png", image],
+      ["harbor-print-shop-invoice.pdf", "application/pdf", Buffer.from("%PDF-1.4\n%%EOF\n")],
+    ] as const) {
+      const { sourceId } = await create(page, "expenses", {
+        vendor: uniq("Harbor Print Shop"),
+        amount: 48.6,
+        date: today(),
+      });
+      await page.goto(`/expenses/${sourceId}`);
+      const dialog = page.getByRole("dialog");
+      const upload = dialog.getByRole("button", { name: "Upload Receipt", exact: true });
+      await expect(upload).toHaveText("Upload Receipt");
+      await dialog.locator('input[type="file"]').setInputFiles({ name: file, mimeType, buffer });
+
+      // The buttons are icons: their names show on hover, and a screen reader says them.
+      const replace = dialog.getByRole("button", { name: "Replace Receipt" });
+      const remove = dialog.getByRole("button", { name: "Remove", exact: true });
+      const download = dialog.getByRole("link", { name: "Download Original" });
+      await expect(download).toHaveAttribute("download", file);
+      const name = dialog.locator(`span[title="${file}"]`);
+      const top = (await name.boundingBox())!;
+      for (const control of [replace, remove, download]) {
+        const box = (await control.boundingBox())!;
+        expect(box.y, `${file}: on the name's line`).toBeLessThan(top.y + top.height);
+        expect(box.width, `${file}: an icon`).toBeLessThan(50);
+      }
+
+      // The type badge never touches the first button, at any length of the name.
+      const gaps = await name.evaluate((n) => {
+        const badge = n.nextElementSibling!;
+        const tools = n.parentElement!.nextElementSibling!;
+        return [1, 5, 10, 20, 30, 40, 50, 60, 100].map((length) => {
+          n.textContent = "n".repeat(length);
+          return tools.getBoundingClientRect().left - badge.getBoundingClientRect().right;
+        });
+      });
+      expect(Math.min(...gaps), file).toBeGreaterThanOrEqual(12);
+    }
+  });
 });
 
 test.describe("at 320px wide (#523)", () => {

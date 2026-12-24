@@ -2,6 +2,7 @@
 // Nothing here assumes a country, currency, locale or timezone: callers pass the business values
 // (see useBusinessProfile / useToday in src/client/lib/business.ts).
 
+import { addMoney } from "../../../shared/business";
 import { DOCUMENT_LANGUAGES, DOCUMENT_LANGUAGE_NAMES } from "../../../shared/document-i18n";
 
 export type CodeOption = { value: string; label: string };
@@ -143,7 +144,7 @@ export function sumByCurrency<T>(
     const cur = currencyOf(r).toUpperCase();
     const v = amountOf(r);
     if (!Number.isFinite(v)) continue;
-    out.set(cur, Math.round(((out.get(cur) ?? 0) + v) * 100) / 100);
+    out.set(cur, addMoney(out.get(cur), v));
   }
   return out;
 }

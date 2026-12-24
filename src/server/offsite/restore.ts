@@ -1,7 +1,7 @@
 /**
  * Restoring an off-site backup (#941):
  *
- * - `listOffsiteBackups`: lists `<prefix>backups/freshbos-.../` newest first.
+ * - `listOffsiteBackups`: lists `<prefix>backups/bosbooks-.../` (and `freshbos-...`) newest first.
  * - `restoreOffsiteDatabase`: stream-decrypts `database.sql.enc` into `_restore_*` staging tables
  *   (never touching live data until every encrypted chunk's auth tag and every SQL statement is
  *   verified), saves a restore point, and commits atomically via `runRestore`.
@@ -9,6 +9,7 @@
  *   objects back into this install's R2 bucket (under this business's prefix) in batches within
  *   the alarm's time budget, tracking progress in `offsite_restore_state` / `offsite_restore_files`.
  */
+import { compareBackupFolders, VALID_BACKUP_FOLDER } from "./folders";
 import type { SqliteDatabase } from "../../db/d1-adapter";
 import { BackupFormatError, parseBackupSqlStream } from "../../scripts/lib/backup-file";
 import type { RuntimeEnv } from "../app-context";
@@ -20,7 +21,13 @@ import { STORED_FILES_SQL } from "../storage/stored-files";
 import type { HostResolver } from "../webhooks/destination";
 import { isNotFoundError, OffsiteStorageError } from "./destination";
 import type { OffsiteDestination } from "./destination";
-import { BackupDecryptError, decryptBytes, decryptChunks, deriveBackupKey } from "./encryption";
+import {
+  BackupDecryptError,
+  backupFileLabel,
+  decryptBytes,
+  decryptChunks,
+  deriveBackupKey,
+} from "./encryption";
 import { createGoogleDriveClient, googleHosts, googleOAuthApp } from "./google-drive";
 import {
   BACKUPS_FOLDER,
@@ -43,8 +50,7 @@ import {
   recordRestoreFileOutcome,
 } from "./store";
 
-/** Safe folder name under `<prefix>backups/`: single path segment starting with `freshbos-`. */
-export const VALID_BACKUP_FOLDER = /^freshbos-[A-Za-z0-9._-]+$/;
+export { VALID_BACKUP_FOLDER };
 
 /** Max files restored in a single alarm run (keeps Worker subrequests well within limits). */
 export const RESTORE_BATCH_SIZE = 20;
@@ -59,21 +65,27 @@ const MAX_FILE_ATTEMPTS = 3;
 const FILE_RETRY_DELAY_MS = 30_000;
 
 export type OffsiteBackupSummary = {
-  /** Folder name under `<prefix>backups/`, e.g. `freshbos-2026-12-20T02-00-00-000Z`. */
+  /** Folder name under `<prefix>backups/`, e.g. `bosbooks-2026-12-20T02-00-00-000Z`. */
   folder: string;
   /** Parsed ISO-8601 timestamp from the folder name, or null if non-standard. */
   createdAt: string | null;
 };
 
-/** Parses `freshbos-2026-12-20T02-00-00-000Z` → `2026-12-20T02:00:00.000Z`, or null. */
+/**
+ * Parses `bosbooks-2026-12-20T02-00-00-000Z` (or `freshbos-…`, from before the rename) →
+ * `2026-12-20T02:00:00.000Z`, or null.
+ */
 export function parseFolderTimestamp(folder: string): string | null {
-  const m = /^freshbos-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?Z$/.exec(folder);
+  const m =
+    /^(?:bosbooks|freshbos)-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})(?:-(\d{3}))?Z$/.exec(
+      folder,
+    );
   if (!m) return null;
   const iso = `${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5] ?? "000"}Z`;
   return Number.isFinite(Date.parse(iso)) ? iso : null;
 }
 
-/** Lists backup folders under `<pathPrefix>backups/freshbos-.../`, newest first. */
+/** Lists backup folders under `<pathPrefix>backups/` (`bosbooks-…` and `freshbos-…`), newest first. */
 export async function listOffsiteBackups(
   client: OffsiteDestination,
   pathPrefix: string,
@@ -84,11 +96,13 @@ export async function listOffsiteBackups(
   const out: OffsiteBackupSummary[] = [];
   for (const full of raw) {
     if (!full.startsWith(root)) continue;
-    const folder = full.slice(root.length).replace(/\/+$/, "");
+    // One trailing slash (a "folder"); anything else fails the folder-name check below.
+    const rest = full.slice(root.length);
+    const folder = rest.endsWith("/") ? rest.slice(0, -1) : rest;
     if (!VALID_BACKUP_FOLDER.test(folder)) continue;
     out.push({ folder, createdAt: parseFolderTimestamp(folder) });
   }
-  out.sort((a, b) => b.folder.localeCompare(a.folder));
+  out.sort((a, b) => compareBackupFolders(b.folder, a.folder));
   return out;
 }
 
@@ -119,13 +133,18 @@ export type RestoreOffsiteDatabaseResult = {
   rows: number;
   migrated: string[];
   restorePointId: number | null;
-  /** File keys recorded in `manifest.json.enc`, or null if no manifest / legacy manifest. */
+  /** File keys recorded in `manifest.json.enc`, or null for a legacy manifest without them. */
   manifestFileKeys: string[] | null;
+  /** Said to the owner: the backup's files don't say where they belong (an older version wrote it). */
+  warning: string | null;
 };
 
+const LEGACY_WARNING =
+  "This backup was written by an older version of BosBooks, whose files don't say where they belong in it. Restore it only from storage you trust.";
+
 /**
- * Downloads and stream-decrypts `<pathPrefix>backups/<folder>/database.sql.enc` (and optional
- * `manifest.json.enc`), stages rows into `_restore_*` tables, saves a restore point if provided,
+ * Downloads and stream-decrypts `<pathPrefix>backups/<folder>/database.sql.enc` (and its
+ * `manifest.json.enc`, which must be there), stages rows into `_restore_*` tables, saves a restore point if provided,
  * and commits atomically via `runRestore`.
  *
  * A wrong passphrase, corrupt/truncated archive, or incompatible backup throws `OpError(400, ...)`
@@ -149,21 +168,40 @@ export async function restoreOffsiteDatabase(deps: {
 
   // Check optional manifest first: fast-fails a wrong passphrase before downloading a large SQL file
   // and gives us the backup's R2 file key list.
+  // Each file must be the one written for its place (encryption.ts): a manifest or database copied
+  // over from another folder, or a stored file put in their place, doesn't decrypt. A backup whose
+  // manifest carries its label was written with labels throughout, so its database must too.
   let manifestFileKeys: string[] | null = null;
+  let labelled = false;
+  let legacy = false;
   try {
     const encryptedManifest = await deps.client.getObject(`${folderKey}manifest.json.enc`);
-    const plainManifest = await decryptBytes(deps.passphrase, encryptedManifest);
+    const plainManifest = await decryptBytes(deps.passphrase, encryptedManifest, {
+      expect: backupFileLabel({ kind: "manifest", folder }),
+      onLabel: () => {
+        labelled = true;
+      },
+      onLegacy: () => {
+        legacy = true;
+      },
+    });
     manifestFileKeys = parseManifestFileKeys(plainManifest);
   } catch (err) {
     if (err instanceof BackupDecryptError) {
       throw new OpError(400, err.message);
     }
-    if (!isNotFoundError(err)) {
-      if (err instanceof OffsiteStorageError) {
-        throw new OpError(502, `Couldn't read the backup from storage: ${err.message}`);
-      }
-      throw err;
+    // Every off-site backup has a manifest (written with its database since the first version):
+    // without one the folder is incomplete, or was changed in storage, and the database alone
+    // can't be checked against the rest of the backup.
+    if (isNotFoundError(err))
+      throw new OpError(
+        400,
+        "This backup has no manifest: it's incomplete, or was changed in storage. Choose another backup.",
+      );
+    if (err instanceof OffsiteStorageError) {
+      throw new OpError(502, `Couldn't read the backup from storage: ${err.message}`);
     }
+    throw err;
   }
 
   let encryptedStream: ReadableStream<Uint8Array>;
@@ -181,11 +219,18 @@ export async function restoreOffsiteDatabase(deps: {
 
   const staging = createStreamingRestore(deps.sqlite);
   try {
-    const decryptedChunks = decryptChunks(streamOf(encryptedStream), keyFor);
+    const decryptedChunks = decryptChunks(streamOf(encryptedStream), keyFor, {
+      expect: backupFileLabel({ kind: "database", folder }),
+      current: labelled,
+      onLegacy: () => {
+        legacy = true;
+      },
+    });
     await parseBackupSqlStream(decryptedChunks, (stmt) => {
       staging.apply(stmt);
     });
     const restoreId = staging.finalize();
+    if (legacy) console.warn(`Off-site restore: ${folder}: ${LEGACY_WARNING}`);
     const point = deps.createRestorePoint ? await deps.createRestorePoint() : null;
     const committed = runRestore(deps.sqlite, { step: "commit", restoreId });
     if (committed.step !== "commit") throw new OpError(500, "Restore did not commit.");
@@ -195,6 +240,7 @@ export async function restoreOffsiteDatabase(deps: {
       migrated: committed.migrated,
       restorePointId: point?.id ?? null,
       manifestFileKeys,
+      warning: legacy ? LEGACY_WARNING : null,
     };
   } catch (err) {
     staging.abort();
@@ -274,11 +320,12 @@ async function decryptStreamToBytes(
   stream: ReadableStream<Uint8Array>,
   keyFor: (salt: Uint8Array, iterations: number) => Promise<CryptoKey>,
   size: number,
+  label: string,
 ): Promise<Uint8Array> {
   let out = new Uint8Array(Math.min(Math.max(size, 0), MAX_RESTORE_FILE_BYTES));
   let total = 0;
   try {
-    for await (const part of decryptChunks(streamOf(stream), keyFor)) {
+    for await (const part of decryptChunks(streamOf(stream), keyFor, { expect: label })) {
       const end = total + part.byteLength;
       if (end > MAX_RESTORE_FILE_BYTES) {
         throw new BackupDecryptError("A backed-up file exceeds the maximum allowed file size.");
@@ -296,6 +343,32 @@ async function decryptStreamToBytes(
     throw err;
   }
   return out.subarray(0, total);
+}
+
+/**
+ * The restored records' SHA-256 for a stored file, where they have one: the copied-back bytes must
+ * match it (files written before labels, version 1, are only checked this way).
+ */
+async function checkRecordedHash(sqlite: SqliteDatabase, key: string, bytes: Uint8Array) {
+  const recorded = new Set(
+    (
+      sqlite
+        .prepare(`SELECT DISTINCT sha256 FROM (${STORED_FILES_SQL}) WHERE key = ?`)
+        .all(key) as Array<{ sha256: string | null }>
+    )
+      .map((r) => (r.sha256 ?? "").toLowerCase())
+      .filter((hash) => /^[0-9a-f]{64}$/.test(hash)),
+  );
+  if (recorded.size === 0) return;
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>),
+  );
+  let hex = "";
+  for (const b of digest) hex += b.toString(16).padStart(2, "0");
+  if (!recorded.has(hex))
+    throw new BackupDecryptError(
+      `${key} in the backup doesn't match the file its record describes, so it wasn't copied back.`,
+    );
 }
 
 /**
@@ -395,7 +468,13 @@ export async function runOffsiteRestoreStep(deps: OffsiteRestoreStepDeps): Promi
     const objectKey = `${job.pathPrefix}${FILES_FOLDER}${file.key}.enc`;
     try {
       const stream = await client.getObjectStream(objectKey);
-      const bytes = await decryptStreamToBytes(stream, keyFor, file.size);
+      const bytes = await decryptStreamToBytes(
+        stream,
+        keyFor,
+        file.size,
+        backupFileLabel({ kind: "file", key: file.key }),
+      );
+      await checkRecordedHash(deps.sqlite, file.key, bytes);
       await deps.storage.put(file.key, bytes, file.contentType);
       recordRestoreFileOutcome(
         deps.sqlite,

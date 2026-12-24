@@ -50,7 +50,7 @@ export function AppearanceSettings() {
     <div className="modal-body" style={{ borderTop: "1px solid var(--border)" }}>
       <h4 className="modal-section-title">Appearance</h4>
       <p className="muted" style={{ fontSize: 13, margin: "0 0 12px" }}>
-        Choose how Freshbos looks on this browser. System follows your device setting (currently{" "}
+        Choose how BosBooks looks on this browser. System follows your device setting (currently{" "}
         {system}).
       </p>
       <div

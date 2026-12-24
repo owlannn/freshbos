@@ -1,5 +1,5 @@
 // Regression tests for #162 (account mapping and per-tax recoverability), contributed by ApicVir in
-// the issue. Freshbos maps by role unless told otherwise, so the custom-chart case maps the category
+// the issue. BosBooks maps by role unless told otherwise, so the custom-chart case maps the category
 // and the tax to their accounts, like FreshBooks maps expense categories to accounts.
 import { beforeEach, afterEach, expect, it } from "vite-plus/test";
 import { createTestApp, TEST_OWNER } from "./test-utils";

@@ -5,7 +5,7 @@ import path from "node:path";
  *
  * New rows store a storage key relative to `<importDir>/files` (for example
  * `blobs/expense-attachment-1.pdf` or an upload key), the same key the server's
- * file storage uses, so the import directory (`<FRESHBOS_DATA_DIR>/freshbooks`) can be moved. Older rows hold either
+ * file storage uses, so the import directory (`<BOSBOOKS_DATA_DIR>/freshbooks`) can be moved. Older rows hold either
  * an absolute path or a path relative to the working directory that starts with
  * `data/`; those still resolve the way they always did.
  */

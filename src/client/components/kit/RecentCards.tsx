@@ -1,17 +1,6 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
-import {
-  Mail,
-  MapPin,
-  Paperclip,
-  Printer,
-  Server,
-  Tag,
-  Utensils,
-  Wrench,
-  X,
-  Coins,
-} from "lucide-react";
+import { Mail, MapPin, Paperclip, X } from "lucide-react";
 import { readStorage, writeStorage } from "../../lib/storage";
 
 /** Enter/Space activate a div with role="button", like a real button. */
@@ -44,7 +33,7 @@ export function RecentCardsSection({
   children,
   className = "",
 }: RecentCardsSectionProps) {
-  const fullKey = storageKey ? `freshbos:recent-hide:${storageKey}` : undefined;
+  const fullKey = storageKey ? `bosbooks:recent-hide:${storageKey}` : undefined;
   const legacyKey = storageKey ? `fb:recent-hide:${storageKey}` : undefined;
   const [hidden, setHidden] = useState<boolean>(() => {
     if (!fullKey) return false;
@@ -236,58 +225,57 @@ export function RecentDocumentCard({
   );
 }
 
+import { expenseCategoryColor } from "../../../shared/expense-categories";
+import { ExpenseCategoryIcon } from "../expense-category-icon";
 // ---------- 3. RecentReceiptCard (Expenses with sawtooth bottom) ----------
 export interface RecentReceiptCardProps {
   category: string;
+  isCogs?: boolean;
+  parentCategory?: string | null;
   merchant: string;
   date: string;
   amountFormatted: string;
   taxFormatted?: string | null;
   hasReceipt?: boolean;
-  accentColor?: string;
-  index?: number;
   showRemove?: boolean;
   onRemove?: () => void;
   onClick?: () => void;
 }
 
-const RECEIPT_COLORS = ["#84cc16", "var(--blue)", "#f59e0b", "#ec4899"];
-
-export function CategoryIcon({ category }: { category: string }) {
-  const c = (category || "").toLowerCase();
-  if (c.includes("suppl") || c.includes("hardw") || c.includes("equip")) {
-    return <Wrench size={14} style={{ color: "#84cc16", flex: "none" }} />;
-  }
-  if (c.includes("host") || c.includes("softw") || c.includes("internet")) {
-    return <Server size={14} style={{ color: "var(--accent)", flex: "none" }} />;
-  }
-  if (c.includes("bank") || c.includes("fee") || c.includes("finan")) {
-    return <Coins size={14} style={{ color: "#f59e0b", flex: "none" }} />;
-  }
-  if (c.includes("office") || c.includes("print")) {
-    return <Printer size={14} style={{ color: "var(--accent)", flex: "none" }} />;
-  }
-  if (c.includes("meal") || c.includes("food") || c.includes("uncat")) {
-    return <Utensils size={14} style={{ color: "#ef4444", flex: "none" }} />;
-  }
-  return <Tag size={14} style={{ color: "var(--text-muted)", flex: "none" }} />;
+export function CategoryIcon({
+  category,
+  isCogs,
+  parentCategory,
+  size = 14,
+}: {
+  category: string;
+  isCogs?: boolean;
+  parentCategory?: string | null;
+  size?: number;
+}) {
+  return (
+    <ExpenseCategoryIcon
+      category={category}
+      isCogs={isCogs}
+      parentCategory={parentCategory}
+      size={size}
+    />
+  );
 }
 
 export function RecentReceiptCard({
   category,
+  isCogs,
+  parentCategory,
   merchant,
   date,
   amountFormatted,
   taxFormatted,
   hasReceipt,
-  accentColor,
-  index = 0,
   showRemove,
   onRemove,
   onClick,
 }: RecentReceiptCardProps) {
-  const barColor = accentColor ?? RECEIPT_COLORS[index % RECEIPT_COLORS.length];
-
   return (
     <div className="ui-receipt-card-wrap ui-recent-card--receipt">
       <div
@@ -295,9 +283,13 @@ export function RecentReceiptCard({
         onClick={onClick}
         role={onClick ? "button" : undefined}
         tabIndex={onClick ? 0 : undefined}
+        onKeyDown={onClick ? (e) => activateOnKey(e, onClick) : undefined}
       >
         <div className="ui-receipt-inner">
-          <div className="ui-portrait-topbar" style={{ background: barColor }} />
+          <div
+            className="ui-portrait-topbar"
+            style={{ background: expenseCategoryColor(category, { isCogs, parentCategory }) }}
+          />
           <div className="ui-doc-card-body">
             <div
               style={{
@@ -308,7 +300,7 @@ export function RecentReceiptCard({
                 color: "var(--text-muted)",
               }}
             >
-              <CategoryIcon category={category} />
+              <CategoryIcon category={category} isCogs={isCogs} parentCategory={parentCategory} />
               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 {category || "Uncategorized Expenses"}
               </span>

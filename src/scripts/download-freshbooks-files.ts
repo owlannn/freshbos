@@ -8,14 +8,14 @@ import type { SnapshotManifest } from "../shared/types";
 
 /**
  * Downloads expense receipts and the business logo referenced by a FreshBooks
- * snapshot into <FRESHBOS_DATA_DIR>/files/blobs, and writes
+ * snapshot into <BOSBOOKS_DATA_DIR>/files/blobs, and writes
  * files/downloaded-manifest.json for `pnpm run freshbooks:import`. Each entry's
- * localPath is a storage key relative to <FRESHBOS_DATA_DIR>/files (e.g.
+ * localPath is a storage key relative to <BOSBOOKS_DATA_DIR>/files (e.g.
  * `blobs/expense-attachment-1.pdf`), the same key the server reads files by.
  *
  *   pnpm run freshbooks:files [--snapshot=<dir>] [--business=<id>]
  *
- * Uses the latest snapshot in <FRESHBOS_DATA_DIR>/raw unless --snapshot is given.
+ * Uses the latest snapshot in <BOSBOOKS_DATA_DIR>/raw unless --snapshot is given.
  */
 
 type JsonRecord = Record<string, unknown>;

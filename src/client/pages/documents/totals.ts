@@ -179,12 +179,13 @@ export function storedDocumentTotals(
   taxNumbers?: Record<string, string | undefined>,
 ): Pick<DocumentTotals, "subtotal" | "discountAmount" | "taxes" | "taxTotal" | "total"> {
   const taxMap = new Map<string, { name: string; percent: number; minor: number }>();
-  const add = (name: unknown, rate: unknown, amount: unknown) => {
+  const add = (rawName: unknown, rate: unknown, amount: unknown) => {
     const minor = toMinor(money(amount), 3);
-    if (!name || !minor) return;
+    if (!minor) return;
+    const name = String(rawName ?? "").trim() || "Tax";
     const pct = n(rate);
-    const key = `${String(name)}:${pct}`;
-    const cur = taxMap.get(key) ?? { name: String(name), percent: pct, minor: 0 };
+    const key = `${name}:${pct}`;
+    const cur = taxMap.get(key) ?? { name, percent: pct, minor: 0 };
     cur.minor += minor;
     taxMap.set(key, cur);
   };

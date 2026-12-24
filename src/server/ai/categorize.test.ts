@@ -23,7 +23,7 @@ import type { WorkersAiBinding } from "./decider";
 
 /** Category names the fake model picks for each merchant. Anything else gets "none". */
 const KNOWN: Record<string, { category: string; p: number }> = {
-  "Acme Hosting": { category: "Software & Subscriptions", p: 0.97 },
+  "Acme Hosting": { category: "Office Expenses & Postage › Software", p: 0.97 },
   "Globex Air": { category: "Travel", p: 0.93 },
   "Initech Diner": { category: "Meals & Entertainment", p: 0.6 },
 };
@@ -195,7 +195,7 @@ describe("Workers AI status (Settings → AI)", () => {
     const status = await ownerStatus();
     const body = await status();
     expect(body.workersAiAvailable).toBe(false);
-    expect(body.workersAiProblem).toMatch(/FRESHBOS_REMOTE_BINDINGS=1/);
+    expect(body.workersAiProblem).toMatch(/BOSBOOKS_REMOTE_BINDINGS=1/);
     expect(body.problem).toMatch(/local development/);
   });
 
@@ -222,7 +222,7 @@ describe("categorizing expenses", () => {
     const flight = addExpense("Globex Air");
     const diner = addExpense("Initech Diner");
     const mystery = addExpense("Umbrella Labs");
-    const already = addExpense("Hooli Health", { category: "Insurance" });
+    const already = addExpense("Hooli Health", { category: "Health Insurance" });
 
     const { decisions, remaining } = await categorizeExpenses(deps);
     expect(remaining).toBe(0);
@@ -231,11 +231,11 @@ describe("categorizing expenses", () => {
       true,
     );
 
-    expect(categoryOf(hosting)).toBe("Software & Subscriptions");
+    expect(categoryOf(hosting)).toBe("Software");
     expect(categoryOf(flight)).toBe("Travel");
     expect(categoryOf(diner)).toBeNull(); // 60% < 85%: a suggestion, not applied
     expect(categoryOf(mystery)).toBeNull(); // "none of these"
-    expect(categoryOf(already)).toBe("Insurance");
+    expect(categoryOf(already)).toBe("Health Insurance");
 
     const review = listSuggestions(sqlite);
     expect(review.map((r) => [r.vendor, r.status])).toEqual(
@@ -264,7 +264,7 @@ describe("categorizing expenses", () => {
     expect(Object.values(criteria)).toEqual(
       expect.arrayContaining([
         "Travel",
-        "Software & Subscriptions",
+        "Office Expenses & Postage › Software",
         "None of these categories fits",
       ]),
     );
@@ -319,7 +319,7 @@ describe("categorizing expenses", () => {
     const { decisions } = await categorizeExpenses(deps, { dryRun: true });
     expect(decisions[0]).toMatchObject({
       status: "applied",
-      categoryName: "Software & Subscriptions",
+      categoryName: "Software",
     });
     expect(categoryOf(id)).toBeNull();
     expect(listSuggestions(sqlite, "applied")).toHaveLength(0);
@@ -349,7 +349,7 @@ describe("reviewing suggestions", () => {
     expect(listSuggestions(sqlite)).toHaveLength(3);
 
     expect(acceptSuggestion(deps, a)).toBe(true);
-    expect(categoryOf(a)).toBe("Software & Subscriptions");
+    expect(categoryOf(a)).toBe("Software");
 
     const office = deps.db
       .select()
@@ -400,7 +400,7 @@ describe("testing on the owner's data", () => {
   it("compares the model with categories the owner chose", async () => {
     fakeBinding();
     const { deps, addExpense } = setup();
-    addExpense("Acme Hosting", { category: "Software & Subscriptions" });
+    addExpense("Acme Hosting", { category: "Software" });
     addExpense("Globex Air", { category: "Office Supplies" }); // the model will say Travel
     addExpense("Initech Diner", { category: "Meals & Entertainment" });
     const report = await testAiCategorizer(deps);
@@ -478,7 +478,7 @@ describe("hidden categories", () => {
     await categorizeExpenses(deps);
     const criteria = Object.values(calls[0].inputs.questions.category.criteria as object);
     expect(criteria).not.toContain("Travel");
-    expect(criteria).toContain("Software & Subscriptions");
+    expect(criteria).toContain("Office Expenses & Postage › Software");
     expect(categoryOf(flight)).toBeNull();
   });
 

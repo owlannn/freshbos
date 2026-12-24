@@ -101,7 +101,7 @@ describe("business capabilities", { timeout: 60_000 }, () => {
     expect((await acme.request("GET", "/api/businesses")).json.canCreate).toBe(true);
     const created = await acme.request("POST", "/api/businesses", NEW_BUSINESS);
     expect(created.status, JSON.stringify(created.json)).toBe(201);
-    const there = { "x-freshbos-business": created.json.businessId as string };
+    const there = { "x-bosbooks-business": created.json.businessId as string };
     expect((await acme.request("GET", "/api/auth/session", undefined, there)).json.role).toBe(
       "owner",
     );
@@ -116,7 +116,7 @@ describe("business capabilities", { timeout: 60_000 }, () => {
       role: "contractor",
     });
     expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(200);
-    const inGlobex = { "x-freshbos-business": globexId };
+    const inGlobex = { "x-bosbooks-business": globexId };
     expect((await acme.request("GET", "/api/businesses", undefined, inGlobex)).json.canCreate).toBe(
       false,
     );
@@ -137,7 +137,7 @@ describe("business capabilities", { timeout: 60_000 }, () => {
     });
     const janeInGlobex = invited.json.data.userSourceId as string;
     expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(200);
-    const inGlobex = { "x-freshbos-business": globexId };
+    const inGlobex = { "x-bosbooks-business": globexId };
     const names = async (headers?: Record<string, string>) =>
       (await acme.request("GET", "/api/businesses", undefined, headers)).json.data.map(
         (b: { name: string }) => b.name,

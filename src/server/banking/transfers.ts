@@ -60,6 +60,13 @@ function unmatchedTransactions(db: DatabaseClient): Tx[] {
     .filter((tx) => !tx.matchedExpenseSourceId && !matched.has(tx.sourceId) && tx.date);
 }
 
+/** Max rows per side (out/in) paired within one amount+currency group. */
+export const MAX_TRANSFER_BUCKET_SIDE = 200;
+
+const DAY_MS = 86_400_000;
+
+const dayNumber = (iso: string): number => Date.parse(`${iso.slice(0, 10)}T00:00:00Z`) / DAY_MS;
+
 /**
  * Suggested transfers: pairs of unmatched transactions in two different accounts, same currency,
  * amounts that add up to zero, dated at most TRANSFER_WINDOW_DAYS apart. Each transaction is in one
@@ -74,11 +81,13 @@ export function suggestTransfers(db: DatabaseClient): TransferSuggestion[] {
       .all()
       .map((c) => [c.sourceId, c] as const),
   );
-  type Entry = { tx: Tx; currency: string; minor: number };
+  type Entry = { tx: Tx; conn: string; day: number; minor: number };
   // Grouped by currency and size, so only plausible pairs are compared.
-  const groups = new Map<string, Entry[]>();
+  const groups = new Map<string, { outs: Entry[]; ins: Entry[] }>();
   for (const tx of unmatchedTransactions(db)) {
     if (!tx.bankConnectionSourceId || !conns.has(tx.bankConnectionSourceId)) continue;
+    const day = dayNumber(tx.date!);
+    if (!Number.isFinite(day)) continue;
     const currency = (
       tx.currencyCode ||
       conns.get(tx.bankConnectionSourceId)?.currencyCode ||
@@ -87,37 +96,84 @@ export function suggestTransfers(db: DatabaseClient): TransferSuggestion[] {
     const minor = parseMinor(tx.amount ?? 0, moneyDecimals(currency));
     if (!minor) continue;
     const key = `${currency}|${Math.abs(minor)}`;
-    const list = groups.get(key) ?? [];
-    list.push({ tx, currency, minor });
-    groups.set(key, list);
+    let bucket = groups.get(key);
+    if (!bucket) {
+      bucket = { outs: [], ins: [] };
+      groups.set(key, bucket);
+    }
+    const entry: Entry = { tx, conn: tx.bankConnectionSourceId, day, minor };
+    if (minor > 0) bucket.outs.push(entry);
+    else bucket.ins.push(entry);
   }
-  const pairs: Array<{ out: Tx; in: Tx; gap: number }> = [];
-  for (const list of groups.values()) {
-    const outs = list.filter((e) => e.minor > 0);
-    const ins = list.filter((e) => e.minor < 0);
-    for (const o of outs)
-      for (const i of ins) {
-        if (o.tx.bankConnectionSourceId === i.tx.bankConnectionSourceId) continue;
-        const gap = days(o.tx.date!, i.tx.date!);
-        if (gap <= TRANSFER_WINDOW_DAYS) pairs.push({ out: o.tx, in: i.tx, gap });
-      }
-  }
-  pairs.sort((a, b) => a.gap - b.gap || a.out.sourceId.localeCompare(b.out.sourceId));
-  const used = new Set<string>();
+
+  const side = (tx: Tx, other: Tx, direction: "to" | "from"): TransferSuggestion => ({
+    transactionSourceId: tx.sourceId,
+    counterpartSourceId: other.sourceId,
+    counterpartConnectionSourceId: other.bankConnectionSourceId!,
+    counterpartAccount: accountLabel(conns.get(other.bankConnectionSourceId!)!),
+    direction,
+    counterpartDate: other.date,
+  });
+
   const out: TransferSuggestion[] = [];
-  for (const p of pairs) {
-    if (used.has(p.out.sourceId) || used.has(p.in.sourceId)) continue;
-    used.add(p.out.sourceId);
-    used.add(p.in.sourceId);
-    const side = (tx: Tx, other: Tx, direction: "to" | "from"): TransferSuggestion => ({
-      transactionSourceId: tx.sourceId,
-      counterpartSourceId: other.sourceId,
-      counterpartConnectionSourceId: other.bankConnectionSourceId!,
-      counterpartAccount: accountLabel(conns.get(other.bankConnectionSourceId!)!),
-      direction,
-      counterpartDate: other.date,
-    });
-    out.push(side(p.out, p.in, "to"), side(p.in, p.out, "from"));
+  for (const bucket of groups.values()) {
+    if (bucket.outs.length === 0 || bucket.ins.length === 0) continue;
+    let outs = bucket.outs;
+    let ins = bucket.ins;
+    // Keep the most recent entries when a single amount bucket is very large.
+    if (outs.length > MAX_TRANSFER_BUCKET_SIDE) {
+      outs = [...outs]
+        .sort((a, b) => a.day - b.day || a.tx.sourceId.localeCompare(b.tx.sourceId))
+        .slice(-MAX_TRANSFER_BUCKET_SIDE);
+    }
+    if (ins.length > MAX_TRANSFER_BUCKET_SIDE) {
+      ins = [...ins]
+        .sort((a, b) => a.day - b.day || a.tx.sourceId.localeCompare(b.tx.sourceId))
+        .slice(-MAX_TRANSFER_BUCKET_SIDE);
+    }
+    // Sort outs by sourceId for deterministic pairing within each date gap.
+    outs.sort((a, b) => a.tx.sourceId.localeCompare(b.tx.sourceId));
+    ins.sort((a, b) => a.day - b.day || a.tx.sourceId.localeCompare(b.tx.sourceId));
+
+    // Index incoming rows by day and account with a moving head cursor so each lookup is O(accounts).
+    const insByDay = new Map<number, Map<string, { list: Entry[]; head: number }>>();
+    for (const entry of ins) {
+      let byConn = insByDay.get(entry.day);
+      if (!byConn) {
+        byConn = new Map();
+        insByDay.set(entry.day, byConn);
+      }
+      let queue = byConn.get(entry.conn);
+      if (!queue) {
+        queue = { list: [], head: 0 };
+        byConn.set(entry.conn, queue);
+      }
+      queue.list.push(entry);
+    }
+
+    const takeIn = (day: number, excludeConn: string): Entry | null => {
+      const byConn = insByDay.get(day);
+      if (!byConn) return null;
+      for (const [conn, queue] of byConn) {
+        if (conn === excludeConn || queue.head >= queue.list.length) continue;
+        return queue.list[queue.head++];
+      }
+      return null;
+    };
+
+    const matchedOut = new Set<string>();
+    for (let gap = 0; gap <= TRANSFER_WINDOW_DAYS; gap++) {
+      for (const o of outs) {
+        if (matchedOut.has(o.tx.sourceId)) continue;
+        const match =
+          gap === 0
+            ? takeIn(o.day, o.conn)
+            : (takeIn(o.day - gap, o.conn) ?? takeIn(o.day + gap, o.conn));
+        if (!match) continue;
+        matchedOut.add(o.tx.sourceId);
+        out.push(side(o.tx, match.tx, "to"), side(match.tx, o.tx, "from"));
+      }
+    }
   }
   return out;
 }

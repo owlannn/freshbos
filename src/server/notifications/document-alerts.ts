@@ -103,7 +103,16 @@ function notViewedDocuments(sqlite: SqliteDatabase, now: Date): NotViewedRow[] {
   ];
 }
 
-/** Invoices whose due date passed in the last few days with a balance left. */
+/** paymentInProgress (src/server/payments/saved-cards.ts) without reading every invoice's JSON. */
+const PAYMENT_PENDING_SQL = `case when json_valid(raw_json) then coalesce(
+  json_extract(raw_json, '$.autobill.status') = 'pending'
+  or json_extract(raw_json, '$.card_charge.status') = 'pending'
+  or json_extract(raw_json, '$.stripe_checkout.clearing') = 1
+  or (json_extract(raw_json, '$.paypal_orders[#-1].capturing') = 1
+      and json_extract(raw_json, '$.paypal_orders[#-1].settled') is not 1), 0)
+  else 0 end`;
+
+/** Invoices whose due date passed in the last few days with a balance left and no payment on its way. */
 function overdueInvoices(sqlite: SqliteDatabase, today: string): OverdueRow[] {
   return sqlite
     .prepare(
@@ -111,6 +120,7 @@ function overdueInvoices(sqlite: SqliteDatabase, today: string): OverdueRow[] {
               currency_code, due_date
          FROM invoices
         WHERE due_date >= ? AND due_date < ?
+          AND NOT (${PAYMENT_PENDING_SQL})
           AND coalesce(visibility_state, 0) = 0
           AND coalesce(payment_status, '') <> 'paid'
           AND ${lc("status")} <> 'draft' AND ${lc("v3_status")} <> 'draft'

@@ -32,6 +32,20 @@ async function inviteMember(role = "employee", email = "sam@example.com") {
 }
 
 describe("auth endpoints", () => {
+  it("uses the browser time zone only until the person or business has one", async () => {
+    const app = await setupOwner();
+    await app.request("PUT", "/api/auth/profile", { timezone: "" });
+    const fallback = { timezone: "Asia/Tokyo", timezoneIfUnset: true };
+    const profile = await app.request("PUT", "/api/auth/profile", fallback);
+    expect(profile.json.user.timezone).toBe("Asia/Tokyo");
+    for (const path of ["/api/auth/profile", "/api/settings/business"]) {
+      await app.request("PUT", path, { timezone: "Europe/London" });
+      const saved = await app.request("PUT", path, fallback);
+      expect(saved.json.data.timezone).toBe("Europe/London");
+      expect(saved.json.data).not.toHaveProperty("timezoneIfUnset");
+    }
+  });
+
   it("serves the session for anonymous and signed-in users without secrets", async () => {
     t = createTestApp();
     const anon = await t.request("GET", "/api/auth/session");
@@ -79,7 +93,7 @@ describe("auth endpoints", () => {
     expect(byUsername.status).toBe(200);
     // Better Auth's session cookie: the token and its signature.
     const setCookie = byUsername.headers.get("set-cookie") ?? "";
-    expect(setCookie).toMatch(/^freshbos_session=[A-Za-z0-9]+\.[A-Za-z0-9%]+;/);
+    expect(setCookie).toMatch(/^bosbooks_session=[A-Za-z0-9]+\.[A-Za-z0-9%]+;/);
     for (const attribute of ["Path=/", "HttpOnly", "SameSite=Lax", "Secure"])
       expect(setCookie).toContain(`; ${attribute}`);
     expect(setCookie).toMatch(/; Max-Age=\d+/);
@@ -124,7 +138,7 @@ describe("auth endpoints", () => {
     const out = await t!.request("POST", "/api/auth/logout");
     expect(out.status).toBe(200);
     expect(out.json).toEqual({ ok: true, authenticated: false });
-    expect(out.headers.get("set-cookie")).toMatch(/^freshbos_session=; .*Max-Age=0/);
+    expect(out.headers.get("set-cookie")).toMatch(/^bosbooks_session=; .*Max-Age=0/);
     t!.setCookie(cookie);
     expect((await t!.request("GET", "/api/team-members")).status).toBe(401);
   });
@@ -318,6 +332,7 @@ describe("settings and business endpoints", () => {
     const saved = await t!.request("PUT", "/api/settings/emails", {
       smtpHost: "smtp.example.com",
       smtpPass: "very-secret-value",
+      password: TEST_OWNER.password,
     });
     expect(saved.status).toBe(200);
     expect(JSON.stringify(saved.json)).not.toContain("very-secret-value");

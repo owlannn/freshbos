@@ -116,6 +116,20 @@ test("credit note applied to an invoice", async ({ page }) => {
     .toBe("30.00");
 });
 
+test("editing a credit note shows a saved tax missing from Settings", async ({ page }) => {
+  const client = await createClient(page);
+  await create(page, "creditNotes", {
+    clientSourceId: client.sourceId,
+    lines: [{ name: "Service", qty: 1, unitCost: 40, taxName1: "Old Tax", taxPercent1: 5 }],
+  });
+  await page.goto("/payments");
+  await page.getByRole("tab", { name: /^Credit Notes/ }).click();
+  const row = page.getByRole("row", { name: client.organization });
+  await row.hover();
+  await row.getByTitle("Edit", { exact: true }).first().click();
+  await expect(page.getByLabel("Line 1 tax", { exact: true })).toHaveValue("Old Tax:5");
+});
+
 test("Print in the credit note preview prints the credit note alone, and all of it", async ({
   page,
 }) => {

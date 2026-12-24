@@ -119,6 +119,11 @@ const NOISE_WORDS = new Set([
   "paypal",
 ]);
 
+const MAX_MERCHANT_LENGTH = 300;
+const MERCHANT_ALIAS_RES = Object.entries(MERCHANT_ALIASES).map(
+  ([from, to]) => [new RegExp(`\\b${from}\\b`, "g"), to] as const,
+);
+
 /**
  * A merchant name reduced to what identifies it: lowercase, accents, card processor prefixes
  * ("SQ *", "TST*", "PAYPAL *"), store numbers, reference codes and words like Inc or Mktp dropped,
@@ -127,6 +132,7 @@ const NOISE_WORDS = new Set([
  */
 export function normalizeMerchant(name: string | null | undefined): string {
   let s = String(name ?? "")
+    .slice(0, MAX_MERCHANT_LENGTH)
     .normalize("NFKD")
     .replaceAll(/[̀-ͯ]/g, "")
     .toLowerCase();
@@ -141,12 +147,48 @@ export function normalizeMerchant(name: string | null | undefined): string {
     .replaceAll(/\b[a-z]*\d[a-z0-9]*\b/g, " ")
     .replaceAll(/\s+/g, " ")
     .trim();
-  for (const [from, to] of Object.entries(MERCHANT_ALIASES)) {
-    s = s.replaceAll(new RegExp(`\\b${from}\\b`, "g"), to);
+  for (const [re, to] of MERCHANT_ALIAS_RES) {
+    s = s.replaceAll(re, to);
   }
   const words = s.split(" ").filter((w) => w && !NOISE_WORDS.has(w));
   // "amazon amazon" (an alias next to the name) is one word.
   return words.filter((w, i) => w !== words[i - 1]).join(" ");
+}
+
+type PreparedMerchant = {
+  norm: string;
+  compact: string;
+  words: string[];
+  wordSet: Set<string>;
+  bigrams: Map<string, number>;
+  bigramTotal: number;
+};
+
+function prepareMerchant(name: string | null | undefined): PreparedMerchant | null {
+  const norm = normalizeMerchant(name);
+  if (!norm) return null;
+  const words = norm.split(" ");
+  const compact = norm.replaceAll(" ", "");
+  const bg = bigrams(norm);
+  let bigramTotal = 0;
+  for (const n of bg.values()) bigramTotal += n;
+  return { norm, compact, words, wordSet: new Set(words), bigrams: bg, bigramTotal };
+}
+
+function preparedMerchantSimilarity(
+  x: PreparedMerchant | null,
+  y: PreparedMerchant | null,
+): number | null {
+  if (!x || !y) return null;
+  if (x.norm === y.norm) return 1;
+  const [short, longSet] =
+    x.words.length <= y.words.length ? [x.words, y.wordSet] : [y.words, x.wordSet];
+  if (short.every((w) => longSet.has(w))) return 0.9;
+  if (x.compact === y.compact) return 1;
+  let common = 0;
+  for (const [g, n] of x.bigrams) common += Math.min(n, y.bigrams.get(g) ?? 0);
+  const total = x.bigramTotal + y.bigramTotal;
+  return total ? (2 * common) / total : 0;
 }
 
 function bigrams(s: string): Map<string, number> {
@@ -168,23 +210,7 @@ export function merchantSimilarity(
   a: string | null | undefined,
   b: string | null | undefined,
 ): number | null {
-  const x = normalizeMerchant(a);
-  const y = normalizeMerchant(b);
-  if (!x || !y) return null;
-  if (x === y) return 1;
-  const xs = x.split(" ");
-  const ys = y.split(" ");
-  const [short, long] = xs.length <= ys.length ? [xs, ys] : [ys, xs];
-  if (short.every((w) => long.includes(w))) return 0.9;
-  if (x.replaceAll(" ", "") === y.replaceAll(" ", "")) return 1;
-  const ax = bigrams(x);
-  const by = bigrams(y);
-  let common = 0;
-  let total = 0;
-  for (const n of ax.values()) total += n;
-  for (const n of by.values()) total += n;
-  for (const [g, n] of ax) common += Math.min(n, by.get(g) ?? 0);
-  return total ? (2 * common) / total : 0;
+  return preparedMerchantSimilarity(prepareMerchant(a), prepareMerchant(b));
 }
 
 // ---------------------------------------------------------------------------
@@ -213,11 +239,83 @@ export type DuplicateMatch = {
   reasons: string[];
 };
 
-function daysBetween(a: string, b: string): number | null {
-  const x = Date.parse(`${a.slice(0, 10)}T00:00:00Z`);
-  const y = Date.parse(`${b.slice(0, 10)}T00:00:00Z`);
-  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  return Math.round(Math.abs(x - y) / 86_400_000);
+const DAY_MS = 86_400_000;
+
+/**
+ * Caps on scoring, so thousands of look-alike expenses (same amount, same days) can't stall the
+ * Expenses page or an import: pairs scored per same-amount group, and rows scored per candidate.
+ * Real books come nowhere near them: a pair is only scored when the dates are within a week.
+ */
+export const MAX_DUPLICATE_BUCKET_PAIRS = 20_000;
+export const MAX_SCORED_PER_ROW = 100;
+
+type PreparedCandidate<T extends DuplicateCandidate = DuplicateCandidate> = {
+  raw: T;
+  currency: string;
+  day: number | null;
+  merchant: PreparedMerchant | null;
+  hashes: Set<string>;
+};
+
+function parseDay(date: string | null | undefined): number | null {
+  if (!date) return null;
+  const ms = Date.parse(`${date.slice(0, 10)}T00:00:00Z`);
+  return Number.isFinite(ms) ? Math.round(ms / DAY_MS) : null;
+}
+
+function prepareCandidate<T extends DuplicateCandidate>(c: T): PreparedCandidate<T> {
+  return {
+    raw: c,
+    currency: c.currency.toUpperCase(),
+    day: parseDay(c.date),
+    merchant: prepareMerchant(c.vendor),
+    hashes: new Set((c.receiptHashes ?? []).filter(Boolean)),
+  };
+}
+
+function scorePrepared(
+  a: PreparedCandidate,
+  b: PreparedCandidate,
+  sensitivity: DuplicateSensitivity,
+): { score: number; reasons: string[] } | null {
+  if (sensitivity === "off") return null;
+  const rules = SENSITIVITY_RULES[sensitivity];
+  if (a.hashes.size && b.hashes.size) {
+    for (const h of a.hashes) {
+      if (b.hashes.has(h)) return { score: 100, reasons: ["The same receipt file is attached"] };
+    }
+  }
+
+  if (a.raw.amountMinor <= 0 || a.raw.amountMinor !== b.raw.amountMinor) return null;
+  if (a.currency !== b.currency) return null;
+  if (a.day === null || b.day === null) return null;
+  const days = Math.abs(a.day - b.day);
+  if (days > rules.days) return null;
+
+  const reasons = ["Same amount"];
+  let score = 40;
+  if (days === 0) {
+    score += 35;
+    reasons.push("Same date");
+  } else {
+    score += 35 * (1 - days / (rules.days + 1));
+    reasons.push(`${days} day${days === 1 ? "" : "s"} apart`);
+  }
+  const similar = preparedMerchantSimilarity(a.merchant, b.merchant);
+  if (similar === null) {
+    score += 10;
+    reasons.push("No merchant on one of them");
+  } else if (similar >= 0.99) {
+    score += 25;
+    reasons.push("Same merchant");
+  } else if (similar >= 0.6) {
+    score += 25 * similar;
+    reasons.push(`Similar merchant (${a.raw.vendor?.trim()} / ${b.raw.vendor?.trim()})`);
+  } else {
+    score -= 30;
+    reasons.push("Different merchants");
+  }
+  return { score: Math.round(Math.max(0, Math.min(100, score))), reasons };
 }
 
 /**
@@ -231,42 +329,7 @@ export function scoreDuplicate(
   b: DuplicateCandidate,
   sensitivity: DuplicateSensitivity = DEFAULT_DUPLICATE_SENSITIVITY,
 ): { score: number; reasons: string[] } | null {
-  if (sensitivity === "off") return null;
-  const rules = SENSITIVITY_RULES[sensitivity];
-  const hashes = new Set((a.receiptHashes ?? []).filter(Boolean));
-  if (hashes.size && (b.receiptHashes ?? []).some((h) => h && hashes.has(h)))
-    return { score: 100, reasons: ["The same receipt file is attached"] };
-
-  if (a.amountMinor <= 0 || a.amountMinor !== b.amountMinor) return null;
-  if (a.currency.toUpperCase() !== b.currency.toUpperCase()) return null;
-  if (!a.date || !b.date) return null;
-  const days = daysBetween(a.date, b.date);
-  if (days === null || days > rules.days) return null;
-
-  const reasons = ["Same amount"];
-  let score = 40;
-  if (days === 0) {
-    score += 35;
-    reasons.push("Same date");
-  } else {
-    score += 35 * (1 - days / (rules.days + 1));
-    reasons.push(`${days} day${days === 1 ? "" : "s"} apart`);
-  }
-  const similar = merchantSimilarity(a.vendor, b.vendor);
-  if (similar === null) {
-    score += 10;
-    reasons.push("No merchant on one of them");
-  } else if (similar >= 0.99) {
-    score += 25;
-    reasons.push("Same merchant");
-  } else if (similar >= 0.6) {
-    score += 25 * similar;
-    reasons.push(`Similar merchant (${a.vendor?.trim()} / ${b.vendor?.trim()})`);
-  } else {
-    score -= 30;
-    reasons.push("Different merchants");
-  }
-  return { score: Math.round(Math.max(0, Math.min(100, score))), reasons };
+  return scorePrepared(prepareCandidate(a), prepareCandidate(b), sensitivity);
 }
 
 /** Whether a scored pair is flagged at this sensitivity. */
@@ -280,13 +343,81 @@ export function findDuplicatesOf(
   existing: DuplicateCandidate[],
   sensitivity: DuplicateSensitivity = DEFAULT_DUPLICATE_SENSITIVITY,
 ): DuplicateMatch[] {
+  if (sensitivity === "off") return [];
+  const prepA = prepareCandidate(candidate);
   const out: DuplicateMatch[] = [];
   for (const e of existing) {
     if (!e.sourceId || (candidate.sourceId && e.sourceId === candidate.sourceId)) continue;
-    const s = scoreDuplicate(candidate, e, sensitivity);
+    const s = scorePrepared(prepA, prepareCandidate(e), sensitivity);
     if (s && isFlagged(s.score, sensitivity)) out.push({ sourceId: e.sourceId, ...s });
   }
   return out.sort((x, y) => y.score - x.score);
+}
+
+/** Whether two prepared rows could match at all: the same receipt file, or dated close enough. */
+function mayMatch(a: PreparedCandidate, b: PreparedCandidate, days: number): boolean {
+  if (a.day !== null && b.day !== null && Math.abs(a.day - b.day) <= days) return true;
+  if (a.hashes.size && b.hashes.size) for (const h of a.hashes) if (b.hashes.has(h)) return true;
+  return false;
+}
+
+/**
+ * Prepares a pool of existing expenses once so many candidates (e.g. a statement import batch) can
+ * be matched against it without re-normalizing the pool on every row. Each candidate is scored only
+ * against rows of the same amount and currency dated within the sensitivity's window (or with the
+ * same receipt file), at most MAX_SCORED_PER_ROW of them.
+ */
+export function createDuplicateMatcher(
+  existing: DuplicateCandidate[],
+  sensitivity: DuplicateSensitivity = DEFAULT_DUPLICATE_SENSITIVITY,
+): (candidate: DuplicateCandidate) => DuplicateMatch[] {
+  if (sensitivity === "off") return () => [];
+  type Prepared = PreparedCandidate<DuplicateCandidate & { sourceId: string }>;
+  const maxDays = SENSITIVITY_RULES[sensitivity].days;
+  const buckets = new Map<string, { dated: Prepared[]; byHash: Map<string, Prepared[]> }>();
+  for (const e of existing) {
+    if (!e.sourceId) continue;
+    const prep = prepareCandidate(e as DuplicateCandidate & { sourceId: string });
+    const key = `${prep.currency}|${prep.raw.amountMinor}`;
+    let bucket = buckets.get(key);
+    if (!bucket) buckets.set(key, (bucket = { dated: [], byHash: new Map() }));
+    if (prep.day !== null) bucket.dated.push(prep);
+    for (const h of prep.hashes) {
+      const list = bucket.byHash.get(h) ?? [];
+      list.push(prep);
+      bucket.byHash.set(h, list);
+    }
+  }
+  for (const bucket of buckets.values()) bucket.dated.sort((x, y) => x.day! - y.day!);
+  return (candidate) => {
+    const prepA = prepareCandidate(candidate);
+    const bucket = buckets.get(`${prepA.currency}|${prepA.raw.amountMinor}`);
+    if (!bucket) return [];
+    const picked = new Set<Prepared>();
+    for (const h of prepA.hashes) for (const p of bucket.byHash.get(h) ?? []) picked.add(p);
+    if (prepA.day !== null) {
+      const { dated } = bucket;
+      // The first row dated on or after day - maxDays.
+      let lo = 0;
+      let hi = dated.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (dated[mid].day! < prepA.day - maxDays) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let k = lo; k < dated.length && dated[k].day! <= prepA.day + maxDays; k++) {
+        if (picked.size >= MAX_SCORED_PER_ROW) break;
+        picked.add(dated[k]);
+      }
+    }
+    const out: DuplicateMatch[] = [];
+    for (const prepB of picked) {
+      if (candidate.sourceId && prepB.raw.sourceId === candidate.sourceId) continue;
+      const s = scorePrepared(prepA, prepB, sensitivity);
+      if (s && isFlagged(s.score, sensitivity)) out.push({ sourceId: prepB.raw.sourceId, ...s });
+    }
+    return out.sort((x, y) => y.score - x.score);
+  };
 }
 
 /**
@@ -313,15 +444,22 @@ export function duplicatesWithinBatch(
     () => null,
   );
   if (sensitivity === "off") return out;
+  const prepared = rows.map(prepareCandidate);
+  const maxDays = SENSITIVITY_RULES[sensitivity].days;
   const seen = new Map<string, number[]>();
-  rows.forEach((row, i) => {
-    const key = `${row.currency.toUpperCase()}|${row.amountMinor}`;
+  prepared.forEach((row, i) => {
+    const key = `${row.currency}|${row.raw.amountMinor}`;
     const earlier = seen.get(key) ?? [];
     let best: { index: number; score: number; reasons: string[] } | null = null;
+    let scored = 0;
     for (const j of earlier) {
-      const s = scoreDuplicate(row, rows[j], sensitivity);
-      if (s && isFlagged(s.score, sensitivity) && (!best || s.score > best.score))
+      // Only rows that could match are scored, and at most MAX_SCORED_PER_ROW of them.
+      if (!mayMatch(row, prepared[j], maxDays)) continue;
+      if (++scored > MAX_SCORED_PER_ROW) break;
+      const s = scorePrepared(row, prepared[j], sensitivity);
+      if (s && isFlagged(s.score, sensitivity) && (!best || s.score > best.score)) {
         best = { index: j, ...s };
+      }
     }
     out[i] = best;
     earlier.push(i);
@@ -349,10 +487,10 @@ export function findDuplicateGroups(
   sensitivity: DuplicateSensitivity = DEFAULT_DUPLICATE_SENSITIVITY,
 ): DuplicateGroup[] {
   if (sensitivity === "off") return [];
-  const rows = expenses.filter((e): e is DuplicateCandidate & { sourceId: string } =>
-    Boolean(e.sourceId),
-  );
-  const parent = new Map<string, string>(rows.map((e) => [e.sourceId, e.sourceId]));
+  const rows = expenses
+    .filter((e): e is DuplicateCandidate & { sourceId: string } => Boolean(e.sourceId))
+    .map(prepareCandidate);
+  const parent = new Map<string, string>(rows.map((e) => [e.raw.sourceId, e.raw.sourceId]));
   const find = (id: string): string => {
     let root = id;
     while (parent.get(root) !== root) root = parent.get(root)!;
@@ -360,13 +498,16 @@ export function findDuplicateGroups(
     return root;
   };
   const best = new Map<string, { score: number; reasons: string[] }>();
-  const link = (a: DuplicateCandidate & { sourceId: string }, b: typeof a) => {
-    const s = scoreDuplicate(a, b, sensitivity);
+  const link = (
+    a: PreparedCandidate<DuplicateCandidate & { sourceId: string }>,
+    b: PreparedCandidate<DuplicateCandidate & { sourceId: string }>,
+  ) => {
+    const s = scorePrepared(a, b, sensitivity);
     if (!s || !isFlagged(s.score, sensitivity)) return;
-    const ra = find(a.sourceId);
-    const rb = find(b.sourceId);
+    const ra = find(a.raw.sourceId);
+    const rb = find(b.raw.sourceId);
     if (ra !== rb) parent.set(rb, ra);
-    const root = find(a.sourceId);
+    const root = find(a.raw.sourceId);
     const prev = [best.get(ra), best.get(rb), best.get(root)].filter(Boolean) as Array<{
       score: number;
       reasons: string[];
@@ -374,39 +515,55 @@ export function findDuplicateGroups(
     const top = [s, ...prev].sort((x, y) => y.score - x.score)[0];
     best.set(root, top);
   };
-  const buckets = new Map<string, Array<DuplicateCandidate & { sourceId: string }>>();
+  const buckets = new Map<
+    string,
+    Array<PreparedCandidate<DuplicateCandidate & { sourceId: string }>>
+  >();
   for (const e of rows) {
-    const key = `${e.currency.toUpperCase()}|${e.amountMinor}`;
+    const key = `${e.currency}|${e.raw.amountMinor}`;
     const list = buckets.get(key) ?? [];
     list.push(e);
     buckets.set(key, list);
   }
+  const maxDays = SENSITIVITY_RULES[sensitivity].days;
   for (const list of buckets.values()) {
     if (list.length < 2) continue;
-    list.sort((x, y) => String(x.date).localeCompare(String(y.date)));
-    for (let i = 0; i < list.length; i++)
-      for (let j = i + 1; j < list.length; j++) {
-        const days = daysBetween(String(list[j].date), String(list[i].date));
-        if (days !== null && days > MAX_DUPLICATE_DAYS) break;
+    list.sort((x, y) => String(x.raw.date).localeCompare(String(y.raw.date)));
+    let checked = 0;
+    for (let i = 0; i < list.length && checked < MAX_DUPLICATE_BUCKET_PAIRS; i++) {
+      for (let j = i + 1; j < list.length && checked < MAX_DUPLICATE_BUCKET_PAIRS; j++) {
+        if (list[i].day !== null && list[j].day !== null && list[j].day! - list[i].day! > maxDays) {
+          break;
+        }
+        // Every pair looked at counts towards the cap, skipped ones too: identical rows are all
+        // skipped once grouped, and must not loop past it.
+        checked += 1;
+        // Once two entries are already in the same group with a max score, skip redundant scoring.
+        const ri = find(list[i].raw.sourceId);
+        if (ri === find(list[j].raw.sourceId) && (best.get(ri)?.score ?? 0) >= 100) continue;
         link(list[i], list[j]);
       }
+    }
   }
   // The same receipt file, whatever the amounts say.
-  const byHash = new Map<string, Array<DuplicateCandidate & { sourceId: string }>>();
-  for (const e of rows)
-    for (const h of new Set(e.receiptHashes ?? [])) {
-      if (!h) continue;
+  const byHash = new Map<
+    string,
+    Array<PreparedCandidate<DuplicateCandidate & { sourceId: string }>>
+  >();
+  for (const e of rows) {
+    for (const h of e.hashes) {
       const list = byHash.get(h) ?? [];
       list.push(e);
       byHash.set(h, list);
     }
+  }
   for (const list of byHash.values()) for (let i = 1; i < list.length; i++) link(list[0], list[i]);
 
   const members = new Map<string, string[]>();
   for (const e of rows) {
-    const root = find(e.sourceId);
+    const root = find(e.raw.sourceId);
     const list = members.get(root) ?? [];
-    list.push(e.sourceId);
+    list.push(e.raw.sourceId);
     members.set(root, list);
   }
   const groups: DuplicateGroup[] = [];

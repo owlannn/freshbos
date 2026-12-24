@@ -135,3 +135,46 @@ test("a payment taken through Stripe can't be edited or deleted, only refunded",
   await expect(page.getByTitle("Edit notes")).toBeVisible();
   await expect(page.getByTitle("Remove Payment")).toHaveCount(0);
 });
+
+test("a refund with no answer is sent again as the same refund, also after a refused amount", async ({
+  page,
+  browser,
+}) => {
+  await enableStripe(page);
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 250);
+  await payOnline(page, browser, invoice.sourceId, "$250.00");
+  await expect
+    .poll(async () => (await invoiceRow(page, invoice.sourceId)).paymentStatus)
+    .toBe("paid");
+
+  // The first refund request gets no answer.
+  const sent: string[] = [];
+  await page.route(/\/api\/payments\/[^/]+\/refund/, async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    sent.push(route.request().postDataJSON().requestId);
+    return sent.length === 1 ? route.abort() : route.continue();
+  });
+  await page.goto(`/invoices/${invoice.sourceId}`);
+  await page.getByRole("button", { name: "Refund", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Refund Payment" });
+  const refund = dialog.getByRole("button", { name: "Refund", exact: true });
+  await dialog.getByText("Other Amount").click();
+  const amount = dialog.getByLabel("Amount (USD)");
+  await amount.fill("100");
+  await refund.click();
+  await expect(page.getByText("BosBooks couldn't confirm the refund with Stripe")).toBeVisible();
+
+  // A misplaced separator stops the next try before it is sent, and says why.
+  await amount.fill("1,00.00");
+  await refund.click();
+  await expect(page.getByText("Fix the highlighted field first")).toBeVisible();
+  expect(sent).toHaveLength(1);
+
+  // Sent again it carries the first request's id: Stripe makes one refund, not two.
+  await amount.fill("100");
+  await refund.click();
+  await expect(dialog).toBeHidden();
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toBe(sent[0]);
+});

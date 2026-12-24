@@ -6,7 +6,7 @@ import { resolveStoredFilePath } from "./lib/stored-files";
 import { getConfig } from "./lib/config";
 
 /**
- * Ordered list of all 39+ Freshbos domain tables so foreign-key parent tables
+ * Ordered list of all 39+ BosBooks domain tables so foreign-key parent tables
  * (e.g., source_exports, businesses, clients, invoices, expenses, files) are seeded first.
  */
 const DOMAIN_TABLES_ORDERED = [
@@ -164,7 +164,7 @@ async function main() {
   const schemaPath = path.join(outDir, "seed-schema.sql");
   const schemaHeader = [
     "-- =============================================================================",
-    "-- Freshbos Cloudflare Workers (Durable Object SQLite & D1) Schema DDL",
+    "-- BosBooks Cloudflare Workers (Durable Object SQLite & D1) Schema DDL",
     `-- Generated at: ${new Date().toISOString()}`,
     "-- =============================================================================",
     "",
@@ -205,7 +205,7 @@ async function main() {
   writeStream.write(
     [
       "-- =============================================================================",
-      "-- Freshbos Cloudflare Workers (Durable Object SQLite & D1) Domain Data Seed",
+      "-- BosBooks Cloudflare Workers (Durable Object SQLite & D1) Domain Data Seed",
       `-- Generated at: ${new Date().toISOString()}`,
       `-- Tables exported: ${tablesToExport.length}`,
       "-- =============================================================================",
@@ -278,7 +278,7 @@ async function main() {
   const uploadScriptPath = path.join(outDir, "upload-r2-receipts.mjs");
   const uploadScriptContent = `#!/usr/bin/env node
 /**
- * Uploads all ${fileRows.length} Freshbos receipt & logo files
+ * Uploads all ${fileRows.length} BosBooks receipt & logo files
  * to the Cloudflare R2 bucket ("freshbos-receipts") or to a running Worker instance.
  *
  * Usage:

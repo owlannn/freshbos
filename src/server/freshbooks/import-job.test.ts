@@ -256,7 +256,7 @@ describe("Import from FreshBooks (in-app)", () => {
       return res;
     };
 
-    // A client created in Freshbos before the import.
+    // A client created in BosBooks before the import.
     expect(
       (await track("POST", "/api/resources/clients", { organization: "Hooli Local" })).status,
     ).toBe(201);
@@ -497,9 +497,9 @@ describe("Import from FreshBooks (in-app)", () => {
     }
   });
 
-  it("never overwrites a record created in Freshbos that has the same id as a FreshBooks record", async () => {
+  it("never overwrites a record created in BosBooks that has the same id as a FreshBooks record", async () => {
     const { t: app, fb } = await setupApp();
-    // Created in Freshbos before the import: it gets id 1.
+    // Created in BosBooks before the import: it gets id 1.
     expect(
       (await app.request("POST", "/api/resources/clients", { organization: "Hooli Local" })).json
         .data.sourceId,
@@ -525,7 +525,7 @@ describe("Import from FreshBooks (in-app)", () => {
       job.errors.some(
         (e) =>
           e.step === "Clients" &&
-          e.message.includes("records created in Freshbos already use these ids: 1"),
+          e.message.includes("records created in BosBooks already use these ids: 1"),
       ),
     ).toBe(true);
     expect(
@@ -533,7 +533,7 @@ describe("Import from FreshBooks (in-app)", () => {
     ).toEqual({ organization: "Hooli Local" });
   });
 
-  it("does not mistake a category that came in with an expense for one created in Freshbos", async () => {
+  it("does not mistake a category that came in with an expense for one created in BosBooks", async () => {
     const { t: app, fb } = await setupApp();
     const travel = { categoryid: 8801, id: 8801, category: "Travel", parentid: null, vis_state: 0 };
     const meals = { categoryid: 8802, id: 8802, category: "Meals", parentid: null, vis_state: 0 };
@@ -579,7 +579,7 @@ describe("Import from FreshBooks (in-app)", () => {
       conflicts: 0,
     });
     expect(job.totals.skipped).toBe(0);
-    expect(job.errors.filter((e) => e.message.includes("records created in Freshbos"))).toEqual([]);
+    expect(job.errors.filter((e) => e.message.includes("records created in BosBooks"))).toEqual([]);
     expect(count(app, "source_records", "endpoint_id = 'expenseCategories'")).toBe(2);
   });
 

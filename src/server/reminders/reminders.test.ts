@@ -25,6 +25,7 @@ import {
   summarizeLateFee,
 } from "../../client/components/late-payments";
 import { invoicePaymentChoices } from "../ops/public";
+import { runDocumentAlertsStep } from "../notifications/document-alerts";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import {
   GRACE_DAYS,
@@ -123,6 +124,119 @@ function setup(opts: { email?: boolean; appUrl?: string | null } = {}) {
   const inv = (id: string) => any(getResource(t.db, "invoices", id));
   return { t, deps, client, invoice, today, sends, step, runs, inv, recordEvent };
 }
+
+describe("payments in progress", () => {
+  it.each([
+    { autobill: { status: "pending" } },
+    { card_charge: { status: "pending", amount: "50.00" } },
+    { stripe_checkout: { id: "cs_bank", clearing: true } },
+    { paypal_orders: [{ capturing: true }] },
+  ])("pauses the schedule until settlement, then keeps its spacing: %j", async (payment) => {
+    const s = setup();
+    const i = s.invoice({
+      dueDate: addIsoDays(s.today, -1),
+      lateReminders: [ON(1)],
+      lateFee: { enabled: true, type: "flat", value: "15", days: 3 },
+    });
+    const change = (rawJson: unknown) =>
+      s.t.db
+        .update(schema.invoices)
+        .set({ rawJson })
+        .where(eq(schema.invoices.sourceId, i.sourceId))
+        .run();
+    change({ ...i.rawJson, ...payment });
+    await s.step(s.today);
+    runDocumentAlertsStep({ ...s.deps, recordEvent: s.recordEvent });
+    expect(s.recordEvent).not.toHaveBeenCalled();
+    expect(remindersPendingAt(s.t.db, s.t.sqlite)).toBeGreaterThan(Date.now() + 2000);
+    expect(s.sends).toHaveLength(0);
+    expect(s.runs()).toHaveLength(0);
+    await expect(sendReminderNow(s.deps, i.sourceId)).rejects.toThrow(/payment/i);
+    const later = addIsoDays(s.today, GRACE_DAYS + 3);
+    await s.step(later);
+    expect(s.inv(i.sourceId).amount).toBe("1000.00");
+    expect(s.sends).toHaveLength(0);
+    change({
+      ...s.inv(i.sourceId).rawJson,
+      autobill: null,
+      card_charge: null,
+      stripe_checkout: null,
+      paypal_orders: [],
+    });
+    await s.step(later);
+    await s.step(later);
+    expect(s.sends).toHaveLength(1);
+    expect(s.inv(i.sourceId).amount).toBe("1000.00");
+    await s.step(addIsoDays(later, 2));
+    await s.step(addIsoDays(later, 2));
+    expect(s.inv(i.sourceId).amount).toBe("1015.00");
+    expect(s.runs()).toHaveLength(2);
+  });
+
+  it("keeps the other installments' reminders on their own days", async () => {
+    const s = setup();
+    const second = addIsoDays(s.today, 30);
+    const i = s.invoice({
+      dueDate: s.today,
+      lateReminders: [ON(0)],
+      paymentSchedule: {
+        mode: "percent",
+        installments: [
+          { dueDate: s.today, value: "50" },
+          { dueDate: second, value: "50" },
+        ],
+      },
+    });
+    const setState = (status: string) =>
+      s.t.db
+        .update(schema.invoices)
+        .set({ rawJson: { ...s.inv(i.sourceId).rawJson, autobill: { status } } })
+        .where(eq(schema.invoices.sourceId, i.sourceId))
+        .run();
+    setState("pending");
+    await s.step(s.today);
+    // The first installment's debit clears five days later.
+    setState("paid");
+    createTypedResource(s.t.db, "payments", {
+      invoiceSourceId: i.sourceId,
+      amount: 500,
+      date: s.today,
+      type: "Check",
+    });
+    await s.step(addIsoDays(s.today, 5));
+    expect(s.sends).toHaveLength(0);
+    await s.step(second);
+    expect(s.sends).toHaveLength(1);
+  });
+
+  it("never adds a fee after the whole debit clears", async () => {
+    const s = setup();
+    const i = s.invoice({
+      dueDate: addIsoDays(s.today, -1),
+      lateReminders: [ON(1)],
+      lateFee: { enabled: true, type: "flat", value: "9", days: 1 },
+    });
+    const setState = (status: string) =>
+      s.t.db
+        .update(schema.invoices)
+        .set({ rawJson: { ...s.inv(i.sourceId).rawJson, autobill: { status } } })
+        .where(eq(schema.invoices.sourceId, i.sourceId))
+        .run();
+    setState("pending");
+    await s.step(s.today);
+    setState("paid");
+    createTypedResource(s.t.db, "payments", {
+      invoiceSourceId: i.sourceId,
+      amount: 1000,
+      date: s.today,
+      type: "Check",
+    });
+    await s.step(addIsoDays(s.today, 1));
+    expect(s.inv(i.sourceId).outstanding).toBe("0.00");
+    expect(s.runs()).toHaveLength(0);
+    expect(s.sends).toHaveLength(0);
+  });
+});
 
 describe("settings shapes (FreshBooks API)", () => {
   it("reads FreshBooks late_reminders (delay or days, negative = before)", () => {
@@ -382,6 +496,34 @@ describe("who reminders go to (FreshBooks: whoever the invoice was sent to)", ()
     await sendReminderNow(s.deps, i.sourceId, { toEmail: "other@example.com" });
     expect(s.sends[3].to).toEqual(["other@example.com"]);
     expect(s.sends[3].cc ?? []).toEqual([]);
+  });
+
+  it("doesn't remind the first client of an invoice staff moved to another client", async () => {
+    const s = setup();
+    const i = s.invoice({ lateReminders: [ON(1)] });
+    await sendEmail(s.t.db, {
+      entityType: "invoice",
+      entitySourceId: i.sourceId,
+      clientSourceId: s.client.sourceId,
+      toEmail: "billing@acme.example.com",
+      attachPdf: false,
+    });
+    const other = any(
+      createTypedResource(s.t.db, "clients", {
+        organization: "Initech",
+        email: "ap@initech.example.com",
+      }),
+    );
+    s.t.db
+      .update(schema.invoices)
+      .set({ clientSourceId: other.sourceId })
+      .where(eq(schema.invoices.sourceId, i.sourceId))
+      .run();
+    await sendReminderNow(s.deps, i.sourceId);
+    expect(s.sends[1].to).toEqual(["ap@initech.example.com"]);
+    await s.step(addIsoDays(s.today, 1));
+    expect(s.sends[2].to).toEqual(["ap@initech.example.com"]);
+    expect(s.sends.slice(1).flatMap((m) => m.to)).not.toContain("billing@acme.example.com");
   });
 
   it("falls back to the client's primary email for an invoice never emailed from here", async () => {
@@ -696,7 +838,7 @@ describe("late fees", () => {
     expect(after.paymentStatus).toBe("partial");
     expect(any(after.rawJson).late_fee_applied).toMatchObject({ date: s.today, amount: "75.00" });
     expect(s.runs()).toMatchObject([{ kind: "late_fee", status: "applied", detail: "75.00" }]);
-    // The audit trail (#171): the late fee line and the new total, added by Freshbos.
+    // The audit trail (#171): the late fee line and the new total, added by BosBooks.
     const lateFee = s.recordEvent.mock.calls.find(([type]) => type === "invoices.late_fee")!;
     expect(lateFee[2]).toMatchObject({
       actor: "System (late fee)",

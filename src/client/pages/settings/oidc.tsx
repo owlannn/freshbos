@@ -8,6 +8,7 @@ import type { FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, Check, ShieldCheck } from "lucide-react";
 import { ApiError, apiGet, apiSend, errorMessage } from "../../lib/api";
+import { changedFields } from "../../lib/changed-fields";
 import { useSession } from "../../lib/session";
 import { Field, Modal, TextField } from "../../components/form-bits";
 import { Toggle } from "../../components/inputs";
@@ -23,6 +24,7 @@ type OidcSettingsData = {
   autoProvision: boolean;
   defaultRole: "employee" | "contractor" | "accountant" | "manager" | "admin";
   defaultBusinessId: string;
+  allowedDomains: string[];
   callbackUrl: string;
   twoFactorRequired: boolean;
   businesses: Array<{ id: string; name: string; primary: boolean }>;
@@ -36,6 +38,20 @@ const NON_OWNER_ROLE_OPTIONS = [
   { value: "admin", label: "Admin" },
 ];
 
+const fetchOidc = async () => (await apiGet<{ data: OidcSettingsData }>("/api/settings/oidc")).data;
+
+/** The form for the saved settings, without the secret (the server never sends it). */
+const formOf = (data: OidcSettingsData) => ({
+  enabled: data.enabled,
+  providerName: data.providerName || "SSO",
+  issuerUrl: data.issuerUrl || "",
+  clientId: data.clientId || "",
+  autoProvision: data.autoProvision,
+  defaultRole: data.defaultRole || "employee",
+  defaultBusinessId: data.defaultBusinessId || data.businesses[0]?.id || "",
+  allowedDomains: (data.allowedDomains ?? []).join(", "),
+});
+
 export function OidcSettingsSection() {
   const session = useSession();
   const isOwner = session.state?.permissions.role === "owner";
@@ -44,7 +60,7 @@ export function OidcSettingsSection() {
 
   const { data, isLoading, error } = useQuery({
     queryKey: ["settings-oidc"],
-    queryFn: async () => (await apiGet<{ data: OidcSettingsData }>("/api/settings/oidc")).data,
+    queryFn: fetchOidc,
     enabled: isOwner,
   });
 
@@ -56,6 +72,7 @@ export function OidcSettingsSection() {
   const [autoProvision, setAutoProvision] = useState(false);
   const [defaultRole, setDefaultRole] = useState("employee");
   const [defaultBusinessId, setDefaultBusinessId] = useState("");
+  const [allowedDomains, setAllowedDomains] = useState("");
   const [copied, setCopied] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
@@ -68,14 +85,16 @@ export function OidcSettingsSection() {
 
   useEffect(() => {
     if (!data) return;
-    setEnabled(data.enabled);
-    setProviderName(data.providerName || "SSO");
-    setIssuerUrl(data.issuerUrl || "");
-    setClientId(data.clientId || "");
+    const form = formOf(data);
+    setEnabled(form.enabled);
+    setProviderName(form.providerName);
+    setIssuerUrl(form.issuerUrl);
+    setClientId(form.clientId);
     setClientSecret("");
-    setAutoProvision(data.autoProvision);
-    setDefaultRole(data.defaultRole || "employee");
-    setDefaultBusinessId(data.defaultBusinessId || data.businesses[0]?.id || "");
+    setAutoProvision(form.autoProvision);
+    setDefaultRole(form.defaultRole);
+    setDefaultBusinessId(form.defaultBusinessId);
+    setAllowedDomains(form.allowedDomains);
     setNeedsCode(Boolean(data.twoFactorRequired));
   }, [data]);
 
@@ -141,15 +160,27 @@ export function OidcSettingsSection() {
     setSaving(true);
     setSaveError(null);
     try {
-      await apiSend("/api/settings/oidc", "PUT", {
+      const provider = { issuerUrl: issuerUrl.trim(), clientId: clientId.trim() };
+      const changes = changedFields<Record<string, unknown>>(formOf(data), {
+        ...provider,
         enabled,
         providerName: providerName.trim() || "SSO",
-        issuerUrl: issuerUrl.trim(),
-        clientId: clientId.trim(),
-        clientSecret: clientSecret === null ? null : clientSecret || undefined,
         autoProvision,
         defaultRole,
-        defaultBusinessId: defaultBusinessId || undefined,
+        defaultBusinessId,
+        allowedDomains,
+      });
+      const body = {
+        // The save replaces them all: what wasn't changed here goes back as it is now.
+        ...formOf(await fetchOidc()),
+        ...changes,
+        // A secret is for the provider it was typed for.
+        ...(clientSecret ? provider : {}),
+      };
+      await apiSend("/api/settings/oidc", "PUT", {
+        ...body,
+        defaultBusinessId: body.defaultBusinessId || undefined,
+        clientSecret: clientSecret === null ? null : clientSecret || undefined,
         password,
         ...(needsCode && code.trim() ? { code: code.trim() } : {}),
       });
@@ -245,7 +276,7 @@ export function OidcSettingsSection() {
             label="Client ID"
             value={clientId}
             onChange={setClientId}
-            placeholder="freshbos-client-id"
+            placeholder="bosbooks-client-id"
           />
         </div>
 
@@ -330,7 +361,7 @@ export function OidcSettingsSection() {
               <div style={{ fontWeight: 600, fontSize: 13.5 }}>Automatic user provisioning</div>
               <div className="muted" style={{ fontSize: 12.5 }}>
                 Create a new team member on first OIDC sign-in. Returning users are recognized by
-                issuer and subject, never by email. Existing Freshbos accounts must be linked in My
+                issuer and subject, never by email. Existing BosBooks accounts must be linked in My
                 Account.
               </div>
             </div>
@@ -348,6 +379,20 @@ export function OidcSettingsSection() {
               gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
             }}
           >
+            <Field label="Allowed email domains">
+              <input
+                className="input"
+                aria-label="Allowed email domains"
+                placeholder="example.com"
+                value={allowedDomains}
+                onChange={(e) => setAllowedDomains(e.target.value)}
+              />
+              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                Only addresses in these domains are provisioned (comma-separated). Required for
+                Google, Microsoft and other providers anyone can sign up with.
+              </div>
+            </Field>
+
             <Field label="Default Role for new members">
               <select
                 className="input"

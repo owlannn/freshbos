@@ -20,13 +20,70 @@ export function isOidcDefaultRole(value: unknown): value is OidcDefaultRole {
   return typeof value === "string" && (OIDC_NON_OWNER_ROLES as readonly string[]).includes(value);
 }
 
+/**
+ * Issuers anyone can get an account from (Google, Microsoft's multi-tenant endpoints, Apple,
+ * GitLab.com): automatic provisioning with one of them must name the email domains it lets in, or
+ * any account there would become a member.
+ */
+const SHARED_ISSUERS = new Set([
+  "https://accounts.google.com",
+  "https://appleid.apple.com",
+  "https://gitlab.com",
+  "https://login.microsoftonline.com/common/v2.0",
+  "https://login.microsoftonline.com/organizations/v2.0",
+  "https://login.microsoftonline.com/consumers/v2.0",
+  "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/v2.0",
+]);
+
+export function isSharedOidcIssuer(issuer: string): boolean {
+  return SHARED_ISSUERS.has(stripTrailingSlash(issuer.trim()).toLowerCase());
+}
+
+/** Google's issuer, whose ID tokens carry `hd` (the Workspace domain) for Workspace accounts. */
+export function isGoogleIssuer(issuer: string): boolean {
+  return stripTrailingSlash(issuer.trim()).toLowerCase() === "https://accounts.google.com";
+}
+
+const MAX_ALLOWED_DOMAINS = 20;
+const DOMAIN = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+/**
+ * Allowed email domains for automatic provisioning, from a list or a comma/space-separated string:
+ * lowercased, without a leading `@`, deduplicated. Returns an error for anything that isn't a domain.
+ */
+export function normalizeAllowedDomains(
+  input: unknown,
+): { ok: true; domains: string[] } | { ok: false; error: string } {
+  const parts = (Array.isArray(input) ? input.map(String) : String(input ?? "").split(/[\s,;]+/))
+    .map((d) => d.trim().toLowerCase().replace(/^@/, ""))
+    .filter(Boolean);
+  const domains = [...new Set(parts)];
+  if (domains.length > MAX_ALLOWED_DOMAINS)
+    return { ok: false, error: `List at most ${MAX_ALLOWED_DOMAINS} allowed email domains.` };
+  const bad = domains.find((d) => !DOMAIN.test(d));
+  if (bad) return { ok: false, error: `"${bad.slice(0, 80)}" isn't an email domain.` };
+  return { ok: true, domains };
+}
+
+/** Whether `email`'s domain is exactly one of `domains`. */
+export function emailDomainAllowed(email: string, domains: readonly string[]): boolean {
+  const at = email.lastIndexOf("@");
+  if (at < 0) return false;
+  return domains.includes(
+    email
+      .slice(at + 1)
+      .trim()
+      .toLowerCase(),
+  );
+}
+
 export type OidcFetcher = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type OidcNetOpts = {
   fetch?: OidcFetcher;
   /** Development-only escape hatch (`ENVIRONMENT=development` + `OIDC_ALLOW_LOCALHOST=1`). */
   allowLocalhost?: boolean;
-  /** Freshbos's own public origin (never allowed as an IdP target). */
+  /** BosBooks's own public origin (never allowed as an IdP target). */
   ownOrigin?: string;
 };
 
@@ -47,6 +104,8 @@ export type VerifiedIdToken = {
   name: string | null;
   givenName: string | null;
   familyName: string | null;
+  /** Google's `hd` claim: the Google Workspace domain of the account, absent for personal accounts. */
+  hostedDomain?: string | null;
 };
 
 const OIDC_FETCH_TIMEOUT_MS = 8_000;
@@ -68,7 +127,7 @@ export function stripTrailingSlash(url: string): string {
  * Validates any OIDC URL (issuer, authorization, token, JWKS, userinfo) against SSRF:
  * - https only (http loopback allowed only when `allowLocalhost` is explicitly enabled in dev)
  * - no embedded credentials
- * - not Freshbos's own origin
+ * - not BosBooks's own origin
  * - public hostname / IP only (`publicHostProblem` blocks loopback, RFC1918, link-local, internal)
  */
 export function checkOidcUrl(
@@ -91,7 +150,7 @@ export function checkOidcUrl(
     return { ok: false, error: "Issuer URL cannot contain query parameters or a fragment." };
   }
   if (opts.ownOrigin && url.origin === opts.ownOrigin) {
-    return { ok: false, error: "OIDC URL cannot point to this Freshbos server." };
+    return { ok: false, error: "OIDC URL cannot point to this BosBooks server." };
   }
   const loopbackAllowed = Boolean(opts.allowLocalhost) && isLoopbackHost(url.hostname);
   if (loopbackAllowed) {
@@ -473,7 +532,7 @@ export async function verifyIdToken(
     throw new Error("ID token could not be decoded.");
   }
 
-  // No extension Freshbos understands is ever critical (RFC 7515 §4.1.11): refuse any.
+  // No extension BosBooks understands is ever critical (RFC 7515 §4.1.11): refuse any.
   if (header.crit !== undefined) throw new Error("ID token uses unsupported critical headers.");
   const alg = typeof header.alg === "string" ? header.alg : "";
   const spec = Object.hasOwn(ALG_SPECS, alg) ? ALG_SPECS[alg] : undefined;
@@ -558,6 +617,8 @@ export async function verifyIdToken(
     iss: stripTrailingSlash(iss),
     sub,
     ...extractProfileClaims(payload),
+    hostedDomain:
+      typeof payload.hd === "string" && payload.hd.trim() ? payload.hd.trim().toLowerCase() : null,
   };
 }
 

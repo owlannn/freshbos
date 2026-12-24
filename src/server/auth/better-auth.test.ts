@@ -32,7 +32,7 @@ describe("Better Auth in the Durable Object", () => {
   it("signs up, signs in and reads the session through the Drizzle adapter", async () => {
     const t = createTestApp();
     try {
-      // Team members are created by Freshbos (setup, invites), not by public sign-up.
+      // Team members are created by BosBooks (setup, invites), not by public sign-up.
       const closed = await handleAuthRequest(
         t.services,
         req("POST", "/sign-up/email", {
@@ -71,7 +71,7 @@ describe("Better Auth in the Durable Object", () => {
         .filter(([k]) => k === "set-cookie")
         .map(([, v]) => v.split(";")[0])
         .join("; ");
-      expect(cookie).toContain("freshbos_session=");
+      expect(cookie).toContain("bosbooks_session=");
 
       const session = await handleAuthRequest(
         t.services,

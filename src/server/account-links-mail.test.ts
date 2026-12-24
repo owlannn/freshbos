@@ -4,7 +4,8 @@
  * can't read when the login isn't that business's alone. See docs/multiple-businesses.md.
  */
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
-import { configureEmailBinding } from "./services/email-service";
+import { configureEmailBinding, emailTransportFingerprint } from "./services/email-service";
+import { updateTeamMemberRecord } from "./services/auth-service";
 import { writeSettingsSection } from "./settings-store";
 import { createSecondBusiness, createTestApp, TEST_BUSINESS, TEST_OWNER } from "./test-utils";
 
@@ -39,14 +40,22 @@ function fakeResend() {
   );
 }
 
-/** The business's own Resend account: whoever set it up reads everything sent through it. */
-const ownMail = (app: App, key: string, from: string) =>
+/**
+ * The business's own Resend account, saved by its owner `ownerEmail`: whoever set it up reads
+ * everything sent through it.
+ */
+const ownMail = async (app: App, key: string, from: string, ownerEmail: string) => {
+  const userId = app.world.directory.service.findUserByEmail(ownerEmail)!.userId;
   writeSettingsSection(app.db, "emails", {
     provider: "resend",
     apiKey: key,
     smtpFrom: from,
     transportChangedByRole: "owner",
+    transportChangedByUserId: userId,
   });
+  // As saving Settings → Email does: the directory notes who saved this setup.
+  await app.services.identity.noteMailTransportSaver(userId, emailTransportFingerprint(app.db));
+};
 
 const INSTALL_MAIL = {
   vars: {
@@ -81,8 +90,8 @@ async function install(env: Parameters<typeof createTestApp>[0] = {}) {
   apps.push(globex);
   await setUp(globex, SAM, "Globex Ltd.");
   fakeResend();
-  ownMail(acme, "re_acme", "books@acme.example.com");
-  ownMail(globex, "re_globex", "books@globex.example.com");
+  await ownMail(acme, "re_acme", "books@acme.example.com", TEST_OWNER.email);
+  await ownMail(globex, "re_globex", "books@globex.example.com", SAM.email);
   const settle = async () => {
     await Promise.all(deferred.splice(0));
     await new Promise((r) => setTimeout(r, 20));
@@ -100,7 +109,7 @@ describe("account links and a business's own mail", { timeout: 60_000 }, () => {
     apps.push(acme);
     await setUp(acme, TEST_OWNER, "Acme Inc.");
     fakeResend();
-    ownMail(acme, "re_acme", "books@acme.example.com");
+    await ownMail(acme, "re_acme", "books@acme.example.com", TEST_OWNER.email);
     acme.setCookie("");
     const res = await acme.request(
       "POST",
@@ -168,7 +177,7 @@ describe("account links and a business's own mail", { timeout: 60_000 }, () => {
     });
     expect(res.status, JSON.stringify(res.json)).toBe(200);
     expect(res.json.authenticated).toBe(false);
-    expect(globex.getCookie()).not.toContain("freshbos_session");
+    expect(globex.getCookie()).not.toContain("bosbooks_session");
     const status = acme.world.directory.service
       .listBusinessesOf(jane)
       .find((b) => b.businessId === globexId)?.status;
@@ -281,6 +290,275 @@ describe("account links and a business's own mail", { timeout: 60_000 }, () => {
   });
 });
 
+describe("a shared login's links and the mail of one business", { timeout: 60_000 }, () => {
+  /** Jane (Acme's owner) joins Globex as a contractor: her login now opens both. */
+  async function janeInGlobex(env: Parameters<typeof createTestApp>[0] = {}) {
+    const world = await install(env);
+    const { acme, globex, globexId } = world;
+    const invited = await globex.request("POST", "/api/team-members", {
+      firstName: "Jane",
+      email: TEST_OWNER.email,
+      role: "contractor",
+    });
+    expect(invited.status, JSON.stringify(invited.json)).toBe(201);
+    acme.verifySignInEmail(TEST_OWNER.email);
+    expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(200);
+    const jane = acme.world.directory.service.findUserByEmail(TEST_OWNER.email)!.userId;
+    return { ...world, jane };
+  }
+
+  async function forgot(app: App, email: string) {
+    app.setCookie("");
+    const res = await app.request("POST", "/api/auth/forgot-password", { email }, ip());
+    expect(res.status).toBe(200);
+  }
+
+  it("a co-owner made by another owner gets no reset link through that business's mail", async () => {
+    const { acme, globex, jane, settle } = await janeInGlobex();
+    // Sam makes Jane an Owner of Globex too. Globex's mail is Sam's.
+    const made = await globex.request("PUT", `/api/team-members/${jane}`, {
+      role: "owner",
+      password: SAM.password,
+    });
+    expect(made.status, JSON.stringify(made.json)).toBe(200);
+    sent = [];
+    await forgot(globex, TEST_OWNER.email);
+    await settle();
+    expect(sent.filter((m) => m.key === "re_globex")).toEqual([]);
+    // Her link goes through the mail of Acme, which she owns alone and set up herself.
+    const resets = sent.filter((m) => m.text.includes("reset="));
+    expect(resets.map((m) => m.key)).toEqual(["re_acme"]);
+    // Once Acme has a second owner, its mail stops carrying it as well.
+    const lee = await acme.request("POST", "/api/team-members", {
+      firstName: "Lee",
+      email: "lee@example.com",
+      role: "owner",
+      password: TEST_OWNER.password,
+    });
+    expect(lee.status, JSON.stringify(lee.json)).toBe(201);
+    await settle();
+    const leeInvite = sent.find((m) => m.to.includes("lee@example.com"));
+    acme.setCookie("");
+    expect(
+      (
+        await acme.request("POST", "/api/auth/reset-password", {
+          token: linkIn(leeInvite, "reset"),
+          password: "lees-own-password-1",
+        })
+      ).status,
+    ).toBe(200);
+    sent = [];
+    await forgot(globex, TEST_OWNER.email);
+    await settle();
+    expect(sent.filter((m) => m.text.includes("reset="))).toEqual([]);
+  });
+
+  it("a restore that rewrites who owns a business and saved its mail doesn't route resets there", async () => {
+    const { globex, jane, settle } = await janeInGlobex();
+    // Sam makes Jane an Owner of Globex too. Globex's mail is Sam's.
+    expect(
+      (
+        await globex.request("PUT", `/api/team-members/${jane}`, {
+          role: "owner",
+          password: SAM.password,
+        })
+      ).status,
+    ).toBe(200);
+    // A backup Sam edited and restored: he's an Admin in it, and Jane saved its mail setup.
+    const sam = globex.world.directory.service.findUserByEmail(SAM.email)!.userId;
+    updateTeamMemberRecord(globex.db, sam, { role: "admin" }, { ceiling: null });
+    writeSettingsSection(globex.db, "emails", {
+      transportChangedByRole: "owner",
+      transportChangedByUserId: jane,
+    });
+    sent = [];
+    await forgot(globex, TEST_OWNER.email);
+    await settle();
+    expect(sent.filter((m) => m.key === "re_globex")).toEqual([]);
+  });
+
+  it("an owner's reset goes through a business's mail only if they saved its setup", async () => {
+    const { acme, globex, jane, settle } = await janeInGlobex();
+    expect(
+      (
+        await globex.request("PUT", `/api/team-members/${jane}`, {
+          role: "owner",
+          password: SAM.password,
+        })
+      ).status,
+    ).toBe(200);
+    // Jane makes Sam an Admin: she is Globex's only owner, but its mail setup is still Sam's.
+    const sam = globex.world.directory.service.findUserByEmail(SAM.email)!.userId;
+    globex.setCookie(acme.getCookie());
+    const demoted = await globex.request("PUT", `/api/team-members/${sam}`, {
+      role: "admin",
+      password: TEST_OWNER.password,
+    });
+    expect(demoted.status, JSON.stringify(demoted.json)).toBe(200);
+    sent = [];
+    await forgot(globex, TEST_OWNER.email);
+    await settle();
+    expect(sent.filter((m) => m.key === "re_globex")).toEqual([]);
+  });
+
+  it("an owner confirms a setup saved before the directory kept its saver by saving it unchanged", async () => {
+    const { acme, globexId, settle } = await janeInGlobex();
+    // Upgraded: Acme's setup is Jane's own, but the directory has no record of who saved it.
+    acme.world.directory.sqlite
+      .prepare("DELETE FROM app_meta WHERE key LIKE 'mail-transport-saver:%' AND key != ?")
+      .run(`mail-transport-saver:${globexId}`);
+    const owner = acme.getCookie();
+    const notice = async () =>
+      (await acme.request("GET", "/api/settings/emails")).json.transportNeedsOwnerReview;
+    expect(await notice()).toBe(true);
+    sent = [];
+    await forgot(acme, TEST_OWNER.email);
+    await settle();
+    expect(sent.filter((m) => m.key === "re_acme")).toEqual([]);
+    // Jane saves Settings → Email as it is: that records her as its saver.
+    acme.setCookie(owner);
+    const saved = await acme.request("PUT", "/api/settings/emails", {
+      smtpFrom: "books@acme.example.com",
+    });
+    expect(saved.status, JSON.stringify(saved.json)).toBe(200);
+    expect(await notice()).toBe(false);
+    sent = [];
+    await forgot(acme, TEST_OWNER.email);
+    await settle();
+    expect(sent.filter((m) => m.text.includes("reset=")).map((m) => m.key)).toEqual(["re_acme"]);
+  });
+
+  it("a membership suspended in another business still makes the login shared", async () => {
+    const { acme, globex, globexId, settle } = await install();
+    // Bob: a manager in Acme (a new login, from Acme's invite), then a contractor in Globex.
+    const added = await acme.request("POST", "/api/team-members", {
+      firstName: "Bob",
+      email: "bob@example.com",
+      role: "manager",
+    });
+    expect(added.status, JSON.stringify(added.json)).toBe(201);
+    await settle();
+    const invite = sent.find((m) => m.to.includes("bob@example.com") && m.text.includes("reset="));
+    const owner = acme.getCookie();
+    acme.setCookie("");
+    expect(
+      (
+        await acme.request("POST", "/api/auth/reset-password", {
+          token: linkIn(invite, "reset"),
+          password: "bobs-own-password-1",
+        })
+      ).status,
+    ).toBe(200);
+    const bob = await globex.request("POST", "/api/team-members", {
+      firstName: "Bob",
+      email: "bob@example.com",
+      role: "contractor",
+    });
+    expect(bob.status).toBe(201);
+    acme.verifySignInEmail("bob@example.com");
+    expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(200);
+    // Acme suspends Bob; he could be brought back with his role there.
+    acme.setCookie(owner);
+    expect(
+      (
+        await acme.request("PUT", `/api/team-members/${added.json.data.sourceId}`, {
+          status: "Suspended",
+        })
+      ).status,
+    ).toBe(200);
+    // Globex's "Send password reset" may not go through Globex's own mail.
+    sent = [];
+    const reset = await globex.request(
+      "POST",
+      `/api/team-members/${bob.json.data.sourceId}/reset-password`,
+      {},
+    );
+    expect(reset.status).toBe(400);
+    await settle();
+    expect(sent.filter((m) => m.key === "re_globex")).toEqual([]);
+  });
+});
+
+describe("what using a reset link confirms", { timeout: 60_000 }, () => {
+  const ACME_ID = (app: App) =>
+    app.world.directory.service.registerBusiness("primary", "").businessId;
+
+  it("a reset link confirms the address it was sent to, not a newer one", async () => {
+    const { acme, globex } = await install(INSTALL_MAIL);
+    const dir = acme.world.directory.service;
+    const sam = dir.findUserByEmail(SAM.email)!.userId;
+    // A reset link emailed by the install to Sam's address of now...
+    const { token } = dir.createUserToken(sam, "reset", "install");
+    // ...then a sign-in email change, confirmed through Globex's own mail.
+    const change = dir.startEmailChange(sam, "new.hire@example.com", globex.businessId!);
+    expect(change).toBeTruthy();
+    expect(dir.confirmEmailChange(change!.token)?.newEmail).toBe("new.hire@example.com");
+    // The old link no longer works, and never vouches for the new address to the install.
+    expect(dir.consumeUserToken(token)).toBeNull();
+    expect(dir.isEmailVerified(sam, ACME_ID(acme))).toBe(false);
+    // Even when it is used before the change lands, it confirms only the address it went to.
+    const second = dir.createUserToken(sam, "reset", "install");
+    const again = dir.startEmailChange(sam, "other.hire@example.com", globex.businessId!);
+    dir.consumeUserToken(second.token);
+    expect(dir.confirmEmailChange(again!.token)?.newEmail).toBe("other.hire@example.com");
+    expect(dir.isEmailVerified(sam, ACME_ID(acme))).toBe(false);
+  });
+
+  it("a password set through one business's own mail drops earlier confirmations", async () => {
+    const { acme, globex, settle } = await install();
+    // Lee: only in Globex, with an address the install confirmed.
+    const lee = await globex.request("POST", "/api/team-members", {
+      firstName: "Lee",
+      email: "lee@example.com",
+      role: "contractor",
+    });
+    expect(lee.status).toBe(201);
+    await settle();
+    const invite = sent.find((m) => m.to.includes("lee@example.com"));
+    const sam = globex.getCookie();
+    globex.setCookie("");
+    expect(
+      (
+        await globex.request("POST", "/api/auth/reset-password", {
+          token: linkIn(invite, "reset"),
+          password: "lees-own-password-1",
+        })
+      ).status,
+    ).toBe(200);
+    globex.verifySignInEmail("lee@example.com");
+    const dir = globex.world.directory.service;
+    const leeId = dir.findUserByEmail("lee@example.com")!.userId;
+    expect(dir.isEmailVerified(leeId, ACME_ID(acme))).toBe(true);
+    // Sam sends Lee a reset through Globex's own mail, which he reads, and sets the password.
+    globex.setCookie(sam);
+    sent = [];
+    expect(
+      (
+        await globex.request(
+          "POST",
+          `/api/team-members/${lee.json.data.sourceId}/reset-password`,
+          {},
+        )
+      ).status,
+    ).toBe(200);
+    await settle();
+    const reset = sent.find((m) => m.text.includes("reset="));
+    expect(reset?.key).toBe("re_globex");
+    globex.setCookie("");
+    expect(
+      (
+        await globex.request("POST", "/api/auth/reset-password", {
+          token: linkIn(reset, "reset"),
+          password: "known-to-globex-1",
+        })
+      ).status,
+    ).toBe(200);
+    // That no longer counts as the install's proof: Acme's invite to Lee can't be accepted on it.
+    expect(dir.isEmailVerified(leeId, ACME_ID(acme))).toBe(false);
+    expect(dir.isEmailVerified(leeId, globex.businessId!)).toBe(true);
+  });
+});
+
 describe("only owners change where a business's email goes", { timeout: 60_000 }, () => {
   it("an admin can't change the mail transport, but can edit the rest", async () => {
     const t = createTestApp();
@@ -350,6 +628,7 @@ describe("email transport saver tracking (#953)", { timeout: 60_000 }, () => {
       provider: "resend",
       apiKey: "re_acme_owner",
       smtpFrom: "books@acme.example.com",
+      password: TEST_OWNER.password,
     });
     expect(saved.status, JSON.stringify(saved.json)).toBe(200);
     expect(saved.json.data.transportChangedByRole).toBe("owner");
@@ -362,6 +641,7 @@ describe("email transport saver tracking (#953)", { timeout: 60_000 }, () => {
       firstName: "Morgan",
       email: "morgan@acme.example.com",
       role: "owner",
+      password: TEST_OWNER.password,
     });
     expect(coOwner.status, JSON.stringify(coOwner.json)).toBe(201);
     const ownerB = coOwner.json.data.userSourceId as string;
@@ -381,6 +661,7 @@ describe("email transport saver tracking (#953)", { timeout: 60_000 }, () => {
     // Changing a sending field updates transportChangedByUserId to Owner B.
     const fromEdit = await t.request("PUT", "/api/settings/emails", {
       smtpFrom: "billing@acme.example.com",
+      password: "CoOwner-Pw-123456!",
     });
     expect(fromEdit.status).toBe(200);
     expect(fromEdit.json.data.transportChangedByRole).toBe("owner");
@@ -451,8 +732,12 @@ describe("email transport saver tracking (#953)", { timeout: 60_000 }, () => {
     await Promise.all(deferred.splice(0));
     expect(sent.filter((m) => m.text.includes("reset=")).map((m) => m.key)).toEqual(["re_legacy"]);
 
-    // Owner saves Settings → Email with unchanged transport fields to confirm the legacy setup.
+    // A save that leaves the sending setup out confirms nothing: the owner may not have seen it.
     acme.setCookie(ownerCookie);
+    const unseen = await acme.request("PUT", "/api/settings/emails", { emailSignature: "Thanks" });
+    expect(unseen.json.data.transportNeedsOwnerReview).toBe(true);
+
+    // Owner saves Settings → Email with unchanged transport fields to confirm the legacy setup.
     const confirmed = await acme.request("PUT", "/api/settings/emails", {
       provider: "resend",
       smtpFrom: "books@acme.example.com",
@@ -719,7 +1004,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
     expect(existingToken.length).toBe(freshToken.length);
 
     // checkResetToken returns the exact same neutral shape for both (no account-existence oracle).
-    const there = { "x-freshbos-business": globexId };
+    const there = { "x-bosbooks-business": globexId };
     acme.setCookie("");
     const checkFresh = await acme.request(
       "GET",
@@ -818,7 +1103,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
     apps.push(globex);
     await setUp(globex, SAM, "Globex Ltd.");
     const globexId = globex.businessId!;
-    const inGlobex = { "x-freshbos-business": globexId, Origin: "https://books.example.com" };
+    const inGlobex = { "x-bosbooks-business": globexId, Origin: "https://books.example.com" };
 
     // 1. Brand-new user sets password and joins.
     const freshInvite = await globex.request("POST", "/api/team-members", {
@@ -940,7 +1225,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
 
   it("confirms an existing login's email when signing in via an emailed invite link from the inviting business (#954)", async () => {
     const { acme, globex, globexId } = await install();
-    const inGlobex = { "x-freshbos-business": globexId, Origin: "https://books.example.com" };
+    const inGlobex = { "x-bosbooks-business": globexId, Origin: "https://books.example.com" };
     sent = [];
     const invited = await globex.request("POST", "/api/team-members", {
       firstName: "Jane",
@@ -1029,7 +1314,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
           `/api/auth/reset-password?token=${encodeURIComponent(gToken)}`,
           undefined,
           {
-            "x-freshbos-business": globexId,
+            "x-bosbooks-business": globexId,
           },
         )
       ).status,
@@ -1041,7 +1326,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
           `/api/auth/reset-password?token=${encodeURIComponent(iToken)}`,
           undefined,
           {
-            "x-freshbos-business": initechId,
+            "x-bosbooks-business": initechId,
           },
         )
       ).status,
@@ -1060,7 +1345,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
           `/api/auth/reset-password?token=${encodeURIComponent(gToken)}`,
           undefined,
           {
-            "x-freshbos-business": globexId,
+            "x-bosbooks-business": globexId,
           },
         )
       ).status,
@@ -1072,7 +1357,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
           `/api/auth/reset-password?token=${encodeURIComponent(iToken)}`,
           undefined,
           {
-            "x-freshbos-business": initechId,
+            "x-bosbooks-business": initechId,
           },
         )
       ).status,
@@ -1093,7 +1378,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
           `/api/auth/reset-password?token=${encodeURIComponent(iToken)}`,
           undefined,
           {
-            "x-freshbos-business": initechId,
+            "x-bosbooks-business": initechId,
           },
         )
       ).status,
@@ -1116,7 +1401,7 @@ describe("invites don't tell whether someone already has a login", { timeout: 60
           `/api/auth/reset-password?token=${encodeURIComponent(expToken)}`,
           undefined,
           {
-            "x-freshbos-business": globexId,
+            "x-bosbooks-business": globexId,
           },
         )
       ).status,
@@ -1139,7 +1424,7 @@ describe(
       expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(
         200,
       );
-      const inG = { "x-freshbos-business": globexId };
+      const inG = { "x-bosbooks-business": globexId };
       const tok = await acme.request("POST", "/api/auth/tokens", { name: "in globex" }, inG);
       expect(tok.status).toBe(201);
       const bearer = { authorization: `Bearer ${tok.json.token}`, ...inG };
@@ -1231,7 +1516,7 @@ describe("sign-in events go to the person's own businesses", { timeout: 60_000 }
       "POST",
       "/api/auth/oauth2/consent",
       { accept: true, oauth_query: location.search.slice(1) },
-      { "x-freshbos-business": globexId },
+      { "x-bosbooks-business": globexId },
     );
     expect(consent.status).toBe(200);
     const after = globex.sqlite

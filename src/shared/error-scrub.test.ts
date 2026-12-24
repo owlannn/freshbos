@@ -21,11 +21,11 @@ describe("scrubEvent", () => {
       method: "POST",
       url: "https://books.example.com/api/invoices/123/pay?token=secret123&amount=99.95#frag",
       data: '{"amount":"99.95","card":"4242424242424242"}',
-      cookies: { freshbos_session: "s3cr3t" },
+      cookies: { bosbooks_session: "s3cr3t" },
       query_string: "token=secret123",
       env: { REMOTE_ADDR: "203.0.113.9" },
       headers: {
-        Cookie: "freshbos_session=s3cr3t",
+        Cookie: "bosbooks_session=s3cr3t",
         Authorization: "Bearer abc",
         "CF-Connecting-IP": "203.0.113.9",
         Referer: "https://books.example.com/clients/42",
@@ -58,7 +58,7 @@ describe("scrubEvent", () => {
     extra: { arguments: ["Refund of 15.00 to jane@example.com"], nested: { note: "$3" } },
     contexts: {
       runtime: { name: "cloudflare" },
-      response: { headers: { "set-cookie": "freshbos_session=s3cr3t" } },
+      response: { headers: { "set-cookie": "bosbooks_session=s3cr3t" } },
     },
     tags: { route: "POST /api/invoices/$invoiceId/pay", op: "invoices.pay" },
   };
@@ -146,8 +146,8 @@ describe("scrubEvent", () => {
 
 describe("scrubText and scrubUrl", () => {
   it("leaves version numbers, ordinary words and short numbers alone", () => {
-    expect(scrubText("Freshbos 0.5.2 failed after 3 tries")).toBe(
-      "Freshbos 0.5.2 failed after 3 tries",
+    expect(scrubText("BosBooks 0.5.2 failed after 3 tries")).toBe(
+      "BosBooks 0.5.2 failed after 3 tries",
     );
   });
 
@@ -160,6 +160,21 @@ describe("scrubText and scrubUrl", () => {
     expect(scrubUrl("/api/resources/expenseCategories")).toBe("/api/resources/expenseCategories");
     expect(scrubUrl("/portal/AbCdEfGhIjKlMnOpQrStUvWxYz")).toBe("/portal/:id");
     expect(scrubUrl("/portal/3f2b8c1e-1d2a-4b5c-9e8f-0a1b2c3d4e5f?x=1")).toBe("/portal/:id");
+  });
+
+  it("replaces an overlong path segment without scanning it", () => {
+    expect(scrubUrl(`/api/${"a".repeat(16_000)}`)).toBe("/api/:id");
+  });
+
+  it("scrubs long text without an @ in linear time", () => {
+    // An unbounded email pattern scans to the end from every start: seconds for this input.
+    const text = "a".repeat(50_000);
+    const started = performance.now();
+    expect(scrubText(text)).toBe(text);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(scrubText(`write to jane@example.com, ${"b".repeat(200)}`)).toBe(
+      `write to [email], ${"b".repeat(200)}`,
+    );
   });
 });
 

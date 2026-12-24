@@ -35,10 +35,10 @@ export const DOCUMENT_ACCENT_SWATCHES: readonly string[] = [
   "#0075dd",
   "#592888",
   "#18294a",
-  "#36a902",
-  "#0d9488",
+  "#2b8002",
+  "#0f766e",
   "#e11d48",
-  "#d97706",
+  "#b45309",
   "#111827",
 ];
 

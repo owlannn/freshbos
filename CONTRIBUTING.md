@@ -1,4 +1,4 @@
-# Contributing to Freshbos
+# Contributing to BosBooks
 
 Thanks for helping. Bug reports, fixes and features are all welcome.
 
@@ -9,8 +9,7 @@ pnpm install
 pnpm run dev       # cf dev: app + API + Durable Object in workerd on :5173
 ```
 
-You need Node.js 22.23+, 24.22+ or 26.12+ (what the `cf` CLI supports; see
-`.nvmrc`). Use pnpm: the repository has only a `pnpm-lock.yaml`, and
+You need Node.js 24.22+ or 26.12+ (see `.nvmrc`). Use pnpm: the repository has only a `pnpm-lock.yaml`, and
 `packageManager` in `package.json` pins the pnpm version. Your global pnpm must be 11.28.4 or newer to start the pinned
 version; older ones (10.x) fail with `ENOEXEC`. Run `pnpm self-update`, or as
 a one-off on macOS `sh ~/Library/pnpm/.tools/pnpm/12.29.0/bin/pnpm install`. The toolchain is
@@ -29,7 +28,7 @@ GitHub's blame view skips the commit that formatted the codebase
 (`.git-blame-ignore-revs`). To skip it locally too, run
 `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
 
-Freshbos runs only on Cloudflare Workers. Code under `src/server`,
+BosBooks runs only on Cloudflare Workers. Code under `src/server`,
 `src/routes` and `src/db` (except tests and `src/db/node-sqlite.ts`) must work
 in the Workers runtime: no `fs`, `net`, `process.env` or native modules.
 Configuration comes from the Worker env (`src/server/runtime/env.ts`). The
@@ -51,7 +50,7 @@ project with time entries and a team invite). It uses the public API only and
 refuses to run on an install that is already set up:
 
 ```sh
-FRESHBOS_PERSIST_DIR=/tmp/fb-demo pnpm run dev   # a throwaway, empty database
+BOSBOOKS_PERSIST_DIR=/tmp/fb-demo pnpm run dev   # a throwaway, empty database
 pnpm run seed:demo http://localhost:5173         # prints the demo login
 ```
 
@@ -59,7 +58,7 @@ Set `SEED_DEMO_PASSWORD` to choose the demo password, and `SETUP_TOKEN` if the
 install asks for one. The README screenshots are taken from that data.
 
 `pnpm run smoke http://localhost:5173` runs an end-to-end smoke test against
-a running instance with an empty database (`FRESHBOS_PERSIST_DIR=/tmp/fb pnpm
+a running instance with an empty database (`BOSBOOKS_PERSIST_DIR=/tmp/fb pnpm
 run dev` gives you a throwaway one). CI (`.github/workflows/ci.yml`) runs
 `pnpm run check` (Worker types, then `vp check`), tests, the build,
 `cf deploy --dry-run --prebuilt` and the smoke test against both `cf dev` and
@@ -161,7 +160,7 @@ the upload.
 
 ## Performance at scale
 
-Freshbos has to stay fast for a busy business after several years, or a big
+BosBooks has to stay fast for a busy business after several years, or a big
 FreshBooks import: hundreds of clients and tens of thousands of invoices,
 payments, expenses and time entries in one Durable Object. Cloudflare's
 [Durable Object limits](https://developers.cloudflare.com/durable-objects/platform/limits/)

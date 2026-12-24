@@ -45,7 +45,7 @@ test("a draft's More Actions has no payment items, in FreshBooks' order", async 
   await expect(page.getByRole("main")).toContainText("Send it, or mark it as sent");
 });
 
-test("a sent invoice: FreshBooks' items, then payments, then Freshbos' extras", async ({
+test("a sent invoice: FreshBooks' items, then payments, then BosBooks' extras", async ({
   page,
 }) => {
   const client = await createClient(page);

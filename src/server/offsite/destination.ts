@@ -58,7 +58,7 @@ export type OffsiteDestination = {
   list(prefix: string, delimiter?: string): Promise<string[]>;
   /** Deletes a single object at `key`. Throws OffsiteStorageError(404) if missing. */
   delete(key: string): Promise<void>;
-  /** Deletes an entire folder prefix (e.g. `<prefix>backups/freshbos-.../`). */
+  /** Deletes an entire folder prefix (e.g. `<prefix>backups/bosbooks-.../`). */
   deleteFolder(folderPrefix: string): Promise<void>;
   /** Writes, lists and deletes a small test object under `prefix` to verify access. */
   testConnection(prefix: string): Promise<void>;

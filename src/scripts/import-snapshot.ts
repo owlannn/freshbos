@@ -26,9 +26,9 @@ import type { SnapshotManifest } from "../shared/types";
 const USAGE = `Usage: pnpm run freshbooks:import [--snapshot=<dir>] [--business=<id>] [--mode=merge|refresh] [--no-backup]
 
   --mode=merge    (default) Add records that are new in FreshBooks. Records that were
-                  imported before are left alone, so edits made in Freshbos are kept.
+                  imported before are left alone, so edits made in BosBooks are kept.
   --mode=refresh  Overwrite previously imported records with the FreshBooks copy.
-                  Records created in Freshbos are never touched in either mode.
+                  Records created in BosBooks are never touched in either mode.
   --business=<id> FreshBooks business id to import when the account has several.
   --no-backup     Skip the automatic database backup taken before importing.`;
 
@@ -90,7 +90,7 @@ for (const entry of manifest.entries.filter((item) => item.status === "ok")) {
   skippedExisting += result.skipped;
   if (result.conflicts.length) {
     console.warn(
-      `${entry.endpointId}: ${result.conflicts.length} record(s) not imported because records created in Freshbos use the same id (${result.conflicts.slice(0, 10).join(", ")}${result.conflicts.length > 10 ? ", …" : ""}).`,
+      `${entry.endpointId}: ${result.conflicts.length} record(s) not imported because records created in BosBooks use the same id (${result.conflicts.slice(0, 10).join(", ")}${result.conflicts.length > 10 ? ", …" : ""}).`,
     );
   }
   if (result.locked?.length) {
@@ -100,7 +100,7 @@ for (const entry of manifest.entries.filter((item) => item.status === "ok")) {
   }
   if (result.issuedHere?.length) {
     console.warn(
-      `${entry.endpointId}: ${result.issuedHere.length} template(s) left as they are because they already made invoices in Freshbos (${result.issuedHere.slice(0, 10).join(", ")}${result.issuedHere.length > 10 ? ", …" : ""}).`,
+      `${entry.endpointId}: ${result.issuedHere.length} template(s) left as they are because they already made invoices in BosBooks (${result.issuedHere.slice(0, 10).join(", ")}${result.issuedHere.length > 10 ? ", …" : ""}).`,
     );
   }
   for (const failure of result.failed ?? []) {

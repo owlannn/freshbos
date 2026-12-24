@@ -57,6 +57,25 @@ test("My Account: a name saved in one business shows in every business", async (
   await person.context.close();
 });
 
+test("a first profile save keeps a time zone set in another tab", async ({ page, browser }) => {
+  const person = await newLogin(page, browser, { role: "employee" });
+  try {
+    const profile = person.page;
+    await profile.goto("/account");
+    await expect(profile.getByLabel("First Name")).toHaveValue(person.firstName);
+    const session = async () => (await api(profile, "GET", "/api/auth/session")).user;
+    expect((await session()).timezone).toBe("");
+    await api(profile, "PUT", "/api/auth/profile", { timezone: "Asia/Tokyo" });
+    await profile.getByLabel("Phone", { exact: true }).fill("555-0142");
+    await profile.getByRole("button", { name: "Save Profile" }).click();
+    await expect(profile.getByText("Profile saved")).toBeVisible();
+    expect(await session()).toMatchObject({ phone: "555-0142", timezone: "Asia/Tokyo" });
+    await expect(profile.getByText("Asia/Tokyo", { exact: true })).toBeVisible();
+  } finally {
+    await person.context.close();
+  }
+});
+
 test("signing out stops this browser's push notifications, also when it is slow to answer", async ({
   page,
   browser,

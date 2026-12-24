@@ -50,7 +50,7 @@ for (const kind of ["invoice", "estimate"] as const) {
     // A save toast on screen must not appear on paper (#1088).
     await page.evaluate(() => {
       window.dispatchEvent(
-        new CustomEvent("freshbos:toast", { detail: { msg: "Saved just now", kind: "success" } }),
+        new CustomEvent("bosbooks:toast", { detail: { msg: "Saved just now", kind: "success" } }),
       );
     });
     await expect(page.locator(".toast-wrap .toast")).toBeVisible();
@@ -74,7 +74,7 @@ for (const kind of ["invoice", "estimate"] as const) {
     expect(printStyles.sheetPaddingTop).toBeLessThan(48);
     expect(printStyles.sheetPaddingLeft).toBeLessThan(56);
     // The gap below the sheet on screen would print a blank last page.
-    await expect(page.locator(".doc-view > :has(.ui-paper-sheet)")).toHaveCSS(
+    await expect(page.locator(".doc-main > :has(.ui-paper-sheet)")).toHaveCSS(
       "margin-bottom",
       "0px",
     );

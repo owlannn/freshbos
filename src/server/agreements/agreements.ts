@@ -24,7 +24,7 @@
  * Signer emails carry the signing link, so they go straight through the transport; the copy kept
  * in the client's email history has the link left out.
  */
-import { and, asc, desc, eq, isNotNull, isNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import type { SqliteDatabase } from "../../db/d1-adapter";
 import {
@@ -96,7 +96,7 @@ import {
   resolveEmailTransportConfig,
   sendEmail,
 } from "../services/email-service";
-import { decodePngRgb, pdfImageFrom } from "../services/pdf-image";
+import { decodePngRgb, pdfImageFrom, pngDimensions } from "../services/pdf-image";
 import { perDatabase } from "../runtime/per-database";
 import { generateAgreementPdfBuffer, pdfWithFonts } from "../services/pdf-service";
 import {
@@ -104,6 +104,8 @@ import {
   loadAgreementPdfImages,
   storedFileExists,
   undrawableAgreementImages,
+  agreementImagesBytes,
+  MAX_AGREEMENT_IMAGES_TOTAL_BYTES,
 } from "./agreement-images";
 import type { AgreementPdfSignature } from "../services/pdf-service";
 import { getBusinessProfile } from "../settings-store";
@@ -909,7 +911,7 @@ function requireEmail(deps: AgreementDeps) {
   if (!deps.linkBase)
     throw new AgreementError(
       503,
-      "Set APP_URL first: the email links to your Freshbos address, and it isn't known yet.",
+      "Set APP_URL first: the email links to your BosBooks address, and it isn't known yet.",
     );
 }
 
@@ -1221,6 +1223,13 @@ export async function sendAgreement(deps: AgreementDeps, sourceId: string, actor
     );
   if (richTextBlocks(rendered.html).length === 0)
     throw new AgreementError(400, "Write the agreement first.");
+  const imageBytes = agreementImagesBytes(db, rendered.html);
+  if (imageBytes > MAX_AGREEMENT_IMAGES_TOTAL_BYTES)
+    throw new AgreementError(
+      400,
+      `The images in this agreement add up to ${Math.ceil(imageBytes / (1024 * 1024))} MB, and the signed PDF can hold ${MAX_AGREEMENT_IMAGES_TOTAL_BYTES / (1024 * 1024)} MB. Use smaller images (a photo resized to about 2000 pixels wide is usually under 1 MB).`,
+      "images_too_large",
+    );
   const undrawable = await undrawableAgreementImages(db, deps.storage, rendered.html);
   if (undrawable.length)
     throw new AgreementError(
@@ -1234,6 +1243,17 @@ export async function sendAgreement(deps: AgreementDeps, sourceId: string, actor
     title: rendered.title,
     contentHtml: rendered.html,
   });
+  // The checks above wait (images, hashing), so a second send, or an edit, may have run meanwhile.
+  // Written with no wait from here on, and only if it is still the draft that was rendered.
+  const current = requireAgreement(db, sourceId);
+  const currentSigners = loadSigners(db, sourceId);
+  if (
+    current.status !== "draft" ||
+    current.updatedAt !== row.updatedAt ||
+    currentSigners.map((s) => `${s.sourceId}:${s.email}`).join() !==
+      signers.map((s) => `${s.sourceId}:${s.email}`).join()
+  )
+    throw new AgreementError(409, "This agreement changed while it was being sent. Try again.");
   const sentAt = nowIso();
   setAgreement(db, sourceId, {
     status: "sent",
@@ -1488,6 +1508,20 @@ export function markViewed(deps: AgreementDeps, token: string, req: RequestInfo)
 const MIN_INK_PIXELS = 40;
 const MIN_INK_EXTENT = 20;
 
+/** Maximum signature PNG size decoded for ink checks or PDF embedding. */
+export const MAX_SIGNATURE_DIMENSION = 1_200;
+export const MAX_SIGNATURE_PIXELS = 1_000_000;
+
+function signatureDimensionsAllowed(bytes: Uint8Array): boolean {
+  const dims = pngDimensions(bytes);
+  if (!dims) return false;
+  return (
+    dims.width <= MAX_SIGNATURE_DIMENSION &&
+    dims.height <= MAX_SIGNATURE_DIMENSION &&
+    dims.width * dims.height <= MAX_SIGNATURE_PIXELS
+  );
+}
+
 /**
  * Whether a drawn signature's PNG has a real mark on it: a blank, near-blank or tiny image (a 1×1
  * PNG sent straight to the API) is refused. The signature pad checks this too, but only in the
@@ -1495,7 +1529,7 @@ const MIN_INK_EXTENT = 20;
  */
 export async function drawnSignatureHasInk(image: string | undefined | null): Promise<boolean> {
   const bytes = signatureImageBytes(image);
-  if (!bytes) return false;
+  if (!bytes || !signatureDimensionsAllowed(bytes)) return false;
   const decoded = await decodePngRgb(bytes).catch(() => null);
   if (!decoded) return false;
   const { width, height, rgb } = decoded;
@@ -1579,6 +1613,9 @@ export async function signAsSigner(
     const me = latest.find((s) => s.sourceId === signer.sourceId);
     if (current.status !== "sent" || !me)
       throw new AgreementError(409, "This agreement can no longer be signed.", current.status);
+    // The text signed is the text that was checked: refused if it was sent again meanwhile.
+    if (current.contentHash !== row.contentHash)
+      throw new AgreementError(409, "This agreement changed. Open it again to sign.", "changed");
     if (me.status === "signed") throw new AgreementError(409, "You already signed it.", "signed");
     if (!isTurn(current, latest, me))
       throw new AgreementError(409, "Another signer signs first.", "not_your_turn");
@@ -1819,13 +1856,15 @@ async function pdfSignature(
   signature: StoredSignature | null,
 ): Promise<AgreementPdfSignature> {
   const bytes = signature?.type === "drawn" ? signatureImageBytes(signature.image) : null;
+  const image =
+    bytes && signatureDimensionsAllowed(bytes) ? await pdfImageFrom(bytes).catch(() => null) : null;
   return {
     name: s.name,
     email: s.email ?? null,
     signedAt: s.signedAt,
     type: signature?.type ?? null,
     text: signature?.text ?? null,
-    image: bytes ? await pdfImageFrom(bytes).catch(() => null) : null,
+    image,
   };
 }
 
@@ -1841,11 +1880,19 @@ function storedSignature(v: unknown): StoredSignature | null {
 }
 
 /** The agreement as a PDF (signed or not yet): text, signatures so far, audit trail. */
+/**
+ * The agreement as a PDF: its text, each signature and the audit trail. `forSigner` is the PDF one
+ * signer downloads from their link before the agreement is completed: like the signing page, it
+ * shows the other signers' names and when they signed, not their emails or signatures, and no audit
+ * trail (emails, IP addresses, browsers). The completed PDF goes to every signer whole.
+ */
 export async function renderAgreementPdf(
   deps: Pick<AgreementDeps, "db" | "storage">,
   row: AgreementRow,
+  opts: { forSigner?: string } = {},
 ) {
   const { db } = deps;
+  const redact = opts.forSigner !== undefined;
   const signers = loadSigners(db, row.sourceId);
   const client = row.clientSourceId
     ? db.select().from(clients).where(eq(clients.sourceId, row.clientSourceId)).get()
@@ -1855,6 +1902,14 @@ export async function renderAgreementPdf(
     row.contentHtml !== null
       ? { title: row.title, html: row.contentHtml }
       : renderAgreement(db, row);
+  const pdfSigners: AgreementPdfSignature[] = [];
+  for (const s of signers) {
+    pdfSigners.push(
+      redact && s.sourceId !== opts.forSigner
+        ? await pdfSignature({ name: s.name, email: null, signedAt: s.signedAt }, null)
+        : await pdfSignature(s, storedSignature(s.signatureJson)),
+    );
+  }
   const input: Parameters<typeof generateAgreementPdfBuffer>[1] = {
     sourceId: row.sourceId,
     number: row.agreementNumber,
@@ -1864,20 +1919,18 @@ export async function renderAgreementPdf(
     language: agreementLanguage(db, row),
     clientName: clientName(client) || null,
     effectiveDate: row.effectiveDate,
-    signers: await Promise.all(
-      signers.map((s) => pdfSignature(s, storedSignature(s.signatureJson))),
-    ),
+    signers: pdfSigners,
     countersign: cs
       ? await pdfSignature(
           {
             name: String(cs.name ?? ""),
-            email: typeof cs.email === "string" ? cs.email : null,
+            email: !redact && typeof cs.email === "string" ? cs.email : null,
             signedAt: String(cs.signedAt ?? ""),
           },
-          storedSignature(cs.signature),
+          redact ? null : storedSignature(cs.signature),
         )
       : null,
-    events: auditTrail(db, row),
+    events: redact ? [] : auditTrail(db, row),
     images: await loadAgreementPdfImages(db, deps.storage, rendered.html, row.sourceId),
   };
   const logo = await loadDocumentLogo(db, deps.storage).catch(() => null);
@@ -1892,11 +1945,17 @@ export async function renderAgreementPdf(
  */
 export function pdfFilename(row: AgreementRow, signed: boolean) {
   const at = agreementTranslator(row.language);
-  const ascii = (text: string) =>
-    text
+  const ascii = (text: string) => {
+    const cleaned = text
+      .slice(0, 200)
       .normalize("NFD")
-      .replaceAll(/[^A-Za-z0-9-]/g, "")
-      .replaceAll(/^-+|-+$/g, "");
+      .replaceAll(/[^A-Za-z0-9-]/g, "");
+    let start = 0;
+    let end = cleaned.length;
+    while (start < end && cleaned.charCodeAt(start) === 45) start += 1;
+    while (end > start && cleaned.charCodeAt(end - 1) === 45) end -= 1;
+    return cleaned.slice(start, end);
+  };
   const word = ascii(at("agreement")) || "Agreement";
   const suffix = ascii(at("fileSigned")) || "signed";
   const number = ascii(row.agreementNumber ?? "");
@@ -1925,6 +1984,21 @@ export async function completeAgreement(
     console.error(`[${APP_NAME}] Finishing a signed agreement failed; it will be retried`, err);
   }
 }
+
+/**
+ * Signed PDF renders the alarm retries at its usual pace (every AGREEMENTS_RETRY_MS). After that it
+ * backs off, doubling the wait up to AGREEMENT_FINISH_MAX_BACKOFF_MS, so a render that can't succeed
+ * (one that runs out of memory restarts the whole business's object) stops repeating every few
+ * minutes, while storage trouble that lasts hours still ends with the signed copy sent.
+ */
+export const MAX_AGREEMENT_FINISH_ATTEMPTS = 5;
+export const AGREEMENT_FINISH_MAX_BACKOFF_MS = 6 * 60 * 60 * 1000;
+/** How long after the first try the alarm gives up and tells the owner. */
+export const AGREEMENT_FINISH_GIVE_UP_MS = 7 * 24 * 60 * 60 * 1000;
+/** Event recorded each time a completed agreement's signed PDF is rendered (not in the audit trail). */
+const FINISH_ATTEMPT = "finish_attempt";
+/** Event recorded once when the alarm stops trying (not in the audit trail). */
+const FINISH_GAVE_UP = "finish_gave_up";
 
 /**
  * A completed agreement whose signed PDF, emails or "when signed" action haven't all happened:
@@ -1970,6 +2044,9 @@ export async function finishAgreement(
       bytes = await signedPdf(deps, row);
       pdfHash = row.signedPdfHash;
     } else {
+      // Counted before rendering, so a render that runs out of memory (and restarts the object
+      // before any catch could run) still counts towards MAX_AGREEMENT_FINISH_ATTEMPTS.
+      addEvent(db, { agreementSourceId: sourceId, action: FINISH_ATTEMPT, actor: "System" });
       bytes = await renderAgreementPdf(deps, row);
       const key = signedPdfKey(sourceId);
       await deps.storage.put(key, bytes, "application/pdf");
@@ -2278,16 +2355,18 @@ export function agreementsPendingAt(
   now: number = Date.now(),
   retryMs = 0,
 ): number | null {
-  // A completed agreement still missing its signed PDF, emails or action is due now (#897).
-  if (unfinishedAgreements(db).length > 0) return now + retryMs;
+  // A completed agreement still missing its signed PDF, emails or action (#897): due now, or when
+  // its backoff ends.
+  const finishAt = nextFinishAt(db);
+  if (finishAt !== null && finishAt <= now) return now + retryMs;
   const timeZone = loadReportBusinessInfo(db).timezone;
   const open = db
     .select()
     .from(agreements)
     .where(and(eq(agreements.status, "sent"), isNull(agreements.deletedAt)))
     .all();
-  if (open.length === 0) return null;
-  let next: number | null = null;
+  let next: number | null = finishAt;
+  if (open.length === 0) return next;
   const consider = (t: number | null) => {
     if (t !== null && (next === null || t < next)) next = t;
   };
@@ -2316,7 +2395,7 @@ export function agreementsPendingAt(
 }
 
 /** Completed agreements whose finishing (signed PDF, emails, "when signed" action) is pending. */
-function unfinishedAgreements(db: DatabaseClient): AgreementRow[] {
+function pendingFinishRows(db: DatabaseClient): AgreementRow[] {
   return db
     .select()
     .from(agreements)
@@ -2335,6 +2414,93 @@ function unfinishedAgreements(db: DatabaseClient): AgreementRow[] {
 }
 
 /**
+ * When the alarm should next try to finish each pending agreement (epoch ms), or null once it has
+ * given up (AGREEMENT_FINISH_GIVE_UP_MS after the first render). Once the PDF is stored, what's
+ * left (emails, the "when signed" action) is cheap and is always due.
+ */
+function finishDueTimes(db: DatabaseClient, rows: AgreementRow[]): Map<string, number | null> {
+  const out = new Map<string, number | null>();
+  if (rows.length === 0) return out;
+  const events = db
+    .select({
+      agreementSourceId: agreementEvents.agreementSourceId,
+      action: agreementEvents.action,
+      createdAt: agreementEvents.createdAt,
+    })
+    .from(agreementEvents)
+    .where(
+      and(
+        inArray(agreementEvents.action, [FINISH_ATTEMPT, FINISH_GAVE_UP]),
+        inJsonArray(
+          agreementEvents.agreementSourceId,
+          rows.map((r) => r.sourceId),
+        ),
+      ),
+    )
+    .all();
+  for (const r of rows) {
+    if (r.signedPdfKey && r.signedPdfHash) {
+      out.set(r.sourceId, 0);
+      continue;
+    }
+    const mine = events.filter((e) => e.agreementSourceId === r.sourceId);
+    if (mine.some((e) => e.action === FINISH_GAVE_UP)) {
+      out.set(r.sourceId, null);
+      continue;
+    }
+    const tries = mine
+      .filter((e) => e.action === FINISH_ATTEMPT)
+      .map((e) => Date.parse(e.createdAt))
+      .filter(Number.isFinite)
+      .sort((a, b) => a - b);
+    if (tries.length < MAX_AGREEMENT_FINISH_ATTEMPTS) {
+      out.set(r.sourceId, 0);
+      continue;
+    }
+    const wait = Math.min(
+      AGREEMENTS_RETRY_MS * 2 ** (tries.length - MAX_AGREEMENT_FINISH_ATTEMPTS + 1),
+      AGREEMENT_FINISH_MAX_BACKOFF_MS,
+    );
+    out.set(r.sourceId, tries.at(-1)! + wait);
+  }
+  return out;
+}
+
+/** Whether the alarm has run out of time for this agreement (and should tell the owner). */
+function finishExpired(db: DatabaseClient, sourceId: string, now: number): boolean {
+  const first = db
+    .select({ createdAt: agreementEvents.createdAt })
+    .from(agreementEvents)
+    .where(
+      and(
+        eq(agreementEvents.agreementSourceId, sourceId),
+        eq(agreementEvents.action, FINISH_ATTEMPT),
+      ),
+    )
+    .orderBy(asc(agreementEvents.id))
+    .get();
+  return Boolean(first && now - Date.parse(first.createdAt) >= AGREEMENT_FINISH_GIVE_UP_MS);
+}
+
+/** Pending agreements the alarm should try to finish at `now`. */
+function unfinishedAgreements(db: DatabaseClient, now: number = Date.now()): AgreementRow[] {
+  const rows = pendingFinishRows(db);
+  const due = finishDueTimes(db, rows);
+  return rows.filter((r) => {
+    const at = due.get(r.sourceId);
+    return at !== null && at !== undefined && at <= now;
+  });
+}
+
+/** The earliest time a pending agreement is next due to be finished, or null. */
+function nextFinishAt(db: DatabaseClient): number | null {
+  let next: number | null = null;
+  for (const at of finishDueTimes(db, pendingFinishRows(db)).values())
+    if (at !== null && (next === null || at < next)) next = at;
+  return next;
+}
+
+/**
  * Finishes completed agreements whose signed PDF, emails or action failed (#897), expires
  * agreements past their sign-by date and emails due reminders. Never throws.
  */
@@ -2343,10 +2509,28 @@ export async function runAgreementsStep(
   now: Date = new Date(),
 ): Promise<number | null> {
   try {
-    for (const row of unfinishedAgreements(deps.db))
+    for (const row of unfinishedAgreements(deps.db, now.getTime())) {
+      if (
+        !(row.signedPdfKey && row.signedPdfHash) &&
+        finishExpired(deps.db, row.sourceId, now.getTime())
+      ) {
+        // A week of failed tries: stop, and tell the owner so they can download or resend it.
+        addEvent(deps.db, {
+          agreementSourceId: row.sourceId,
+          action: FINISH_GAVE_UP,
+          actor: "System",
+        });
+        deps.recordEvent("agreements.finish_failed", "agreements", {
+          sourceId: row.sourceId,
+          agreementNumber: row.agreementNumber,
+          clientSourceId: row.clientSourceId,
+        });
+        continue;
+      }
       await finishAgreement(deps, row.sourceId).catch((err) =>
         console.warn(`[${APP_NAME}] Finishing a signed agreement failed; will retry`, err),
       );
+    }
   } catch (err) {
     console.error(`[${APP_NAME}] Finishing signed agreements failed`, err);
   }

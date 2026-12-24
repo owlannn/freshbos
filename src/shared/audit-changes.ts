@@ -133,6 +133,7 @@ const FIELD_LABELS: Record<string, string> = {
   frequency: "Frequency",
   occurrences: "Occurrences",
   autoBill: "Auto-bill",
+  savedPaymentMethodId: "AutoPay card",
   profileNumber: "Template number",
   notes: "Notes",
   note: "Note",

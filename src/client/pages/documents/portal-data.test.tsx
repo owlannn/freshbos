@@ -53,6 +53,14 @@ describe("documentClient", () => {
 });
 
 describe("clientPayError (#828)", () => {
+  it("asks the client to choose another method if the saved one is no longer usable", () => {
+    const msg = clientPayError(documentTranslator("en"), {
+      status: 409,
+      data: { code: "no_saved_method" },
+    });
+    expect(msg).toContain("Choose another payment method");
+  });
+
   it("says the amount is below the smallest that can be paid online, not 'try again later'", () => {
     const t = documentTranslator("en");
     const msg = clientPayError(t, { status: 400, data: { code: "amount_too_small" } });

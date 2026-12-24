@@ -1,4 +1,4 @@
-/** The ways Freshbos sends email (Settings → Email). Plain data, safe for client and server. */
+/** The ways BosBooks sends email (Settings → Email). Plain data, safe for client and server. */
 export type EmailProvider = "smtp" | "cloudflare" | "resend" | "postmark";
 
 /** Short names, for status text such as "Configured (Cloudflare Email Service)". */

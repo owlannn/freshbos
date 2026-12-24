@@ -1,5 +1,5 @@
-// Browser tab titles: "Invoices · Freshbos", "Invoice 0042 · Freshbos" (pages may set a more specific
-// title with usePageTitle), "Profit and Loss · Freshbos".
+// Browser tab titles: "Invoices · BosBooks", "Invoice 0042 · BosBooks" (pages may set a more specific
+// title with usePageTitle), "Profit and Loss · BosBooks".
 import { useEffect } from "react";
 import { APP_NAME } from "../../shared/app-info";
 
@@ -96,7 +96,7 @@ export function formatPageTitle(title: string): string {
   return t ? `${t} · ${APP_NAME}` : APP_NAME;
 }
 
-/** Sets the tab title while the calling component is mounted ("Invoice 0042 · Freshbos"). */
+/** Sets the tab title while the calling component is mounted ("Invoice 0042 · BosBooks"). */
 export function usePageTitle(title: string | null | undefined) {
   useEffect(() => {
     if (!title) return;

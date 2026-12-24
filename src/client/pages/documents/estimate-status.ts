@@ -3,6 +3,7 @@
  * an accepted or converted estimate can't be marked as sent, and an accepted one whose lines or
  * total change goes back to Sent.
  */
+import { toThousandths } from "../../../shared/money";
 import type { PaperLineItem } from "../../components/kit/PaperDocument";
 
 type EstimateState = {
@@ -37,8 +38,6 @@ export function isAcceptedNotInvoiced(est: EstimateState): boolean {
   return Boolean(est.accepted) && !est.invoiced;
 }
 
-const cents = (n: unknown) => Math.round((Number(n) || 0) * 100);
-
 function lineKey(l: Pick<PaperLineItem, "name" | "qty" | "rate" | "taxPercent1" | "taxPercent2">) {
   return [
     (l.name || "Item").trim().toLowerCase(),
@@ -54,7 +53,7 @@ export function estimateOfferChanged(
   before: { lines: ReadonlyArray<PaperLineItem>; total: unknown },
   after: { lines: ReadonlyArray<PaperLineItem>; total: unknown },
 ): boolean {
-  if (cents(before.total) !== cents(after.total)) return true;
+  if (toThousandths(Number(before.total)) !== toThousandths(Number(after.total))) return true;
   if (before.lines.length !== after.lines.length) return true;
   return before.lines.some((l, i) => lineKey(l) !== lineKey(after.lines[i]));
 }

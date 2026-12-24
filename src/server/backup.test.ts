@@ -329,7 +329,7 @@ describe("backup export and restore", () => {
     it("rejects tables and columns this database doesn't have", async () => {
       const { target, before, snapshot } = await targetWithData();
       const sql = await sourceBackup();
-      // A column from a newer Freshbos.
+      // A column from a newer BosBooks.
       const newer = parseBackupSql(sql);
       const clients = newer.tables.find((t) => t.name === "clients")!;
       clients.columns.push("from_the_future");

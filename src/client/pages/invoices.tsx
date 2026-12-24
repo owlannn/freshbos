@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { tabUrl } from "../lib/tab-business";
+import { tabBusiness, tabUrl } from "../lib/tab-business";
 import { LinkedAgreements } from "../components/linked-agreements";
 import { paymentHistoryEntries } from "../lib/payment-history";
 import type { PaymentForHistory } from "../lib/payment-history";
@@ -7,6 +7,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams, useSearch } from "@tanstack/react-router";
 import { useEmailRequest } from "../lib/email-request";
 import { ThankYouModal } from "../components/thank-you-modal";
+import { RetainerSetupNotice } from "../components/RetainerSetupNotice";
 import { useOpenNewParam } from "../lib/new-document-search";
 import {
   Archive,
@@ -47,11 +48,14 @@ import {
   apiSend,
   clientNameMap,
   emailGreetingName,
+  fetchInvoicesByNumbers,
   invalidateFinancialViews,
+  invalidateResource,
   useCreateResource,
   useDeleteResource,
   useResource,
   useResourceList,
+  useSettingsSection,
   useUpdateResource,
 } from "../lib/api";
 import type { ClientRow, GenericRow, InvoiceRow, PaymentRow, Raw } from "../lib/api";
@@ -92,9 +96,6 @@ import {
   roundMoney,
   settleDecimals,
   storedMoney,
-  currencyMinor,
-  formatCurrencyMinor,
-  roundMinorToCurrency,
 } from "../../shared/money";
 import {
   AssignProjectModal,
@@ -185,8 +186,19 @@ import {
   formatMoneyWhole,
   totalsByCurrency,
 } from "./documents/locale";
-import { exportCsv, parseCsv, readFileText } from "../lib/csv";
-import { defaultCurrency, formatDate, money, moneyWithCode } from "../lib/format";
+import { exportCsv, parseCsvRecords, readFileText } from "../lib/csv";
+import { OTHER_APPS_GUIDE_URL } from "../lib/docs-links";
+import {
+  guessInvoiceColumns,
+  importedInvoiceBody,
+  INVOICE_CSV_COLUMNS,
+  invoiceDateOrder,
+  newClientBody,
+  newClientKey,
+  planInvoiceImport,
+} from "../lib/invoice-csv";
+import type { DateOrder, InvoiceCsvMapping, PlannedInvoice } from "../lib/invoice-csv";
+import { defaultCurrency, defaultLocale, formatDate, money, moneyWithCode } from "../lib/format";
 import { markInvoicePaid, recordBulkPayment } from "../lib/mark-paid";
 import {
   invoiceMoreActions,
@@ -529,6 +541,7 @@ export function InvoicesPage() {
       }
     }, "Couldn't duplicate the invoice");
 
+  const canCreateInvoice = useCanRequest()("POST", "/api/resources/invoices");
   const shareRowLink = async (inv: InvoiceRow) => {
     try {
       const link = await fetchShareLink("invoices", inv.sourceId);
@@ -570,6 +583,8 @@ export function InvoicesPage() {
     {
       label: "Share via Link",
       icon: <Link2 size={14} />,
+      // Others get no client link (mayHoldClientLink on the server).
+      isVisible: () => canCreateInvoice,
       onClick: (inv) => void shareRowLink(inv),
     },
   ];
@@ -703,7 +718,10 @@ export function InvoicesPage() {
       onClick: async (selectedRows, clearSelection) => {
         const due = selectedRows.filter(canSendReminder);
         if (due.length === 0) {
-          toast("Reminders only go out for sent invoices with something outstanding", "default");
+          toast(
+            "Reminders only go out for sent invoices with a balance and no payment in progress.",
+            "default",
+          );
           return;
         }
         if (!window.confirm(`Email a payment reminder for ${due.length} invoice(s)?`)) return;
@@ -715,7 +733,7 @@ export function InvoicesPage() {
           }
           const skipped = selectedRows.length - due.length;
           toast(
-            `Sent ${done} reminder(s)${skipped ? `; skipped ${skipped} draft or paid invoice(s)` : ""}`,
+            `Sent ${done} reminder(s)${skipped ? `. Skipped ${skipped} invoice(s).` : ""}`,
             "success",
           );
           clearSelection();
@@ -1636,200 +1654,228 @@ export function InvoicesPage() {
       )}
 
       {/* CSV Import Modal */}
-      {showImportModal && (
-        <ImportInvoicesCsvModal
-          onClose={() => setShowImportModal(false)}
-          onImported={() => {
-            setShowImportModal(false);
-            qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
-            void invalidateFinancialViews(qc);
-          }}
-        />
-      )}
+      {showImportModal && <ImportInvoicesCsvModal onClose={() => setShowImportModal(false)} />}
     </>
   );
 }
 
-type CsvImportRow = {
-  line: number;
-  clientName: string;
-  client?: ClientRow;
-  description: string;
-  amount: number;
-  currency: string;
-  dueDate: string;
-  problem?: string;
+const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+
+type InvoiceImportResult = {
+  sent: number;
+  drafts: number;
+  clients: number;
+  existed: string[];
+  /** Ready ones not reached because the import was stopped. */
+  left: number;
+  /** "Line 3 (INV-7): …" for each that wasn't imported. */
+  notImported: string[];
+  /** Imported although they differ from the file. */
+  differing: string[];
 };
 
-const CSV_COLUMNS: Array<{
-  key: "client" | "description" | "amount" | "currency" | "dueDate";
-  label: string;
-  aliases: string[];
-}> = [
-  {
-    key: "client",
-    label: "Client",
-    aliases: ["client", "client name", "organization", "company", "customer"],
-  },
-  {
-    key: "description",
-    label: "Description",
-    aliases: ["description", "item", "line", "details", "memo"],
-  },
-  { key: "amount", label: "Amount", aliases: ["amount", "total", "price", "unit cost"] },
-  { key: "currency", label: "Currency", aliases: ["currency", "currency code", "cur"] },
-  { key: "dueDate", label: "Due date", aliases: ["duedate", "due date", "due", "due_date"] },
-];
-
-function guessColumn(headers: string[], aliases: string[]): string {
-  const norm = (v: string) => v.trim().toLowerCase().replaceAll(/[_-]+/g, " ");
-  return headers.find((h) => aliases.includes(norm(h))) ?? "";
+function invoiceCsvInput(csvText: string) {
+  const { rows, lines } = parseCsvRecords(csvText);
+  return { csvText, rows, lines, headers: Object.keys(rows[0] ?? {}) };
 }
 
-function ImportInvoicesCsvModal({
-  onClose,
-  onImported,
-}: {
-  onClose: () => void;
-  onImported: () => void;
-}) {
-  const createInvoice = useCreateResource<InvoiceRow>("invoices");
+function ImportInvoicesCsvModal({ onClose }: { onClose: () => void }) {
+  const qc = useQueryClient();
   const toast = useToast();
-  const [csvText, setCsvText] = useState("");
-  const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [{ csvText, rows, lines, headers }, setCsv] = useState(() => invoiceCsvInput(""));
+  const [chosen, setChosen] = useState<Partial<InvoiceCsvMapping>>({});
+  const [chosenOrder, setChosenOrder] = useState<DateOrder | "">("");
+  const [status, setStatus] = useState<"sent" | "draft">("sent");
+  const [withDiffering, setWithDiffering] = useState(false);
+  const changeCsv = (text: string) => {
+    let next;
+    try {
+      next = invoiceCsvInput(text);
+    } catch (err) {
+      toast(errorMessage(err), "error");
+      next = invoiceCsvInput("");
+    }
+    if (JSON.stringify(next.headers) !== JSON.stringify(headers)) setChosen({});
+    setChosenOrder("");
+    setWithDiffering(false);
+    setCsv(next);
+  };
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
-  const [result, setResult] = useState<{ imported: number; failed: string[] } | null>(null);
-
-  const parsed = useMemo(() => parseCsv(csvText), [csvText]);
-  const headers = useMemo(() => (parsed[0] ? Object.keys(parsed[0]) : []), [parsed]);
-  const columnFor = (key: string) =>
-    mapping[key] ?? guessColumn(headers, CSV_COLUMNS.find((c) => c.key === key)?.aliases ?? []);
-  // Only the clients the file names, matched on the server (#492).
-  const clientColumn = columnFor("client");
-  const namedClients = useClientsNamed(
-    useMemo(
-      () => (clientColumn ? parsed.map((r) => r[clientColumn] ?? "") : []),
-      [parsed, clientColumn],
-    ),
+  const [result, setResult] = useState<InvoiceImportResult | null>(null);
+  // Stop, or leaving the page: the invoice being saved is finished, and no other is started.
+  const stopped = useRef(false);
+  useEffect(
+    () => () => {
+      stopped.current = true;
+    },
+    [],
   );
-  const clients = useMemo(() => namedClients.data ?? [], [namedClients.data]);
 
-  const rows: CsvImportRow[] = useMemo(() => {
-    const lc = (v: string) => v.trim().toLowerCase();
-    return parsed.map((r, i) => {
-      const get = (key: string) => {
-        const col = columnFor(key);
-        return col ? (r[col] ?? "").trim() : "";
-      };
-      const clientName = get("client");
-      const rawAmount = get("amount")
-        .replaceAll(/[^\d.,-]/g, "")
-        .replaceAll(/,(?=\d{3}(\D|$))/g, "");
-      const parsedAmount = Number(rawAmount.replace(",", "."));
-      const currency = (get("currency") || defaultCurrency()).toUpperCase();
-      // Rounded to what the currency keeps (whole yen, KWD fils), as the expense import does: the
-      // server refuses a rate with more decimals than a typed one may have (#717).
-      let amount = parsedAmount;
-      if (Number.isFinite(parsedAmount) && /^[A-Z]{3}$/.test(currency)) {
-        try {
-          amount = Number(
-            formatCurrencyMinor(
-              roundMinorToCurrency(currencyMinor(parsedAmount, currency), currency),
-              currency,
-            ),
-          );
-        } catch {
-          amount = parsedAmount;
-        }
-      }
-      const dueDate = get("dueDate");
-      const matches = clientName
-        ? clients.filter(
-            (c) =>
-              lc(c.organization ?? "") === lc(clientName) ||
-              lc(`${c.firstName ?? ""} ${c.lastName ?? ""}`) === lc(clientName) ||
-              (c.email ? lc(c.email) === lc(clientName) : false),
-          )
-        : [];
-      let problem: string | undefined;
-      if (!clientName) problem = "Missing client";
-      else if (matches.length === 0)
-        problem = `No client named "${clientName}". Create the client first.`;
-      else if (matches.length > 1) problem = `More than one client matches "${clientName}"`;
-      else if (!rawAmount || !Number.isFinite(amount) || amount <= 0)
-        problem = `Invalid amount "${get("amount")}"`;
-      else if (!/^[A-Z]{3}$/.test(currency)) problem = `Invalid currency "${currency}"`;
-      else if (
-        dueDate &&
-        (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || Number.isNaN(Date.parse(dueDate)))
-      )
-        problem = `Due date "${dueDate}" must be YYYY-MM-DD`;
-      return {
-        line: i + 2,
-        clientName,
-        client: matches.length === 1 ? matches[0] : undefined,
-        description: get("description"),
-        amount,
-        currency,
-        dueDate,
-        problem,
-      };
-    });
-  }, [parsed, clients, mapping, headers]);
+  const mapping = useMemo(() => ({ ...guessInvoiceColumns(rows), ...chosen }), [rows, chosen]);
+  const fileOrder = useMemo(() => invoiceDateOrder(rows, mapping), [rows, mapping]);
+  const dateOrder = fileOrder === "ask" ? chosenOrder || null : fileOrder;
 
-  const validRows = rows.filter((r) => !r.problem);
-  const invalidRows = rows.filter((r) => r.problem);
-  const missingRequired = CSV_COLUMNS.filter(
-    (c) => c.key === "client" || c.key === "amount",
-  ).filter((c) => !columnFor(c.key));
+  // Only the clients and invoice numbers the file names, matched on the server (#492).
+  const names = useMemo(
+    () =>
+      rows.flatMap((r) =>
+        [r[mapping.client], ...(r[mapping.email] ?? "").split(/[;,\s]+/)].filter((v): v is string =>
+          Boolean(v),
+        ),
+      ),
+    [rows, mapping],
+  );
+  const namedClients = useClientsNamed(names, { includeArchived: true });
+  const numbers = useMemo(
+    () => Array.from(new Set(rows.map((r) => r[mapping.number] ?? "").filter(Boolean))),
+    [rows, mapping],
+  );
+  const usedNumbers = useQuery({
+    // Under ["resources", "invoices"], so importing refreshes it.
+    queryKey: ["resources", "invoices", "used-numbers", numbers],
+    enabled: numbers.length > 0,
+    staleTime: 0,
+    queryFn: async () =>
+      (await fetchInvoicesByNumbers(numbers, { anyStatus: true })).map((i) =>
+        (i.invoiceNumber ?? "").trim(),
+      ),
+  });
+  const lockDate = useSettingsSection<{ financialLockDate?: string | null }>("accounting").data
+    ?.financialLockDate;
+  // Nothing is imported before both answers are in: a client that wasn't found would be made twice.
+  const lookupError =
+    (names.length > 0 && namedClients.error) || (numbers.length > 0 && usedNumbers.error);
+  const lookedUp =
+    (names.length === 0 || (namedClients.isSuccess && !namedClients.isFetching)) &&
+    (numbers.length === 0 || (usedNumbers.isSuccess && !usedNumbers.isFetching));
+
+  const plan = useMemo(
+    () =>
+      planInvoiceImport(rows, {
+        lines,
+        mapping,
+        dateOrder,
+        defaultCurrency: defaultCurrency(),
+        locale: defaultLocale(),
+        clients: namedClients.data ?? [],
+        usedNumbers: new Set(usedNumbers.data),
+        lockDate,
+        formatDate,
+      }),
+    [rows, lines, mapping, dateOrder, namedClients.data, usedNumbers.data, lockDate],
+  );
+  const clientNames = useMemo(() => clientNameMap(namedClients.data), [namedClients.data]);
+
+  const existing = plan.filter((i) => i.exists);
+  const refused = plan.filter((i) => !i.exists && i.problem);
+  const differing = plan.filter((i) => !i.exists && !i.problem && i.differs);
+  const matching = plan.filter((i) => !i.exists && !i.problem && !i.differs);
+  // Every difference needs review before the checkbox can authorize the whole group.
+  const previewLimit = Math.max(200, refused.length + differing.length);
+  const ready = withDiffering ? [...matching, ...differing] : matching;
+  const leftOut = withDiffering ? refused : [...refused, ...differing];
+  const newClients = Array.from(
+    new Map(
+      ready.filter((i) => !i.client).map((i) => [newClientKey(i), i.clientName || i.email]),
+    ).values(),
+  );
+  const missingRequired = [
+    ...(mapping.client || mapping.email ? [] : ["client"]),
+    ...(mapping.amount || mapping.rate ? [] : ["amount or rate"]),
+  ];
+  const canImport =
+    lookedUp &&
+    ready.length > 0 &&
+    missingRequired.length === 0 &&
+    !(fileOrder === "ask" && !chosenOrder);
+
+  const named = (i: PlannedInvoice) => `Line ${i.line}${i.number ? ` (${i.number})` : ""}`;
 
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (namedClients.isFetching || validRows.length === 0 || missingRequired.length > 0) return;
+    if (!canImport || progress) return;
     if (
-      invalidRows.length > 0 &&
+      leftOut.length > 0 &&
       !window.confirm(
-        `${invalidRows.length} row(s) have problems and will be skipped. Import the other ${validRows.length}?`,
+        `${plural(leftOut.length, "invoice")} won't be imported. Import the other ${ready.length}?`,
       )
     )
       return;
-    setProgress({ done: 0, total: validRows.length });
-    const failed: string[] = [];
-    let imported = 0;
-    for (const row of validRows) {
+    stopped.current = false;
+    // Oldest first, then the rows without a number, which take the next free one: before the others,
+    // they could take a number that the file uses further down.
+    const queue = [...ready].sort(
+      (a, b) =>
+        Number(!a.number) - Number(!b.number) ||
+        (a.number ? a.issueDate.localeCompare(b.issueDate) : 0) ||
+        a.line - b.line,
+    );
+    const failed: Array<{ line: number; text: string }> = leftOut.map((i) => ({
+      line: i.line,
+      text: `${named(i)}: ${i.problem ?? i.differs}`,
+    }));
+    const made = new Map<string, string>();
+    const imported: PlannedInvoice[] = [];
+    let tried = 0;
+    setProgress({ done: 0, total: queue.length });
+    for (const inv of queue) {
+      if (stopped.current) break;
+      tried++;
       try {
-        await createInvoice.mutateAsync({
-          clientSourceId: row.client!.sourceId,
-          currencyCode: row.currency,
-          ...(row.dueDate ? { dueDate: row.dueDate } : {}),
-          status: "draft",
-          description: row.description,
-          lines: [
-            { name: row.description || "Services", description: "", qty: 1, unitCost: row.amount },
-          ],
-        });
-        imported++;
+        const key = newClientKey(inv);
+        let clientId = inv.client?.sourceId ?? made.get(key);
+        if (!clientId) {
+          clientId = (
+            await apiSend<{ data: ClientRow }>("/api/resources/clients", "POST", newClientBody(inv))
+          ).data.sourceId;
+          made.set(key, clientId);
+        }
+        await apiSend(
+          "/api/resources/invoices",
+          "POST",
+          importedInvoiceBody(inv, clientId, status),
+        );
+        imported.push(inv);
       } catch (err) {
-        failed.push(`Line ${row.line}: ${err instanceof Error ? err.message : String(err)}`);
+        failed.push({
+          line: inv.line,
+          text: `${named(inv)}: ${err instanceof Error ? err.message : String(err)}`,
+        });
       }
-      setProgress({ done: imported + failed.length, total: validRows.length });
+      setProgress({ done: tried, total: queue.length });
     }
+    // Once at the end: refreshing every list after each invoice would slow a long import down.
+    if (made.size > 0) invalidateResource(qc, "clients");
+    if (imported.length > 0) invalidateResource(qc, "invoices");
+    const sent = status === "sent" ? imported.filter((i) => i.number).length : 0;
     setProgress(null);
     setResult({
-      imported,
-      failed: [...failed, ...invalidRows.map((r) => `Line ${r.line}: skipped (${r.problem})`)],
+      sent,
+      drafts: imported.length - sent,
+      clients: made.size,
+      existed: existing.map(named),
+      left: queue.length - tried,
+      notImported: failed.sort((a, b) => a.line - b.line).map((f) => f.text),
+      differing: imported.filter((i) => i.differs).map((i) => `${named(i)}: ${i.differs}`),
     });
-    if (imported > 0) {
-      toast(`Imported ${imported} invoice(s) as drafts`, "success");
-      onImported();
-    }
+    if (imported.length > 0) toast(`Imported ${plural(imported.length, "invoice")}`, "success");
   };
 
   const importing = progress !== null;
+  const listStyle = {
+    fontSize: 12.5,
+    margin: "8px 0 0",
+    paddingLeft: 18,
+    maxHeight: 200,
+    overflow: "auto",
+  };
 
   return (
     <ModalBackdrop className="modal-backdrop" onClose={importing ? undefined : onClose}>
-      <DialogBox onClose={importing ? () => {} : onClose} style={{ maxWidth: 760 }}>
+      <DialogBox
+        onClose={importing ? () => {} : onClose}
+        style={{ width: "min(860px, calc(100vw - 32px))" }}
+      >
         <div className="modal-head">
           <h3>Import Invoices from CSV</h3>
           <button
@@ -1845,28 +1891,67 @@ function ImportInvoicesCsvModal({
         {result ? (
           <>
             <div className="modal-body">
-              <p>
-                Imported <strong>{result.imported}</strong> invoice(s) as drafts.
-                {result.failed.length > 0
-                  ? ` ${result.failed.length} row(s) were not imported:`
-                  : ""}
-              </p>
-              {result.failed.length > 0 ? (
-                <ul
-                  role="alert"
-                  style={{
-                    color: "var(--danger-text)",
-                    fontSize: 12.5,
-                    margin: "8px 0 0",
-                    paddingLeft: 18,
-                    maxHeight: 200,
-                    overflow: "auto",
-                  }}
-                >
-                  {result.failed.map((r, i) => (
-                    <li key={i}>{r}</li>
-                  ))}
-                </ul>
+              <div>
+                <p style={{ margin: 0 }}>
+                  Imported{" "}
+                  <strong>
+                    {[
+                      ...(result.sent > 0 || result.drafts === 0
+                        ? [plural(result.sent, "sent invoice")]
+                        : []),
+                      ...(result.drafts > 0 ? [plural(result.drafts, "draft")] : []),
+                    ].join(" and ")}
+                  </strong>
+                  {result.clients > 0 ? ` and added ${plural(result.clients, "client")}` : ""}.
+                  {result.existed.length > 0
+                    ? ` Skipped ${plural(result.existed.length, "invoice")} already in BosBooks.`
+                    : ""}
+                </p>
+                {result.existed.length > 0 ? (
+                  <ul style={listStyle}>
+                    {result.existed.map((r) => (
+                      <li key={r}>{r}</li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+              {result.left > 0 ? (
+                <p style={{ margin: 0 }}>
+                  Stopped with {plural(result.left, "invoice")} to go. Import the same file again to
+                  add the rest: numbers already imported are skipped.
+                </p>
+              ) : null}
+              {result.sent > 0 ? (
+                <p style={{ margin: 0 }}>
+                  They show as unpaid. To record what was paid, go to{" "}
+                  <Link to="/payments">Payments</Link> → More Actions → Import Payments (CSV), which
+                  finds each invoice by its number.
+                </p>
+              ) : null}
+              {result.differing.length > 0 ? (
+                <div>
+                  <p style={{ margin: 0 }}>
+                    Check {plural(result.differing.length, "imported invoice")} that{" "}
+                    {result.differing.length === 1 ? "differs" : "differ"} from the file:
+                  </p>
+                  <ul style={listStyle}>
+                    {result.differing.map((r) => (
+                      <li key={r}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+              {result.notImported.length > 0 ? (
+                <div role="alert">
+                  <p style={{ margin: 0 }}>
+                    {plural(result.notImported.length, "invoice")} not imported:
+                  </p>
+                  <ul style={{ ...listStyle, color: "var(--danger-text)" }}>
+                    {result.notImported.map((r) => (
+                      <li key={r}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
               ) : null}
             </div>
             <div className="modal-foot">
@@ -1879,8 +1964,13 @@ function ImportInvoicesCsvModal({
           <form onSubmit={handleImport}>
             <div className="modal-body">
               <p className="muted" style={{ margin: 0 }}>
-                Upload a <code>.csv</code> file or paste rows. The first line must be a header row.
-                Each row becomes a draft invoice for an existing client.
+                Upload a <code>.csv</code> file, such as{" "}
+                <a href={OTHER_APPS_GUIDE_URL} target="_blank" rel="noreferrer">
+                  an export from another invoicing app
+                </a>
+                , or paste rows. The first line must be a header row. Rows with the same invoice
+                number become one invoice; a row without a number becomes a draft. Nobody is
+                emailed.
               </p>
               <div className="field" style={{ marginBottom: 12 }}>
                 <label htmlFor="invoice-import-file" id="invoice-import-file-label">
@@ -1893,10 +1983,7 @@ function ImportInvoicesCsvModal({
                   onFile={(file) => {
                     if (!file) return;
                     readFileText(file)
-                      .then((text) => {
-                        setMapping({});
-                        setCsvText(text);
-                      })
+                      .then(changeCsv)
                       .catch(() => toast("Couldn't read that file", "error"));
                   }}
                 />
@@ -1909,24 +1996,24 @@ function ImportInvoicesCsvModal({
                   rows={4}
                   value={csvText}
                   placeholder={
-                    "client,description,amount,currency,dueDate\nAcme Inc.,Consulting services,1200.00,USD,2026-01-31"
+                    "invoice number,issue date,due date,client,description,quantity,rate,currency\nINV-001,2026-01-01,2026-01-31,Acme Inc.,Consulting services,8,150.00,USD"
                   }
-                  onChange={(e) => setCsvText(e.target.value)}
+                  onChange={(e) => changeCsv(e.target.value)}
                   style={{ fontFamily: "var(--mono)", fontSize: 12 }}
                 />
               </div>
 
-              {headers.length > 0 ? (
+              {headers.length > 0 && rows.length > 0 ? (
                 <>
                   <div
                     style={{
                       display: "grid",
-                      gridTemplateColumns: "repeat(5, 1fr)",
+                      gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))",
                       gap: 8,
                       margin: "12px 0",
                     }}
                   >
-                    {CSV_COLUMNS.map((c) => (
+                    {INVOICE_CSV_COLUMNS.map((c) => (
                       <div className="field" key={c.key}>
                         <label htmlFor={`invoice-import-${c.key}`}>
                           {c.label}
@@ -1935,8 +2022,11 @@ function ImportInvoicesCsvModal({
                         <select
                           id={`invoice-import-${c.key}`}
                           className="select"
-                          value={columnFor(c.key)}
-                          onChange={(e) => setMapping((m) => ({ ...m, [c.key]: e.target.value }))}
+                          value={mapping[c.key]}
+                          onChange={(e) => {
+                            setWithDiffering(false);
+                            setChosen((m) => ({ ...m, [c.key]: e.target.value }));
+                          }}
                         >
                           <option value="">— None —</option>
                           {headers.map((h) => (
@@ -1947,53 +2037,161 @@ function ImportInvoicesCsvModal({
                         </select>
                       </div>
                     ))}
+                    {fileOrder === "ask" ? (
+                      <div className="field">
+                        <label htmlFor="invoice-import-dates">Dates are written *</label>
+                        <select
+                          id="invoice-import-dates"
+                          className="select"
+                          value={chosenOrder}
+                          onChange={(e) => setChosenOrder(e.target.value as DateOrder | "")}
+                        >
+                          <option value="">— Choose —</option>
+                          <option value="day">Day first (31/01/2026)</option>
+                          <option value="month">Month first (01/31/2026)</option>
+                        </select>
+                      </div>
+                    ) : null}
+                    {numbers.length > 0 ? (
+                      <div className="field">
+                        <label htmlFor="invoice-import-status">Import as</label>
+                        <select
+                          id="invoice-import-status"
+                          className="select"
+                          value={status}
+                          onChange={(e) => setStatus(e.target.value as "sent" | "draft")}
+                        >
+                          <option value="sent">Sent</option>
+                          <option value="draft">Draft</option>
+                        </select>
+                      </div>
+                    ) : null}
                   </div>
                   {missingRequired.length > 0 ? (
                     <p role="alert" style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
-                      Choose which column holds the{" "}
-                      {missingRequired.map((c) => c.label.toLowerCase()).join(" and ")}.
+                      Choose which column holds the {missingRequired.join(" and the ")}.
                     </p>
-                  ) : (
-                    <div className="table-wrap" style={{ maxHeight: 240, overflow: "auto" }}>
-                      <table className="tbl">
-                        <thead>
-                          <tr>
-                            <th>Line</th>
-                            <th>Client</th>
-                            <th>Description</th>
-                            <th className="num">Amount</th>
-                            <th>Due</th>
-                            <th>Status</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {rows.map((r) => (
-                            <tr key={r.line} style={{ cursor: "default" }}>
-                              <td>{r.line}</td>
-                              <td>{r.clientName || "—"}</td>
-                              <td>{r.description || "—"}</td>
-                              <td className="num">
-                                {Number.isFinite(r.amount) && r.amount > 0
-                                  ? money(
-                                      r.amount,
-                                      /^[A-Z]{3}$/.test(r.currency) ? r.currency : undefined,
-                                    )
-                                  : "—"}
-                              </td>
-                              <td>{r.dueDate || "—"}</td>
-                              <td
-                                style={{
-                                  color: r.problem ? "var(--danger)" : "var(--success)",
-                                  fontSize: 12,
-                                }}
-                              >
-                                {r.problem ?? "Ready"}
-                              </td>
+                  ) : lookupError ? (
+                    <p role="alert" style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
+                      Couldn't look up your clients and invoices: {errorMessage(lookupError)}
+                    </p>
+                  ) : fileOrder === "ask" && !chosenOrder ? (
+                    <p role="alert" style={{ color: "var(--danger-text)", fontSize: 12.5 }}>
+                      The dates in this file could be day/month or month/day. Choose how they are
+                      written.
+                    </p>
+                  ) : lookedUp ? (
+                    <>
+                      <p style={{ margin: 0 }}>
+                        <strong>{matching.length} ready</strong>
+                        {existing.length > 0 ? `, ${existing.length} already in BosBooks` : ""}
+                        {differing.length > 0
+                          ? `, ${differing.length} ${differing.length === 1 ? "differs" : "differ"} from the file`
+                          : ""}
+                        {refused.length > 0 ? `, ${refused.length} can't be imported` : ""}.
+                        {ready.some((i) => i.number)
+                          ? " New invoices will continue from the imported numbers."
+                          : ""}
+                      </p>
+                      {newClients.length > 0 ? (
+                        <p style={{ margin: 0, maxHeight: 80, overflow: "auto" }}>
+                          {plural(newClients.length, "new client")} will be added:{" "}
+                          {newClients.join(", ")}.
+                        </p>
+                      ) : null}
+                      {differing.length > 0 ? (
+                        <label
+                          style={{
+                            display: "flex",
+                            gap: 8,
+                            alignItems: "flex-start",
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={withDiffering}
+                            disabled={importing}
+                            onChange={(e) => setWithDiffering(e.target.checked)}
+                          />
+                          Also import {plural(differing.length, "invoice")} that{" "}
+                          {differing.length === 1 ? "differs" : "differ"} from the file
+                        </label>
+                      ) : null}
+                      <div className="table-wrap" style={{ maxHeight: 300, overflow: "auto" }}>
+                        <table className="tbl">
+                          <thead>
+                            <tr>
+                              <th>Line</th>
+                              <th>Invoice</th>
+                              <th>Client</th>
+                              <th>Issued</th>
+                              <th>Due</th>
+                              <th className="num">Lines</th>
+                              <th className="num">Total</th>
+                              <th>Status</th>
                             </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                          </thead>
+                          <tbody>
+                            {[...refused, ...differing, ...matching, ...existing]
+                              .slice(0, previewLimit)
+                              .map((i) => {
+                                const clientName =
+                                  (i.client && clientNames.get(i.client.sourceId)) ||
+                                  i.clientName ||
+                                  i.email ||
+                                  "—";
+                                const total = i.total ? money(i.total, i.currency) : "—";
+                                const statusText = i.exists
+                                  ? "Already in BosBooks"
+                                  : (i.problem ?? i.differs ?? "Ready");
+                                const statusStyle = {
+                                  color: i.exists
+                                    ? "var(--text-muted)"
+                                    : i.problem || i.differs
+                                      ? "var(--danger-text)"
+                                      : "var(--success)",
+                                  fontSize: 12,
+                                };
+                                return (
+                                  <tr key={i.line} style={{ cursor: "default" }}>
+                                    <td>{i.line}</td>
+                                    <td>
+                                      {i.number || "—"}
+                                      <NarrowRowSummary>
+                                        {/* What the window has left beside the Line column. */}
+                                        <span style={{ width: "calc(100vw - 170px)" }}>
+                                          {clientName}
+                                        </span>
+                                        <span>{total}</span>
+                                        <span style={{ ...statusStyle, fontWeight: 400 }}>
+                                          {statusText}
+                                        </span>
+                                      </NarrowRowSummary>
+                                    </td>
+                                    <td>{clientName}</td>
+                                    <td style={{ whiteSpace: "nowrap" }}>
+                                      {i.issueDate ? formatDate(i.issueDate) : "—"}
+                                    </td>
+                                    <td style={{ whiteSpace: "nowrap" }}>
+                                      {i.dueDate ? formatDate(i.dueDate) : "—"}
+                                    </td>
+                                    <td className="num">{i.lines.length}</td>
+                                    <td className="num">{total}</td>
+                                    <td style={{ ...statusStyle, minWidth: 160 }}>{statusText}</td>
+                                  </tr>
+                                );
+                              })}
+                          </tbody>
+                        </table>
+                      </div>
+                      {plan.length > previewLimit ? (
+                        <p className="muted" style={{ margin: 0 }}>
+                          …and {plan.length - previewLimit} more.
+                        </p>
+                      ) : null}
+                    </>
+                  ) : (
+                    <Loading />
                   )}
                 </>
               ) : csvText.trim() ? (
@@ -2004,22 +2202,23 @@ function ImportInvoicesCsvModal({
               ) : null}
             </div>
             <div className="modal-foot">
-              <button type="button" className="btn" onClick={onClose} disabled={importing}>
-                Cancel
-              </button>
               <button
-                type="submit"
-                className="btn primary"
-                disabled={
-                  importing ||
-                  namedClients.isFetching ||
-                  validRows.length === 0 ||
-                  missingRequired.length > 0
+                type="button"
+                className="btn"
+                onClick={
+                  importing
+                    ? () => {
+                        stopped.current = true;
+                      }
+                    : onClose
                 }
               >
+                {importing ? "Stop" : "Cancel"}
+              </button>
+              <button type="submit" className="btn primary" disabled={importing || !canImport}>
                 {progress
                   ? `Importing ${progress.done} of ${progress.total}…`
-                  : `Import ${validRows.length} invoice${validRows.length === 1 ? "" : "s"}`}
+                  : `Import ${plural(ready.length, "invoice")}`}
               </button>
             </div>
           </form>
@@ -2173,6 +2372,7 @@ export function InvoiceDetailPage() {
   const daysOverdue = st === "Overdue" ? daysPastDue(inv.dueDate || inv.createDate, today) : 0;
   // Deleted (visibilityState 1): shown read-only with Restore, as FreshBooks does.
   const isDeleted = Number(inv.visibilityState ?? 0) === 1;
+  const clearing = Boolean(inv.paymentPending) && st !== "Paid";
   const bannerLabel = isDeleted
     ? "Deleted"
     : st === "Paid"
@@ -2188,21 +2388,23 @@ export function InvoiceDetailPage() {
               : "Sent";
   const bannerMessage = isDeleted
     ? "This invoice has been deleted. It isn't in your lists or reports until you restore it."
-    : st === "Overdue" && daysOverdue > 0
-      ? `This invoice is overdue by ${daysOverdue} ${daysOverdue === 1 ? "day" : "days"}.`
-      : rawDisp === "viewed"
-        ? raw.last_viewed_at || raw.viewedAt || raw.viewed_at
-          ? `Viewed by client on ${historyDate(String(raw.last_viewed_at ?? raw.viewedAt ?? raw.viewed_at), timezone)}.`
-          : "Viewed by client."
-        : st === "Paid"
-          ? "This invoice has been paid in full."
-          : st === "Partially Paid"
-            ? "This invoice has been partially paid."
-            : st === "Deposit Paid"
-              ? "The deposit on this invoice has been paid."
-              : st === "Draft"
-                ? "This invoice is currently in draft."
-                : "This invoice has been sent.";
+    : clearing
+      ? "A payment is being processed. Reminders and late fees are paused."
+      : st === "Overdue" && daysOverdue > 0
+        ? `This invoice is overdue by ${daysOverdue} ${daysOverdue === 1 ? "day" : "days"}.`
+        : rawDisp === "viewed"
+          ? raw.last_viewed_at || raw.viewedAt || raw.viewed_at
+            ? `Viewed by client on ${historyDate(String(raw.last_viewed_at ?? raw.viewedAt ?? raw.viewed_at), timezone)}.`
+            : "Viewed by client."
+          : st === "Paid"
+            ? "This invoice has been paid in full."
+            : st === "Partially Paid"
+              ? "This invoice has been partially paid."
+              : st === "Deposit Paid"
+                ? "The deposit on this invoice has been paid."
+                : st === "Draft"
+                  ? "This invoice is currently in draft."
+                  : "This invoice has been sent.";
 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["resource", "invoices", invoiceId] });
@@ -2318,6 +2520,14 @@ export function InvoiceDetailPage() {
   };
 
   const openClientPortal = async () => {
+    // Read-only Invoices access gets no client link (mayHoldClientLink on the server), but a preview
+    // of the client's page. A new tab doesn't inherit this one's business, so the address names it.
+    if (!canCreateInvoice) {
+      const business = tabBusiness();
+      const url = `/invoices/${encodeURIComponent(inv.sourceId)}/client-view`;
+      window.open(business ? `${url}?business=${business}` : url, "_blank", "noopener");
+      return;
+    }
     try {
       window.open(await fetchShareLink("invoices", inv.sourceId), "_blank", "noopener");
     } catch (err) {
@@ -2344,13 +2554,14 @@ export function InvoiceDetailPage() {
   // then counts the invoice as settled.
   const markBadDebt = () => {
     const badDebt = badDebtLines(paperLines, {
+      currency,
       discountPercent: amt(raw.discountPercent ?? raw.discount_value ?? 0),
       discountAmount: Math.abs(amt(inv.discountTotal ?? 0)),
       paid: amountPaid,
     });
     if (!badDebt) {
       toast(
-        "This invoice is partly paid and has lines taxed differently, or a fixed discount. Edit it and add negative Bad Debt lines instead.",
+        "We couldn't write off the exact balance automatically. Edit the invoice and add negative Bad Debt lines by hand.",
         "default",
       );
       return;
@@ -2360,7 +2571,7 @@ export function InvoiceDetailPage() {
       !window.confirm(
         badDebt.length === 1
           ? `Write off ${amount} as bad debt? A "Bad Debt" line of ${amount} is added, and the invoice is settled.`
-          : `Write off ${amount} as bad debt? A "Bad Debt" line is added for each tax on the invoice, so no tax is left charged, and the invoice is settled.`,
+          : `Write off ${amount} as bad debt? ${badDebt.length} "Bad Debt" lines are added, so no tax is left charged, and the invoice is settled.`,
       )
     )
       return;
@@ -2547,639 +2758,657 @@ export function InvoiceDetailPage() {
   };
 
   return (
-    <div className="doc-view" style={{ maxWidth: 960, margin: "0 auto" }}>
-      {/* Back Link */}
-      <div style={{ marginBottom: 8 }}>
-        <button
-          type="button"
-          className="back-link"
-          onClick={() => navigate({ to: "/invoices" })}
-          style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)" }}
+    <div className="doc-view">
+      <div className="doc-main">
+        {/* Back Link */}
+        <div style={{ marginBottom: 8 }}>
+          <button
+            type="button"
+            className="back-link"
+            onClick={() => navigate({ to: "/invoices" })}
+            style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)" }}
+          >
+            <ArrowLeft size={15} /> Invoices
+          </button>
+        </div>
+
+        {/* Top Action Header */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            marginBottom: 18,
+            flexWrap: "wrap",
+            gap: 12,
+          }}
         >
-          <ArrowLeft size={15} /> Invoices
-        </button>
-      </div>
+          <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700, color: "var(--text)" }}>
+            Invoice {inv.invoiceNumber ?? inv.sourceId}
+          </h1>
 
-      {/* Top Action Header */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          marginBottom: 18,
-          flexWrap: "wrap",
-          gap: 12,
-        }}
-      >
-        <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700, color: "var(--text)" }}>
-          Invoice {inv.invoiceNumber ?? inv.sourceId}
-        </h1>
-
-        {isDeleted ? (
-          <div
-            className="actions"
-            style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
-          >
-            <Dropdown label="More Actions">
-              <button onClick={duplicate}>
-                <Copy size={15} /> Duplicate
-              </button>
-              <button onClick={() => window.print()}>
-                <Printer size={15} /> Print
-              </button>
-              <button onClick={downloadPdf}>
-                <FileDown size={15} /> Download PDF
-              </button>
-            </Dropdown>
-            <button
-              type="button"
-              className="btn primary"
-              style={{ padding: "8px 20px", fontWeight: 600 }}
-              onClick={restore}
+          {isDeleted ? (
+            <div
+              className="actions"
+              style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
             >
-              <RotateCcw size={15} /> Restore
-            </button>
-          </div>
-        ) : (
-          <div
-            className="actions"
-            style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
-          >
-            <Dropdown label="More Actions">
-              {/* FreshBooks' order (#1018): its items, then payments, then Freshbos' own. */}
-              {moreActions.map((item, i) => {
-                switch (item) {
-                  case "separator":
-                    return <div key={`sep-${i}`} className="sep" />;
-                  case "print":
-                    return (
-                      <button key={item} onClick={() => window.print()}>
-                        <Printer size={15} /> Print
-                      </button>
-                    );
-                  case "sendReminder":
-                    return (
-                      <button key={item} onClick={sendReminder}>
-                        <Bell size={15} /> Send Reminder
-                      </button>
-                    );
-                  case "sendByEmail":
-                    return (
-                      <button key={item} onClick={() => setShowEmail(true)}>
-                        <Mail size={15} /> Send by Email
-                      </button>
-                    );
-                  case "markSent":
-                    return (
-                      <button key={item} onClick={() => setStatus("sent", "Marked as sent")}>
-                        <CheckCircle size={15} /> Mark as Sent
-                      </button>
-                    );
-                  case "downloadPdf":
-                    return (
-                      <button key={item} onClick={downloadPdf}>
-                        <FileDown size={15} /> Download PDF
-                      </button>
-                    );
-                  case "archive":
-                    return (
-                      <button key={item} onClick={archive}>
-                        <Archive size={15} /> Archive
-                      </button>
-                    );
-                  case "unarchive":
-                    return (
-                      <button key={item} onClick={restore}>
-                        <RotateCcw size={15} /> Unarchive
-                      </button>
-                    );
-                  case "delete":
-                    return (
-                      <button key={item} style={{ color: "var(--red)" }} onClick={remove}>
-                        <Trash2 size={15} /> Delete
-                      </button>
-                    );
-                  case "shareLink":
-                    // Sharing marks a draft sent: an archived invoice refuses it until unarchived.
-                    return (
-                      <button key={item} onClick={shareLink}>
-                        <Link2 size={15} /> Get Share Link
-                      </button>
-                    );
-                  case "addPayment":
-                    return (
-                      <button key={item} onClick={() => setShowPayment(true)}>
-                        <CreditCard size={15} /> Add a Payment
-                      </button>
-                    );
-                  case "markPaid":
-                    return (
-                      <button key={item} onClick={markPaid}>
-                        <CheckCircle size={15} /> Mark as Paid
-                      </button>
-                    );
-                  case "chargeCard":
-                    return (
-                      <ChargeCardMenuItem
-                        key={item}
-                        invoiceSourceId={inv.sourceId}
-                        onOpen={() => setShowChargeCard(true)}
-                      />
-                    );
-                  case "applyCredit":
-                    return (
-                      <button key={item} onClick={() => setShowApplyCredit(true)}>
-                        <DollarSign size={15} /> Apply Credit
-                      </button>
-                    );
-                  case "duplicate":
-                    return (
-                      <button key={item} onClick={duplicate}>
-                        <Copy size={15} /> Duplicate
-                      </button>
-                    );
-                  case "assignProject":
-                    return (
-                      <button key={item} onClick={() => setShowAssign(true)}>
-                        <FolderPlus size={15} /> Assign to Project
-                      </button>
-                    );
-                  case "auditLog":
-                    return (
-                      <button key={item} onClick={viewAuditLog}>
-                        <History size={15} /> View Audit Log
-                      </button>
-                    );
-                  case "makeRecurring":
-                    // FreshBooks' Make Recurring: a recurring template with this invoice's lines and client.
-                    return (
-                      <button
-                        key={item}
-                        onClick={() =>
-                          navigate({
-                            to: "/recurring-templates/new",
-                            search: { fromInvoice: inv.sourceId },
-                          })
-                        }
-                      >
-                        <RefreshCw size={15} /> Make Recurring
-                      </button>
-                    );
-                  case "clientPortal":
-                    return (
-                      <button key={item} onClick={openClientPortal}>
-                        <Link2 size={15} /> Open Client Portal View ↗
-                      </button>
-                    );
-                  case "badDebt":
-                    return (
-                      <button key={item} onClick={markBadDebt}>
-                        <Ban size={15} /> Mark as Bad Debt
-                      </button>
-                    );
-                  default:
-                    return null;
-                }
-              })}
-            </Dropdown>
-
-            {isArchived && !canEditInvoice ? null : isArchived ? (
-              // An archived invoice is read-only (the server refuses edits): unarchive it first.
+              <Dropdown label="More Actions">
+                <button onClick={duplicate}>
+                  <Copy size={15} /> Duplicate
+                </button>
+                <button onClick={() => window.print()}>
+                  <Printer size={15} /> Print
+                </button>
+                <button onClick={downloadPdf}>
+                  <FileDown size={15} /> Download PDF
+                </button>
+              </Dropdown>
               <button
                 type="button"
                 className="btn primary"
                 style={{ padding: "8px 20px", fontWeight: 600 }}
                 onClick={restore}
               >
-                <RotateCcw size={15} /> Unarchive
+                <RotateCcw size={15} /> Restore
               </button>
-            ) : (
-              <>
-                {canEditInvoice && (
-                  <button
-                    type="button"
-                    className="btn primary"
-                    style={{ padding: "8px 20px", fontWeight: 600 }}
-                    onClick={() =>
-                      navigate({
-                        to: "/invoices/$invoiceId/edit",
-                        params: (p) => ({ ...p, invoiceId }),
-                      })
-                    }
-                  >
-                    Edit
-                  </button>
-                )}
-
-                {canSendInvoice && (
-                  <button
-                    type="button"
-                    className="btn"
-                    style={{ padding: "8px 18px", fontWeight: 600 }}
-                    onClick={() => setShowEmail(true)}
-                  >
-                    Send...
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        )}
-      </div>
-
-      {/* Status Pill + Comment Button Row */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          marginBottom: 14,
-        }}
-      >
-        <div className="ui-detail-banner-wrap" style={{ flex: 1, minWidth: 0 }}>
-          {isArchived ? (
-            // Archived: read-only until unarchived; it still counts toward what the client owes.
-            <DocumentStatusBanner
-              status="Archived"
-              message={`This invoice is archived (${bannerLabel.toLowerCase()}). Unarchive it to edit or send it. Payments can still be recorded.`}
-              actionLabel="Unarchive"
-              onAction={restore}
-            />
+            </div>
           ) : (
-            <DocumentStatusBanner status={bannerLabel} message={bannerMessage} />
+            <div
+              className="actions"
+              style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
+            >
+              <Dropdown label="More Actions">
+                {/* FreshBooks' order (#1018): its items, then payments, then BosBooks' own. */}
+                {moreActions.map((item, i) => {
+                  switch (item) {
+                    case "separator":
+                      return <div key={`sep-${i}`} className="sep" />;
+                    case "print":
+                      return (
+                        <button key={item} onClick={() => window.print()}>
+                          <Printer size={15} /> Print
+                        </button>
+                      );
+                    case "sendReminder":
+                      return (
+                        <button key={item} onClick={sendReminder}>
+                          <Bell size={15} /> Send Reminder
+                        </button>
+                      );
+                    case "sendByEmail":
+                      return (
+                        <button key={item} onClick={() => setShowEmail(true)}>
+                          <Mail size={15} /> Send by Email
+                        </button>
+                      );
+                    case "markSent":
+                      return (
+                        <button key={item} onClick={() => setStatus("sent", "Marked as sent")}>
+                          <CheckCircle size={15} /> Mark as Sent
+                        </button>
+                      );
+                    case "downloadPdf":
+                      return (
+                        <button key={item} onClick={downloadPdf}>
+                          <FileDown size={15} /> Download PDF
+                        </button>
+                      );
+                    case "archive":
+                      return (
+                        <button key={item} onClick={archive}>
+                          <Archive size={15} /> Archive
+                        </button>
+                      );
+                    case "unarchive":
+                      return (
+                        <button key={item} onClick={restore}>
+                          <RotateCcw size={15} /> Unarchive
+                        </button>
+                      );
+                    case "delete":
+                      return (
+                        <button key={item} style={{ color: "var(--red)" }} onClick={remove}>
+                          <Trash2 size={15} /> Delete
+                        </button>
+                      );
+                    case "shareLink":
+                      // Sharing marks a draft sent: an archived invoice refuses it until unarchived.
+                      return (
+                        <button key={item} onClick={shareLink}>
+                          <Link2 size={15} /> Get Share Link
+                        </button>
+                      );
+                    case "addPayment":
+                      return (
+                        <button key={item} onClick={() => setShowPayment(true)}>
+                          <CreditCard size={15} /> Add a Payment
+                        </button>
+                      );
+                    case "markPaid":
+                      return (
+                        <button key={item} onClick={markPaid}>
+                          <CheckCircle size={15} /> Mark as Paid
+                        </button>
+                      );
+                    case "chargeCard":
+                      return (
+                        <ChargeCardMenuItem
+                          key={item}
+                          invoiceSourceId={inv.sourceId}
+                          onOpen={() => setShowChargeCard(true)}
+                        />
+                      );
+                    case "applyCredit":
+                      return (
+                        <button key={item} onClick={() => setShowApplyCredit(true)}>
+                          <DollarSign size={15} /> Apply Credit
+                        </button>
+                      );
+                    case "duplicate":
+                      return (
+                        <button key={item} onClick={duplicate}>
+                          <Copy size={15} /> Duplicate
+                        </button>
+                      );
+                    case "assignProject":
+                      return (
+                        <button key={item} onClick={() => setShowAssign(true)}>
+                          <FolderPlus size={15} /> Assign to Project
+                        </button>
+                      );
+                    case "auditLog":
+                      return (
+                        <button key={item} onClick={viewAuditLog}>
+                          <History size={15} /> View Audit Log
+                        </button>
+                      );
+                    case "makeRecurring":
+                      // FreshBooks' Make Recurring: a recurring template with this invoice's lines and client.
+                      return (
+                        <button
+                          key={item}
+                          onClick={() =>
+                            navigate({
+                              to: "/recurring-templates/new",
+                              search: { fromInvoice: inv.sourceId },
+                            })
+                          }
+                        >
+                          <RefreshCw size={15} /> Make Recurring
+                        </button>
+                      );
+                    case "clientPortal":
+                      return (
+                        <button key={item} onClick={openClientPortal}>
+                          <Link2 size={15} /> Open Client Portal View ↗
+                        </button>
+                      );
+                    case "badDebt":
+                      return (
+                        <button key={item} onClick={markBadDebt}>
+                          <Ban size={15} /> Mark as Bad Debt
+                        </button>
+                      );
+                    default:
+                      return null;
+                  }
+                })}
+              </Dropdown>
+
+              {isArchived && !canEditInvoice ? null : isArchived ? (
+                // An archived invoice is read-only (the server refuses edits): unarchive it first.
+                <button
+                  type="button"
+                  className="btn primary"
+                  style={{ padding: "8px 20px", fontWeight: 600 }}
+                  onClick={restore}
+                >
+                  <RotateCcw size={15} /> Unarchive
+                </button>
+              ) : (
+                <>
+                  {canEditInvoice && (
+                    <button
+                      type="button"
+                      className="btn primary"
+                      style={{ padding: "8px 20px", fontWeight: 600 }}
+                      onClick={() =>
+                        navigate({
+                          to: "/invoices/$invoiceId/edit",
+                          params: (p) => ({ ...p, invoiceId }),
+                        })
+                      }
+                    >
+                      Edit
+                    </button>
+                  )}
+
+                  {canSendInvoice && (
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ padding: "8px 18px", fontWeight: 600 }}
+                      onClick={() => setShowEmail(true)}
+                    >
+                      Send...
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           )}
         </div>
-        <button
-          type="button"
-          className="btn"
-          title="Jump to History & Comments"
-          onClick={() => {
-            setHistoryOpen(true);
-            document
-              .getElementById("invoice-history-section")
-              ?.scrollIntoView({ behavior: "smooth" });
-          }}
-          style={{ padding: "7px 11px", flexShrink: 0 }}
-        >
-          <MessageSquare size={16} />
-        </button>
-      </div>
 
-      <AutoPayBar invoiceSourceId={inv.sourceId} />
-      <PayPalHoldBar invoiceSourceId={inv.sourceId} />
-
-      {/* Client Outstanding Invoices Info Alert Banner */}
-      {clientOutstandingInvoices.length > 0 && (
+        {/* Status Pill + Comment Button Row */}
         <div
           style={{
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
             gap: 12,
-            background: "var(--accent-soft)",
-            border: "1px solid var(--accent-border)",
-            borderLeft: "4px solid var(--accent)",
-            borderRadius: 6,
-            padding: "12px 16px",
-            marginBottom: 20,
-            color: "var(--text)",
-            fontSize: 13.5,
+            marginBottom: 14,
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <Info size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
-            <span>
-              <strong>{clientName}</strong> has {clientOutstandingInvoices.length} outstanding{" "}
-              {clientOutstandingInvoices.length === 1 ? "invoice" : "invoices"} totalling{" "}
-              {clientOutstandingByCurrency.map(([code, total], i) => (
-                <span key={code}>
-                  {i > 0 ? " and " : null}
-                  <strong style={{ color: "var(--accent)", textDecoration: "underline" }}>
-                    {moneyCode(total, code)}
-                  </strong>
-                </span>
-              ))}
-            </span>
-          </div>
-          {inv.clientSourceId && (
-            <Link
-              to="/clients/$clientId"
-              params={{ clientId: inv.clientSourceId }}
-              style={{
-                fontSize: 13,
-                fontWeight: 600,
-                color: "var(--accent)",
-                whiteSpace: "nowrap",
-              }}
-            >
-              View Client →
-            </Link>
-          )}
-        </div>
-      )}
-
-      {/* Skeuomorphic White Paper Document Sheet */}
-      <div style={{ marginBottom: 28 }}>
-        <PaperDocumentSheet
-          data={{
-            type: "invoice",
-            documentNumber: inv.invoiceNumber ?? inv.sourceId,
-            status: bannerLabel,
-            issueDate: inv.createDate ?? "",
-            dueDate: inv.dueDate ?? undefined,
-            poNumber: (raw.po_number as string) || (raw.poNumber as string) || undefined,
-            currencyCode: currency,
-            client: paperClient,
-            lines: paperLines,
-            subtotal: stored.subtotal,
-            discountPercent: Number(inv.discountValue ?? raw.discount_value ?? 0) || undefined,
-            discountAmount: stored.discountAmount,
-            taxes: stored.taxes,
-            total: totalAmount,
-            ...invoiceDeposit(raw, totalAmount, amountPaid, currency),
-            paymentSchedule: invoiceScheduleRows({
-              rawJson: raw,
-              lines: paperLines,
-              amount: inv.amount,
-              outstanding: inv.outstanding,
-              today,
-              currency: inv.currencyCode,
-            }),
-            amountPaid,
-            amountDue,
-            terms: (raw.terms as string) || undefined,
-            notes: (raw.notes as string) || undefined,
-            ...documentStyle(raw),
-          }}
-        />
-      </div>
-
-      <LinkedAgreements
-        filter={{ invoiceSourceId: inv.sourceId }}
-        note={(r) =>
-          r.onSignedSendInvoice && r.status === "completed"
-            ? "this invoice was sent when it was signed"
-            : r.onSignedSendInvoice
-              ? "this invoice is sent when it's signed"
-              : null
-        }
-      />
-      <DocumentAttachments kind="invoice" sourceId={inv.sourceId} />
-      <DocumentComments kind="invoice" sourceId={inv.sourceId} />
-
-      {overpaidBy > 0 ? (
-        <div className="credit-notice" role="status">
-          <span>
-            <strong>Overpaid {moneyCode(overpaidBy, currency)}</strong>
-            {overpaymentCredit ? (
-              <>
-                {" "}
-                — added to {clientName}'s credit ({creditLabel(overpaymentCredit)})
-              </>
-            ) : null}
-          </span>
-          {overpaymentCredit && inv.clientSourceId ? (
-            <Link
-              to="/clients/$clientId"
-              params={{ clientId: inv.clientSourceId }}
-              className="btn sm"
-            >
-              View client credit
-            </Link>
-          ) : null}
-        </div>
-      ) : null}
-
-      {/* All Payments For Invoice Table */}
-      <section className="card" style={{ marginBottom: 24 }}>
-        <div
-          className="card-head"
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <h2 style={{ margin: 0, fontSize: 18 }}>
-              All Payments For Invoice {inv.invoiceNumber ?? inv.sourceId}
-            </h2>
-            {canRecordPayment ? (
-              <button
-                type="button"
-                className="ui-table-add-btn"
-                title="Add a Payment"
-                onClick={() => setShowPayment(true)}
-              >
-                <Plus size={16} />
-              </button>
-            ) : null}
-          </div>
-          {canRecordPayment ? (
-            <div className="actions" style={{ display: "flex", gap: 8 }}>
-              <button type="button" className="btn sm" onClick={() => setShowApplyCredit(true)}>
-                Apply Credit
-              </button>
-              <button type="button" className="btn sm primary" onClick={() => setShowPayment(true)}>
-                <Plus size={14} /> Add a Payment
-              </button>
-            </div>
-          ) : null}
-        </div>
-        {invPayments.length > 0 ? (
-          <div className="table-wrap">
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th>Payment Date</th>
-                  <th>Type / Method</th>
-                  <th>Notes</th>
-                  <th className="num">Amount</th>
-                  <th style={{ width: 60 }}>
-                    <span className="sr-only">Actions</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {invPayments.map((p) => {
-                  const pRaw = (p.rawJson ?? {}) as Raw;
-                  return (
-                    <tr key={p.sourceId} style={{ cursor: "default" }}>
-                      <td>{formatDate(p.date)}</td>
-                      {/* cell-main/cell-sub are block styles: keep them inside the cells, not on the td. */}
-                      <td>
-                        <span className="cell-main">{p.type ?? "Payment"}</span>
-                      </td>
-                      <td>
-                        <span className="cell-sub">
-                          {String((p as unknown as Raw).note ?? pRaw.note ?? "") || "—"}
-                        </span>
-                        {refundedLabel(p, p.currencyCode ?? currency) ? (
-                          <span className="cell-sub">
-                            {refundedLabel(p, p.currencyCode ?? currency)}
-                          </span>
-                        ) : null}
-                      </td>
-                      <td className="num" style={{ fontWeight: 600 }}>
-                        {moneyCode(p.amount, p.currencyCode ?? currency)}
-                      </td>
-                      <td className="num" style={{ whiteSpace: "nowrap" }}>
-                        {canEditPayments ? (
-                          <button
-                            type="button"
-                            className="btn ghost sm"
-                            title={isOnlinePayment(p) ? "Edit notes" : "Edit Payment"}
-                            aria-label="Edit Payment"
-                            onClick={() => setEditingPayment(p)}
-                          >
-                            <Pencil size={14} />
-                          </button>
-                        ) : null}
-                        {canRefund && isStripePayment(p) && hasRefundableLeft(p) ? (
-                          <button
-                            type="button"
-                            className="btn ghost sm"
-                            title="Refund through Stripe"
-                            onClick={() => setRefunding(p)}
-                          >
-                            Refund
-                          </button>
-                        ) : null}
-                        {canDeletePayments && !isOnlinePayment(p) ? (
-                          <button
-                            type="button"
-                            className="btn ghost sm"
-                            title="Remove Payment"
-                            onClick={async () => {
-                              if (
-                                !window.confirm(
-                                  `Remove this ${moneyCode(p.amount, p.currencyCode ?? currency)} payment?`,
-                                )
-                              )
-                                return;
-                              try {
-                                // The server recomputes the invoice balance and status.
-                                await deletePayment.mutateAsync(p.sourceId);
-                                refresh();
-                                toast("Payment removed", "default");
-                              } catch (err) {
-                                toast(
-                                  err instanceof Error
-                                    ? err.message
-                                    : "Couldn't remove the payment",
-                                  "error",
-                                );
-                              }
-                            }}
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        ) : null}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div style={{ padding: "20px 24px", color: "var(--text-muted)", fontSize: 13.5 }}>
-            {isDraft ? (
-              <>This invoice is a draft. Send it, or mark it as sent, to record a payment.</>
+          <div className="ui-detail-banner-wrap" style={{ flex: 1, minWidth: 0 }}>
+            {isArchived ? (
+              // Archived: read-only until unarchived; it still counts toward what the client owes.
+              <DocumentStatusBanner
+                status="Archived"
+                message={`This invoice is archived (${bannerLabel.toLowerCase()}). Unarchive it to edit or send it. Payments can still be recorded.`}
+                actionLabel="Unarchive"
+                onAction={restore}
+              />
             ) : (
-              <>
-                No payments recorded for this invoice yet. Click <strong>Add a Payment</strong> to
-                record one.
-              </>
+              <DocumentStatusBanner
+                status={clearing ? "Sent" : bannerLabel}
+                message={bannerMessage}
+              />
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn"
+            title="Jump to History & Comments"
+            onClick={() => {
+              setHistoryOpen(true);
+              document
+                .getElementById("invoice-history-section")
+                ?.scrollIntoView({ behavior: "smooth" });
+            }}
+            style={{ padding: "7px 11px", flexShrink: 0 }}
+          >
+            <MessageSquare size={16} />
+          </button>
+        </div>
+
+        <AutoPayBar
+          invoiceSourceId={inv.sourceId}
+          currency={inv.currencyCode ?? defaultCurrency()}
+        />
+        <PayPalHoldBar invoiceSourceId={inv.sourceId} />
+
+        {/* Client Outstanding Invoices Info Alert Banner */}
+        {clientOutstandingInvoices.length > 0 && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              background: "var(--accent-soft)",
+              border: "1px solid var(--accent-border)",
+              borderLeft: "4px solid var(--accent)",
+              borderRadius: 6,
+              padding: "12px 16px",
+              marginBottom: 20,
+              color: "var(--text)",
+              fontSize: 13.5,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <Info size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <span>
+                <strong>{clientName}</strong> has {clientOutstandingInvoices.length} outstanding{" "}
+                {clientOutstandingInvoices.length === 1 ? "invoice" : "invoices"} totalling{" "}
+                {clientOutstandingByCurrency.map(([code, total], i) => (
+                  <span key={code}>
+                    {i > 0 ? " and " : null}
+                    <strong style={{ color: "var(--accent)", textDecoration: "underline" }}>
+                      {moneyCode(total, code)}
+                    </strong>
+                  </span>
+                ))}
+              </span>
+            </div>
+            {inv.clientSourceId && (
+              <Link
+                to="/clients/$clientId"
+                params={{ clientId: inv.clientSourceId }}
+                style={{
+                  fontSize: 13,
+                  fontWeight: 600,
+                  color: "var(--accent)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                View Client →
+              </Link>
             )}
           </div>
         )}
-      </section>
 
-      {refunding ? (
-        <RefundPaymentModal
-          payment={refunding}
-          onClose={() => setRefunding(null)}
-          onDone={() => {
-            setRefunding(null);
-            refresh();
-          }}
+        {/* Skeuomorphic White Paper Document Sheet */}
+        <div style={{ marginBottom: 28 }}>
+          <PaperDocumentSheet
+            data={{
+              type: "invoice",
+              documentNumber: inv.invoiceNumber ?? inv.sourceId,
+              status: bannerLabel,
+              issueDate: inv.createDate ?? "",
+              dueDate: inv.dueDate ?? undefined,
+              poNumber: (raw.po_number as string) || (raw.poNumber as string) || undefined,
+              currencyCode: currency,
+              client: paperClient,
+              lines: paperLines,
+              subtotal: stored.subtotal,
+              discountPercent: Number(inv.discountValue ?? raw.discount_value ?? 0) || undefined,
+              discountAmount: stored.discountAmount,
+              taxes: stored.taxes,
+              total: totalAmount,
+              ...invoiceDeposit(raw, totalAmount, amountPaid, currency),
+              paymentSchedule: invoiceScheduleRows({
+                rawJson: raw,
+                lines: paperLines,
+                amount: inv.amount,
+                outstanding: inv.outstanding,
+                today,
+                currency: inv.currencyCode,
+              }),
+              amountPaid,
+              amountDue,
+              terms: (raw.terms as string) || undefined,
+              notes: (raw.notes as string) || undefined,
+              ...documentStyle(raw),
+            }}
+          />
+        </div>
+      </div>
+
+      {/* Beside the paper on a wide window, below it otherwise (#1203; styles.css). */}
+      <div className="doc-side">
+        <LinkedAgreements
+          filter={{ invoiceSourceId: inv.sourceId }}
+          style={{ marginBottom: 24 }}
+          note={(r) =>
+            r.onSignedSendInvoice && r.status === "completed"
+              ? "this invoice was sent when it was signed"
+              : r.onSignedSendInvoice
+                ? "this invoice is sent when it's signed"
+                : null
+          }
         />
-      ) : null}
+        <DocumentAttachments kind="invoice" sourceId={inv.sourceId} />
+        <DocumentComments kind="invoice" sourceId={inv.sourceId} />
 
-      {/* Collapsible History and Comments Section */}
-      <section id="invoice-history-section" className="card" style={{ marginBottom: 40 }}>
-        {/* A real button (WCAG 4.1.2): it says whether the section is open. */}
-        <h2 className="card-head" style={{ margin: 0, fontSize: 18 }}>
-          <button
-            type="button"
-            className="section-toggle"
-            aria-expanded={historyOpen}
-            aria-controls="invoice-history-body"
-            onClick={() => setHistoryOpen((v) => !v)}
-          >
-            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              {historyOpen ? (
-                <ChevronDown size={18} aria-hidden="true" />
-              ) : (
-                <ChevronRight size={18} aria-hidden="true" />
-              )}
-              History and Comments ({historyItems.length})
+        {overpaidBy > 0 ? (
+          <div className="credit-notice" role="status">
+            <span>
+              <strong>Overpaid {moneyCode(overpaidBy, currency)}</strong>
+              {overpaymentCredit ? (
+                <>
+                  {" "}
+                  — added to {clientName}'s credit ({creditLabel(overpaymentCredit)})
+                </>
+              ) : null}
             </span>
-            <span className="muted" style={{ fontSize: 12, fontWeight: 400 }} aria-hidden="true">
-              {historyOpen ? "Hide" : "Show"}
-            </span>
-          </button>
-        </h2>
-
-        {historyOpen && (
-          <div id="invoice-history-body" style={{ padding: "16px 24px 24px" }}>
-            <form
-              onSubmit={handleAddComment}
-              style={{ display: "flex", gap: 10, marginBottom: 20 }}
-            >
-              <input
-                className="input"
-                aria-label="Comment"
-                placeholder="Write a comment or note on this invoice..."
-                value={commentText}
-                onChange={(e) => setCommentText(e.target.value)}
-                style={{ flex: 1 }}
-              />
-              <button type="submit" className="btn primary">
-                Add Comment
-              </button>
-            </form>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {historyItems.map((ev, idx) => (
-                <div
-                  key={idx}
-                  style={{
-                    display: "grid",
-                    // Shrinks on a phone instead of pushing the text past the card.
-                    gridTemplateColumns:
-                      "minmax(min-content, 120px) minmax(0, max-content) minmax(0, 1fr)",
-                    overflowWrap: "anywhere",
-                    gap: 12,
-                    fontSize: 13,
-                    paddingBottom: 10,
-                    borderBottom:
-                      idx < historyItems.length - 1 ? "1px solid var(--border-subtle)" : "none",
-                  }}
-                >
-                  <span style={{ color: "var(--text-muted)" }}>{ev.date}</span>
-                  <span style={{ fontWeight: 600, color: "var(--text)" }}>{ev.actor}</span>
-                  <span style={{ color: "var(--text)" }}>{ev.text}</span>
-                </div>
-              ))}
-            </div>
+            {overpaymentCredit && inv.clientSourceId ? (
+              <Link
+                to="/clients/$clientId"
+                params={{ clientId: inv.clientSourceId }}
+                className="btn sm"
+              >
+                View client credit
+              </Link>
+            ) : null}
           </div>
-        )}
-      </section>
+        ) : null}
+
+        {/* All Payments For Invoice Table */}
+        <section className="card" style={{ marginBottom: 24 }}>
+          <div
+            className="card-head"
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <h2 style={{ margin: 0, fontSize: 18 }}>
+                All Payments For Invoice {inv.invoiceNumber ?? inv.sourceId}
+              </h2>
+              {canRecordPayment ? (
+                <button
+                  type="button"
+                  className="ui-table-add-btn"
+                  title="Add a Payment"
+                  onClick={() => setShowPayment(true)}
+                >
+                  <Plus size={16} />
+                </button>
+              ) : null}
+            </div>
+            {canRecordPayment ? (
+              <div className="actions" style={{ display: "flex", gap: 8 }}>
+                <button type="button" className="btn sm" onClick={() => setShowApplyCredit(true)}>
+                  Apply Credit
+                </button>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  onClick={() => setShowPayment(true)}
+                >
+                  <Plus size={14} /> Add a Payment
+                </button>
+              </div>
+            ) : null}
+          </div>
+          {invPayments.length > 0 ? (
+            <div className="table-wrap">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>Payment Date</th>
+                    <th>Type / Method</th>
+                    <th>Notes</th>
+                    <th className="num">Amount</th>
+                    <th style={{ width: 60 }}>
+                      <span className="sr-only">Actions</span>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {invPayments.map((p) => {
+                    const pRaw = (p.rawJson ?? {}) as Raw;
+                    return (
+                      <tr key={p.sourceId} style={{ cursor: "default" }}>
+                        <td>{formatDate(p.date)}</td>
+                        {/* cell-main/cell-sub are block styles: keep them inside the cells, not on the td. */}
+                        <td>
+                          <span className="cell-main">{p.type ?? "Payment"}</span>
+                        </td>
+                        <td>
+                          <span className="cell-sub">
+                            {String((p as unknown as Raw).note ?? pRaw.note ?? "") || "—"}
+                          </span>
+                          {refundedLabel(p, p.currencyCode ?? currency) ? (
+                            <span className="cell-sub">
+                              {refundedLabel(p, p.currencyCode ?? currency)}
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="num" style={{ fontWeight: 600 }}>
+                          {moneyCode(p.amount, p.currencyCode ?? currency)}
+                        </td>
+                        <td className="num" style={{ whiteSpace: "nowrap" }}>
+                          {canEditPayments ? (
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              title={isOnlinePayment(p) ? "Edit notes" : "Edit Payment"}
+                              aria-label="Edit Payment"
+                              onClick={() => setEditingPayment(p)}
+                            >
+                              <Pencil size={14} />
+                            </button>
+                          ) : null}
+                          {canRefund && isStripePayment(p) && hasRefundableLeft(p) ? (
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              title="Refund through Stripe"
+                              onClick={() => setRefunding(p)}
+                            >
+                              Refund
+                            </button>
+                          ) : null}
+                          {canDeletePayments && !isOnlinePayment(p) ? (
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              title="Remove Payment"
+                              onClick={async () => {
+                                if (
+                                  !window.confirm(
+                                    `Remove this ${moneyCode(p.amount, p.currencyCode ?? currency)} payment?`,
+                                  )
+                                )
+                                  return;
+                                try {
+                                  // The server recomputes the invoice balance and status.
+                                  await deletePayment.mutateAsync(p.sourceId);
+                                  refresh();
+                                  toast("Payment removed", "default");
+                                } catch (err) {
+                                  toast(
+                                    err instanceof Error
+                                      ? err.message
+                                      : "Couldn't remove the payment",
+                                    "error",
+                                  );
+                                }
+                              }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          ) : null}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div style={{ padding: "20px 24px", color: "var(--text-muted)", fontSize: 13.5 }}>
+              {isDraft ? (
+                <>This invoice is a draft. Send it, or mark it as sent, to record a payment.</>
+              ) : (
+                <>
+                  No payments recorded for this invoice yet. Click <strong>Add a Payment</strong> to
+                  record one.
+                </>
+              )}
+            </div>
+          )}
+        </section>
+
+        {refunding ? (
+          <RefundPaymentModal
+            payment={refunding}
+            onClose={() => setRefunding(null)}
+            onDone={() => {
+              setRefunding(null);
+              refresh();
+            }}
+          />
+        ) : null}
+
+        {/* Collapsible History and Comments Section */}
+        <section id="invoice-history-section" className="card" style={{ marginBottom: 40 }}>
+          {/* A real button (WCAG 4.1.2): it says whether the section is open. */}
+          <h2 className="card-head" style={{ margin: 0, fontSize: 18 }}>
+            <button
+              type="button"
+              className="section-toggle"
+              aria-expanded={historyOpen}
+              aria-controls="invoice-history-body"
+              onClick={() => setHistoryOpen((v) => !v)}
+            >
+              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {historyOpen ? (
+                  <ChevronDown size={18} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={18} aria-hidden="true" />
+                )}
+                History and Comments ({historyItems.length})
+              </span>
+              <span className="muted" style={{ fontSize: 12, fontWeight: 400 }} aria-hidden="true">
+                {historyOpen ? "Hide" : "Show"}
+              </span>
+            </button>
+          </h2>
+
+          {historyOpen && (
+            <div id="invoice-history-body" style={{ padding: "16px 24px 24px" }}>
+              <form onSubmit={handleAddComment} style={{ marginBottom: 20 }}>
+                <textarea
+                  className="textarea"
+                  aria-label="Comment"
+                  rows={3}
+                  placeholder="Write a comment..."
+                  value={commentText}
+                  onChange={(e) => setCommentText(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn primary sm"
+                  style={{ marginTop: 8 }}
+                  disabled={!commentText.trim() || createAuditLog.isPending}
+                >
+                  Add Comment
+                </button>
+              </form>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {historyItems.map((ev, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      display: "grid",
+                      // Shrinks on a phone instead of pushing the text past the card.
+                      gridTemplateColumns:
+                        "minmax(min-content, 120px) minmax(0, max-content) minmax(0, 1fr)",
+                      overflowWrap: "anywhere",
+                      gap: 12,
+                      fontSize: 13,
+                      paddingBottom: 10,
+                      borderBottom:
+                        idx < historyItems.length - 1 ? "1px solid var(--border-subtle)" : "none",
+                    }}
+                  >
+                    <span style={{ color: "var(--text-muted)" }}>{ev.date}</span>
+                    <span style={{ fontWeight: 600, color: "var(--text)" }}>{ev.actor}</span>
+                    <span style={{ color: "var(--text)", whiteSpace: "pre-wrap" }}>{ev.text}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      </div>
 
       {/* Modals */}
       {showChargeCard ? (
@@ -3575,9 +3804,12 @@ export function RecurringTemplatesPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const toast = useToast();
+  const canAutoBill = useCanRequest()("POST", "/api/invoices/_/autopay");
   // The active list, or the archived or deleted one (FreshBooks: Archive tidies the list away but
   // the template still bills while Active; deleted templates never bill and can be restored).
   const [view, setView] = useState<"active" | "archived" | "deleted">("active");
+  const canDeleteTemplate =
+    useCanRequest()("DELETE", "/api/resources/recurringProfiles/x") && view !== "deleted";
   const templates = useResourceList<RecurringProfileRow>("recurringProfiles", undefined, {
     list: view === "active" ? undefined : { visibilityState: view === "archived" ? 2 : 1 },
   });
@@ -3778,7 +4010,7 @@ export function RecurringTemplatesPage() {
                 : "Until stopped"}
             </div>
             <div className="cell-sub">{r.sendEmail ? "Emails the client" : "Creates drafts"}</div>
-            {r.autoBill ? <div className="cell-sub">Charges saved card</div> : null}
+            {r.autoBill ? <div className="cell-sub">Charges the saved payment method</div> : null}
           </div>
         );
       },
@@ -3902,10 +4134,8 @@ export function RecurringTemplatesPage() {
         columns={columns}
         rowKey={(r) => r.sourceId}
         loading={templates.isLoading}
-        onRowClick={(r) => {
-          editTemplate(r);
-        }}
-        searchPlaceholder="Search recurring templates"
+        onRowClick={editTemplate}
+        searchPlaceholder="Search templates"
         filterPredicate={(r, q) => {
           const raw = (r.rawJson ?? {}) as Raw;
           const cName = names.get(r.clientSourceId ?? "") ?? (raw.organization as string) ?? "";
@@ -3920,13 +4150,12 @@ export function RecurringTemplatesPage() {
             ? "No recurring templates yet. Click + to create one."
             : `No ${view} recurring templates.`
         }
-        onEditRow={(r) => {
-          editTemplate(r);
-        }}
+        onEditRow={editTemplate}
+        selectable={canDeleteTemplate}
         // One confirmation, ours: a deleted template can be restored, so it isn't "can't be undone".
         confirmDelete={false}
         onDeleteRow={
-          view === "deleted"
+          !canDeleteTemplate
             ? undefined
             : (r) => {
                 if (
@@ -3966,7 +4195,7 @@ export function RecurringTemplatesPage() {
           {
             label: "Generate Invoice Now",
             icon: <Play size={14} />,
-            isVisible: () => view !== "deleted",
+            isVisible: (r) => view !== "deleted" && (!r.autoBill || canAutoBill),
             onClick: (r) => generateInvoiceNow(r),
           },
           // Pause / Resume sends only the status, so nothing else on the template changes.
@@ -3979,7 +4208,8 @@ export function RecurringTemplatesPage() {
           {
             label: "Resume",
             icon: <Play size={14} />,
-            isVisible: (r) => /^(paused|disabled)$/i.test(r.status ?? ""),
+            isVisible: (r) =>
+              /^(paused|disabled)$/i.test(r.status ?? "") && (!r.autoBill || canAutoBill),
             onClick: (r) => setTemplateStatus(r, "Active"),
           },
         ]}
@@ -4240,6 +4470,9 @@ export function RetainersPage() {
           </button>
         </div>
       </div>
+
+      {/* Retainers a FreshBooks import couldn't bring over (#435) */}
+      <RetainerSetupNotice />
 
       {/* Guaranteed Income, Happier Clients Banner */}
       <OnboardingBanner

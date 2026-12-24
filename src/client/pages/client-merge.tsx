@@ -39,7 +39,6 @@ type MergeResult = {
     name: string;
     mergedName: string;
     moved: Record<string, number>;
-    removedCard: string | null;
   };
 };
 
@@ -82,10 +81,7 @@ export function MergeClientsModal({
         duplicateSourceId: dupRow.sourceId,
       });
       await qc.invalidateQueries();
-      const card = res.data.removedCard
-        ? ` ${res.data.mergedName}'s saved card (${res.data.removedCard}) was removed; ${res.data.name}'s card is kept.`
-        : "";
-      toast(`Merged ${res.data.mergedName} into ${res.data.name}.${card}`, "success");
+      toast(`Merged ${res.data.mergedName} into ${res.data.name}.`, "success");
       onMerged(keepRow.sourceId);
     } catch (err) {
       toast(errorMessage(err, "Couldn't merge the clients"), "error");
@@ -127,7 +123,7 @@ export function MergeClientsModal({
           <p className="muted" style={{ marginTop: 0 }}>
             Moves everything from the duplicate to the client you keep: invoices, estimates,
             payments, credits, expenses, mileage, time, projects, retainers, recurring templates,
-            contacts, comments, emails, the saved card, client portal access and your team's Client
+            contacts, comments, emails, saved cards, client portal access and your team's Client
             Access. Then the duplicate is deleted. The kept client's details stay as they are.
           </p>
           <div className="field">

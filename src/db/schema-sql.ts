@@ -1,5 +1,5 @@
 /**
- * Baseline Freshbos SQLite schema (migration 1).
+ * Baseline BosBooks SQLite schema (migration 1).
  *
  * This is the single hand-written DDL for the database. It is applied by the
  * versioned migrator in `./migrations.ts` on both Node (better-sqlite3) and the

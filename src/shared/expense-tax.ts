@@ -1,7 +1,8 @@
 /**
  * Expense tax math, shared by the New/Edit Expense form and the expense quick-edit drawer so both
  * give the same numbers. An expense keeps up to two taxes. A tax with a rate is calculated from
- * the pre-tax subtotal; a tax without a rate is a fixed amount (as typed from the receipt). A
+ * the pre-tax subtotal, or taken out of a total that includes it (taxesInsideTotalMinor); a tax
+ * without a rate is a fixed amount (as typed from the receipt). A
  * compound tax beside a primary tax is charged on the subtotal plus the primary tax
  * (taxesOnAmountMinor in document-math).
  *
@@ -11,7 +12,7 @@
  * cents, as before.
  */
 import { fromMinor, toMinor } from "./business";
-import { formatMinor, moneyScale, roundMinorToCurrency } from "./money";
+import { formatMinor, inclusiveTaxMinor, moneyScale } from "./money";
 import { lineCompounding, taxesOnAmountMinor } from "./document-math";
 
 export type ExpenseTaxLine = {
@@ -28,7 +29,7 @@ export type ExpenseTaxResult<T extends ExpenseTaxLine> = T & { amount: string };
 type IsCompound = (taxName: string) => boolean;
 const noCompound: IsCompound = () => false;
 
-function rateOf(t: ExpenseTaxLine): number {
+function rateOf(t: Pick<ExpenseTaxLine, "percent">): number {
   const n = Number(t.percent ?? 0);
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
@@ -51,9 +52,16 @@ function amountsOn(
   isCompound: IsCompound,
   currency?: Currency,
 ): number[] {
+  // The rate calculation adds a rated primary itself. Include a fixed primary in its base.
+  const { compounded, swap } = lineCompounding(
+    { taxName1: taxes[0]?.name, taxName2: taxes[1]?.name },
+    isCompound,
+  );
+  const primary = taxes[swap ? 1 : 0];
+  const fixedBase = compounded && !rateOf(primary) ? cents(primary.amount, currency) : 0;
   const byRate = taxesOnAmountMinor(
-    subtotalMinor,
-    taxes.map((t) => ({ name: t.name, percent: t.percent })),
+    subtotalMinor + fixedBase,
+    taxes.map((t) => ({ name: t.name, percent: rateOf(t) })),
     isCompound,
     currency,
   );
@@ -99,12 +107,51 @@ export function expenseTotals(
 }
 
 /**
+ * The taxes inside a total, in minor units: the one rule for the form, the drawer, other income, bank
+ * lines and the API. Each tax with a rate is taken from the total and rounded once; the subtotal is
+ * whatever the taxes leave, so the parts always add up. A tax with a `fixedMinor` amount keeps it.
+ *
+ *  - Taxes side by side: any fixed amount comes off first, then each is total × rate / (100 + both rates).
+ *  - A compound tax beside a primary tax (lineCompounding) is the outer layer, total × rate / (100 +
+ *    rate), and the primary tax is taken the same way from what is left (#315).
+ */
+export function taxesInsideTotalMinor(
+  totalMinor: number,
+  taxes: ReadonlyArray<{
+    name?: string | null;
+    percent?: string | number | null;
+    fixedMinor: number | null;
+  }>,
+  isCompound: IsCompound = noCompound,
+  currency?: Currency,
+): number[] {
+  const out = taxes.map((t) => t.fixedMinor ?? 0);
+  const { compounded, swap } = lineCompounding(
+    { taxName1: taxes[0]?.name, taxName2: taxes[1]?.name },
+    isCompound,
+  );
+  if (compounded) {
+    const [primary, compound] = swap ? [1, 0] : [0, 1];
+    let left = totalMinor;
+    for (const i of [compound, primary]) {
+      if (taxes[i].fixedMinor === null)
+        out[i] = inclusiveTaxMinor(left, rateOf(taxes[i]), currency);
+      left -= out[i];
+    }
+    return out;
+  }
+  const base = totalMinor - out.reduce((a, b) => a + b, 0);
+  const rates = taxes.reduce((sum, t) => sum + (t.fixedMinor === null ? rateOf(t) : 0), 0);
+  return taxes.map((t, i) =>
+    t.fixedMinor === null ? inclusiveTaxMinor(base, rateOf(t), currency, rates) : out[i],
+  );
+}
+
+/**
  * Splits a total that includes tax (the drawer, where the amount typed is the total paid) into its
- * subtotal and taxes. Fixed-amount taxes are taken off first; the rest is divided by the gross-up
- * factor of the rates (1 + r1 + r2, or (1 + r1)(1 + r2) when one compounds), so 217.00 at 8.5%
- * gives a subtotal of 200.00 and tax of 17.00. The subtotal absorbs any rounding cent, so
- * subtotal + taxes = total exactly. The subtotal is negative when fixed taxes are more than the
- * total: the caller should refuse that.
+ * subtotal and taxes, so 217.00 at 8.5% gives a subtotal of 200.00 and tax of 17.00. A tax without a
+ * rate keeps its amount. The subtotal is negative when fixed taxes are more than the total: the
+ * caller should refuse that.
  */
 export function splitExpenseTotal<T extends ExpenseTaxLine>(
   total: string | number | null | undefined,
@@ -113,40 +160,16 @@ export function splitExpenseTotal<T extends ExpenseTaxLine>(
   currency?: Currency,
 ): { subtotal: string; tax: string; total: string; taxes: Array<ExpenseTaxResult<T>> } {
   const totalMinor = cents(total, currency);
-  const fixedMinor = taxes.reduce(
-    (sum, t) => (rateOf(t) > 0 ? sum : sum + cents(t.amount, currency)),
-    0,
-  );
-  const rates = taxes.map((t) => rateOf(t) / 100);
-  const { compounded, swap } = lineCompounding(
-    { taxName1: taxes[0]?.name, taxName2: taxes[1]?.name },
+  const minor = taxesInsideTotalMinor(
+    totalMinor,
+    taxes.map((t) => ({
+      name: t.name,
+      percent: t.percent,
+      fixedMinor: rateOf(t) > 0 ? null : cents(t.amount, currency),
+    })),
     isCompound,
+    currency,
   );
-  if (compounded && taxes.length === 2 && rates[0] > 0 && rates[1] > 0) {
-    // The compound tax is backed out of the total first, then the primary tax out of what's left,
-    // the same way the API splits it (expenseAmounts in resources.ts), so a tax-included total
-    // gives the same cents on every path (#315).
-    const compoundAt = swap ? 0 : 1;
-    const primaryAt = 1 - compoundAt;
-    const backOut = (minor: number, percent: number) =>
-      roundMinorToCurrency(Math.round((minor * percent) / (100 + percent)), currency);
-    const minor = [0, 0];
-    minor[compoundAt] = backOut(totalMinor, rateOf(taxes[compoundAt]));
-    minor[primaryAt] = backOut(totalMinor - minor[compoundAt], rateOf(taxes[primaryAt]));
-    const taxMinor = minor[0] + minor[1];
-    return {
-      subtotal: fixed(totalMinor - taxMinor, currency),
-      tax: fixed(taxMinor, currency),
-      total: fixed(totalMinor, currency),
-      taxes: taxes.map((t, i) => ({ ...t, amount: fixed(minor[i], currency) })),
-    };
-  }
-  const factor =
-    compounded && taxes.length === 2
-      ? (1 + rates[0]) * (1 + rates[1])
-      : 1 + rates.reduce((a, b) => a + b, 0);
-  const baseMinor = Math.round((totalMinor - fixedMinor) / factor);
-  const minor = amountsOn(baseMinor, taxes, isCompound, currency);
   const taxMinor = minor.reduce((a, b) => a + b, 0);
   return {
     subtotal: fixed(totalMinor - taxMinor, currency),

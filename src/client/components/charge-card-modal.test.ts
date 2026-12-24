@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   ANOTHER_PAYMENT_STARTED,
   defaultChargeChoice,
+  defaultSavedMethod,
   PAID_ANOTHER_WAY,
   queriesChangedByCharge,
   savedMethodText,
@@ -39,6 +40,20 @@ describe("Charge Card with a saved method", () => {
     label: "Visa ending 4242",
     expired: false,
   };
+
+  it("offers every saved method and opens on the default, or the first that hasn't expired (#1252)", () => {
+    const old = { ...visa, id: "cpm_a", isDefault: true, expired: true };
+    const mc = { ...visa, id: "cpm_b", isDefault: false, brand: "mastercard", last4: "4444" };
+    const info = { ...base, savedMethod: old, savedMethods: [old, mc] };
+    expect(defaultSavedMethod(info)?.id).toBe("cpm_b");
+    expect(defaultChargeChoice(info)).toBe("saved");
+    const fresh = { ...old, expired: false };
+    expect(defaultSavedMethod({ ...base, savedMethod: fresh, savedMethods: [fresh, mc] })?.id).toBe(
+      "cpm_a",
+    );
+    // An older server sends only the default.
+    expect(defaultSavedMethod({ ...base, savedMethod: visa })).toBe(visa);
+  });
 
   it("opens on the card on file, and on a new card when there's none or it can't be charged", () => {
     expect(defaultChargeChoice({ ...base, savedMethod: visa })).toBe("saved");
@@ -93,7 +108,7 @@ describe("Charge Card after Stripe.js reports an error (#659)", () => {
     expect(typedChargeOutcome("processing")).toBe("processing");
     expect(typedChargeOutcome("requires_payment_method")).toBe("not_charged");
     expect(typedChargeOutcome("canceled")).toBe("not_charged");
-    // Freshbos couldn't read it back: not known, so the next click reuses this charge.
+    // BosBooks couldn't read it back: not known, so the next click reuses this charge.
     expect(typedChargeOutcome(null)).toBe("unknown");
   });
 });

@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
-import { computeDocumentTotals } from "./totals";
+import { computeDocumentTotals, storedDocumentTotals } from "./totals";
+
+it("shows an unnamed imported tax in the saved total like the PDF and ledger", () => {
+  const totals = storedDocumentTotals(
+    [{ amount: "20", taxName1: null, taxRate1: "5", taxAmount1: "1" }],
+    { amount: "21" },
+  );
+  expect(totals.taxes).toMatchObject([{ name: "Tax", percent: 5, amount: 1 }]);
+  expect(totals.subtotal + totals.taxTotal).toBe(totals.total);
+});
 
 describe("computeDocumentTotals", () => {
   it("applies the discount before tax", () => {

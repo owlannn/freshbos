@@ -741,7 +741,8 @@ export function ListTable<T>({
       }));
     }
     const items: BulkBarAction[] = [];
-    if (onEditRow && selectedRows.length === 1)
+    // Not where a click on the row already does the same.
+    if (onEditRow && onEditRow !== onRowClick && selectedRows.length === 1)
       items.push({ key: "edit", label: "Edit", icon: <Edit2 size={13} /> });
     if (onBulkMarkPaid)
       items.push({ key: "mark-paid", label: "Mark as Paid", icon: <CheckCircle2 size={13} /> });
@@ -1289,7 +1290,7 @@ export function ListTable<T>({
                   colSpan={columns.length + (selectable ? 1 : 0)}
                   style={{ padding: "6px 0 4px", borderBottom: 0 }}
                 >
-                  {noticeBanner && <div style={{ margin: "2px 0 6px" }}>{noticeBanner}</div>}
+                  {noticeBanner && <div className="list-notice">{noticeBanner}</div>}
                   {dashedAddRow && (
                     <button
                       type="button"

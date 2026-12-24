@@ -2,9 +2,9 @@
 // invoices) and the lines a saved credit note's preview shows. Taxable credit notes reduce the
 // tax owed (Sales Tax Summary), so the taxes must be entered per line, like FreshBooks.
 import { fromMinor, toMinor } from "../../../shared/business";
-import { formatUnitCost } from "../../../shared/money";
+import { formatUnitCost, moneyScale } from "../../../shared/money";
 import type { PaperLineItem } from "../../components/kit";
-import { computeDocumentTotals } from "./totals";
+import { computeDocumentTotals, storedDocumentTotals } from "./totals";
 import type { DocumentTotals } from "./totals";
 import { lineTaxPercent } from "./line-taxes";
 
@@ -171,6 +171,7 @@ function num(v: unknown): number {
 export function creditDraftTotals(
   lines: readonly CreditLineDraft[],
   isCompound?: (taxName: string) => boolean,
+  currency?: string,
 ): DocumentTotals {
   return computeDocumentTotals(
     lines.map((l) => ({
@@ -182,7 +183,7 @@ export function creditDraftTotals(
       taxName2: l.taxName2 || null,
       taxPercent2: l.taxName2 ? l.taxPercent2 : null,
     })),
-    { isCompound },
+    { isCompound, currency },
   );
 }
 
@@ -220,7 +221,10 @@ export function creditDraftToApiLines(lines: readonly CreditLineDraft[], currenc
 }
 
 /** A form problem to show, or null when the lines can be saved. */
-export function creditDraftProblem(lines: readonly CreditLineDraft[]): string | null {
+export function creditDraftProblem(
+  lines: readonly CreditLineDraft[],
+  currency?: string,
+): string | null {
   const used = lines.filter((l) => num(l.rate) !== 0 || l.name.trim() || l.description.trim());
   if (used.length === 0) return "Add a line with an amount.";
   for (const l of used) {
@@ -229,7 +233,8 @@ export function creditDraftProblem(lines: readonly CreditLineDraft[]): string | 
     if (l.taxName1 && l.taxName1.trim().toLowerCase() === l.taxName2.trim().toLowerCase())
       return "The same tax can't be added twice to a line.";
   }
-  if (!(creditDraftTotals(used).total > 0)) return "The credit must be more than zero.";
+  if (!(creditDraftTotals(used, undefined, currency).total > 0))
+    return "The credit must be more than zero.";
   return null;
 }
 
@@ -238,7 +243,12 @@ export function creditDraftProblem(lines: readonly CreditLineDraft[]): string | 
  * amount. Otherwise (an imported credit without line detail) one line for the whole amount.
  */
 export function creditNotePreviewLines(
-  creditNote: { amount?: unknown; linesJson?: unknown; lines?: unknown },
+  creditNote: {
+    amount?: unknown;
+    linesJson?: unknown;
+    lines?: unknown;
+    currencyCode?: string | null;
+  },
   fallback: { name: string; description: string },
 ): { lines: PaperLineItem[]; totals: Pick<DocumentTotals, "subtotal" | "taxes" | "total"> } {
   const amount = num(
@@ -272,16 +282,36 @@ export function creditNotePreviewLines(
       ...(projectSourceId ? { projectSourceId } : {}),
     };
   });
+  const scale = moneyScale(creditNote.currencyCode);
   if (lines.length) {
-    const totals = computeDocumentTotals(lines);
-    if (toMinor(totals.total) === toMinor(amount)) {
+    const totals = computeDocumentTotals(lines, { currency: creditNote.currencyCode });
+    if (toMinor(totals.total, scale) === toMinor(amount, scale)) {
       return {
         lines: lines.map((l, i) => ({ ...l, lineTotal: totals.lineTotals[i] })),
         totals,
       };
     }
+    // An imported credit can round each tax once across its lines. The raw lines hold rates,
+    // the normalized rows hold the actual amounts credited.
+    const rows = creditNote.lines;
+    if (Array.isArray(rows) && rows.length === lines.length) {
+      const saved = storedDocumentTotals(
+        rows.map((row, i) => ({
+          ...row,
+          taxRate1: lines[i].taxPercent1,
+          taxRate2: lines[i].taxPercent2,
+        })),
+        {},
+      );
+      if (toMinor(saved.total, scale) === toMinor(amount, scale)) {
+        return {
+          lines: lines.map((l, i) => ({ ...l, lineTotal: num(rows[i].amount) })),
+          totals: saved,
+        };
+      }
+    }
   }
-  const whole = fromMinor(toMinor(amount));
+  const whole = fromMinor(toMinor(amount, scale), scale);
   return {
     lines: [
       {
@@ -303,6 +333,7 @@ export function creditNotePreviewLines(
  */
 export function creditNoteToDrafts(creditNote: {
   amount?: unknown;
+  currencyCode?: string | null;
   linesJson?: unknown;
   lines?: unknown;
   description?: unknown;

@@ -27,7 +27,7 @@ import { seesAllProjects } from "../../shared/roles";
 import { getBusinessProfile, readSettings } from "../settings-store";
 import { currencyMinor, formatCurrencyMinor } from "../../shared/money";
 import { quoteWording, usesQuotes } from "../../shared/document-i18n";
-import { asClientError, isRecord, stringOrNull } from "./domain-shared";
+import { asClientError, isRecord, mayRead, stringOrNull } from "./domain-shared";
 import {
   assertVisible,
   clientFilterOf,
@@ -431,8 +431,16 @@ export function projectInvoiceBody(
         includeExpenses: true,
       }
     : { ...body };
-  if (!out.includeExpenses) return { body: out, expensesAdded: 0, expensesOtherCurrency: 0 };
+  // The project's expenses (vendor, date, notes) only for members whose modules open expenses, as
+  // clientInvoiceBody does. A project manager invoicing without Invoices sees only the totals.
+  if (!managerOnly && !mayRead(ctx, "/api/expenses")) out.includeExpenses = false;
+  if (!out.includeExpenses) {
+    delete out.includeExpenses;
+    return { body: out, expensesAdded: 0, expensesOtherCurrency: 0 };
+  }
   delete out.includeExpenses;
+  // A member who sees only their own expenses bills only those (clientInvoiceBody does the same).
+  const own = managerOnly ? null : ownExpensesSql(ctx, "e");
   const project = ctx.db
     .select()
     .from(projects)
@@ -462,11 +470,12 @@ export function projectInvoiceBody(
          project?.clientSourceId
            ? " AND (e.client_source_id IS NULL OR e.client_source_id = ?)"
            : ""
-       }
+       }${own ? ` AND ${own.clause}` : ""}
        ORDER BY e.date, e.id`,
     )
     .all(
       ...(project?.clientSourceId ? [projectSourceId, project.clientSourceId] : [projectSourceId]),
+      ...(own?.params ?? []),
     ) as ProjectExpenseRow[];
   const { lines, otherCurrency } = billableExpenseLines(rows, projectSourceId, currency);
   out.extraLines = lines;
@@ -488,7 +497,8 @@ export function clientInvoiceBody(
   body: Record<string, unknown>,
 ): { body: Record<string, unknown>; expensesAdded: number; expensesOtherCurrency: number } {
   const out: Record<string, unknown> = { ...body };
-  const mode = clientExpenseMode(out);
+  // The client's expenses (vendor, date, notes) only for members whose modules open expenses.
+  const mode = mayRead(ctx, "/api/expenses") ? clientExpenseMode(out) : "none";
   delete out.includeExpenses;
   const clientSourceId = stringOrNull(out.clientSourceId);
   if (mode === "none" || !clientSourceId)

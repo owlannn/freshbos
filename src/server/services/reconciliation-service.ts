@@ -456,9 +456,14 @@ function parseCreditRefundId(id: string) {
 }
 
 /** Banking and the generic resource list must agree with Reconcile, including old one-way transfers. */
-export function bankTransactionListRow(db: DatabaseClient, tx: BankTransactionRow) {
+export function bankTransactionListRow(
+  db: DatabaseClient,
+  tx: BankTransactionRow,
+  /** The match as the reader may see it (Client Access hides other clients' labels). */
+  visibleMatch: (match: TransactionMatch | null) => TransactionMatch | null = (m) => m,
+) {
   const marked = tx.status === "matched" && !tx.matchedExpenseSourceId;
-  const match = marked ? transactionMatch(db, tx) : null;
+  const match = marked ? visibleMatch(transactionMatch(db, tx)) : null;
   return {
     ...tx,
     title: tx.merchant || tx.description,
@@ -1072,6 +1077,9 @@ export function createIncomeForTransaction(db: DatabaseClient, txSourceId: strin
   return inTransaction(db, () => {
     const tx = getTransaction(db, txSourceId);
     assertBankTransactionUnlocked(db, txSourceId);
+    // The income is dated on the bank line's date, so it can't land in a locked period, whether
+    // or not the bank account has a ledger account of its own (checked again on the match).
+    assertDateUnlocked(db, tx.date, "income");
     const baseCurrency = getBusinessProfile(db).currency;
     const currency = (tx.currencyCode || baseCurrency).toUpperCase();
     const decimals = moneyDecimals(currency);

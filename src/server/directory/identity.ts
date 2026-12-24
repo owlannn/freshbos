@@ -19,10 +19,12 @@ import { users } from "../../db/schema";
 import { APP_NAME } from "../../shared/app-info";
 import { sha256Hex } from "../security/passwords";
 import {
+  activateInvitedMember,
   getPrimaryBusiness,
   getTeamMemberByUserId,
   listTeamMembers,
   touchLastLogin,
+  updateTeamMemberRecord,
 } from "../services/auth-service";
 import { INACTIVE_STATUSES } from "../ops/session";
 import type { AppServices } from "../app-context";
@@ -207,17 +209,35 @@ function legacyUserRows(sqlite: SqliteDatabase, userId: string): IdentityRows {
   };
 }
 
-/** A session or token made by the previous version after the copy, from the old tables. */
+/** A row's `created_at` in milliseconds: Better Auth stores numbers, our own tables ISO text. */
+function createdAtMs(row: Record<string, unknown>): number {
+  const value = row.created_at;
+  if (typeof value === "number") return value;
+  if (typeof value === "string") return /^\d+$/.test(value) ? Number(value) : Date.parse(value);
+  return Number.NaN;
+}
+
+/**
+ * A session or token made by the previous version after the copy, from the old tables. One made
+ * before the copy was copied then: if the directory no longer knows it, it was ended since (sign-out,
+ * password reset, revoked), and the old row must not bring it back.
+ */
 function lateCredentialRows(
   sqlite: SqliteDatabase,
   unknown: NonNullable<AuthenticateResult["unknown"]>,
+  copiedAt: string,
 ): { rows: IdentityRows; userId: string } | null {
+  const copied = Date.parse(copiedAt);
+  const madeAfterCopy = (row: Record<string, unknown>) => {
+    const at = createdAtMs(row);
+    return Number.isFinite(at) && Number.isFinite(copied) && at >= copied;
+  };
   if (unknown.kind === "session") {
     if (!tableExists(sqlite, "auth_session")) return null;
     const session = sqlite
       .prepare("SELECT * FROM auth_session WHERE token = ?")
       .get(unknown.token) as Record<string, unknown> | undefined;
-    if (!session) return null;
+    if (!session || !madeAfterCopy(session)) return null;
     const userId = String(session.user_id);
     return { rows: { ...legacyUserRows(sqlite, userId), auth_session: [session] }, userId };
   }
@@ -225,7 +245,7 @@ function lateCredentialRows(
   const token = sqlite
     .prepare("SELECT * FROM auth_api_tokens WHERE token_hash = ?")
     .get(sha256Hex(unknown.token)) as Record<string, unknown> | undefined;
-  if (!token) return null;
+  if (!token || !madeAfterCopy(token)) return null;
   const userId = String(token.user_source_id);
   return { rows: { ...legacyUserRows(sqlite, userId), auth_api_tokens: [token] }, userId };
 }
@@ -245,12 +265,11 @@ export async function mirrorIdentity(deps: Deps & { businessId: string }): Promi
       ),
     );
   sqlite.transaction(() => {
-    const userIds = (rows.auth_user ?? []).map((u) => String(u.id));
-    for (const id of userIds) {
-      sqlite.prepare("DELETE FROM auth_two_factor WHERE user_id = ?").run(id);
-      sqlite.prepare("DELETE FROM auth_account WHERE user_id = ?").run(id);
-      sqlite.prepare("DELETE FROM auth_api_tokens WHERE user_source_id = ?").run(id);
-    }
+    // Only what the directory exports now: passwords, two-factor secrets and tokens of people who
+    // left the team, or whose login also opens another business, don't stay behind for the next
+    // backup file.
+    for (const table of ["auth_two_factor", "auth_account", "auth_api_tokens"])
+      if (tableExists(sqlite, table)) sqlite.prepare(`DELETE FROM "${table}"`).run();
     for (const table of [
       "auth_user",
       "auth_account",
@@ -272,8 +291,15 @@ export async function mirrorIdentity(deps: Deps & { businessId: string }): Promi
   })();
 }
 
-/** After a backup file was restored: the directory takes the restored members' sign-in data. */
-export async function pushRestoredIdentity(deps: Deps & { businessId: string }): Promise<void> {
+/**
+ * After a backup file was restored: the directory takes the restored members' sign-in data. Returns
+ * how many active members have no password afterwards: a backup leaves out the password of anyone
+ * who also belonged to another business, so restored to a new install they need a reset (or
+ * `pnpm run auth:set-password`) before they can sign in.
+ */
+export async function pushRestoredIdentity(
+  deps: Deps & { businessId: string },
+): Promise<{ membersWithoutPassword: number }> {
   const { sqlite } = deps;
   const all = (table: string) =>
     tableExists(sqlite, table)
@@ -295,6 +321,13 @@ export async function pushRestoredIdentity(deps: Deps & { businessId: string }):
     memberIds(deps.db),
     inactiveMemberIds(deps.db),
   );
+  const active = listTeamMembers(deps.db)
+    .filter((m) => m.status === "Active")
+    .map((m) => m.userSourceId);
+  const withPassword = new Set(
+    active.length ? await deps.directory.usersWithCredentials(active) : [],
+  );
+  return { membersWithoutPassword: active.filter((id) => !withPassword.has(id)).length };
 }
 
 /** The business's sign-in calls, with its id and its members' profiles filled in. */
@@ -337,7 +370,7 @@ export function createIdentity(deps: Deps) {
       const first = await dir.authenticate(reg.businessId, meta);
       if (!first.unknown) return first;
       if (Date.now() - Date.parse(reg.identityImportedAt) > LATE_CREDENTIAL_WINDOW_MS) return first;
-      const late = lateCredentialRows(deps.sqlite, first.unknown);
+      const late = lateCredentialRows(deps.sqlite, first.unknown, reg.identityImportedAt);
       if (!late) return first;
       const status = getTeamMemberByUserId(deps.db, late.userId)?.status;
       if (!status || INACTIVE_STATUSES.has(status)) return first;
@@ -412,8 +445,14 @@ export function createIdentity(deps: Deps) {
     async accountMailFacts(userId: string) {
       return dir.accountMailFacts(await businessId(), userId);
     },
-    async removeMember(userId: string) {
-      return dir.removeMember(await businessId(), userId);
+    async mailTransportSaver() {
+      return dir.mailTransportSaverOf(await businessId());
+    },
+    async noteMailTransportSaver(userId: string, fingerprint: string) {
+      return dir.noteMailTransportSaver(await businessId(), userId, fingerprint);
+    },
+    async removeMember(userId: string, opts?: { deleted?: boolean }) {
+      return dir.removeMember(await businessId(), userId, opts);
     },
     verifyTwoFactorCode: (request: RequestInfo, code: string) =>
       dir.verifyTwoFactorCode(request, code),
@@ -423,6 +462,12 @@ export function createIdentity(deps: Deps) {
     ) => dir.authRequest(request, opts),
     // One login, several businesses (#290 stage 4).
     findUserByEmail: (email: string) => dir.findUserByEmail(email),
+    async inviteeUserId(email: string, roleLabel: string | null = null) {
+      return dir.inviteeUserId(await businessId(), email, roleLabel);
+    },
+    async dropInviteeId(userId: string) {
+      return dir.dropInviteeId(await businessId(), userId);
+    },
     listBusinessesOf: (userId: string) => dir.listBusinessesOf(userId),
     nameOf: (userId: string) => dir.nameOf(userId),
     noteInviteEmailed: (token: string, email: string, sentBy: string) =>
@@ -452,6 +497,12 @@ export function createIdentity(deps: Deps) {
     },
     rateLimit: (key: string, limit: number, windowMs: number) =>
       dir.rateLimit(key, limit, windowMs),
+    rateLimitTake: (key: string, limit: number, windowMs: number) =>
+      dir.rateLimitTake(key, limit, windowMs),
+    rateLimitRelease: (key: string) => dir.rateLimitRelease(key),
+    async membershipStatus(userId: string) {
+      return dir.membershipStatus(await businessId(), userId);
+    },
     rateLimitReached: (key: string, limit: number) => dir.rateLimitReached(key, limit),
     resetRateLimit: (key: string) => dir.resetRateLimit(key),
     startEmailVerification: (userId: string, sentBy: string) =>
@@ -461,6 +512,10 @@ export function createIdentity(deps: Deps) {
       dir.startEmailChange(userId, newEmail, sentBy),
     confirmEmailChange: (token: string) => dir.confirmEmailChange(token),
     loginEmailOf: (userId: string) => dir.loginEmailOf(userId),
+    /** Whether another business keeps `userId` for an address other than `email` (see the directory). */
+    async keptForAnotherAddress(userId: string, email: string) {
+      return dir.keptForAnotherAddress(await businessId(), userId, email);
+    },
     async hasEstablishedLogin(userId: string) {
       return dir.hasEstablishedLogin(await businessId(), userId);
     },
@@ -532,7 +587,7 @@ export type Identity = ReturnType<typeof createIdentity>;
  * noted on the member.
  */
 export async function forwardAuthRequest(
-  services: Pick<AppServices, "identity" | "recordEvent" | "db">,
+  services: Pick<AppServices, "identity" | "recordEvent" | "db" | "recordAuthEventIn">,
   request: SerializedRequest,
 ): Promise<SerializedResponse> {
   let opts: { businessId: string; inactiveUserIds: string[] } | undefined;
@@ -544,15 +599,76 @@ export async function forwardAuthRequest(
   const { response, events } = await services.identity.authRequest(request, opts);
   for (const event of events) {
     const userId = event.payload.userSourceId;
-    // The request may name any business (a header, ?business=, the cookie): a person's events go
-    // only into the audit log of a business they're on the team of.
-    if (typeof userId === "string") {
-      const member = getTeamMemberByUserId(services.db, userId);
-      if (!member || member.status === "Deleted") continue;
+    if (recordMemberAuthEvent(services, event)) {
+      if (event.type === "auth.login" && typeof userId === "string")
+        await completeInviteAfterTwoFactor(services, userId);
+      continue;
     }
-    services.recordEvent(event.type, event.source, event.payload);
-    if (event.type === "auth.login" && typeof userId === "string")
-      touchLastLogin(services.db, userId);
+    // The request may name any business (a header, ?business=, the cookie): a person's events go
+    // only into the audit log of a business they're on the team of. Not this one: the business
+    // they used last, so naming another business never keeps a change out of every log.
+    if (typeof userId === "string") await recordInOwnBusiness(services, userId, event);
   }
   return response;
+}
+
+/**
+ * Records a sign-in event here when the person it names (if any) is on this team: true when it
+ * was recorded.
+ */
+export function recordMemberAuthEvent(
+  services: Pick<AppServices, "recordEvent" | "db">,
+  event: { type: string; source: string; payload: Record<string, unknown> },
+): boolean {
+  const userId = event.payload.userSourceId;
+  if (typeof userId === "string") {
+    const member = getTeamMemberByUserId(services.db, userId);
+    if (!member || member.status === "Deleted") return false;
+  }
+  services.recordEvent(event.type, event.source, event.payload);
+  if (event.type === "auth.login" && typeof userId === "string")
+    touchLastLogin(services.db, userId);
+  return true;
+}
+
+async function recordInOwnBusiness(
+  services: Pick<AppServices, "identity" | "recordAuthEventIn">,
+  userId: string,
+  event: { type: string; source: string; payload: Record<string, unknown> },
+): Promise<void> {
+  if (!services.recordAuthEventIn) return;
+  try {
+    const memberships = (await services.identity.listBusinessesOf(userId))
+      .filter((b) => b.status === "active")
+      .sort((a, b) => String(b.lastUsedAt ?? "").localeCompare(String(a.lastUsedAt ?? "")));
+    const target = memberships[0];
+    if (!target) return;
+    const business = await services.identity.directory.resolveBusiness(target.businessId);
+    if (business) await services.recordAuthEventIn(business.doName, event);
+  } catch (err) {
+    console.warn("Couldn't record a sign-in event in the person's business:", err);
+  }
+}
+
+/**
+ * A two-factor sign-in finished for someone this business invited: the directory joined them
+ * once the code was right (its password step only waited), so the invitation is accepted here.
+ */
+async function completeInviteAfterTwoFactor(
+  services: Pick<AppServices, "identity" | "recordEvent" | "db">,
+  userId: string,
+): Promise<void> {
+  const member = getTeamMemberByUserId(services.db, userId);
+  if (member?.status !== "Invited") return;
+  if ((await services.identity.membershipStatus(userId)) !== "active") return;
+  activateInvitedMember(services.db, userId);
+  const own = await services.identity.nameOf(userId);
+  if (own) {
+    try {
+      updateTeamMemberRecord(services.db, userId, own);
+    } catch (err) {
+      console.warn("Couldn't take the member's own name:", err);
+    }
+  }
+  services.recordEvent("auth.invite_accepted", "auth-api", { userSourceId: userId });
 }

@@ -18,7 +18,7 @@ export type MoneyInput = string | number | bigint | null | undefined;
 const DECIMAL_RE = /^([+-])?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i;
 
 /**
- * The decimals Freshbos keeps for an amount in a currency, from the one currency table
+ * The decimals BosBooks keeps for an amount in a currency, from the one currency table
  * (src/shared/currencies.ts): 0 for whole-unit currencies (JPY, UGX, and MGA, which Stripe charges in
  * whole units), 3 for three-decimal ones (KWD, BHD, JOD, OMR, TND, IQD, LYD: #460), else 2 (also for
  * an unknown code). The one currency-precision rule for input, storage, document totals, emails,
@@ -59,7 +59,7 @@ export function roundMoney(value: number, currencyCode?: string | null): number 
 }
 
 /**
- * An amount in thousandths, whatever its currency: exact for every amount Freshbos stores (2 or 3
+ * An amount in thousandths, whatever its currency: exact for every amount BosBooks stores (2 or 3
  * decimals, #460). For code that only adds, compares and writes back amounts (refunds, portal lists);
  * write the result with fromThousandths. Anything that multiplies or divides (tax, percents) rounds
  * in the currency's own units instead (currencyMinor, roundMinorToCurrency).
@@ -93,6 +93,11 @@ export function minorStep(currencyCode?: string | null): number {
   return 10 ** (moneyScale(currencyCode) - moneyDecimals(currencyCode));
 }
 
+/** Round a decimal amount directly to spendable units and return it at the storage scale. */
+export function roundedCurrencyMinor(value: MoneyInput, currency?: string | null): number {
+  return parseMinor(value, moneyDecimals(currency)) * minorStep(currency);
+}
+
 /** Minor units rounded, half away from zero, to an amount the currency can hold (12345.50 JPY → 12346). */
 export function roundMinorToCurrency(minor: number, currencyCode?: string | null): number {
   const step = minorStep(currencyCode);
@@ -102,7 +107,7 @@ export function roundMinorToCurrency(minor: number, currencyCode?: string | null
 }
 
 /** Divide a bigint by 10^shift, rounding half away from zero. */
-function roundShift(value: bigint, shift: number): bigint {
+export function roundShift(value: bigint, shift: number): bigint {
   if (shift <= 0) return value * 10n ** BigInt(-shift);
   const divisor = 10n ** BigInt(shift);
   const negative = value < 0n;
@@ -196,12 +201,17 @@ const RATE_DECIMALS = 6;
  * Tax on `amountMinor` at `ratePercent` (e.g. "13" or 14.975), in minor units,
  * rounded half away from zero once at the end.
  */
-export function percentOfMinor(amountMinor: number, ratePercent: MoneyInput): number {
+export function percentOfMinor(
+  amountMinor: number,
+  ratePercent: MoneyInput,
+  currency?: string | null,
+): number {
   const rate = parseScaled(ratePercent, RATE_DECIMALS) ?? 0n;
   if (rate === 0n) return 0;
-  return Number(
-    divRound(BigInt(Math.round(amountMinor)) * rate, 100n * 10n ** BigInt(RATE_DECIMALS)),
-  );
+  // Divide straight to whole yen (or cents, or fils), then return storage units.
+  const step = currency ? minorStep(currency) : 1;
+  const denominator = 100n * 10n ** BigInt(RATE_DECIMALS) * BigInt(step);
+  return Number(divRound(BigInt(Math.round(amountMinor)) * rate, denominator)) * step;
 }
 
 /**
@@ -214,15 +224,21 @@ export function withMarkupMinor(amountMinor: number, percent: MoneyInput): numbe
 
 /**
  * Tax portion already included in a tax-inclusive `grossMinor` at `ratePercent`:
- * gross − gross / (1 + rate/100), rounded half away from zero.
+ * gross × rate / (100 + rate), rounded once, half away from zero, to an amount the currency can hold.
+ * `ratesTogether` is the sum of the rates when more than one tax is charged on the same subtotal.
  */
-export function inclusiveTaxMinor(grossMinor: number, ratePercent: MoneyInput): number {
+export function inclusiveTaxMinor(
+  grossMinor: number,
+  ratePercent: MoneyInput,
+  currencyCode?: string | null,
+  ratesTogether: MoneyInput = ratePercent,
+): number {
   const rate = parseScaled(ratePercent, RATE_DECIMALS) ?? 0n;
   if (rate <= 0n) return 0;
-  const gross = BigInt(Math.round(grossMinor));
-  const hundred = 100n * 10n ** BigInt(RATE_DECIMALS);
-  const net = divRound(gross * hundred, hundred + rate);
-  return Number(gross - net);
+  const step = BigInt(minorStep(currencyCode));
+  const divisor =
+    100n * 10n ** BigInt(RATE_DECIMALS) + (parseScaled(ratesTogether, RATE_DECIMALS) ?? 0n);
+  return Number(divRound(BigInt(Math.round(grossMinor)) * rate, divisor * step) * step);
 }
 
 /** Line taxes for one or two tax rates, optionally compounding the second on top of the first. */

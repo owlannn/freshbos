@@ -536,3 +536,19 @@ it("applies the Clients filter and Client Access scope to Other revenue", async 
   expect(cell(hidden, subtotal(hidden, "Total Other"), mCurrKey)).toBe(0);
   expect(sectionLines(hidden, "Other")).toEqual([]);
 });
+
+it("projects a template stored with a huge invoice count without stepping through each one", async () => {
+  const tpl = await template({
+    nextDate: today(),
+    lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+  });
+  // The API caps How Many at 1,000; a row stored before that may hold any number.
+  t.sqlite
+    .prepare("UPDATE recurring_profiles SET total_occurrences = ? WHERE source_id = ?")
+    .run(1_000_000_000_000, tpl.sourceId);
+  const y = Number(today().slice(0, 4)) + 1;
+  const start = performance.now();
+  const r = report("recurring-revenue", `${y}-01-01`, `${y}-12-31`);
+  expect(performance.now() - start).toBeLessThan(2000);
+  expect(r.mrrByMonth?.every((m) => m.mrr === 100)).toBe(true);
+});

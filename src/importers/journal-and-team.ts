@@ -1,19 +1,19 @@
 /**
  * FreshBooks manual journal entries and team members (#391).
  *
- * - Manual journal entries (https://www.freshbooks.com/api/journal-entries) become Freshbos manual
+ * - Manual journal entries (https://www.freshbooks.com/api/journal-entries) become BosBooks manual
  *   journal entries with their ledger lines. Each line's FreshBooks account (a UUID) is looked up in
  *   FreshBooks' chart of accounts (the `ledgerAccounts` resource, imported just before) and mapped
- *   to the Freshbos account with the same number, else the same name. An account Freshbos doesn't
+ *   to the BosBooks account with the same number, else the same name. An account BosBooks doesn't
  *   have is added to its chart, so no entry is lost.
- * - Team members (https://www.freshbooks.com/api/team-members) become Freshbos team members without
+ * - Team members (https://www.freshbooks.com/api/team-members) become BosBooks team members without
  *   access: no password and no invite sent. An admin sends the invite from Team Members.
  */
 import { isRecord, money, numberOrNull, stringOrNull } from "./context";
 import type { ImportContext, JsonRecord } from "./context";
 import { DEFAULT_CHART_OF_ACCOUNTS } from "../server/repositories/chart-of-accounts";
 import { formatMinor, moneyScale, parseMinor } from "../shared/money";
-import { parseRoleName } from "../shared/roles";
+import { NOT_INVITED_KEY, parseRoleName, roleWithin } from "../shared/roles";
 import type { RoleName } from "../shared/roles";
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -95,7 +95,7 @@ type LocalAccount = {
 };
 
 /**
- * Seeds Freshbos' starter chart of accounts first when the business has none yet (what opening the
+ * Seeds BosBooks' starter chart of accounts first when the business has none yet (what opening the
  * chart does: ensureDefaultChartOfAccounts), so journal entry lines map onto it rather than leave
  * the chart with only the accounts the entries use.
  */
@@ -129,7 +129,7 @@ function seedStarterChart(ctx: ImportContext): void {
   }
 }
 
-/** The Freshbos account for a FreshBooks top-level account: by number, then name, else added. */
+/** The BosBooks account for a FreshBooks top-level account: by number, then name, else added. */
 function localAccountFor(ctx: ImportContext, fb: FbAccount): LocalAccount {
   seedStarterChart(ctx);
   const select = `SELECT source_id AS sourceId, COALESCE(account_name, name) AS name,
@@ -171,7 +171,7 @@ function localAccountFor(ctx: ImportContext, fb: FbAccount): LocalAccount {
 
 type LocalSub = { sourceId: string; name: string; number: string | null };
 
-/** The Freshbos sub-account under `parent` for a FreshBooks sub-account: by number, name, else added. */
+/** The BosBooks sub-account under `parent` for a FreshBooks sub-account: by number, name, else added. */
 function localSubFor(ctx: ImportContext, parent: LocalAccount, fb: FbAccount): LocalSub {
   const select = `SELECT source_id AS sourceId, name, sub_account_number AS number
       FROM journal_entry_sub_accounts WHERE parent_account_source_id = ?`;
@@ -359,7 +359,7 @@ export function importManualJournalEntry(ctx: ImportContext, raw: JsonRecord): v
   });
 }
 
-/** A FreshBooks business role (`business_employee`, `business_admin`, ...) as a Freshbos role. */
+/** A FreshBooks business role (`business_employee`, `business_admin`, ...) as a BosBooks role. */
 export function teamRoleFor(value: unknown): RoleName {
   const name = String(value ?? "")
     .trim()
@@ -371,11 +371,37 @@ export function teamRoleFor(value: unknown): RoleName {
 }
 
 /**
- * Adds a FreshBooks team member as a Freshbos team member without access (status Invited, no
- * password, no invite sent). Skips the person running the import and anyone already on the team
- * (same email); a member imported earlier is left as it is, so changes made in Freshbos are kept.
+ * What an imported person gets on the team: Invited, marked as not invited yet (NOT_INVITED_KEY: no
+ * reset or invite link lets them in until someone sends an invite), never Owner, and nothing beyond
+ * what the member running the import could give them in an invite (ctx.teamLimits). Client Access
+ * waits for the invite to be accepted (the team default then), within the importer's own.
+ */
+export function importedMemberAccess(ctx: ImportContext, freshbooksRole: unknown) {
+  const limits = ctx.teamLimits ?? null;
+  const { role, customPermissions } = roleWithin(teamRoleFor(freshbooksRole), limits);
+  return {
+    role,
+    customPermissions,
+    clientAccess: null,
+    clientAccessPending: true,
+    clientAccessCap: limits?.clientAccessCap ?? null,
+    [NOT_INVITED_KEY]: true,
+  };
+}
+
+/** Whether this import may add people to the team (TeamImportLimits.mayAddMembers). */
+export function mayImportTeam(ctx: ImportContext): boolean {
+  return !ctx.teamLimits || ctx.teamLimits.mayAddMembers;
+}
+
+/**
+ * Adds a FreshBooks team member as a BosBooks team member without access (status Invited, no
+ * password, no invite sent: importedMemberAccess). Skips the person running the import and anyone
+ * already on the team (same email); a member imported earlier is left as it is, so changes made in
+ * BosBooks are kept.
  */
 export function importTeamMember(ctx: ImportContext, raw: JsonRecord): void {
+  if (!mayImportTeam(ctx)) return;
   const uuid = stringOrNull(raw.uuid ?? raw.id);
   const email = stringOrNull(raw.email)?.trim().toLowerCase();
   if (!uuid || !email) return;
@@ -388,7 +414,8 @@ export function importTeamMember(ctx: ImportContext, raw: JsonRecord): void {
 
   const firstName = stringOrNull(raw.first_name)?.trim() || email.split("@")[0]!;
   const lastName = stringOrNull(raw.last_name)?.trim() ?? "";
-  const role = teamRoleFor(raw.business_role_name ?? raw.role);
+  const access = importedMemberAccess(ctx, raw.business_role_name ?? raw.role);
+  const role = access.role;
   const active = raw.active !== false;
   const status = active ? "Invited" : "Archived";
   const vis = active ? 0 : 1;
@@ -407,14 +434,12 @@ export function importTeamMember(ctx: ImportContext, raw: JsonRecord): void {
     username,
     email,
     phone,
-    role,
     jobTitle,
     billableRate: 0,
     status,
     vis_state: vis,
     assignedProjectIds: [],
-    clientAccess: null,
-    clientAccessPending: true,
+    ...access,
     freshbooks_team_member_uuid: uuid,
   };
 
@@ -458,7 +483,6 @@ export function importTeamMember(ctx: ImportContext, raw: JsonRecord): void {
         name: [firstName, lastName].filter(Boolean).join(" "),
         visibilityState: vis,
         active,
-        customPermissions: null,
         ...common,
       }),
     );

@@ -12,9 +12,10 @@ import {
   getMeta,
   resetDurableRateLimit,
   setMeta,
+  verifyPassword,
 } from "../services/auth-store";
 import { originOf } from "../auth/mcp-http";
-import { createFreshbosAuth } from "./better-auth";
+import { createBosBooksAuth } from "./better-auth";
 
 /** The identity database Better Auth runs on (the directory's), and outbound fetch for CIMD. */
 export type AuthStoreDeps = {
@@ -32,8 +33,16 @@ export type AuthEventSink = (
 
 type AuthRequestDeps = AuthStoreDeps & {
   recordEvent: AuthEventSink;
-  /** An access token was issued: `userId` connected `clientId` to the MCP endpoint `resource`. */
-  onGrant?: (userId: string, clientId: string, resource: string) => void;
+  /** Reconciles stored consent resources against active per-business grants before authorize. */
+  onBeforeAuthorize?: (userId: string, clientId: string) => void;
+  /** Whether `userId` is an active member of the business for `resource` (when it is an MCP endpoint). */
+  canConsentResource?: (userId: string, resource: string) => boolean;
+  /** The member approved connecting `clientId` to the MCP endpoint `resource`. */
+  onConsent?: (userId: string, clientId: string, resource: string, origin: string) => void;
+  /** Whether `userId` has an active consented grant for `clientId` on the MCP endpoint `resource`. */
+  hasConsentedGrant?: (userId: string, clientId: string, resource: string) => boolean;
+  /** Revokes tokens returned by a token response that failed consented-business verification. */
+  onRefusedToken?: (refreshToken: string | null, accessToken: string | null) => void;
 };
 
 /** The claims of a JWT this server just issued (no need to verify it again). */
@@ -51,15 +60,20 @@ function jwtClaims(token: unknown): Record<string, unknown> | null {
   }
 }
 
-/** Notes which MCP endpoint (business) an issued access token is for (onGrant). */
-async function noteGrant(services: AuthRequestDeps, response: Response): Promise<void> {
-  if (!services.onGrant || !response.ok) return;
+const MCP_RESOURCE_PATTERN = /\/api\/mcp(\/|$)/;
+
+/**
+ * Verifies that every MCP audience in an issued access token matches an existing consented
+ * business grant. Never creates new grants from token audiences.
+ */
+async function verifyTokenGrants(services: AuthRequestDeps, response: Response): Promise<Response> {
+  if (!services.hasConsentedGrant || !response.ok) return response;
   const body = (await response
     .clone()
     .json()
-    .catch(() => null)) as { access_token?: unknown } | null;
+    .catch(() => null)) as { access_token?: unknown; refresh_token?: unknown } | null;
   const claims = jwtClaims(body?.access_token);
-  if (!claims) return;
+  if (!claims) return response;
   const userId = typeof claims.sub === "string" ? claims.sub : null;
   const clientId =
     typeof claims.azp === "string"
@@ -67,11 +81,25 @@ async function noteGrant(services: AuthRequestDeps, response: Response): Promise
       : typeof claims.client_id === "string"
         ? claims.client_id
         : null;
-  const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (!userId || !clientId) return;
-  for (const aud of audiences)
-    if (typeof aud === "string" && /\/api\/mcp(\/|$)/.test(aud))
-      services.onGrant(userId, clientId, aud);
+  const audiences = (Array.isArray(claims.aud) ? claims.aud : [claims.aud]).filter(
+    (aud): aud is string => typeof aud === "string" && MCP_RESOURCE_PATTERN.test(aud),
+  );
+  if (!audiences.length) return response;
+  const allowed =
+    Boolean(userId && clientId) &&
+    audiences.every((aud) => services.hasConsentedGrant!(userId!, clientId!, aud));
+  if (allowed) return response;
+  services.onRefusedToken?.(
+    typeof body?.refresh_token === "string" ? body.refresh_token : null,
+    typeof body?.access_token === "string" ? body.access_token : null,
+  );
+  return new Response(
+    JSON.stringify({
+      error: "invalid_target",
+      error_description: "requested resource not authorized",
+    }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  );
 }
 
 export type SerializedRequest = {
@@ -98,12 +126,12 @@ export function authSecret(services: Pick<AuthStoreDeps, "sqlite">): string {
   return secret;
 }
 
-type FreshbosAuth = ReturnType<typeof createFreshbosAuth>;
+type BosBooksAuth = ReturnType<typeof createBosBooksAuth>;
 /** Keyed by the database handle: ops may get a copy of the services object (see executeOp). */
-const instances = new WeakMap<object, Map<string, FreshbosAuth>>();
+const instances = new WeakMap<object, Map<string, BosBooksAuth>>();
 
 /** One Better Auth instance per identity database and public origin. */
-export function authFor(services: AuthStoreDeps, origin: string): FreshbosAuth {
+export function authFor(services: AuthStoreDeps, origin: string): BosBooksAuth {
   let byOrigin = instances.get(services.sqlite);
   if (!byOrigin) {
     byOrigin = new Map();
@@ -111,7 +139,7 @@ export function authFor(services: AuthStoreDeps, origin: string): FreshbosAuth {
   }
   let auth = byOrigin.get(origin);
   if (!auth) {
-    auth = createFreshbosAuth({
+    auth = createBosBooksAuth({
       db: services.db,
       sqlite: services.sqlite,
       origin,
@@ -189,6 +217,12 @@ const AUDITED_AUTH_PATHS = new Set([
   "/api/auth/oauth2/consent",
 ]);
 
+/** Two-factor management endpoints that require a current TOTP or backup code when 2FA is on. */
+const TWO_FACTOR_CONFIRM_PATHS = new Set([
+  "/api/auth/two-factor/disable",
+  "/api/auth/two-factor/generate-backup-codes",
+]);
+
 /** The second step of a two-factor sign-in: a code from the authenticator app, or a backup code. */
 const SIGN_IN_CODE_PATHS = new Set([
   "/api/auth/two-factor/verify-totp",
@@ -211,7 +245,9 @@ const twoFactorFailureKey = (userId: string) => `2fa-fail:${userId}`;
  */
 function pendingTwoFactorUser(services: AuthRequestDeps, request: Request): string | null {
   const cookie = request.headers.get("cookie") ?? "";
-  const match = /(?:^|;\s*)freshbos\.two_factor=([^;]+)/.exec(cookie);
+  const match =
+    /(?:^|;\s*)bosbooks\.two_factor=([^;]+)/.exec(cookie) ??
+    /(?:^|;\s*)freshbos\.two_factor=([^;]+)/.exec(cookie);
   if (!match) return null;
   let value: string;
   try {
@@ -234,7 +270,7 @@ function pendingTwoFactorUser(services: AuthRequestDeps, request: Request): stri
  */
 async function runTwoFactorSignIn(
   services: AuthRequestDeps,
-  auth: FreshbosAuth,
+  auth: BosBooksAuth,
   request: Request,
   path: string,
 ): Promise<Response> {
@@ -290,7 +326,7 @@ async function runTwoFactorSignIn(
 /** A signed-in member's code (turning two-factor on): the audit of runAudited. */
 async function runSignedInCode(
   services: AuthRequestDeps,
-  auth: FreshbosAuth,
+  auth: BosBooksAuth,
   request: Request,
   userId: string,
   path: string,
@@ -316,7 +352,7 @@ function twoFactorOn(services: AuthRequestDeps, userId: string): boolean {
  */
 async function runAudited(
   services: AuthRequestDeps,
-  auth: FreshbosAuth,
+  auth: BosBooksAuth,
   request: Request,
 ): Promise<Response> {
   const path = new URL(request.url).pathname;
@@ -331,7 +367,153 @@ async function runAudited(
   const session = await auth.api.getSession({ headers: request.headers }).catch(() => null);
   const userId = session?.user?.id;
   const wasOn = userId ? twoFactorOn(services, userId) : false;
-  const response = await auth.handler(request);
+  let forwardRequest = request;
+  if (userId && wasOn && TWO_FACTOR_CONFIRM_PATHS.has(path)) {
+    const jsonError = (status: number, payload: Record<string, unknown>) =>
+      new Response(JSON.stringify(payload), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    if (
+      !durableRateLimitReached(
+        services.sqlite,
+        twoFactorFailureKey(userId),
+        TWO_FACTOR_MAX_FAILURES,
+      ).allowed
+    ) {
+      services.recordEvent("auth.two_factor.locked", "auth-api", { userSourceId: userId });
+      return jsonError(429, {
+        code: "TOO_MANY_ATTEMPTS",
+        error: "Too many wrong codes. Wait 15 minutes, then try again.",
+        message: "Too many wrong codes. Wait 15 minutes, then try again.",
+      });
+    }
+    const rawCode = typeof body.code === "string" ? body.code.replaceAll(/\s/g, "").trim() : "";
+    if (!rawCode) {
+      return jsonError(403, {
+        error: "Enter the code from your authenticator app, or a backup code",
+        message: "Enter the code from your authenticator app, or a backup code",
+        reauth: "twoFactor",
+        twoFactorRequired: true,
+      });
+    }
+    const password = typeof body.password === "string" ? body.password : "";
+    if (!password || !verifyPassword(services.sqlite, userId, password)) {
+      // A wrong password counts like a wrong code (and is logged), so a stolen session can't
+      // use this check to guess the password without limit.
+      durableRateLimit(
+        services.sqlite,
+        twoFactorFailureKey(userId),
+        TWO_FACTOR_MAX_FAILURES,
+        TWO_FACTOR_FAILURE_WINDOW_MS,
+      );
+      services.recordEvent("auth.password_check_failed", "auth-api", { userSourceId: userId });
+      return jsonError(400, {
+        code: "INVALID_PASSWORD",
+        error: "Invalid password",
+        message: "Invalid password",
+      });
+    }
+    const forwarded = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+    const origin = originOf(request.url, forwarded);
+    const isTotp = /^\d{6}$/.test(rawCode);
+    const verifyHeaders = new Headers({ "content-type": "application/json" });
+    for (const h of [
+      "origin",
+      "referer",
+      "user-agent",
+      "cf-connecting-ip",
+      "cookie",
+      "authorization",
+    ] as const) {
+      const value = request.headers.get(h);
+      if (value) verifyHeaders.set(h, value);
+    }
+    const verifyRes = await auth.handler(
+      new Request(
+        `${origin}/api/auth/two-factor/${isTotp ? "verify-totp" : "verify-backup-code"}`,
+        {
+          method: "POST",
+          headers: verifyHeaders,
+          body: JSON.stringify(
+            isTotp ? { code: rawCode } : { code: rawCode, disableSession: true },
+          ),
+        },
+      ),
+    );
+    if (!verifyRes.ok) {
+      if (verifyRes.status === 403) {
+        const text = await verifyRes
+          .clone()
+          .text()
+          .catch(() => "");
+        if (text.includes("MISSING_OR_NULL_ORIGIN")) return verifyRes;
+      }
+      durableRateLimit(
+        services.sqlite,
+        twoFactorFailureKey(userId),
+        TWO_FACTOR_MAX_FAILURES,
+        TWO_FACTOR_FAILURE_WINDOW_MS,
+      );
+      services.recordEvent("auth.two_factor.failed", "auth-api", {
+        userSourceId: userId,
+        method: isTotp ? "totp" : "backup_code",
+      });
+      return jsonError(403, {
+        error: "That two-factor code isn't right",
+        message: "That two-factor code isn't right",
+        reauth: "twoFactor",
+        twoFactorRequired: true,
+      });
+    }
+    resetDurableRateLimit(services.sqlite, twoFactorFailureKey(userId));
+    const { code: _code, ...restBody } = body;
+    const forwardHeaders = new Headers(request.headers);
+    forwardHeaders.delete("content-length");
+    forwardRequest = new Request(request.url, {
+      method: request.method,
+      headers: forwardHeaders,
+      body: JSON.stringify(restBody),
+    });
+  }
+  const forwarded = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+  const origin = originOf(request.url, forwarded);
+  let consentQuery: URLSearchParams | null = null;
+  let consentResource: string | null = null;
+  if (path === "/api/auth/oauth2/consent" && body.accept === true) {
+    consentQuery = new URLSearchParams(
+      typeof body.oauth_query === "string" ? body.oauth_query : "",
+    );
+    const rawResources = consentQuery.getAll("resource");
+    const resources = rawResources.filter((r) => r.length > 0);
+    if (rawResources.length > 1 || resources.length !== 1) {
+      return new Response(
+        JSON.stringify({
+          error: "invalid_request",
+          error_description:
+            rawResources.length > 1
+              ? "Only one resource may be approved per consent"
+              : "A single target resource is required for consent",
+        }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+    }
+    consentResource = resources[0]!;
+    if (
+      userId &&
+      services.canConsentResource &&
+      !services.canConsentResource(userId, consentResource)
+    ) {
+      return new Response(
+        JSON.stringify({
+          error: "access_denied",
+          error_description: "You are not an active member of the requested business",
+        }),
+        { status: 403, headers: { "content-type": "application/json" } },
+      );
+    }
+  }
+  const response = await auth.handler(forwardRequest);
   if (!userId || !response.ok) return response;
   const record = (type: string, extra: Record<string, unknown> = {}) =>
     services.recordEvent(type, "auth-api", { userSourceId: userId, ...extra });
@@ -341,12 +523,23 @@ async function runAudited(
     record("auth.two_factor.disable");
   } else if (path.endsWith("/generate-backup-codes")) {
     record("auth.two_factor.backup_codes");
-  } else if (body.accept === true) {
-    const query = new URLSearchParams(typeof body.oauth_query === "string" ? body.oauth_query : "");
-    record("auth.oauth.consent", {
-      clientId: query.get("client_id"),
-      scope: typeof body.scope === "string" ? body.scope : query.get("scope"),
-    });
+  } else if (body.accept === true && consentQuery && consentResource) {
+    const resBody = (await response
+      .clone()
+      .json()
+      .catch(() => null)) as { url?: unknown } | null;
+    const issuedCode =
+      typeof resBody?.url === "string"
+        ? new URL(resBody.url, origin).searchParams.has("code")
+        : false;
+    const clientId = consentQuery.get("client_id");
+    if (issuedCode && clientId) {
+      services.onConsent?.(userId, clientId, consentResource, origin);
+      record("auth.oauth.consent", {
+        clientId,
+        scope: typeof body.scope === "string" ? body.scope : consentQuery.get("scope"),
+      });
+    }
   }
   return response;
 }
@@ -364,12 +557,25 @@ export async function handleAuthRequest(
   const url = businessResource
     ? new URL("/.well-known/oauth-protected-resource/api/mcp", req.url).toString()
     : rewriteWellKnown(req.url);
-  const request = deserializeRequest(withoutDpop({ ...req, url }));
-  const forwarded = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
-  const origin = originOf(request.url, forwarded);
+  const forwarded = req.headers
+    .find(([name]) => name.toLowerCase() === "x-forwarded-proto")?.[1]
+    ?.split(",")[0]
+    ?.trim();
+  const origin = originOf(url, forwarded);
+  const normalized = normalizeAuthorizeResource(withoutDpop({ ...req, url }), origin);
+  if ("error" in normalized) return normalized.error;
+  const request = deserializeRequest(normalized.req);
   const auth = authFor(services, origin);
+  if (pathname0(request) === "/api/auth/oauth2/authorize" && services.onBeforeAuthorize) {
+    const clientId = extractAuthorizeClientId(normalized.req);
+    if (clientId) {
+      const session = await auth.api.getSession({ headers: request.headers }).catch(() => null);
+      if (session?.user?.id) services.onBeforeAuthorize(session.user.id, clientId);
+    }
+  }
   let response = await runAudited(services, auth, request);
-  if (pathname0(request) === "/api/auth/oauth2/token") await noteGrant(services, response);
+  if (pathname0(request) === "/api/auth/oauth2/token")
+    response = await verifyTokenGrants(services, response);
   if (businessResource && response.ok)
     response = await withResource(response, `${origin}${businessResource}`);
   const pathname = new URL(request.url).pathname;
@@ -377,7 +583,97 @@ export async function handleAuthRequest(
   return serializeResponse(await explainOriginError(served, new URL(request.url).origin));
 }
 
+/**
+ * Ensures every `/api/auth/oauth2/authorize` request targets a single business resource:
+ * - Multiple `resource` values are rejected with 400 `invalid_request`.
+ * - An omitted `resource` defaults to business #1 (`<origin>/api/mcp`) so issued authorization
+ *   codes always carry a bound resource list.
+ */
+function normalizeAuthorizeResource(
+  req: SerializedRequest,
+  origin: string,
+): { req: SerializedRequest } | { error: SerializedResponse } {
+  const url = new URL(req.url);
+  if (url.pathname !== "/api/auth/oauth2/authorize") return { req };
+  const defaultResource = `${origin}/api/mcp`;
+  const multipleError = (): { error: SerializedResponse } => ({
+    error: {
+      status: 400,
+      headers: [["content-type", "application/json"]],
+      body: JSON.stringify({
+        error: "invalid_request",
+        error_description: "Only one resource may be requested per authorization",
+      }),
+    },
+  });
+  const queryResources = url.searchParams.getAll("resource");
+  if (req.method === "POST" && req.body !== null) {
+    const type = (
+      req.headers.find(([name]) => name.toLowerCase() === "content-type")?.[1] ?? ""
+    ).toLowerCase();
+    const headers = req.headers.filter(([name]) => name.toLowerCase() !== "content-length");
+    if (type.includes("application/x-www-form-urlencoded")) {
+      const form = new URLSearchParams(req.body);
+      const bodyResources = form.getAll("resource");
+      if (queryResources.length + bodyResources.length > 1) return multipleError();
+      if (bodyResources.length === 0) {
+        form.set("resource", queryResources[0] ?? defaultResource);
+        return { req: { ...req, headers, body: form.toString() } };
+      }
+      return { req };
+    }
+    try {
+      const body = JSON.parse(req.body) as unknown;
+      if (body && typeof body === "object" && !Array.isArray(body)) {
+        const record = body as Record<string, unknown>;
+        const raw = record.resource;
+        const bodyResources = Array.isArray(raw)
+          ? raw
+          : raw !== undefined && raw !== null
+            ? [raw]
+            : [];
+        if (queryResources.length + bodyResources.length > 1) return multipleError();
+        if (bodyResources.length === 0) {
+          record.resource = queryResources[0] ?? defaultResource;
+          return { req: { ...req, headers, body: JSON.stringify(record) } };
+        }
+        return { req };
+      }
+    } catch {
+      // Malformed body: fall through to query check and let Better Auth respond.
+    }
+  }
+  if (queryResources.length > 1) return multipleError();
+  if (queryResources.length === 0) {
+    url.searchParams.set("resource", defaultResource);
+    return { req: { ...req, url: url.toString() } };
+  }
+  return { req };
+}
+
 const pathname0 = (request: Request) => new URL(request.url).pathname;
+
+/** Extracts `client_id` from a serialized `/api/auth/oauth2/authorize` GET or POST request. */
+function extractAuthorizeClientId(req: SerializedRequest): string | null {
+  const url = new URL(req.url);
+  if (req.method === "POST" && req.body) {
+    const type = (
+      req.headers.find(([name]) => name.toLowerCase() === "content-type")?.[1] ?? ""
+    ).toLowerCase();
+    if (type.includes("application/x-www-form-urlencoded")) {
+      const id = new URLSearchParams(req.body).get("client_id");
+      if (id) return id;
+    } else {
+      try {
+        const parsed = JSON.parse(req.body) as { client_id?: unknown };
+        if (typeof parsed?.client_id === "string" && parsed.client_id) return parsed.client_id;
+      } catch {
+        // fall through to query string
+      }
+    }
+  }
+  return url.searchParams.get("client_id") || null;
+}
 
 /** Protected resource metadata with `resource` set to another business's MCP endpoint. */
 async function withResource(response: Response, resource: string): Promise<Response> {
@@ -392,7 +688,7 @@ async function withResource(response: Response, resource: string): Promise<Respo
 }
 
 /**
- * Discovery metadata fields Better Auth fills in for endpoints and features Freshbos doesn't serve:
+ * Discovery metadata fields Better Auth fills in for endpoints and features BosBooks doesn't serve:
  * introspection, userinfo and end-session aren't routed (src/server/auth/forward.ts), there's no
  * back-channel logout, and /api/mcp takes Bearer tokens only, so DPoP isn't offered. RFC 8414 and
  * RFC 9728 make these documents claims about what the server supports, and MCP clients follow

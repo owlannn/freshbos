@@ -16,7 +16,7 @@ function toBytes(value: unknown): Uint8Array {
 
 /**
  * Files stored in the database itself (table file_blobs). Used when the Worker has no FILES R2
- * bucket, so Freshbos runs on Cloudflare without R2 (which needs a card on file even on the free
+ * bucket, so BosBooks runs on Cloudflare without R2 (which needs a card on file even on the free
  * tier). Receipts and logos are small; the free plan's Durable Object storage holds plenty.
  */
 export function createSqliteFileStorage(sqlite: SqliteDatabase): FileStorage {

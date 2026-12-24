@@ -2,7 +2,7 @@
  * Disconnecting and removing a bank account (Banking → an account → Disconnect / Remove).
  *
  * FreshBooks: "Disconnecting a bank will not remove expenses that have already been imported in for
- * that account" (https://support.freshbooks.com/hc/en-us/articles/360043841172). Freshbos does the same
+ * that account" (https://support.freshbooks.com/hc/en-us/articles/360043841172). BosBooks does the same
  * with Disconnect, and offers Remove for an account added by mistake:
  *
  * - Disconnect (live feeds only): stops syncing, deletes the stored Plaid access token or SimpleFIN

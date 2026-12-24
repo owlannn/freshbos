@@ -245,3 +245,53 @@ describe("bill form lines in a three-decimal currency", () => {
     });
   });
 });
+
+describe("a saved bill's lines read in its currency", () => {
+  const read = (currency: string, row: object) =>
+    billLinesFromRaw({ lines: [row] }, null, taxes, [], currency)[0];
+
+  it("shows a JPY bill in whole yen, as the server stores it", () => {
+    const jpy = line({ rate: "1001", quantity: "1.5", taxName: "GST" });
+    // 1,501.5 → 1,502 and 5% of it, 75.1 → 75.
+    expect(billTotalsMinor([jpy], taxes, "JPY")).toEqual({
+      subtotal: 150200,
+      tax: 7500,
+      total: 157700,
+    });
+  });
+
+  it("keeps a typed KWD tax a fils away from its rate, and leaves one at its rate blank", () => {
+    const row = { amount: "10.125", unit_cost: "10.125", tax_name1: "GST" };
+    // 5% of 10.125 is 0.506.
+    expect(read("KWD", { ...row, tax_amount1: "0.507" })).toMatchObject({ taxAmount: "0.507" });
+    expect(read("KWD", { ...row, tax_amount1: "0.506" })).toMatchObject({ taxAmount: "" });
+  });
+
+  it("reads a JPY line saved with a fraction of a yen as its rate × qty and its tax's rate", () => {
+    const row = { quantity: "1.5", unit_cost: "1001.00", tax_name1: "GST" };
+    expect(read("JPY", { ...row, amount: "1501.50", tax_amount1: "75.08" })).toMatchObject({
+      quantity: "1.5",
+      rate: "1001.00",
+      taxAmount: "",
+    });
+    expect(read("JPY", { ...row, amount: "1501.50", tax_amount1: "80.00" })).toMatchObject({
+      taxAmount: "80",
+    });
+    expect(
+      read("JPY", {
+        ...row,
+        amount: "1501.50",
+        tax_amount1: "75.08",
+        tax_name2: "PST",
+        tax_amount2: "120.00",
+      }),
+    ).toMatchObject({
+      taxAmount: "",
+      taxAmount2: "120",
+    });
+    // An older fractional typed tax stays visible rather than rounding silently.
+    expect(read("JPY", { ...row, amount: "1501.50", tax_amount1: "80.50" })).toMatchObject({
+      taxAmount: "80.50",
+    });
+  });
+});

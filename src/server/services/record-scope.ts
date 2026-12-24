@@ -94,14 +94,18 @@ export function recordScopeFor(
 
 /** Whether Client Access lets the member see records of this client. Records with no client pass. */
 export function clientAllowed(scope: RecordScope, clientSourceId: string | null): boolean {
-  if (!scope.clientAccess || !clientSourceId) return true;
-  return clientAccessAllows(scope.clientAccess, clientSourceId);
+  const id = clientSourceId?.trim() || null;
+  if (!scope.clientAccess || !id) return true;
+  return clientAccessAllows(scope.clientAccess, id);
 }
 
 /** Clients picked for the member under "Only Specific Clients Visible". */
 export function pickedClient(scope: RecordScope, clientSourceId: string): boolean {
+  const id = clientSourceId.trim();
   return (
-    scope.clientAccess?.mode === "specific" && scope.clientAccess.clientIds.includes(clientSourceId)
+    Boolean(id) &&
+    scope.clientAccess?.mode === "specific" &&
+    scope.clientAccess.clientIds.includes(id)
   );
 }
 
@@ -178,11 +182,11 @@ export const SCOPED_RESOURCES = new Set([
   ...CLIENT_LINKED_RESOURCES,
 ]);
 
-/** How a row of `resource` is tied to a client (see ClientLink). Time entries: their own client, else their project's. */
+/** How a row of `resource` is tied to a client (see ClientLink). Time entries and expenses: their own client, else their project's. */
 export function clientLinkOf(resource: string, row: Record<string, unknown>): ClientLink {
   if (resource === "clients")
     return { kind: "client", clientSourceId: field(row, "sourceId", "source_id") };
-  if (resource === "timeEntries") {
+  if (resource === "timeEntries" || resource === "expenses") {
     const client = field(row, "clientSourceId", "client_source_id");
     if (client) return { kind: "client", clientSourceId: client };
     return {

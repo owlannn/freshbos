@@ -1,7 +1,7 @@
 /**
- * Restore a backup made with `pnpm run backup` into a running Freshbos Worker (or `vp dev`).
+ * Restore a backup made with `pnpm run backup` into a running BosBooks Worker (or `vp dev`).
  *
- *   ADMIN_SEED_TOKEN=... pnpm run restore --file backups/freshbos-<time>/database.sql [--url https://books.example.com] --yes
+ *   ADMIN_SEED_TOKEN=... pnpm run restore --file backups/bosbooks-<time>/database.sql [--url https://books.example.com] --yes
  *
  * REPLACES every table in the target with the backup's rows (everyone is signed out). Needs the
  * ADMIN_SEED_TOKEN secret on the Worker. The whole file is parsed first, and the target checks

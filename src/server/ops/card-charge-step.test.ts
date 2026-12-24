@@ -203,7 +203,7 @@ async function setup() {
             amount_received: Number(params.get("amount")),
             currency: params.get("currency"),
             metadata: {
-              freshbos_kind: "autobill",
+              bosbooks_kind: "autobill",
               invoice_source_id: params.get("metadata[invoice_source_id]"),
               autobill_attempt: "1",
               payment_method_type: "card",

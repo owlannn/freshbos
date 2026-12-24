@@ -51,7 +51,7 @@ function formatBackupTime(iso: string): string {
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** Typed-in wizard values survive a reload (this tab only). Passwords and the setup code are never stored. */
-const DRAFT_KEY = "freshbos:setup-draft";
+const DRAFT_KEY = "bosbooks:setup-draft";
 type Draft = { step?: Step; business?: Record<string, string>; owner?: Record<string, string> };
 
 function readDraft(): Draft {
@@ -164,7 +164,7 @@ export function OnboardingWizard({ onFinished }: { onFinished: () => Promise<voi
     endpoint: "",
     region: "auto",
     bucket: "",
-    pathPrefix: "freshbos",
+    pathPrefix: "bosbooks",
     accessKeyId: "",
     secretAccessKey: "",
   });
@@ -601,7 +601,7 @@ export function OnboardingWizard({ onFinished }: { onFinished: () => Promise<voi
               <input
                 id="offsite-prefix"
                 className="input"
-                placeholder="freshbos"
+                placeholder="bosbooks"
                 value={offsite.pathPrefix}
                 onChange={(e) => setOff("pathPrefix", e.target.value)}
               />

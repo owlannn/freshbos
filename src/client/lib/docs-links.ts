@@ -3,6 +3,9 @@ import { REPO_URL } from "../../shared/app-info";
 /** The guide to importing from FreshBooks (docs/importing-from-freshbooks.md). */
 export const IMPORT_GUIDE_URL = `${REPO_URL}/blob/main/docs/importing-from-freshbooks.md`;
 
+/** Moving invoices over from another app's CSV export (docs/importing-from-other-apps.md). */
+export const OTHER_APPS_GUIDE_URL = `${REPO_URL}/blob/main/docs/importing-from-other-apps.md`;
+
 /** The in-app import page. */
 export const IMPORT_PAGE_PATH = "/settings/import";
 

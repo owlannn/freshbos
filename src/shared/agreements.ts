@@ -71,6 +71,11 @@ export function unknownMergeFields(text: string): string[] {
   return mergeFieldsIn(text).filter((k) => !KNOWN_KEYS.has(k));
 }
 
+/** Maximum length of a single merge field value before HTML escaping. */
+export const MAX_MERGE_VALUE_LENGTH = 2_000;
+/** Maximum total length of the filled agreement text produced by `fillMergeFields`. */
+export const MAX_FILLED_AGREEMENT_LENGTH = 250_000;
+
 /**
  * Fills the merge fields of sanitised agreement HTML (or a plain title, with `plain`). Values are
  * HTML-escaped in HTML. A known field with no value becomes empty and is listed in `empty`; an
@@ -83,17 +88,43 @@ export function fillMergeFields(
 ): { text: string; empty: string[]; unknown: string[] } {
   const empty: string[] = [];
   const unknown: string[] = [];
-  const out = text.replaceAll(MERGE_FIELD_RE, (match, rawKey: string) => {
-    const key = rawKey.toLowerCase();
+  const chunks: string[] = [];
+  let totalLen = 0;
+  let lastIndex = 0;
+
+  const append = (part: string) => {
+    if (!part || totalLen >= MAX_FILLED_AGREEMENT_LENGTH) return;
+    const remaining = MAX_FILLED_AGREEMENT_LENGTH - totalLen;
+    if (part.length <= remaining) {
+      chunks.push(part);
+      totalLen += part.length;
+    } else {
+      chunks.push(part.slice(0, remaining));
+      totalLen = MAX_FILLED_AGREEMENT_LENGTH;
+    }
+  };
+
+  for (const m of text.matchAll(MERGE_FIELD_RE)) {
+    const idx = m.index ?? 0;
+    append(text.slice(lastIndex, idx));
+    lastIndex = idx + m[0].length;
+
+    const key = m[1].toLowerCase();
     if (!KNOWN_KEYS.has(key)) {
       if (!unknown.includes(key)) unknown.push(key);
-      return match;
+      append(m[0]);
+      continue;
     }
-    const value = String(values[key as AgreementMergeKey] ?? "").trim();
-    if (!value && !empty.includes(key)) empty.push(key);
-    return opts.plain ? value : escapeHtml(value);
-  });
-  return { text: out, empty, unknown };
+    const rawValue = String(values[key as AgreementMergeKey] ?? "").trim();
+    const bounded =
+      rawValue.length > MAX_MERGE_VALUE_LENGTH
+        ? rawValue.slice(0, MAX_MERGE_VALUE_LENGTH)
+        : rawValue;
+    if (!bounded && !empty.includes(key)) empty.push(key);
+    append(opts.plain ? bounded : escapeHtml(bounded));
+  }
+  append(text.slice(lastIndex));
+  return { text: chunks.join(""), empty, unknown };
 }
 
 /** An image in the agreement text: its file id and the SHA-256 of its bytes ("missing" if gone). */

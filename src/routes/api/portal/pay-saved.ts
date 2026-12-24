@@ -3,8 +3,8 @@ import { PortalSavedPayInput } from "../../../server/ops/client-portal-saved-pay
 import { apiHandlers, callDb, readJson } from "../../../server/rpc";
 
 /**
- * GET /api/portal/pay-saved[?token=…]: the saved card or bank account the signed-in client can pay with.
- * POST /api/portal/pay-saved { token, amount?, requestId }: pays one of their invoices with it (#553).
+ * GET /api/portal/pay-saved[?token=…]: the signed-in client's usable saved methods, default first.
+ * POST: pay one or several invoices with savedMethodId, or the default when omitted.
  */
 export const Route = createFileRoute("/api/portal/pay-saved")({
   server: {

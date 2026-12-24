@@ -4,12 +4,13 @@
  * client's card on an invoice and charges it, optionally saving it for AutoPay.
  *
  * The card is typed into Stripe Elements, Stripe's own field in the browser, and confirmed there
- * against a PaymentIntent Freshbos made (src/server/ops/virtual-terminal.ts); the card number never
- * reaches Freshbos. Or staff charge the client's saved card or bank account off-session (metadata
+ * against a PaymentIntent BosBooks made (src/server/ops/virtual-terminal.ts); the card number never
+ * reaches BosBooks. Or staff charge the client's saved card or bank account off-session (metadata
  * saved_method = "1"). The payment is recorded once, from a PaymentIntent read from Stripe (the
  * confirm call, or the charge's own answer) or Stripe's verified webhook (payment_intent.succeeded),
  * whichever comes first.
  */
+import { metadataKind } from "./metadata";
 import { trackAutomaticChanges } from "../audit/record-changes";
 import { eq } from "drizzle-orm";
 import type { DatabaseClient, SqliteDatabase } from "../../db/client";
@@ -81,7 +82,7 @@ function recordVirtualTerminalPaymentOnce(
   const { db, sqlite, recordEvent } = deps;
   const none = { recorded: false, replaced: null, clientSourceId: null };
   const meta = isRecord(intent.metadata) ? intent.metadata : {};
-  if (meta.freshbos_kind !== VIRTUAL_TERMINAL_KIND || intent.status !== "succeeded") return none;
+  if (metadataKind(meta) !== VIRTUAL_TERMINAL_KIND || intent.status !== "succeeded") return none;
   const paymentIntentId = String(intent.id ?? "");
   if (!paymentIntentId) return none;
   return inTransaction(db, () => {
@@ -207,7 +208,7 @@ export function recordVirtualTerminalFailure(
 ): boolean {
   const { db, recordEvent } = deps;
   const meta = isRecord(intent.metadata) ? intent.metadata : {};
-  if (meta.freshbos_kind !== VIRTUAL_TERMINAL_KIND || meta.saved_method !== "1") return false;
+  if (metadataKind(meta) !== VIRTUAL_TERMINAL_KIND || meta.saved_method !== "1") return false;
   const paymentIntentId = String(intent.id ?? "");
   return inTransaction(db, () => {
     const inv = db

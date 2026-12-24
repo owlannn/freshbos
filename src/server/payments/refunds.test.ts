@@ -42,6 +42,8 @@ function fakeStripe(
     keepMetadata?: boolean;
     /** Answer refunds after a pause; a request whose key is still being answered gets a 409, as at Stripe. */
     slow?: boolean;
+    /** Refund ids' prefix: `re_` for cards, `pyr_` for bank debits such as Canadian PADs (#363). */
+    idPrefix?: string;
   } = {},
 ) {
   const refunds: StripeRefundObj[] = [];
@@ -72,7 +74,7 @@ function fakeStripe(
         let refund = key ? byKey.get(key) : undefined;
         if (!refund) {
           refund = {
-            id: `re_${refunds.length + 1}`,
+            id: `${opts.idPrefix ?? "re_"}${refunds.length + 1}`,
             object: "refund",
             amount: Number(params.get("amount")),
             currency: "usd",
@@ -115,7 +117,7 @@ function fakeStripe(
     /** A refund made in the Stripe dashboard. */
     dashboardRefund(amount: number, status = "succeeded", created = 1_800_000_000) {
       const refund: StripeRefundObj = {
-        id: `re_dash_${refunds.length + 1}`,
+        id: `${opts.idPrefix ?? "re_"}dash_${refunds.length + 1}`,
         object: "refund",
         amount,
         currency: "usd",
@@ -173,8 +175,8 @@ async function setup() {
         currency: "usd",
         payment_intent: "pi_1",
         metadata: {
-          freshbos_kind: "invoice",
-          freshbos_business: "primary",
+          bosbooks_kind: "invoice",
+          bosbooks_business: "primary",
           invoice_source_id: invoiceSourceId,
         },
       },
@@ -437,7 +439,12 @@ describe("refunding a Stripe payment", () => {
     const res = await s.refund({});
     expect(res.status, JSON.stringify(res.json)).toBe(200);
     expect(stripe.posts[0].params.get("amount")).toBe("10000");
+    expect(stripe.posts[0].params.get("metadata[bosbooks_kind]")).toBe("refund");
+    expect(stripe.posts[0].params.get("metadata[freshbos_kind]")).toBeNull();
     expect(s.payment().amount).toBe("0.00");
+    expect((s.payment().rawJson as Record<string, any>).stripe_refunds).toEqual([
+      expect.objectContaining({ source: "bosbooks" }),
+    ]);
     expect(s.invoice().paymentStatus).toBe("unpaid");
     const reports = await s.t.request(
       "GET",
@@ -524,8 +531,8 @@ describe("refunding a Stripe payment", () => {
           currency: "usd",
           payment_intent: "pi_2",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: second,
           },
         },
@@ -608,7 +615,7 @@ describe("refunding a Stripe payment", () => {
     const stripe = fakeStripe({ loseFirstResponse: true });
     const lost = await s.refund({ requestId: "req-full-lost-1" });
     expect(lost.status).toBe(502);
-    expect(stripe.posts[0].params.get("metadata[freshbos_request_id]")).toBe("req-full-lost-1");
+    expect(stripe.posts[0].params.get("metadata[bosbooks_request_id]")).toBe("req-full-lost-1");
 
     // Stripe made the refund; the retry's sync finds it by its request id (no "already refunded").
     const retry = await s.refund({ requestId: "req-full-lost-1" });
@@ -645,6 +652,8 @@ describe("refunding a Stripe payment", () => {
   it("records refunds made in the Stripe dashboard, once", async () => {
     const s = await setup();
     const stripe = fakeStripe();
+    // A Checkout payment: BosBooks can't tell a card from a bank account.
+    expect((await s.t.request("GET", s.refundPath)).json.method).toBeNull();
     stripe.dashboardRefund(4000);
     expect((await s.chargeRefunded("evt_dash")).status).toBe(200);
     expect((await s.chargeRefunded("evt_dash")).status).toBe(200);
@@ -702,7 +711,7 @@ describe("refunding a Stripe payment", () => {
     expect(s.invoice().paymentStatus).toBe("paid");
   });
 
-  it("ignores refunds of charges Freshbos didn't record", async () => {
+  it("ignores refunds of charges BosBooks didn't record", async () => {
     const s = await setup();
     fakeStripe();
     const res = await s.webhook({
@@ -755,5 +764,108 @@ describe("refunding a Stripe payment", () => {
     expect((await s.t.request("GET", s.refundPath)).status).toBe(403);
     expect(stripe.posts).toHaveLength(0);
     expect(s.payment().amount).toBe("100.00");
+  });
+});
+
+describe("refunding a bank debit (Canadian pre-authorized debit) through Stripe (#363)", () => {
+  it("records a pyr_ refund made from BosBooks", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ idPrefix: "pyr_", refundStatus: "pending" });
+    const res = await s.refund({ amount: "30.00", requestId: "req-bank-1" });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(stripe.refunds[0].id).toBe("pyr_1");
+    // A bank refund starts pending: held, not refunded yet.
+    expect(s.payment().amount).toBe("100.00");
+    const info = await s.t.request("GET", s.refundPath);
+    expect(info.json.data).toMatchObject({ pending: "30.00", refundable: "70.00" });
+    // The dialog says the money goes back to a bank account.
+    expect(info.json.method).toBe("bank");
+
+    // It clears: refund.updated records it.
+    stripe.refunds[0].status = "succeeded";
+    const ok = await s.webhook({
+      id: "evt_pyr_ok",
+      type: "refund.updated",
+      data: { object: stripe.refunds[0] },
+    });
+    expect(ok.status).toBe(200);
+    expect(s.payment().amount).toBe("70.00");
+    expect(s.invoice().outstanding).toBe("30.00");
+    const raw = s.payment().rawJson as Record<string, any>;
+    expect(raw.stripe_refunds).toEqual([
+      expect.objectContaining({ id: "pyr_1", amount: "30.00", status: "succeeded" }),
+    ]);
+  });
+
+  it("gives the amount back when a bank refund fails after it was recorded", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ idPrefix: "pyr_" });
+    expect((await s.refund({ amount: "40.00" })).status).toBe(200);
+    expect(s.payment().amount).toBe("60.00");
+
+    // The client's bank returns the refund.
+    stripe.refunds[0].status = "failed";
+    const res = await s.webhook({
+      id: "evt_pyr_failed",
+      type: "refund.updated",
+      data: { object: stripe.refunds[0] },
+    });
+    expect(res.status).toBe(200);
+    expect(s.payment().amount).toBe("100.00");
+    expect(s.invoice().paymentStatus).toBe("paid");
+    const info = await s.t.request("GET", s.refundPath);
+    expect(info.json.data).toMatchObject({
+      refunded: "0.00",
+      pending: "0.00",
+      refundable: "100.00",
+    });
+  });
+
+  it("records a pyr_ refund made in the Stripe dashboard from charge.refunded", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ idPrefix: "pyr_" });
+    const refund = stripe.dashboardRefund(2500);
+    // The event carries the refund too, as older API versions do; with Stripe unreachable it's enough.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new TypeError("fetch failed");
+      }),
+    );
+    const res = await s.webhook({
+      id: "evt_pyr_charge",
+      type: "charge.refunded",
+      data: {
+        object: {
+          id: "py_1",
+          object: "charge",
+          payment_intent: "pi_1",
+          refunds: { object: "list", data: [refund] },
+        },
+      },
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(s.payment().amount).toBe("75.00");
+    expect((s.payment().rawJson as Record<string, any>).stripe_refunds).toEqual([
+      expect.objectContaining({ id: "pyr_dash_1", amount: "25.00", source: "stripe" }),
+    ]);
+  });
+
+  it("picks up a bank refund Stripe made before BosBooks could read it, on the next sync", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ idPrefix: "pyr_" });
+    // Refunded in Stripe while BosBooks dropped pyr_ refunds: its webhook was acknowledged, nothing recorded.
+    stripe.dashboardRefund(10000);
+    expect(s.payment().amount).toBe("100.00");
+
+    // Opening the refund dialog reads Stripe's list and records it.
+    const info = await s.t.request("GET", s.refundPath);
+    expect(info.status).toBe(200);
+    expect(info.json.data).toMatchObject({ refunded: "100.00", refundable: "0.00" });
+    expect(s.payment().amount).toBe("0.00");
+
+    // A webhook for it later changes nothing.
+    expect((await s.chargeRefunded("evt_pyr_late")).status).toBe(200);
+    expect(s.payment().amount).toBe("0.00");
   });
 });

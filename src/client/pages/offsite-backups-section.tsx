@@ -14,6 +14,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CloudUpload, RefreshCw, RotateCcw } from "lucide-react";
 import { APP_NAME, REPO_URL } from "../../shared/app-info";
 import { ApiError, apiGet, apiSend, errorMessage } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
+import { writeQueryData } from "../lib/query-cache";
 import { DecimalInput } from "../components/decimal-input";
 import { Modal } from "../components/form-bits";
 import { useToast } from "../components/toast";
@@ -108,21 +110,73 @@ type Form = {
   keepCopies: number;
 };
 
+/** Default folder prefix for a new S3/R2 destination. A saved destination keeps its own prefix. */
+const DEFAULT_PATH_PREFIX = "bosbooks";
+
 const EMPTY: Form = {
   provider: "s3",
   enabled: true,
   endpoint: "",
   region: "auto",
   bucket: "",
-  pathPrefix: "freshbos",
+  pathPrefix: DEFAULT_PATH_PREFIX,
   accessKeyId: "",
   secretAccessKey: "",
-  googleFolderName: "Freshbos Backups",
+  googleFolderName: "BosBooks Backups",
   passphrase: "",
   passphraseAgain: "",
   schedule: "daily",
   keepCopies: 14,
 };
+
+/** The form for the saved settings, without the secrets (the server never sends them). */
+const formOf = (c: NonNullable<OffsiteStatus["config"]>): Form => ({
+  ...EMPTY,
+  provider: c.provider,
+  enabled: c.enabled,
+  endpoint: c.endpoint,
+  region: c.region,
+  bucket: c.bucket,
+  pathPrefix: c.pathPrefix.replace(/\/$/, ""),
+  accessKeyId: c.accessKeyId,
+  googleFolderName: c.googleFolderName || "BosBooks Backups",
+  schedule: c.schedule,
+  keepCopies: c.keepCopies,
+});
+
+const destinationOf = (form: Form) =>
+  form.provider === "google_drive"
+    ? {
+        provider: "google_drive" as const,
+        pathPrefix: form.pathPrefix.trim(),
+      }
+    : {
+        provider: "s3" as const,
+        endpoint: form.endpoint.trim(),
+        region: form.region.trim() || "auto",
+        bucket: form.bucket.trim(),
+        pathPrefix: form.pathPrefix.trim(),
+        accessKeyId: form.accessKeyId.trim(),
+        secretAccessKey: form.secretAccessKey,
+      };
+
+/** What a save sets. The destination is one value: a bucket goes with its endpoint and keys. */
+const settingsOf = (form: Form) => ({
+  destination: destinationOf(form),
+  enabled: form.enabled,
+  passphrase: form.passphrase,
+  schedule: form.schedule,
+  keepCopies: form.keepCopies,
+});
+
+/** The save replaces every setting: what wasn't changed on the form goes back as it is now. */
+function configToSave(form: Form, opened: OffsiteStatus["config"], now: OffsiteStatus["config"]) {
+  const { destination, ...rest } = {
+    ...settingsOf(now ? formOf(now) : form),
+    ...changedFields(settingsOf(opened ? formOf(opened) : EMPTY), settingsOf(form)),
+  };
+  return { ...destination, ...rest };
+}
 
 function when(iso: string): string {
   const d = new Date(iso);
@@ -210,19 +264,10 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
     const c = data?.config;
     if (!c) return;
     setForm({
-      ...EMPTY,
-      provider: c.provider,
+      ...formOf(c),
       // Connecting Drive saves it as off until there's a passphrase: the first save turns it on.
       enabled:
         c.enabled || (c.provider === "google_drive" && c.googleConnected && !c.passphraseSet),
-      endpoint: c.endpoint,
-      region: c.region,
-      bucket: c.bucket,
-      pathPrefix: c.pathPrefix.replace(/\/$/, ""),
-      accessKeyId: c.accessKeyId,
-      googleFolderName: c.googleFolderName || "Freshbos Backups",
-      schedule: c.schedule,
-      keepCopies: c.keepCopies,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [savedAt]);
@@ -235,10 +280,10 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
       ...f,
       provider: next,
       pathPrefix:
-        next === "google_drive" && f.pathPrefix === "freshbos"
+        next === "google_drive" && f.pathPrefix === DEFAULT_PATH_PREFIX
           ? ""
           : next === "s3" && !f.pathPrefix
-            ? "freshbos"
+            ? DEFAULT_PATH_PREFIX
             : f.pathPrefix,
     }));
   };
@@ -263,22 +308,6 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
         !passphraseProblem,
       );
 
-  const destination = () =>
-    isGoogle
-      ? {
-          provider: "google_drive" as const,
-          pathPrefix: form.pathPrefix.trim(),
-        }
-      : {
-          provider: "s3" as const,
-          endpoint: form.endpoint.trim(),
-          region: form.region.trim() || "auto",
-          bucket: form.bucket.trim(),
-          pathPrefix: form.pathPrefix.trim(),
-          accessKeyId: form.accessKeyId.trim(),
-          secretAccessKey: form.secretAccessKey,
-        };
-
   const test = async () => {
     setTesting(true);
     setTestResult(null);
@@ -286,7 +315,7 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
       const res = await apiSend<{ connected: boolean; error: string | null }>(
         "/api/backups/offsite/test",
         "POST",
-        destination(),
+        destinationOf(form),
       );
       setTestResult(
         res.connected
@@ -303,7 +332,11 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
   const backUpNow = async () => {
     setRunning(true);
     try {
-      queryClient.setQueryData(OFFSITE_KEY, await apiSend("/api/backups/offsite/run", "POST"));
+      await writeQueryData(
+        queryClient,
+        OFFSITE_KEY,
+        await apiSend("/api/backups/offsite/run", "POST"),
+      );
       toast("Backing up now. This page shows when it's done.", "success");
     } catch (err) {
       toast(errorMessage(err, "Couldn't start the backup."), "error");
@@ -532,7 +565,7 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
                   {c.googleAccountEmail ? ` (${c.googleAccountEmail})` : ""}
                 </div>
                 <div className="muted" style={{ fontSize: 13 }}>
-                  Backup folder: <strong>{c.googleFolderName || "Freshbos Backups"}</strong> —{" "}
+                  Backup folder: <strong>{c.googleFolderName || "BosBooks Backups"}</strong> —{" "}
                   {APP_NAME} only sees the folder and encrypted backup files it creates (
                   <code>drive.file</code> scope).
                 </div>
@@ -592,7 +625,7 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
                   <span>Google Drive folder name</span>
                   <input
                     className="input"
-                    placeholder="Freshbos Backups"
+                    placeholder="BosBooks Backups"
                     value={form.googleFolderName}
                     onChange={(e) => set("googleFolderName", e.target.value)}
                   />
@@ -610,7 +643,7 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
             )}
             {c?.googleConnected ? (
               <label style={{ display: "grid", gap: 4, maxWidth: 320 }}>
-                <span>Subfolder inside {c.googleFolderName || "Freshbos Backups"} (optional)</span>
+                <span>Subfolder inside {c.googleFolderName || "BosBooks Backups"} (optional)</span>
                 <input
                   className="input"
                   placeholder="(none)"
@@ -659,7 +692,7 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
                 <span>Folder in the bucket</span>
                 <input
                   className="input"
-                  placeholder="freshbos"
+                  placeholder={DEFAULT_PATH_PREFIX}
                   value={form.pathPrefix}
                   onChange={(e) => set("pathPrefix", e.target.value)}
                 />
@@ -898,13 +931,7 @@ export function OffsiteBackupsSection({ twoFactorRequired }: { twoFactorRequired
       {confirming ? (
         <SaveDialog
           twoFactorRequired={twoFactorRequired}
-          config={{
-            ...destination(),
-            enabled: form.enabled,
-            passphrase: form.passphrase,
-            schedule: form.schedule,
-            keepCopies: form.keepCopies,
-          }}
+          configFor={(now) => configToSave(form, data?.config ?? null, now)}
           onClose={() => setConfirming(false)}
           onSaved={(status) => {
             queryClient.setQueryData(OFFSITE_KEY, status);
@@ -1130,12 +1157,13 @@ function RestoreOffsiteDialog({
 
 function SaveDialog({
   twoFactorRequired,
-  config,
+  configFor,
   onClose,
   onSaved,
 }: {
   twoFactorRequired: boolean;
-  config: Record<string, unknown>;
+  /** What to save over the settings as they are now. */
+  configFor: (now: OffsiteStatus["config"]) => Record<string, unknown>;
   onClose: () => void;
   onSaved: (status: OffsiteStatus) => void;
 }) {
@@ -1150,11 +1178,12 @@ function SaveDialog({
     setBusy(true);
     setError(null);
     try {
+      const now = await apiGet<OffsiteStatus>("/api/backups/offsite");
       onSaved(
         await apiSend<OffsiteStatus>("/api/backups/offsite", "PUT", {
           password,
           ...(needsCode && code ? { code: code.trim() } : {}),
-          config,
+          config: configFor(now.config),
         }),
       );
     } catch (err) {
@@ -1261,7 +1290,7 @@ function GoogleAuthDialog({
           "POST",
           {
             ...auth,
-            folderName: folderName.trim() || "Freshbos Backups",
+            folderName: folderName.trim() || "BosBooks Backups",
           },
         );
         window.location.assign(res.authorizeUrl);

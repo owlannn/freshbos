@@ -13,6 +13,7 @@ import {
   dueRecurringExpenses,
   recurringExpensesPendingAt,
   runRecurringExpense,
+  RECURRING_EXPENSES_PER_RUN,
   runRecurringExpensesStep,
 } from "./recurring-expenses";
 import type { LockedSkip } from "./locked-skips";
@@ -152,6 +153,18 @@ describe("running a recurring expense", () => {
       from: null,
       to: "2027-01-31",
     });
+  });
+
+  it("runs a bounded batch of templates per alarm step, and comes back soon for the rest", async () => {
+    const { deps, template, expensesOf } = setup();
+    const ids = Array.from({ length: RECURRING_EXPENSES_PER_RUN + 5 }, () =>
+      template({ nextDate: "2026-01-15", totalOccurrences: 1 }),
+    );
+    const next = await runRecurringExpensesStep({ ...deps, recordEvent: () => {} });
+    expect(ids.filter((id) => expensesOf(id).length > 0)).toHaveLength(RECURRING_EXPENSES_PER_RUN);
+    expect(next! - Date.now()).toBeLessThan(5_000);
+    await runRecurringExpensesStep({ ...deps, recordEvent: () => {} });
+    expect(ids.filter((id) => expensesOf(id).length > 0)).toHaveLength(ids.length);
   });
 
   it("never creates the same date twice, even when a retried alarm runs it again", async () => {

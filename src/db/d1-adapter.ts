@@ -528,7 +528,7 @@ type DOPreparedQueryInternals = {
   query: { sql: string; params: unknown[] };
   logger: { logQuery(sql: string, params: unknown[]): void };
 };
-const RUN_PATCHED = Symbol.for("freshbos.durableSqliteRunReportsChanges");
+const RUN_PATCHED = Symbol.for("bosbooks.durableSqliteRunReportsChanges");
 function patchDurableSqliteRun(): void {
   const proto = SQLiteDOPreparedQuery.prototype as unknown as Record<PropertyKey, unknown>;
   if (proto[RUN_PATCHED]) return;

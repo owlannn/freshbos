@@ -6,6 +6,8 @@
  * - Responses are minimal DTOs: no raw rows, no client records, no internal ids.
  * - Online payment only exists when Stripe is configured, and only goes through Stripe Checkout.
  */
+import { isDemoDatabase } from "../demo/outbox";
+import { isStripeTestKey } from "../demo/policy";
 import { PRIMARY_DO_NAME } from "../directory/identity";
 import { writeSettingsSection } from "../settings-store";
 import { eq } from "drizzle-orm";
@@ -90,7 +92,7 @@ export function settingsOf(services: Pick<AppServices, "db">): Record<string, an
 /** Stripe is configured through Worker secrets, or the Payments section in Settings. */
 /**
  * The business this database is (its Durable Object name: "primary" for business #1): put on every
- * Stripe object and PayPal order Freshbos makes, so two businesses sharing one Stripe or PayPal
+ * Stripe object and PayPal order BosBooks makes, so two businesses sharing one Stripe or PayPal
  * account never record each other's payments (#826).
  */
 export function businessTagOf(services: {
@@ -110,6 +112,8 @@ export function getStripeConfig(
   const secretKey =
     services.env.stripeSecretKey ?? stringOrNull(settings.payments?.stripeSecretKey);
   if (!secretKey) return null;
+  // The public demo never uses a live key, however it got there.
+  if (services.env.demo && !isStripeTestKey(secretKey)) return null;
   const webhookSecret =
     services.env.stripeWebhookSecret ?? stringOrNull(settings.payments?.stripeWebhookSecret);
   // A development server may talk to a fake Stripe (STRIPE_API_BASE_URL); production never does.
@@ -132,6 +136,7 @@ const PUBLISHABLE_KEY = /^pk_(live|test)_[A-Za-z0-9]+$/;
 export function getStripePublishableKey(services: Pick<AppServices, "db" | "env">): string | null {
   if (services.env.stripePublishableKey) return services.env.stripePublishableKey;
   const key = stringOrNull(settingsOf(services).payments?.stripePublishableKey);
+  if (services.env.demo && !isStripeTestKey(key)) return null;
   return key && PUBLISHABLE_KEY.test(key) ? key : null;
 }
 
@@ -185,6 +190,8 @@ export function getPayPalConfig(services: Pick<AppServices, "db">): PayPalConfig
   const clientId = stringOrNull(payments.paypalClientId);
   const clientSecret = stringOrNull(payments.paypalClientSecret);
   if (!clientId || !clientSecret) return null;
+  // The public demo only uses PayPal's sandbox.
+  if (payments.paypalSandbox !== true && isDemoDatabase(services.db)) return null;
   return {
     clientId,
     clientSecret,
@@ -695,7 +702,7 @@ export function checkoutFailure(
 ): OpError {
   const message = (err instanceof Error ? err.message : String(err)).slice(0, 500);
   ctx.services.recordEvent("stripe.checkout_failed", "public-portal", { ...where, message });
-  console.warn("[Freshbos] Stripe Checkout couldn't be started:", message);
+  console.warn("[BosBooks] Stripe Checkout couldn't be started:", message);
   // Below Stripe's smallest charge (in the currency, or once converted to the account's): a larger
   // amount works, trying again later never will (#764).
   if (isRecord(err) && (err as { code?: unknown }).code === "amount_too_small") {

@@ -378,7 +378,7 @@ const CATEGORIES: Array<{ group: string; reports: ReportDef[] }> = [
 ];
 
 const ALL_REPORTS: ReportDef[] = CATEGORIES.flatMap((c) => c.reports);
-const FAVORITES_STORAGE_KEY = "freshbos:favorite-reports";
+const FAVORITES_STORAGE_KEY = "bosbooks:favorite-reports";
 const LEGACY_FAVORITES_STORAGE_KEY = "fb_favorite_reports_v1";
 
 function loadFavorites(): string[] {
@@ -634,7 +634,7 @@ export function ReportsPage() {
     .filter((r): r is ReportDef => Boolean(r) && canRun(r!.id));
 
   return (
-    <div style={{ maxWidth: 920, paddingBottom: 48 }}>
+    <div style={{ paddingBottom: 48 }}>
       <div
         style={{
           borderBottom: "1px solid var(--border)",
@@ -655,28 +655,19 @@ export function ReportsPage() {
         </h1>
       </div>
 
-      {/* Favorite Reports 4 Clipboard Cards Strip. On a phone the empty placeholders are hidden
-          (and the whole strip when nothing is a favourite), so the report list comes first (#523). */}
-      <section
-        className="report-favs"
-        data-empty={favReports.length === 0 ? "true" : undefined}
-        style={{ marginBottom: 32 }}
-      >
-        <h2
-          style={{
-            fontSize: 16,
-            fontWeight: 700,
-            color: "var(--text)",
-            margin: "0 0 16px 0",
-          }}
-        >
-          Favorite Reports
-        </h2>
-        {favReports.length === 0 ? (
-          <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
-            Star a report to keep it here.
-          </p>
-        ) : (
+      {/* Favorite Reports clipboard cards, once a report is starred. */}
+      {favReports.length > 0 && (
+        <section style={{ marginBottom: 32 }}>
+          <h2
+            style={{
+              fontSize: 16,
+              fontWeight: 700,
+              color: "var(--text)",
+              margin: "0 0 16px 0",
+            }}
+          >
+            Favorite Reports
+          </h2>
           <div
             style={{
               display: "flex",
@@ -764,11 +755,11 @@ export function ReportsPage() {
                   }}
                 />
 
-                {/* Bold centered report title */}
+                {/* Centered report title */}
                 <div
                   style={{
                     fontSize: 13.5,
-                    fontWeight: 700,
+                    fontWeight: 500,
                     color: "var(--text)",
                     textAlign: "center",
                     lineHeight: 1.3,
@@ -819,10 +810,10 @@ export function ReportsPage() {
               </div>
             ))}
           </div>
-        )}
-      </section>
+        </section>
+      )}
 
-      {/* All 5 Report Categories in a 2-Column Card Grid */}
+      {/* Every report, by category */}
       {categories.map((cat) => (
         <section key={cat.group} style={{ marginBottom: 30 }}>
           <h2
@@ -872,7 +863,7 @@ export function ReportsPage() {
                     <div
                       style={{
                         fontSize: 14,
-                        fontWeight: 700,
+                        fontWeight: 500,
                         color: "var(--text)",
                         marginBottom: 4,
                         lineHeight: 1.3,
@@ -1371,7 +1362,10 @@ function ReportDetailView() {
   };
 
   return (
-    <div style={{ position: "relative", paddingBottom: 64 }}>
+    <div
+      className={isSheetExpanded ? "report-page-wide" : undefined}
+      style={{ position: "relative", paddingBottom: 64 }}
+    >
       {/* Print only the report sheet (no app chrome, sidebar or toolbars). */}
       <style media="print">{reportPrintCss(isWideReport || (data?.columns.length ?? 0) > 5)}</style>
       {/* Top Header */}

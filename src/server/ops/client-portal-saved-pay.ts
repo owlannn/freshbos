@@ -5,9 +5,9 @@
  * method saved with setup_future_usage again, so the portal charges it itself, off-session, the way
  * staff do with Charge Card (./virtual-terminal.ts, chargeSavedMethod):
  *
- * - GET /api/portal/pay-saved[?token=…]: the saved method the signed-in client can pay with, or null
- *   (also when nobody is signed in: an invoice's page asks on every visit). With an invoice token,
- *   only when that invoice is theirs and can be paid online now.
+ * - GET /api/portal/pay-saved[?token=…]: the usable default (or null) and all usable methods.
+ *   Signed-out visitors see none. With an invoice token, the invoice must be theirs and payable now.
+ * - Both POST forms take an optional savedMethodId. Only its absence means "use the default".
  * - POST /api/portal/pay-saved { invoices: [{ token, amount? }], requestId }: several of them in one
  *   charge, recorded one payment per invoice (#604, ../payments/portal-saved-multi.ts). All in one
  *   currency; nothing is charged unless every invoice can be paid.
@@ -26,7 +26,6 @@
  */
 import { z } from "zod";
 import { formatCurrencyMinor } from "../../shared/money";
-import { getSavedCard, isSavedCardExpired, savedCardDto } from "../payments/saved-cards";
 import type { SavedCardRow } from "../payments/saved-cards";
 import { getBusinessProfile } from "../settings-store";
 import { allocate, currencyOf, MAX_PORTAL_INVOICES, oneAtATimeAll } from "./client-portal-pay";
@@ -37,6 +36,11 @@ import {
   cardLabel,
   claimSavedCharge,
   forgetMethodWithoutMandate,
+  getSavedCard,
+  getSavedCardById,
+  isSavedCardExpired,
+  listSavedCards,
+  savedCardDto,
   updateOwnCardCharge,
 } from "../payments/saved-cards";
 import { PORTAL_SAVED_KIND, recordPortalSavedPayment } from "../payments/portal-saved-multi";
@@ -81,6 +85,7 @@ export const PortalSavedPayInput = z
       .optional(),
     /** Made once per Pay click in the browser: a retried request is the same charge. */
     requestId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/),
+    savedMethodId: z.string().min(1).max(100).optional(),
   })
   .refine((v) => Boolean(v.token) !== Boolean(v.invoices), {
     message: "Send one invoice token or a list of invoices.",
@@ -95,41 +100,44 @@ const BANK_CURRENCY: Record<string, string> = {
 
 function methodTakes(card: SavedCardRow, currency: string): boolean {
   const only = BANK_CURRENCY[card.methodType ?? "card"];
-  return !only || only === currency.toUpperCase();
+  return !isSavedCardExpired(card) && (!only || only === currency.toUpperCase());
 }
 
-/** The holder's saved method that can pay now, in `currency` when given; else null. */
-function usableMethod(ctx: OpContext, auth: PortalAuth, currency?: string): SavedCardRow | null {
-  if (auth.role !== "holder" || auth.access !== "full") return null;
-  const stripe = getStripeCheckoutConfig(ctx);
-  if (!stripe) return null;
-  const card = getSavedCard(ctx.db, auth.client.sourceId);
-  if (!card || isSavedCardExpired(card)) return null;
-  const cur = (
-    currency ||
-    auth.client.currencyCode ||
-    getBusinessProfile(ctx.db).currency ||
-    "USD"
-  ).toUpperCase();
-  if (!methodTakes(card, cur) || !onlinePaymentProviders(ctx, cur).stripe) return null;
+/** Recheck the choice under the invoice lock. A removed method must never fall back to another. */
+function paymentMethod(ctx: OpContext, clientId: string, currency: string, savedMethodId?: string) {
+  const card =
+    savedMethodId === undefined
+      ? getSavedCard(ctx.db, clientId)
+      : getSavedCardById(ctx.db, clientId, savedMethodId);
+  if (!card || !methodTakes(card, currency) || !onlinePaymentProviders(ctx, currency).stripe)
+    throw new OpError(
+      409,
+      "This saved payment method is unavailable. Choose another payment method.",
+      {
+        code: "no_saved_method",
+      },
+    );
   return card;
 }
 
-/** GET /api/portal/pay-saved: the saved method the signed-in client can pay with (brand, last 4). */
+/** GET /api/portal/pay-saved: keep data for callers that can only charge the default. */
 export const portalSavedPayInfo = defineOp({
   access: "public",
   input: PortalSavedPayInfoInput,
   run: (ctx, input) => {
     publicRateLimit(ctx, "portal-pay-saved-info", 120);
+    const none = { ok: true as const, data: null, methods: [] };
     // An invoice's page asks whoever opens it: without a portal session there's simply nothing.
     let auth: PortalAuth;
     try {
       auth = requirePortalAuth(ctx);
     } catch (err) {
-      if (err instanceof OpError && err.status === 401) return { ok: true as const, data: null };
+      if (err instanceof OpError && err.status === 401) return none;
       throw err;
     }
-    let currency: string | undefined;
+    if (auth.role !== "holder" || auth.access !== "full" || !getStripeCheckoutConfig(ctx))
+      return none;
+    let currency: string;
     if (input.token) {
       const inv = findInvoiceByToken(ctx, input.token);
       // Another client's invoice (a share link opened while signed in as someone else): nothing.
@@ -139,15 +147,26 @@ export const portalSavedPayInfo = defineOp({
         isInvoiceDraft(inv) ||
         !isInvoicePayable(inv)
       )
-        return { ok: true as const, data: null };
+        return none;
       currency = currencyOf(ctx, inv);
+    } else {
+      currency = (
+        auth.client.currencyCode ||
+        getBusinessProfile(ctx.db).currency ||
+        "USD"
+      ).toUpperCase();
     }
-    const card = usableMethod(ctx, auth, currency);
-    if (!card) return { ok: true as const, data: null };
-    const dto = savedCardDto(card);
+    if (!onlinePaymentProviders(ctx, currency).stripe) return none;
+    const cards = listSavedCards(ctx.db, auth.client.sourceId);
+    const methods = cards.filter((card) => methodTakes(card, currency)).map(savedCardDto);
+    const dto = methods[0];
     return {
       ok: true as const,
-      data: { kind: dto.kind, brand: dto.brand, last4: dto.last4, label: dto.label },
+      data:
+        dto && dto.id === cards[0].id
+          ? { kind: dto.kind, brand: dto.brand, last4: dto.last4, label: dto.label }
+          : null,
+      methods,
     };
   },
 });
@@ -169,7 +188,8 @@ export const portalPaySaved = defineOp({
     if (!stripe)
       throw new OpError(501, "Online payment is not available.", { code: "payment_unavailable" });
     const items = input.invoices ?? [{ token: input.token!, amount: input.amount }];
-    if (items.length > 1) return payMany(ctx, auth, stripe, items, input.requestId);
+    if (items.length > 1)
+      return payMany(ctx, auth, stripe, items, input.requestId, input.savedMethodId);
     // Checked before queueing (404 for another client's invoice, the amount's rules), so a bad
     // request never waits behind another.
     const [first] = allocate(ctx, client.sourceId, items);
@@ -178,11 +198,7 @@ export const portalPaySaved = defineOp({
       const [{ inv, amountMinor }] = allocate(ctx, client.sourceId, items);
       const currency = currencyOf(ctx, inv);
       assertStripeCurrency(ctx, stripe, currency);
-      const card = usableMethod(ctx, auth, currency);
-      if (!card)
-        throw new OpError(409, "There's no saved payment method that can pay this invoice.", {
-          code: "no_saved_method",
-        });
+      const card = paymentMethod(ctx, client.sourceId, currency, input.savedMethodId);
       const actor: SavedChargeActor = {
         chargedBy: `${session.email} (client portal)`.slice(0, 100),
         source: "client-portal",
@@ -197,8 +213,11 @@ export const portalPaySaved = defineOp({
         formatCurrencyMinor(amountMinor, currency),
         input.requestId,
         actor,
-        // After the invoice is claimed, so nothing can start a charge while the Checkout closes.
-        (claimed) => closeCheckoutFor(ctx, stripe, claimed),
+        {
+          savedMethodId: card.id,
+          // After the invoice is claimed, so nothing can start a charge while the Checkout closes.
+          closeOthers: (claimed) => closeCheckoutFor(ctx, stripe, claimed),
+        },
       );
       const { status, card: method, amount } = res.data;
       // Only what the page needs: never Stripe's ids or its own decline text (the page translates).
@@ -249,6 +268,7 @@ async function payMany(
   stripe: StripeConfig,
   items: Array<{ token: string; amount?: string | number | null }>,
   requestId: string,
+  savedMethodId?: string,
 ) {
   const { client, session } = auth;
   const first = allocate(ctx, client.sourceId, items);
@@ -265,11 +285,7 @@ async function payMany(
         });
       const currency = [...currencies][0];
       assertStripeCurrency(ctx, stripe, currency);
-      const card = usableMethod(ctx, auth, currency);
-      if (!card)
-        throw new OpError(409, "There's no saved payment method that can pay these invoices.", {
-          code: "no_saved_method",
-        });
+      const card = paymentMethod(ctx, client.sourceId, currency, savedMethodId);
       // One PaymentIntent: only its total must be a step Stripe can charge, so the sum is rounded up
       // once (three KWD 24.691 balances: 74.080, not 3 × 24.700; #659). The few fils above it are Card
       // Rounding once when it's recorded (recordPortalInvoicesPayment).
@@ -282,7 +298,7 @@ async function payMany(
       const label = cardLabel(card);
       const method = isBankMethodType(card.methodType) ? ("bank" as const) : ("card" as const);
       const metadata: Record<string, string> = {
-        freshbos_kind: PORTAL_SAVED_KIND,
+        bosbooks_kind: PORTAL_SAVED_KIND,
         client_source_id: client.sourceId,
         invoice_count: String(allocations.length),
         charged_by: `${session.email} (client portal)`.slice(0, 100),
@@ -304,6 +320,7 @@ async function payMany(
           state: {
             status: "pending" as const,
             requestId,
+            paymentMethodId: card.paymentMethodId,
             card: label,
             method,
             amount: formatCurrencyMinor(a.amountMinor, currency),

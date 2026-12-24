@@ -1,10 +1,13 @@
 import { createRouter } from "@tanstack/react-router";
 import { getGlobalStartContext } from "@tanstack/react-start";
 import { NotFoundScreen, RouteErrorScreen } from "./client/components/route-status";
+import { migrateLegacyStorage } from "./client/lib/legacy-storage";
 import { routeTree } from "./routeTree.gen";
 
 /** Router factory used by TanStack Start on the server and in the browser. */
 export function getRouter() {
+  // Before any page reads browser storage: keys saved under the old Freshbos name move over.
+  migrateLegacyStorage();
   return createRouter({
     routeTree,
     defaultErrorComponent: RouteErrorScreen,

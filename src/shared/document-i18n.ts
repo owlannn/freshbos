@@ -13,6 +13,9 @@
  */
 
 import { moneyFractionDigits } from "./money";
+import { localeParts, quoteWording, usesQuotes } from "./quote-wording";
+
+export { quoteWording, usesQuotes };
 
 export const DOCUMENT_LANGUAGES = [
   "en",
@@ -196,6 +199,7 @@ const EN = {
   yourFullName: "Your full name",
   signConsent: "I agree to sign this document electronically and accept its terms.",
   submitting: "Submitting…",
+  documentChanged: "This document changed. Please review it again before signing.",
   acceptError: "We couldn't record your acceptance. Please check your connection and try again.",
   // Default emails (used only when the business hasn't saved its own template)
   fromBusiness: "{document} {number} from {business}",
@@ -236,6 +240,8 @@ const EN = {
   savedPayProcessing:
     "Your payment of {amount} from {method} is processing. It can take a few business days to clear.",
   savedPayDeclined: "{method} was declined. Try paying with another card.",
+  savedMethodUnavailable:
+    "This saved payment method is unavailable. Choose another payment method.",
   bankAccount: "Bank account",
   bankAccountEnding: "Bank account ending {last4}",
   cardExpires: "Expires {date}",
@@ -248,6 +254,15 @@ const EN = {
     "Remove this card? Recurring invoices will then need to be paid with their pay link.",
   cardRemoved: "Your card was removed.",
   removeCardError: "Couldn't remove the card. Please try again.",
+  savedBankAccount: "Saved bank account",
+  savedBankAutoBill: "Your recurring invoices are debited from this bank account automatically.",
+  savedBankNoAutoBill:
+    "This bank account is kept for automatic payments. No recurring invoice debits it right now.",
+  removeBankAccount: "Remove bank account",
+  removeBankConfirm:
+    "Remove this bank account? Recurring invoices will then need to be paid with their pay link.",
+  bankRemoved: "Your bank account was removed.",
+  removeBankError: "Couldn't remove the bank account. Please try again.",
   addPaymentMethod: "Add a payment method",
   updatePaymentMethod: "Update payment method",
   addPaymentMethodIntro:
@@ -258,6 +273,17 @@ const EN = {
   paymentMethodVerifying:
     "Your bank account is being verified. It shows here once your bank confirms it.",
   paymentMethodRequested: "{business} asked you to add a payment method for automatic payments.",
+  savedPaymentMethods: "Saved payment methods",
+  defaultPaymentMethod: "Default",
+  makeDefaultPaymentMethod: "Make default",
+  makeThisMyDefault: "Make this my default",
+  paymentMethodExpired: "Expired",
+  setDefaultPaymentMethodError: "Couldn't change the default. Please try again.",
+  savedMethodsAutoBill:
+    "Your recurring invoices are charged to your default payment method automatically, unless {business} chose another one for an invoice.",
+  savedMethodsNoAutoBill:
+    "These are kept for automatic payments. No recurring invoice charges them right now.",
+  addAnotherPaymentMethod: "Add another payment method",
   cardRequestSubject: "{business} asks for your payment details",
   cardRequestIntro:
     "{business} would like you to add a card or bank account for automatic payments of your invoices. You enter it on Stripe's secure payment page, and nothing is charged now.",
@@ -471,7 +497,7 @@ const EN = {
     "Unfortunately, your payment of {amount} to {business} for invoice {number} was unsuccessful. We tried {method}.",
   paymentFailedReason: "Reason: {reason}",
   paymentFailedRetry:
-    "We'll try {method} again on {date}. To pay another way, or to use a different card or bank account, pay the invoice online.",
+    "We'll try {method} again on {date}. To pay another way, pay the invoice online.",
   paymentFailedDeclined:
     "Please pay the invoice online, with a different card or bank account if you need to.",
   paymentFailedView: "View and pay the invoice: {link}",
@@ -672,6 +698,7 @@ const FR: Dictionary = {
   yourFullName: "Votre nom complet",
   signConsent: "J'accepte de signer ce document électroniquement et d'en accepter les conditions.",
   submitting: "Envoi…",
+  documentChanged: "Ce document a changé. Veuillez le relire avant de signer.",
   acceptError:
     "Nous n'avons pas pu enregistrer votre acceptation. Vérifiez votre connexion et réessayez.",
   fromBusiness: "{document} {number} – {business}",
@@ -711,6 +738,8 @@ const FR: Dictionary = {
   savedPayProcessing:
     "Votre paiement de {amount} depuis {method} est en cours de traitement. Il peut prendre quelques jours ouvrables.",
   savedPayDeclined: "{method} a été refusé. Essayez de payer avec une autre carte.",
+  savedMethodUnavailable:
+    "Ce moyen de paiement enregistré est indisponible. Choisissez-en un autre.",
   bankAccount: "Compte bancaire",
   bankAccountEnding: "Compte bancaire se terminant par {last4}",
   cardExpires: "Expire le {date}",
@@ -723,6 +752,16 @@ const FR: Dictionary = {
     "Supprimer cette carte ? Les factures récurrentes devront alors être payées avec leur lien de paiement.",
   cardRemoved: "Votre carte a été supprimée.",
   removeCardError: "Impossible de supprimer la carte. Veuillez réessayer.",
+  savedBankAccount: "Compte bancaire enregistré",
+  savedBankAutoBill:
+    "Vos factures récurrentes sont prélevées automatiquement sur ce compte bancaire.",
+  savedBankNoAutoBill:
+    "Ce compte bancaire est conservé pour les paiements automatiques. Aucune facture récurrente n'y est prélevée pour le moment.",
+  removeBankAccount: "Supprimer le compte bancaire",
+  removeBankConfirm:
+    "Supprimer ce compte bancaire ? Les factures récurrentes devront alors être payées avec leur lien de paiement.",
+  bankRemoved: "Votre compte bancaire a été supprimé.",
+  removeBankError: "Impossible de supprimer le compte bancaire. Veuillez réessayer.",
   addPaymentMethod: "Ajouter un moyen de paiement",
   updatePaymentMethod: "Modifier le moyen de paiement",
   addPaymentMethodIntro:
@@ -735,6 +774,17 @@ const FR: Dictionary = {
     "Votre compte bancaire est en cours de vérification. Il s'affichera ici dès que votre banque l'aura confirmé.",
   paymentMethodRequested:
     "{business} vous demande d'ajouter un moyen de paiement pour les paiements automatiques.",
+  savedPaymentMethods: "Moyens de paiement enregistrés",
+  defaultPaymentMethod: "Par défaut",
+  makeDefaultPaymentMethod: "Définir par défaut",
+  makeThisMyDefault: "En faire mon moyen par défaut",
+  paymentMethodExpired: "Expirée",
+  setDefaultPaymentMethodError: "Impossible de changer le moyen par défaut. Veuillez réessayer.",
+  savedMethodsAutoBill:
+    "Vos factures récurrentes sont débitées automatiquement sur votre moyen de paiement par défaut, sauf si {business} en a choisi un autre pour une facture.",
+  savedMethodsNoAutoBill:
+    "Ils sont conservés pour les paiements automatiques. Aucune facture récurrente ne les débite pour le moment.",
+  addAnotherPaymentMethod: "Ajouter un autre moyen de paiement",
   cardRequestSubject: "{business} vous demande vos informations de paiement",
   cardRequestIntro:
     "{business} souhaite que vous ajoutiez une carte ou un compte bancaire pour le paiement automatique de vos factures. Vous le saisissez sur la page de paiement sécurisée de Stripe, et rien n'est débité maintenant.",
@@ -954,7 +1004,7 @@ const FR: Dictionary = {
     "Malheureusement, votre paiement de {amount} à {business} pour la facture {number} n'a pas abouti. Nous avons essayé {method}.",
   paymentFailedReason: "Motif : {reason}",
   paymentFailedRetry:
-    "Nous essaierons à nouveau {method} le {date}. Pour payer autrement, ou avec une autre carte ou un autre compte bancaire, payez la facture en ligne.",
+    "Nous essaierons à nouveau {method} le {date}. Pour payer autrement, payez la facture en ligne.",
   paymentFailedDeclined:
     "Veuillez payer la facture en ligne, avec une autre carte ou un autre compte bancaire si nécessaire.",
   paymentFailedView: "Consulter et payer la facture : {link}",
@@ -1153,6 +1203,7 @@ const ES: Dictionary = {
   yourFullName: "Su nombre completo",
   signConsent: "Acepto firmar este documento electrónicamente y acepto sus condiciones.",
   submitting: "Enviando…",
+  documentChanged: "Este documento ha cambiado. Revíselo de nuevo antes de firmar.",
   acceptError: "No pudimos registrar su aceptación. Compruebe su conexión e inténtelo de nuevo.",
   fromBusiness: "{document} {number} de {business}",
   emailGreeting: "Hola, {name}:",
@@ -1191,6 +1242,8 @@ const ES: Dictionary = {
   savedPayProcessing:
     "Su pago de {amount} desde {method} se está procesando. Puede tardar unos días hábiles.",
   savedPayDeclined: "{method} fue rechazada. Intente pagar con otra tarjeta.",
+  savedMethodUnavailable:
+    "Este método de pago guardado no está disponible. Elija otro método de pago.",
   bankAccount: "Cuenta bancaria",
   bankAccountEnding: "Cuenta bancaria terminada en {last4}",
   cardExpires: "Caduca el {date}",
@@ -1203,6 +1256,15 @@ const ES: Dictionary = {
     "¿Eliminar esta tarjeta? Las facturas recurrentes tendrán que pagarse con su enlace de pago.",
   cardRemoved: "Su tarjeta se ha eliminado.",
   removeCardError: "No se pudo eliminar la tarjeta. Inténtelo de nuevo.",
+  savedBankAccount: "Cuenta bancaria guardada",
+  savedBankAutoBill: "Sus facturas recurrentes se cargan automáticamente a esta cuenta bancaria.",
+  savedBankNoAutoBill:
+    "Esta cuenta bancaria se guarda para pagos automáticos. Ahora mismo ninguna factura recurrente se carga a ella.",
+  removeBankAccount: "Eliminar cuenta bancaria",
+  removeBankConfirm:
+    "¿Eliminar esta cuenta bancaria? Las facturas recurrentes tendrán que pagarse con su enlace de pago.",
+  bankRemoved: "Su cuenta bancaria se ha eliminado.",
+  removeBankError: "No se pudo eliminar la cuenta bancaria. Inténtelo de nuevo.",
   addPaymentMethod: "Añadir un método de pago",
   updatePaymentMethod: "Actualizar método de pago",
   addPaymentMethodIntro:
@@ -1214,6 +1276,17 @@ const ES: Dictionary = {
     "Su cuenta bancaria se está verificando. Aparecerá aquí cuando su banco la confirme.",
   paymentMethodRequested:
     "{business} le pide que añada un método de pago para los pagos automáticos.",
+  savedPaymentMethods: "Métodos de pago guardados",
+  defaultPaymentMethod: "Predeterminado",
+  makeDefaultPaymentMethod: "Hacer predeterminado",
+  makeThisMyDefault: "Usar como mi método predeterminado",
+  paymentMethodExpired: "Caducada",
+  setDefaultPaymentMethodError: "No se pudo cambiar el método predeterminado. Inténtelo de nuevo.",
+  savedMethodsAutoBill:
+    "Sus facturas recurrentes se cargan automáticamente a su método de pago predeterminado, salvo que {business} haya elegido otro para una factura.",
+  savedMethodsNoAutoBill:
+    "Se guardan para pagos automáticos. Ninguna factura recurrente los usa ahora mismo.",
+  addAnotherPaymentMethod: "Añadir otro método de pago",
   cardRequestSubject: "{business} le solicita sus datos de pago",
   cardRequestIntro:
     "{business} quiere que añada una tarjeta o cuenta bancaria para el pago automático de sus facturas. Los introduce en la página de pago segura de Stripe y no se cobra nada ahora.",
@@ -1430,7 +1503,7 @@ const ES: Dictionary = {
     "Lamentablemente, su pago de {amount} a {business} por la factura {number} no se completó. Intentamos cobrar en {method}.",
   paymentFailedReason: "Motivo: {reason}",
   paymentFailedRetry:
-    "Volveremos a intentarlo con {method} el {date}. Para pagar de otra forma, o con otra tarjeta o cuenta bancaria, pague la factura en línea.",
+    "Volveremos a intentarlo con {method} el {date}. Para pagar de otra forma, pague la factura en línea.",
   paymentFailedDeclined:
     "Pague la factura en línea, con otra tarjeta o cuenta bancaria si es necesario.",
   paymentFailedView: "Ver y pagar la factura: {link}",
@@ -1632,6 +1705,8 @@ const DE: Dictionary = {
   signConsent:
     "Ich bin damit einverstanden, dieses Dokument elektronisch zu unterschreiben, und akzeptiere seine Bedingungen.",
   submitting: "Wird gesendet…",
+  documentChanged:
+    "Dieses Dokument wurde geändert. Bitte prüfen Sie es vor der Unterschrift erneut.",
   acceptError:
     "Ihre Annahme konnte nicht gespeichert werden. Bitte prüfen Sie Ihre Verbindung und versuchen Sie es erneut.",
   fromBusiness: "{document} {number} von {business}",
@@ -1671,6 +1746,8 @@ const DE: Dictionary = {
   savedPayProcessing:
     "Ihre Zahlung von {amount} über {method} wird bearbeitet. Das kann einige Werktage dauern.",
   savedPayDeclined: "{method} wurde abgelehnt. Bitte zahlen Sie mit einer anderen Karte.",
+  savedMethodUnavailable:
+    "Diese gespeicherte Zahlungsmethode ist nicht verfügbar. Bitte wählen Sie eine andere.",
   bankAccount: "Bankkonto",
   bankAccountEnding: "Bankkonto mit Endziffern {last4}",
   cardExpires: "Gültig bis {date}",
@@ -1684,6 +1761,16 @@ const DE: Dictionary = {
     "Diese Karte entfernen? Wiederkehrende Rechnungen müssen dann über ihren Zahlungslink bezahlt werden.",
   cardRemoved: "Ihre Karte wurde entfernt.",
   removeCardError: "Die Karte konnte nicht entfernt werden. Bitte versuchen Sie es erneut.",
+  savedBankAccount: "Gespeichertes Bankkonto",
+  savedBankAutoBill:
+    "Ihre wiederkehrenden Rechnungen werden automatisch von diesem Bankkonto abgebucht.",
+  savedBankNoAutoBill:
+    "Dieses Bankkonto ist für automatische Zahlungen gespeichert. Derzeit wird es von keiner wiederkehrenden Rechnung belastet.",
+  removeBankAccount: "Bankkonto entfernen",
+  removeBankConfirm:
+    "Dieses Bankkonto entfernen? Wiederkehrende Rechnungen müssen dann über ihren Zahlungslink bezahlt werden.",
+  bankRemoved: "Ihr Bankkonto wurde entfernt.",
+  removeBankError: "Das Bankkonto konnte nicht entfernt werden. Bitte versuchen Sie es erneut.",
   addPaymentMethod: "Zahlungsmethode hinzufügen",
   updatePaymentMethod: "Zahlungsmethode ändern",
   addPaymentMethodIntro:
@@ -1696,6 +1783,18 @@ const DE: Dictionary = {
     "Ihr Bankkonto wird überprüft. Es erscheint hier, sobald Ihre Bank es bestätigt.",
   paymentMethodRequested:
     "{business} bittet Sie, eine Zahlungsmethode für automatische Zahlungen hinzuzufügen.",
+  savedPaymentMethods: "Gespeicherte Zahlungsmethoden",
+  defaultPaymentMethod: "Standard",
+  makeDefaultPaymentMethod: "Als Standard festlegen",
+  makeThisMyDefault: "Als meine Standardmethode verwenden",
+  paymentMethodExpired: "Abgelaufen",
+  setDefaultPaymentMethodError:
+    "Die Standardmethode konnte nicht geändert werden. Bitte versuchen Sie es erneut.",
+  savedMethodsAutoBill:
+    "Ihre wiederkehrenden Rechnungen werden automatisch über Ihre Standard-Zahlungsmethode belastet, außer {business} hat für eine Rechnung eine andere gewählt.",
+  savedMethodsNoAutoBill:
+    "Sie werden für automatische Zahlungen gespeichert. Derzeit belastet sie keine wiederkehrende Rechnung.",
+  addAnotherPaymentMethod: "Weitere Zahlungsmethode hinzufügen",
   cardRequestSubject: "{business} bittet um Ihre Zahlungsdaten",
   cardRequestIntro:
     "{business} möchte, dass Sie eine Karte oder ein Bankkonto für die automatische Zahlung Ihrer Rechnungen hinzufügen. Sie geben die Daten auf der sicheren Zahlungsseite von Stripe ein, und jetzt wird nichts belastet.",
@@ -1919,7 +2018,7 @@ const DE: Dictionary = {
     "Leider ist Ihre Zahlung von {amount} an {business} für Rechnung {number} fehlgeschlagen. Wir haben {method} belastet.",
   paymentFailedReason: "Grund: {reason}",
   paymentFailedRetry:
-    "Wir versuchen es am {date} erneut mit {method}. Um anders zu bezahlen oder eine andere Karte oder ein anderes Bankkonto zu verwenden, bezahlen Sie die Rechnung online.",
+    "Wir versuchen es am {date} erneut mit {method}. Um anders zu bezahlen, bezahlen Sie die Rechnung online.",
   paymentFailedDeclined:
     "Bitte bezahlen Sie die Rechnung online, bei Bedarf mit einer anderen Karte oder einem anderen Bankkonto.",
   paymentFailedView: "Rechnung ansehen und bezahlen: {link}",
@@ -2118,6 +2217,7 @@ const IT: Dictionary = {
   yourFullName: "Il tuo nome completo",
   signConsent: "Accetto di firmare questo documento elettronicamente e ne accetto le condizioni.",
   submitting: "Invio in corso…",
+  documentChanged: "Questo documento è cambiato. Rileggilo prima di firmare.",
   acceptError:
     "Non è stato possibile registrare la tua accettazione. Controlla la connessione e riprova.",
   fromBusiness: "{document} {number} da {business}",
@@ -2157,6 +2257,8 @@ const IT: Dictionary = {
   savedPayProcessing:
     "Il pagamento di {amount} da {method} è in elaborazione. Può richiedere alcuni giorni lavorativi.",
   savedPayDeclined: "{method} è stata rifiutata. Prova a pagare con un'altra carta.",
+  savedMethodUnavailable:
+    "Questo metodo di pagamento salvato non è disponibile. Scegline un altro.",
   bankAccount: "Conto bancario",
   bankAccountEnding: "Conto bancario che termina con {last4}",
   cardExpires: "Scade il {date}",
@@ -2170,6 +2272,16 @@ const IT: Dictionary = {
     "Rimuovere questa carta? Le fatture ricorrenti dovranno poi essere pagate con il relativo link di pagamento.",
   cardRemoved: "La tua carta è stata rimossa.",
   removeCardError: "Impossibile rimuovere la carta. Riprova.",
+  savedBankAccount: "Conto bancario salvato",
+  savedBankAutoBill:
+    "Le tue fatture ricorrenti vengono addebitate automaticamente su questo conto bancario.",
+  savedBankNoAutoBill:
+    "Questo conto bancario è conservato per i pagamenti automatici. Al momento nessuna fattura ricorrente lo addebita.",
+  removeBankAccount: "Rimuovi conto bancario",
+  removeBankConfirm:
+    "Rimuovere questo conto bancario? Le fatture ricorrenti dovranno poi essere pagate con il relativo link di pagamento.",
+  bankRemoved: "Il tuo conto bancario è stato rimosso.",
+  removeBankError: "Impossibile rimuovere il conto bancario. Riprova.",
   addPaymentMethod: "Aggiungi un metodo di pagamento",
   updatePaymentMethod: "Aggiorna il metodo di pagamento",
   addPaymentMethodIntro:
@@ -2181,6 +2293,17 @@ const IT: Dictionary = {
     "Il tuo conto bancario è in fase di verifica. Apparirà qui quando la tua banca lo avrà confermato.",
   paymentMethodRequested:
     "{business} ti chiede di aggiungere un metodo di pagamento per i pagamenti automatici.",
+  savedPaymentMethods: "Metodi di pagamento salvati",
+  defaultPaymentMethod: "Predefinito",
+  makeDefaultPaymentMethod: "Imposta come predefinito",
+  makeThisMyDefault: "Usa come mio metodo predefinito",
+  paymentMethodExpired: "Scaduta",
+  setDefaultPaymentMethodError: "Impossibile cambiare il metodo predefinito. Riprova.",
+  savedMethodsAutoBill:
+    "Le tue fatture ricorrenti vengono addebitate automaticamente sul tuo metodo di pagamento predefinito, a meno che {business} ne abbia scelto un altro per una fattura.",
+  savedMethodsNoAutoBill:
+    "Sono conservati per i pagamenti automatici. Nessuna fattura ricorrente li addebita al momento.",
+  addAnotherPaymentMethod: "Aggiungi un altro metodo di pagamento",
   cardRequestSubject: "{business} ti chiede i tuoi dati di pagamento",
   cardRequestIntro:
     "{business} vorrebbe che aggiungessi una carta o un conto bancario per il pagamento automatico delle tue fatture. Li inserisci nella pagina di pagamento sicura di Stripe e ora non viene addebitato nulla.",
@@ -2397,7 +2520,7 @@ const IT: Dictionary = {
     "Purtroppo il suo pagamento di {amount} a {business} per la fattura {number} non è andato a buon fine. Abbiamo provato con {method}.",
   paymentFailedReason: "Motivo: {reason}",
   paymentFailedRetry:
-    "Riproveremo con {method} il {date}. Per pagare in altro modo, o con un'altra carta o un altro conto bancario, paghi la fattura online.",
+    "Riproveremo con {method} il {date}. Per pagare in altro modo, paghi la fattura online.",
   paymentFailedDeclined:
     "Paghi la fattura online, con un'altra carta o un altro conto bancario se necessario.",
   paymentFailedView: "Visualizza e paga la fattura: {link}",
@@ -2599,6 +2722,7 @@ const NL: Dictionary = {
   signConsent:
     "Ik ga ermee akkoord dit document elektronisch te ondertekenen en accepteer de voorwaarden.",
   submitting: "Bezig met verzenden…",
+  documentChanged: "Dit document is gewijzigd. Controleer het opnieuw voordat u ondertekent.",
   acceptError:
     "We konden uw acceptatie niet vastleggen. Controleer uw verbinding en probeer het opnieuw.",
   fromBusiness: "{document} {number} van {business}",
@@ -2638,6 +2762,8 @@ const NL: Dictionary = {
   savedPayProcessing:
     "Uw betaling van {amount} via {method} wordt verwerkt. Dit kan enkele werkdagen duren.",
   savedPayDeclined: "{method} is geweigerd. Probeer te betalen met een andere kaart.",
+  savedMethodUnavailable:
+    "Deze opgeslagen betaalmethode is niet beschikbaar. Kies een andere betaalmethode.",
   bankAccount: "Bankrekening",
   bankAccountEnding: "Bankrekening eindigend op {last4}",
   cardExpires: "Verloopt {date}",
@@ -2650,6 +2776,16 @@ const NL: Dictionary = {
     "Deze kaart verwijderen? Terugkerende facturen moeten dan met hun betaallink worden betaald.",
   cardRemoved: "Uw kaart is verwijderd.",
   removeCardError: "De kaart kon niet worden verwijderd. Probeer het opnieuw.",
+  savedBankAccount: "Opgeslagen bankrekening",
+  savedBankAutoBill:
+    "Uw terugkerende facturen worden automatisch van deze bankrekening afgeschreven.",
+  savedBankNoAutoBill:
+    "Deze bankrekening is bewaard voor automatische betalingen. Er wordt nu geen terugkerende factuur van afgeschreven.",
+  removeBankAccount: "Bankrekening verwijderen",
+  removeBankConfirm:
+    "Deze bankrekening verwijderen? Terugkerende facturen moeten dan met hun betaallink worden betaald.",
+  bankRemoved: "Uw bankrekening is verwijderd.",
+  removeBankError: "De bankrekening kon niet worden verwijderd. Probeer het opnieuw.",
   addPaymentMethod: "Betaalmethode toevoegen",
   updatePaymentMethod: "Betaalmethode wijzigen",
   addPaymentMethodIntro:
@@ -2662,6 +2798,18 @@ const NL: Dictionary = {
     "Uw bankrekening wordt geverifieerd. Hij verschijnt hier zodra uw bank hem bevestigt.",
   paymentMethodRequested:
     "{business} vraagt u een betaalmethode toe te voegen voor automatische betalingen.",
+  savedPaymentMethods: "Opgeslagen betaalmethoden",
+  defaultPaymentMethod: "Standaard",
+  makeDefaultPaymentMethod: "Als standaard instellen",
+  makeThisMyDefault: "Maak dit mijn standaardmethode",
+  paymentMethodExpired: "Verlopen",
+  setDefaultPaymentMethodError:
+    "De standaardmethode kon niet worden gewijzigd. Probeer het opnieuw.",
+  savedMethodsAutoBill:
+    "Uw terugkerende facturen worden automatisch afgeschreven van uw standaardbetaalmethode, tenzij {business} voor een factuur een andere heeft gekozen.",
+  savedMethodsNoAutoBill:
+    "Ze worden bewaard voor automatische betalingen. Geen terugkerende factuur gebruikt ze op dit moment.",
+  addAnotherPaymentMethod: "Nog een betaalmethode toevoegen",
   cardRequestSubject: "{business} vraagt om uw betaalgegevens",
   cardRequestIntro:
     "{business} vraagt u een kaart of bankrekening toe te voegen voor automatische betaling van uw facturen. U voert die in op de beveiligde betaalpagina van Stripe, en er wordt nu niets afgeschreven.",
@@ -2875,7 +3023,7 @@ const NL: Dictionary = {
     "Helaas is uw betaling van {amount} aan {business} voor factuur {number} niet gelukt. We hebben {method} geprobeerd.",
   paymentFailedReason: "Reden: {reason}",
   paymentFailedRetry:
-    "We proberen {method} opnieuw op {date}. Wilt u op een andere manier betalen, of met een andere kaart of bankrekening, betaal de factuur dan online.",
+    "We proberen {method} opnieuw op {date}. Wilt u op een andere manier betalen, betaal de factuur dan online.",
   paymentFailedDeclined: "Betaal de factuur online, zo nodig met een andere kaart of bankrekening.",
   paymentFailedView: "Factuur bekijken en betalen: {link}",
   receiptSubject: "{business} heeft uw betaling voor factuur {number} ontvangen",
@@ -3071,6 +3219,7 @@ const PT: Dictionary = {
   yourFullName: "Seu nome completo",
   signConsent: "Concordo em assinar este documento eletronicamente e aceito suas condições.",
   submitting: "Enviando…",
+  documentChanged: "Este documento mudou. Revise-o novamente antes de assinar.",
   acceptError: "Não foi possível registrar sua aceitação. Verifique sua conexão e tente novamente.",
   fromBusiness: "{document} {number} de {business}",
   emailGreeting: "Olá, {name},",
@@ -3109,6 +3258,8 @@ const PT: Dictionary = {
   savedPayProcessing:
     "O seu pagamento de {amount} com {method} está em processamento. Pode levar alguns dias úteis.",
   savedPayDeclined: "{method} foi recusado. Tente pagar com outro cartão.",
+  savedMethodUnavailable:
+    "Este método de pagamento guardado não está disponível. Escolha outro método de pagamento.",
   bankAccount: "Conta bancária",
   bankAccountEnding: "Conta bancária terminada em {last4}",
   cardExpires: "Expira em {date}",
@@ -3121,6 +3272,16 @@ const PT: Dictionary = {
     "Remover este cartão? As faturas recorrentes terão então de ser pagas com o respetivo link de pagamento.",
   cardRemoved: "O seu cartão foi removido.",
   removeCardError: "Não foi possível remover o cartão. Tente novamente.",
+  savedBankAccount: "Conta bancária guardada",
+  savedBankAutoBill:
+    "As suas faturas recorrentes são debitadas automaticamente nesta conta bancária.",
+  savedBankNoAutoBill:
+    "Esta conta bancária está guardada para pagamentos automáticos. Neste momento nenhuma fatura recorrente a debita.",
+  removeBankAccount: "Remover conta bancária",
+  removeBankConfirm:
+    "Remover esta conta bancária? As faturas recorrentes terão então de ser pagas com o respetivo link de pagamento.",
+  bankRemoved: "A sua conta bancária foi removida.",
+  removeBankError: "Não foi possível remover a conta bancária. Tente novamente.",
   addPaymentMethod: "Adicionar um método de pagamento",
   updatePaymentMethod: "Atualizar método de pagamento",
   addPaymentMethodIntro:
@@ -3133,6 +3294,17 @@ const PT: Dictionary = {
     "A sua conta bancária está a ser verificada. Aparece aqui assim que o seu banco a confirmar.",
   paymentMethodRequested:
     "{business} pediu-lhe que adicione um método de pagamento para pagamentos automáticos.",
+  savedPaymentMethods: "Métodos de pagamento guardados",
+  defaultPaymentMethod: "Predefinido",
+  makeDefaultPaymentMethod: "Tornar predefinido",
+  makeThisMyDefault: "Tornar este o meu método predefinido",
+  paymentMethodExpired: "Expirado",
+  setDefaultPaymentMethodError: "Não foi possível alterar o método predefinido. Tente novamente.",
+  savedMethodsAutoBill:
+    "As suas faturas recorrentes são cobradas automaticamente no seu método de pagamento predefinido, a menos que {business} tenha escolhido outro para uma fatura.",
+  savedMethodsNoAutoBill:
+    "São guardados para pagamentos automáticos. Nenhuma fatura recorrente os cobra neste momento.",
+  addAnotherPaymentMethod: "Adicionar outro método de pagamento",
   cardRequestSubject: "{business} pede os seus dados de pagamento",
   cardRequestIntro:
     "{business} gostaria que adicionasse um cartão ou conta bancária para o pagamento automático das suas faturas. Introduz os dados na página de pagamento segura da Stripe e nada é cobrado agora.",
@@ -3345,7 +3517,7 @@ const PT: Dictionary = {
     "Infelizmente, o seu pagamento de {amount} a {business} pela fatura {number} não foi concluído. Tentámos {method}.",
   paymentFailedReason: "Motivo: {reason}",
   paymentFailedRetry:
-    "Voltaremos a tentar {method} em {date}. Para pagar de outra forma, ou com outro cartão ou conta bancária, pague a fatura online.",
+    "Voltaremos a tentar {method} em {date}. Para pagar de outra forma, pague a fatura online.",
   paymentFailedDeclined: "Pague a fatura online, com outro cartão ou conta bancária se necessário.",
   paymentFailedView: "Ver e pagar a fatura: {link}",
   receiptSubject: "{business} recebeu o seu pagamento da fatura {number}",
@@ -3543,6 +3715,7 @@ const SV: Dictionary = {
   yourFullName: "Ditt fullständiga namn",
   signConsent: "Jag godkänner att signera dokumentet elektroniskt och accepterar villkoren.",
   submitting: "Skickar…",
+  documentChanged: "Dokumentet har ändrats. Läs igenom det igen innan du skriver under.",
   acceptError: "Vi kunde inte spara ditt godkännande. Kontrollera anslutningen och försök igen.",
   fromBusiness: "{document} {number} från {business}",
   emailGreeting: "Hej {name},",
@@ -3580,6 +3753,8 @@ const SV: Dictionary = {
   savedPayProcessing:
     "Din betalning på {amount} från {method} behandlas. Det kan ta några bankdagar.",
   savedPayDeclined: "{method} nekades. Försök betala med ett annat kort.",
+  savedMethodUnavailable:
+    "Det här sparade betalningssättet är inte tillgängligt. Välj ett annat betalningssätt.",
   bankAccount: "Bankkonto",
   bankAccountEnding: "Bankkonto som slutar på {last4}",
   cardExpires: "Går ut {date}",
@@ -3592,6 +3767,15 @@ const SV: Dictionary = {
     "Ta bort det här kortet? Återkommande fakturor måste då betalas via sin betalningslänk.",
   cardRemoved: "Ditt kort har tagits bort.",
   removeCardError: "Det gick inte att ta bort kortet. Försök igen.",
+  savedBankAccount: "Sparat bankkonto",
+  savedBankAutoBill: "Dina återkommande fakturor dras automatiskt från det här bankkontot.",
+  savedBankNoAutoBill:
+    "Det här bankkontot är sparat för automatiska betalningar. Ingen återkommande faktura drar från det just nu.",
+  removeBankAccount: "Ta bort bankkonto",
+  removeBankConfirm:
+    "Ta bort det här bankkontot? Återkommande fakturor måste då betalas via sin betalningslänk.",
+  bankRemoved: "Ditt bankkonto har tagits bort.",
+  removeBankError: "Det gick inte att ta bort bankkontot. Försök igen.",
   addPaymentMethod: "Lägg till en betalningsmetod",
   updatePaymentMethod: "Uppdatera betalningsmetod",
   addPaymentMethodIntro:
@@ -3603,6 +3787,17 @@ const SV: Dictionary = {
     "Ditt bankkonto verifieras. Det visas här när din bank har bekräftat det.",
   paymentMethodRequested:
     "{business} ber dig lägga till en betalningsmetod för automatiska betalningar.",
+  savedPaymentMethods: "Sparade betalningsmetoder",
+  defaultPaymentMethod: "Standard",
+  makeDefaultPaymentMethod: "Gör till standard",
+  makeThisMyDefault: "Gör detta till min standard",
+  paymentMethodExpired: "Utgånget",
+  setDefaultPaymentMethodError: "Standardmetoden kunde inte ändras. Försök igen.",
+  savedMethodsAutoBill:
+    "Dina återkommande fakturor debiteras automatiskt från din standardbetalningsmetod, om inte {business} har valt en annan för en faktura.",
+  savedMethodsNoAutoBill:
+    "De sparas för automatiska betalningar. Ingen återkommande faktura debiterar dem just nu.",
+  addAnotherPaymentMethod: "Lägg till en annan betalningsmetod",
   cardRequestSubject: "{business} ber om dina betalningsuppgifter",
   cardRequestIntro:
     "{business} vill att du lägger till ett kort eller bankkonto för automatisk betalning av dina fakturor. Du anger det på Stripes säkra betalningssida, och inget debiteras nu.",
@@ -3815,7 +4010,7 @@ const SV: Dictionary = {
     "Tyvärr gick din betalning på {amount} till {business} för faktura {number} inte igenom. Vi försökte med {method}.",
   paymentFailedReason: "Orsak: {reason}",
   paymentFailedRetry:
-    "Vi försöker med {method} igen den {date}. Om du vill betala på annat sätt, eller med ett annat kort eller bankkonto, betala fakturan online.",
+    "Vi försöker med {method} igen den {date}. Om du vill betala på annat sätt, betala fakturan online.",
   paymentFailedDeclined:
     "Betala fakturan online, med ett annat kort eller bankkonto om det behövs.",
   paymentFailedView: "Visa och betala fakturan: {link}",
@@ -4013,6 +4208,7 @@ const DA: Dictionary = {
   yourFullName: "Dit fulde navn",
   signConsent: "Jeg accepterer at underskrive dokumentet elektronisk og accepterer betingelserne.",
   submitting: "Sender…",
+  documentChanged: "Dokumentet er ændret. Gennemgå det igen, før du underskriver.",
   acceptError: "Vi kunne ikke gemme din accept. Tjek din forbindelse, og prøv igen.",
   fromBusiness: "{document} {number} fra {business}",
   emailGreeting: "Hej {name}",
@@ -4050,6 +4246,8 @@ const DA: Dictionary = {
   savedPayProcessing:
     "Din betaling på {amount} fra {method} behandles. Det kan tage et par hverdage.",
   savedPayDeclined: "{method} blev afvist. Prøv at betale med et andet kort.",
+  savedMethodUnavailable:
+    "Denne gemte betalingsmetode er ikke tilgængelig. Vælg en anden betalingsmetode.",
   bankAccount: "Bankkonto",
   bankAccountEnding: "Bankkonto der slutter på {last4}",
   cardExpires: "Udløber {date}",
@@ -4062,6 +4260,15 @@ const DA: Dictionary = {
     "Fjern dette kort? Tilbagevendende fakturaer skal så betales via deres betalingslink.",
   cardRemoved: "Dit kort er fjernet.",
   removeCardError: "Kortet kunne ikke fjernes. Prøv igen.",
+  savedBankAccount: "Gemt bankkonto",
+  savedBankAutoBill: "Dine tilbagevendende fakturaer trækkes automatisk fra denne bankkonto.",
+  savedBankNoAutoBill:
+    "Denne bankkonto er gemt til automatiske betalinger. Ingen tilbagevendende faktura trækker på den lige nu.",
+  removeBankAccount: "Fjern bankkonto",
+  removeBankConfirm:
+    "Fjern denne bankkonto? Tilbagevendende fakturaer skal så betales via deres betalingslink.",
+  bankRemoved: "Din bankkonto er fjernet.",
+  removeBankError: "Bankkontoen kunne ikke fjernes. Prøv igen.",
   addPaymentMethod: "Tilføj en betalingsmetode",
   updatePaymentMethod: "Opdater betalingsmetode",
   addPaymentMethodIntro:
@@ -4073,6 +4280,17 @@ const DA: Dictionary = {
     "Din bankkonto bliver bekræftet. Den vises her, når din bank har bekræftet den.",
   paymentMethodRequested:
     "{business} beder dig tilføje en betalingsmetode til automatiske betalinger.",
+  savedPaymentMethods: "Gemte betalingsmetoder",
+  defaultPaymentMethod: "Standard",
+  makeDefaultPaymentMethod: "Gør til standard",
+  makeThisMyDefault: "Gør dette til min standard",
+  paymentMethodExpired: "Udløbet",
+  setDefaultPaymentMethodError: "Standardmetoden kunne ikke ændres. Prøv igen.",
+  savedMethodsAutoBill:
+    "Dine tilbagevendende fakturaer trækkes automatisk fra din standardbetalingsmetode, medmindre {business} har valgt en anden til en faktura.",
+  savedMethodsNoAutoBill:
+    "De gemmes til automatiske betalinger. Ingen tilbagevendende faktura trækker på dem lige nu.",
+  addAnotherPaymentMethod: "Tilføj en anden betalingsmetode",
   cardRequestSubject: "{business} beder om dine betalingsoplysninger",
   cardRequestIntro:
     "{business} vil gerne have, at du tilføjer et kort eller en bankkonto til automatisk betaling af dine fakturaer. Du indtaster det på Stripes sikre betalingsside, og der trækkes intet nu.",
@@ -4285,7 +4503,7 @@ const DA: Dictionary = {
     "Desværre gik din betaling på {amount} til {business} for faktura {number} ikke igennem. Vi forsøgte med {method}.",
   paymentFailedReason: "Årsag: {reason}",
   paymentFailedRetry:
-    "Vi forsøger med {method} igen den {date}. Vil du betale på en anden måde, eller med et andet kort eller en anden bankkonto, så betal fakturaen online.",
+    "Vi forsøger med {method} igen den {date}. Vil du betale på en anden måde, så betal fakturaen online.",
   paymentFailedDeclined:
     "Betal venligst fakturaen online, med et andet kort eller en anden bankkonto om nødvendigt.",
   paymentFailedView: "Se og betal fakturaen: {link}",
@@ -4483,6 +4701,7 @@ const NB: Dictionary = {
   yourFullName: "Fullt navn",
   signConsent: "Jeg godtar å signere dokumentet elektronisk og godtar vilkårene.",
   submitting: "Sender…",
+  documentChanged: "Dokumentet er endret. Se gjennom det på nytt før du signerer.",
   acceptError: "Vi kunne ikke lagre godkjenningen din. Sjekk tilkoblingen og prøv igjen.",
   fromBusiness: "{document} {number} fra {business}",
   emailGreeting: "Hei {name},",
@@ -4520,6 +4739,8 @@ const NB: Dictionary = {
   savedPayProcessing:
     "Betalingen din på {amount} fra {method} behandles. Det kan ta noen virkedager.",
   savedPayDeclined: "{method} ble avvist. Prøv å betale med et annet kort.",
+  savedMethodUnavailable:
+    "Denne lagrede betalingsmåten er ikke tilgjengelig. Velg en annen betalingsmåte.",
   bankAccount: "Bankkonto",
   bankAccountEnding: "Bankkonto som slutter på {last4}",
   cardExpires: "Utløper {date}",
@@ -4532,6 +4753,15 @@ const NB: Dictionary = {
     "Fjerne dette kortet? Gjentakende fakturaer må da betales med betalingslenken sin.",
   cardRemoved: "Kortet ditt er fjernet.",
   removeCardError: "Kortet kunne ikke fjernes. Prøv igjen.",
+  savedBankAccount: "Lagret bankkonto",
+  savedBankAutoBill: "De gjentakende fakturaene dine trekkes automatisk fra denne bankkontoen.",
+  savedBankNoAutoBill:
+    "Denne bankkontoen er lagret for automatiske betalinger. Ingen gjentakende faktura trekker fra den nå.",
+  removeBankAccount: "Fjern bankkonto",
+  removeBankConfirm:
+    "Fjerne denne bankkontoen? Gjentakende fakturaer må da betales med betalingslenken sin.",
+  bankRemoved: "Bankkontoen din er fjernet.",
+  removeBankError: "Bankkontoen kunne ikke fjernes. Prøv igjen.",
   addPaymentMethod: "Legg til en betalingsmetode",
   updatePaymentMethod: "Oppdater betalingsmetode",
   addPaymentMethodIntro:
@@ -4543,6 +4773,17 @@ const NB: Dictionary = {
     "Bankkontoen din blir bekreftet. Den vises her når banken din har bekreftet den.",
   paymentMethodRequested:
     "{business} ber deg legge til en betalingsmetode for automatiske betalinger.",
+  savedPaymentMethods: "Lagrede betalingsmetoder",
+  defaultPaymentMethod: "Standard",
+  makeDefaultPaymentMethod: "Gjør til standard",
+  makeThisMyDefault: "Gjør dette til min standard",
+  paymentMethodExpired: "Utløpt",
+  setDefaultPaymentMethodError: "Standardmetoden kunne ikke endres. Prøv igjen.",
+  savedMethodsAutoBill:
+    "De gjentakende fakturaene dine belastes automatisk standard betalingsmetode, med mindre {business} har valgt en annen for en faktura.",
+  savedMethodsNoAutoBill:
+    "De lagres for automatiske betalinger. Ingen gjentakende faktura belaster dem nå.",
+  addAnotherPaymentMethod: "Legg til en annen betalingsmetode",
   cardRequestSubject: "{business} ber om betalingsopplysningene dine",
   cardRequestIntro:
     "{business} ønsker at du legger til et kort eller en bankkonto for automatisk betaling av fakturaene dine. Du legger det inn på Stripes sikre betalingsside, og ingenting trekkes nå.",
@@ -4752,7 +4993,7 @@ const NB: Dictionary = {
     "Dessverre gikk ikke betalingen din på {amount} til {business} for faktura {number} gjennom. Vi forsøkte med {method}.",
   paymentFailedReason: "Årsak: {reason}",
   paymentFailedRetry:
-    "Vi prøver {method} igjen den {date}. Vil du betale på en annen måte, eller med et annet kort eller en annen bankkonto, kan du betale fakturaen på nett.",
+    "Vi prøver {method} igjen den {date}. Vil du betale på en annen måte, kan du betale fakturaen på nett.",
   paymentFailedDeclined:
     "Betal fakturaen på nett, med et annet kort eller en annen bankkonto om nødvendig.",
   paymentFailedView: "Se og betal fakturaen: {link}",
@@ -4952,6 +5193,7 @@ const HR: Dictionary = {
   yourFullName: "Vaše puno ime",
   signConsent: "Pristajem elektronički potpisati ovaj dokument i prihvaćam njegove uvjete.",
   submitting: "Slanje…",
+  documentChanged: "Dokument je izmijenjen. Ponovno ga pregledajte prije potpisivanja.",
   acceptError: "Nismo uspjeli zabilježiti vaše prihvaćanje. Provjerite vezu i pokušajte ponovno.",
   fromBusiness: "{document} {number} – {business}",
   emailGreeting: "Dobar dan, {name},",
@@ -4990,6 +5232,8 @@ const HR: Dictionary = {
   savedPayProcessing:
     "Vaše plaćanje od {amount} s {method} se obrađuje. Može potrajati nekoliko radnih dana.",
   savedPayDeclined: "{method} je odbijena. Pokušajte platiti drugom karticom.",
+  savedMethodUnavailable:
+    "Ovaj spremljeni način plaćanja nije dostupan. Odaberite drugi način plaćanja.",
   bankAccount: "Bankovni račun",
   bankAccountEnding: "Bankovni račun koji završava na {last4}",
   cardExpires: "Vrijedi do {date}",
@@ -5002,6 +5246,15 @@ const HR: Dictionary = {
     "Ukloniti ovu karticu? Ponavljajući računi tada će se morati platiti putem poveznice za plaćanje.",
   cardRemoved: "Vaša kartica je uklonjena.",
   removeCardError: "Karticu nije moguće ukloniti. Pokušajte ponovno.",
+  savedBankAccount: "Spremljeni bankovni račun",
+  savedBankAutoBill: "Vaši ponavljajući računi automatski se terete s ovog bankovnog računa.",
+  savedBankNoAutoBill:
+    "Ovaj bankovni račun spremljen je za automatska plaćanja. Trenutačno ga ne tereti nijedan ponavljajući račun.",
+  removeBankAccount: "Ukloni bankovni račun",
+  removeBankConfirm:
+    "Ukloniti ovaj bankovni račun? Ponavljajući računi tada će se morati platiti putem poveznice za plaćanje.",
+  bankRemoved: "Vaš bankovni račun je uklonjen.",
+  removeBankError: "Bankovni račun nije moguće ukloniti. Pokušajte ponovno.",
   addPaymentMethod: "Dodajte način plaćanja",
   updatePaymentMethod: "Ažurirajte način plaćanja",
   addPaymentMethodIntro:
@@ -5013,6 +5266,17 @@ const HR: Dictionary = {
   paymentMethodVerifying:
     "Vaš bankovni račun se provjerava. Prikazat će se ovdje kada ga vaša banka potvrdi.",
   paymentMethodRequested: "{business} vas moli da dodate način plaćanja za automatska plaćanja.",
+  savedPaymentMethods: "Spremljeni načini plaćanja",
+  defaultPaymentMethod: "Zadano",
+  makeDefaultPaymentMethod: "Postavi kao zadano",
+  makeThisMyDefault: "Neka ovo bude moj zadani način",
+  paymentMethodExpired: "Istekla",
+  setDefaultPaymentMethodError: "Zadani način nije moguće promijeniti. Pokušajte ponovno.",
+  savedMethodsAutoBill:
+    "Vaši ponavljajući računi automatski se naplaćuju zadanim načinom plaćanja, osim ako je {business} za neki račun odabrao drugi.",
+  savedMethodsNoAutoBill:
+    "Spremljeni su za automatska plaćanja. Trenutno ih ne naplaćuje nijedan ponavljajući račun.",
+  addAnotherPaymentMethod: "Dodaj drugi način plaćanja",
   cardRequestSubject: "{business} traži vaše podatke za plaćanje",
   cardRequestIntro:
     "{business} želi da dodate karticu ili bankovni račun za automatsko plaćanje vaših računa. Podatke unosite na Stripeovoj sigurnoj stranici za plaćanje i sada se ništa ne naplaćuje.",
@@ -5227,7 +5491,7 @@ const HR: Dictionary = {
     "Nažalost, vaše plaćanje od {amount} za {business} za račun {number} nije uspjelo. Pokušali smo s {method}.",
   paymentFailedReason: "Razlog: {reason}",
   paymentFailedRetry:
-    "Ponovno ćemo pokušati s {method} dana {date}. Ako želite platiti drugačije ili drugom karticom ili bankovnim računom, platite račun online.",
+    "Ponovno ćemo pokušati s {method} dana {date}. Ako želite platiti drugačije, platite račun online.",
   paymentFailedDeclined:
     "Platite račun online, prema potrebi drugom karticom ili bankovnim računom.",
   paymentFailedView: "Pregledajte i platite račun: {link}",
@@ -5426,6 +5690,7 @@ const ET: Dictionary = {
   signConsent:
     "Nõustun selle dokumendi elektroonilise allkirjastamisega ja kinnitan selle tingimused.",
   submitting: "Saatmine…",
+  documentChanged: "Dokument on muutunud. Vaadake see enne allkirjastamist uuesti üle.",
   acceptError: "Teie kinnitust ei õnnestunud salvestada. Kontrollige ühendust ja proovige uuesti.",
   fromBusiness: "{document} {number} – {business}",
   emailGreeting: "Tere, {name}!",
@@ -5462,6 +5727,7 @@ const ET: Dictionary = {
   savedPayProcessing:
     "Teie makse {amount} ({method}) on töötlemisel. See võib võtta mõne tööpäeva.",
   savedPayDeclined: "{method} lükati tagasi. Proovige maksta teise kaardiga.",
+  savedMethodUnavailable: "See salvestatud makseviis pole saadaval. Valige teine makseviis.",
   bankAccount: "Pangakonto",
   bankAccountEnding: "Pangakonto, mis lõpeb numbritega {last4}",
   cardExpires: "Aegub {date}",
@@ -5474,6 +5740,15 @@ const ET: Dictionary = {
     "Kas eemaldada see kaart? Korduvad arved tuleb siis tasuda nende makselingi kaudu.",
   cardRemoved: "Sinu kaart eemaldati.",
   removeCardError: "Kaarti ei õnnestunud eemaldada. Proovi uuesti.",
+  savedBankAccount: "Salvestatud pangakonto",
+  savedBankAutoBill: "Sinu korduvad arved võetakse sellelt pangakontolt automaatselt.",
+  savedBankNoAutoBill:
+    "See pangakonto on salvestatud automaatsete maksete jaoks. Praegu ükski korduv arve seda ei kasuta.",
+  removeBankAccount: "Eemalda pangakonto",
+  removeBankConfirm:
+    "Kas eemaldada see pangakonto? Korduvad arved tuleb siis tasuda nende makselingi kaudu.",
+  bankRemoved: "Sinu pangakonto eemaldati.",
+  removeBankError: "Pangakontot ei õnnestunud eemaldada. Proovi uuesti.",
   addPaymentMethod: "Lisa makseviis",
   updatePaymentMethod: "Uuenda makseviisi",
   addPaymentMethodIntro:
@@ -5484,6 +5759,17 @@ const ET: Dictionary = {
   paymentMethodVerifying:
     "Sinu pangakontot kontrollitakse. See ilmub siia, kui pank on selle kinnitanud.",
   paymentMethodRequested: "{business} palub sul lisada makseviisi automaatsete maksete jaoks.",
+  savedPaymentMethods: "Salvestatud makseviisid",
+  defaultPaymentMethod: "Vaikimisi",
+  makeDefaultPaymentMethod: "Määra vaikimisi",
+  makeThisMyDefault: "Tee see minu vaikimisi makseviisiks",
+  paymentMethodExpired: "Aegunud",
+  setDefaultPaymentMethodError: "Vaikimisi makseviisi ei õnnestunud muuta. Proovi uuesti.",
+  savedMethodsAutoBill:
+    "Sinu korduvad arved võetakse automaatselt vaikimisi makseviisilt, kui {business} pole mõne arve jaoks valinud teist.",
+  savedMethodsNoAutoBill:
+    "Need on salvestatud automaatsete maksete jaoks. Praegu ei võta ükski korduv arve neilt raha.",
+  addAnotherPaymentMethod: "Lisa veel üks makseviis",
   cardRequestSubject: "{business} palub sinu makseandmeid",
   cardRequestIntro:
     "{business} soovib, et lisaksid kaardi või pangakonto oma arvete automaatseks tasumiseks. Sisestad selle Stripe'i turvalisel maksele lehel ja praegu midagi ei võeta.",
@@ -5694,7 +5980,7 @@ const ET: Dictionary = {
     "Kahjuks ei õnnestunud teie makse summas {amount} ettevõttele {business} arve {number} eest. Proovisime: {method}.",
   paymentFailedReason: "Põhjus: {reason}",
   paymentFailedRetry:
-    "Proovime uuesti ({method}) kuupäeval {date}. Kui soovite maksta muul viisil või teise kaardi või pangakontoga, tasuge arve veebis.",
+    "Proovime uuesti ({method}) kuupäeval {date}. Kui soovite maksta muul viisil, tasuge arve veebis.",
   paymentFailedDeclined: "Palun tasuge arve veebis, vajaduse korral teise kaardi või pangakontoga.",
   paymentFailedView: "Vaata ja tasu arve: {link}",
   receiptSubject: "{business} sai teie makse arve {number} eest",
@@ -5889,6 +6175,7 @@ const EL: Dictionary = {
   yourFullName: "Το ονοματεπώνυμό σας",
   signConsent: "Συμφωνώ να υπογράψω ηλεκτρονικά αυτό το έγγραφο και αποδέχομαι τους όρους του.",
   submitting: "Υποβολή…",
+  documentChanged: "Το έγγραφο άλλαξε. Ελέγξτε το ξανά πριν υπογράψετε.",
   acceptError:
     "Δεν ήταν δυνατή η καταγραφή της αποδοχής σας. Ελέγξτε τη σύνδεσή σας και δοκιμάστε ξανά.",
   fromBusiness: "{document} {number} – {business}",
@@ -5928,6 +6215,8 @@ const EL: Dictionary = {
   savedPayProcessing:
     "Η πληρωμή σας {amount} από {method} βρίσκεται σε επεξεργασία. Μπορεί να χρειαστούν λίγες εργάσιμες ημέρες.",
   savedPayDeclined: "Η {method} απορρίφθηκε. Δοκιμάστε να πληρώσετε με άλλη κάρτα.",
+  savedMethodUnavailable:
+    "Αυτός ο αποθηκευμένος τρόπος πληρωμής δεν είναι διαθέσιμος. Επιλέξτε άλλον τρόπο πληρωμής.",
   bankAccount: "Τραπεζικός λογαριασμός",
   bankAccountEnding: "Τραπεζικός λογαριασμός που τελειώνει σε {last4}",
   cardExpires: "Λήγει {date}",
@@ -5940,6 +6229,16 @@ const EL: Dictionary = {
     "Να αφαιρεθεί αυτή η κάρτα; Τα επαναλαμβανόμενα τιμολόγια θα πρέπει τότε να πληρώνονται με τον σύνδεσμο πληρωμής τους.",
   cardRemoved: "Η κάρτα σας αφαιρέθηκε.",
   removeCardError: "Δεν ήταν δυνατή η αφαίρεση της κάρτας. Δοκιμάστε ξανά.",
+  savedBankAccount: "Αποθηκευμένος τραπεζικός λογαριασμός",
+  savedBankAutoBill:
+    "Τα επαναλαμβανόμενα τιμολόγιά σας χρεώνονται αυτόματα σε αυτόν τον τραπεζικό λογαριασμό.",
+  savedBankNoAutoBill:
+    "Αυτός ο τραπεζικός λογαριασμός φυλάσσεται για αυτόματες πληρωμές. Προς το παρόν κανένα επαναλαμβανόμενο τιμολόγιο δεν τον χρεώνει.",
+  removeBankAccount: "Αφαίρεση τραπεζικού λογαριασμού",
+  removeBankConfirm:
+    "Να αφαιρεθεί αυτός ο τραπεζικός λογαριασμός; Τα επαναλαμβανόμενα τιμολόγια θα πρέπει τότε να πληρώνονται με τον σύνδεσμο πληρωμής τους.",
+  bankRemoved: "Ο τραπεζικός λογαριασμός σας αφαιρέθηκε.",
+  removeBankError: "Δεν ήταν δυνατή η αφαίρεση του τραπεζικού λογαριασμού. Δοκιμάστε ξανά.",
   addPaymentMethod: "Προσθήκη τρόπου πληρωμής",
   updatePaymentMethod: "Ενημέρωση τρόπου πληρωμής",
   addPaymentMethodIntro:
@@ -5952,6 +6251,17 @@ const EL: Dictionary = {
     "Ο τραπεζικός σας λογαριασμός επαληθεύεται. Θα εμφανιστεί εδώ μόλις τον επιβεβαιώσει η τράπεζά σας.",
   paymentMethodRequested:
     "Η {business} σάς ζητά να προσθέσετε έναν τρόπο πληρωμής για αυτόματες πληρωμές.",
+  savedPaymentMethods: "Αποθηκευμένοι τρόποι πληρωμής",
+  defaultPaymentMethod: "Προεπιλογή",
+  makeDefaultPaymentMethod: "Ορισμός ως προεπιλογή",
+  makeThisMyDefault: "Να γίνει ο προεπιλεγμένος μου τρόπος",
+  paymentMethodExpired: "Έληξε",
+  setDefaultPaymentMethodError: "Δεν ήταν δυνατή η αλλαγή της προεπιλογής. Δοκιμάστε ξανά.",
+  savedMethodsAutoBill:
+    "Τα επαναλαμβανόμενα τιμολόγιά σας χρεώνονται αυτόματα στον προεπιλεγμένο τρόπο πληρωμής σας, εκτός αν η {business} επέλεξε άλλον για κάποιο τιμολόγιο.",
+  savedMethodsNoAutoBill:
+    "Διατηρούνται για αυτόματες πληρωμές. Κανένα επαναλαμβανόμενο τιμολόγιο δεν τους χρεώνει αυτή τη στιγμή.",
+  addAnotherPaymentMethod: "Προσθήκη άλλου τρόπου πληρωμής",
   cardRequestSubject: "Η {business} ζητά τα στοιχεία πληρωμής σας",
   cardRequestIntro:
     "Η {business} θα ήθελε να προσθέσετε μια κάρτα ή έναν τραπεζικό λογαριασμό για την αυτόματη πληρωμή των τιμολογίων σας. Τα εισάγετε στην ασφαλή σελίδα πληρωμής της Stripe και δεν χρεώνεται τίποτα τώρα.",
@@ -6174,7 +6484,7 @@ const EL: Dictionary = {
     "Δυστυχώς, η πληρωμή σας ύψους {amount} προς {business} για το τιμολόγιο {number} δεν ολοκληρώθηκε. Δοκιμάσαμε: {method}.",
   paymentFailedReason: "Αιτία: {reason}",
   paymentFailedRetry:
-    "Θα δοκιμάσουμε ξανά ({method}) στις {date}. Για να πληρώσετε διαφορετικά ή με άλλη κάρτα ή τραπεζικό λογαριασμό, πληρώστε το τιμολόγιο online.",
+    "Θα δοκιμάσουμε ξανά ({method}) στις {date}. Για να πληρώσετε διαφορετικά, πληρώστε το τιμολόγιο online.",
   paymentFailedDeclined:
     "Πληρώστε το τιμολόγιο online, με άλλη κάρτα ή τραπεζικό λογαριασμό αν χρειάζεται.",
   paymentFailedView: "Δείτε και πληρώστε το τιμολόγιο: {link}",
@@ -6374,6 +6684,7 @@ const RO: Dictionary = {
   yourFullName: "Numele dvs. complet",
   signConsent: "Sunt de acord să semnez electronic acest document și accept condițiile acestuia.",
   submitting: "Se trimite…",
+  documentChanged: "Documentul s-a modificat. Verificați-l din nou înainte de a semna.",
   acceptError: "Nu am putut înregistra acceptarea dvs. Verificați conexiunea și încercați din nou.",
   fromBusiness: "{document} {number} de la {business}",
   emailGreeting: "Bună ziua, {name},",
@@ -6412,6 +6723,8 @@ const RO: Dictionary = {
   savedPayProcessing:
     "Plata dvs. de {amount} din {method} este în curs de procesare. Poate dura câteva zile lucrătoare.",
   savedPayDeclined: "{method} a fost refuzat. Încercați să plătiți cu alt card.",
+  savedMethodUnavailable:
+    "Această metodă de plată salvată nu este disponibilă. Alegeți altă metodă de plată.",
   bankAccount: "Cont bancar",
   bankAccountEnding: "Cont bancar care se termină în {last4}",
   cardExpires: "Expiră {date}",
@@ -6424,6 +6737,15 @@ const RO: Dictionary = {
     "Eliminați acest card? Facturile recurente vor trebui apoi plătite prin linkul lor de plată.",
   cardRemoved: "Cardul dumneavoastră a fost eliminat.",
   removeCardError: "Cardul nu a putut fi eliminat. Încercați din nou.",
+  savedBankAccount: "Cont bancar salvat",
+  savedBankAutoBill: "Facturile recurente vă sunt debitate automat din acest cont bancar.",
+  savedBankNoAutoBill:
+    "Acest cont bancar este păstrat pentru plăți automate. În prezent nicio factură recurentă nu îl debitează.",
+  removeBankAccount: "Eliminați contul bancar",
+  removeBankConfirm:
+    "Eliminați acest cont bancar? Facturile recurente vor trebui apoi plătite prin linkul lor de plată.",
+  bankRemoved: "Contul dumneavoastră bancar a fost eliminat.",
+  removeBankError: "Contul bancar nu a putut fi eliminat. Încercați din nou.",
   addPaymentMethod: "Adăugați o metodă de plată",
   updatePaymentMethod: "Actualizați metoda de plată",
   addPaymentMethodIntro:
@@ -6436,6 +6758,17 @@ const RO: Dictionary = {
     "Contul dvs. bancar este în curs de verificare. Va apărea aici după ce banca îl confirmă.",
   paymentMethodRequested:
     "{business} vă roagă să adăugați o metodă de plată pentru plățile automate.",
+  savedPaymentMethods: "Metode de plată salvate",
+  defaultPaymentMethod: "Implicit",
+  makeDefaultPaymentMethod: "Setează ca implicit",
+  makeThisMyDefault: "Folosește-o ca metodă implicită",
+  paymentMethodExpired: "Expirat",
+  setDefaultPaymentMethodError: "Metoda implicită nu a putut fi schimbată. Încercați din nou.",
+  savedMethodsAutoBill:
+    "Facturile recurente sunt debitate automat din metoda de plată implicită, cu excepția cazului în care {business} a ales alta pentru o factură.",
+  savedMethodsNoAutoBill:
+    "Sunt păstrate pentru plăți automate. Nicio factură recurentă nu le debitează acum.",
+  addAnotherPaymentMethod: "Adaugă altă metodă de plată",
   cardRequestSubject: "{business} vă solicită datele de plată",
   cardRequestIntro:
     "{business} dorește să adăugați un card sau un cont bancar pentru plata automată a facturilor dvs. Le introduceți pe pagina de plată securizată Stripe și acum nu se debitează nimic.",
@@ -6655,7 +6988,7 @@ const RO: Dictionary = {
     "Din păcate, plata dvs. de {amount} către {business} pentru factura {number} nu a reușit. Am încercat cu {method}.",
   paymentFailedReason: "Motiv: {reason}",
   paymentFailedRetry:
-    "Vom încerca din nou cu {method} la {date}. Pentru a plăti altfel sau cu alt card ori alt cont bancar, plătiți factura online.",
+    "Vom încerca din nou cu {method} la {date}. Pentru a plăti altfel, plătiți factura online.",
   paymentFailedDeclined:
     "Vă rugăm să plătiți factura online, cu alt card sau alt cont bancar dacă este nevoie.",
   paymentFailedView: "Vizualizați și plătiți factura: {link}",
@@ -6855,6 +7188,7 @@ const RU: Dictionary = {
   yourFullName: "Ваше полное имя",
   signConsent: "Я соглашаюсь подписать этот документ в электронном виде и принимаю его условия.",
   submitting: "Отправка…",
+  documentChanged: "Документ изменился. Проверьте его ещё раз перед подписанием.",
   acceptError: "Не удалось сохранить ваше согласие. Проверьте подключение и повторите попытку.",
   fromBusiness: "{document} {number} – {business}",
   emailGreeting: "Здравствуйте, {name}!",
@@ -6893,6 +7227,8 @@ const RU: Dictionary = {
   savedPayProcessing:
     "Ваш платёж {amount} ({method}) обрабатывается. Это может занять несколько рабочих дней.",
   savedPayDeclined: "{method}: платёж отклонён. Попробуйте оплатить другой картой.",
+  savedMethodUnavailable:
+    "Этот сохранённый способ оплаты недоступен. Выберите другой способ оплаты.",
   bankAccount: "Банковский счёт",
   bankAccountEnding: "Банковский счёт, оканчивающийся на {last4}",
   cardExpires: "Действует до {date}",
@@ -6905,6 +7241,15 @@ const RU: Dictionary = {
     "Удалить эту карту? Тогда регулярные счета нужно будет оплачивать по ссылке на оплату.",
   cardRemoved: "Ваша карта удалена.",
   removeCardError: "Не удалось удалить карту. Попробуйте ещё раз.",
+  savedBankAccount: "Сохранённый банковский счёт",
+  savedBankAutoBill: "Ваши регулярные счета автоматически списываются с этого банковского счёта.",
+  savedBankNoAutoBill:
+    "Этот банковский счёт сохранён для автоматических платежей. Сейчас ни один регулярный счёт с него не списывается.",
+  removeBankAccount: "Удалить банковский счёт",
+  removeBankConfirm:
+    "Удалить этот банковский счёт? Тогда регулярные счета нужно будет оплачивать по ссылке на оплату.",
+  bankRemoved: "Ваш банковский счёт удалён.",
+  removeBankError: "Не удалось удалить банковский счёт. Попробуйте ещё раз.",
   addPaymentMethod: "Добавить способ оплаты",
   updatePaymentMethod: "Изменить способ оплаты",
   addPaymentMethodIntro:
@@ -6916,6 +7261,17 @@ const RU: Dictionary = {
     "Ваш банковский счёт проверяется. Он появится здесь, когда банк его подтвердит.",
   paymentMethodRequested:
     "{business} просит вас добавить способ оплаты для автоматических платежей.",
+  savedPaymentMethods: "Сохранённые способы оплаты",
+  defaultPaymentMethod: "По умолчанию",
+  makeDefaultPaymentMethod: "Сделать основным",
+  makeThisMyDefault: "Сделать этот способ основным",
+  paymentMethodExpired: "Истёк",
+  setDefaultPaymentMethodError: "Не удалось изменить основной способ. Попробуйте ещё раз.",
+  savedMethodsAutoBill:
+    "Ваши регулярные счета автоматически списываются с основного способа оплаты, если {business} не выбрал для счёта другой.",
+  savedMethodsNoAutoBill:
+    "Они сохранены для автоматических платежей. Сейчас ни один регулярный счёт их не использует.",
+  addAnotherPaymentMethod: "Добавить другой способ оплаты",
   cardRequestSubject: "{business} запрашивает ваши платёжные данные",
   cardRequestIntro:
     "{business} просит вас добавить карту или банковский счёт для автоматической оплаты ваших счетов. Вы вводите данные на защищённой странице оплаты Stripe, и сейчас ничего не списывается.",
@@ -7128,7 +7484,7 @@ const RU: Dictionary = {
     "К сожалению, ваш платёж на сумму {amount} для {business} по счёту {number} не прошёл. Мы пытались списать оплату: {method}.",
   paymentFailedReason: "Причина: {reason}",
   paymentFailedRetry:
-    "Мы попробуем снова ({method}) {date}. Чтобы оплатить иначе или другой картой либо банковским счётом, оплатите счёт онлайн.",
+    "Мы попробуем снова ({method}) {date}. Чтобы оплатить иначе, оплатите счёт онлайн.",
   paymentFailedDeclined:
     "Пожалуйста, оплатите счёт онлайн, при необходимости другой картой или банковским счётом.",
   paymentFailedView: "Просмотреть и оплатить счёт: {link}",
@@ -7223,15 +7579,6 @@ export function normalizeDocumentLanguage(code: unknown): DocumentLanguage | nul
     : null;
 }
 
-function localeParts(locale: string | null | undefined): { language: string; region: string } {
-  const parts = String(locale ?? "")
-    .trim()
-    .split(/[-_]/);
-  const language = (parts[0] ?? "").toLowerCase();
-  const region = parts.slice(1).find((p) => /^[A-Za-z]{2}$/.test(p)) ?? "";
-  return { language, region: region.toUpperCase() };
-}
-
 function validLocale(tag: string): string | null {
   try {
     return Intl.getCanonicalLocales(tag)[0] ?? null;
@@ -7250,28 +7597,8 @@ export type DocumentLocale = {
 };
 
 /**
- * FreshBooks calls Estimates "Quotes" when the account language is English (UK) (#514). Only the
- * words change: routes, API names and stored values stay "estimate".
- */
-export function usesQuotes(businessLocale: string | null | undefined): boolean {
-  const { language, region } = localeParts(businessLocale);
-  return language === "en" && region === "GB";
-}
-
-/** English text with Estimate(s) said as Quote(s): "an estimate" → "a quote", "ESTIMATE" → "QUOTE". */
-export function quoteWording(text: string): string {
-  return text
-    .replaceAll(
-      /\b(?:([Aa])n )?([Ee])stimate(s?)\b/g,
-      (_m, a: string | undefined, e: string, s: string) =>
-        `${a ? `${a} ` : ""}${e === "E" ? "Q" : "q"}uote${s}`,
-    )
-    .replaceAll(/\bESTIMATE(S?)\b/g, "QUOTE$1");
-}
-
-/**
  * The language and formatting locale of a document sent to a client: the client's language when it
- * is one Freshbos can write, otherwise the business's. Dates and numbers keep the business locale when
+ * is one BosBooks can write, otherwise the business's. Dates and numbers keep the business locale when
  * the client shares its language; otherwise they follow the client's language in the client's country
  * (or the business's country), e.g. a French client in Canada gets "fr-CA".
  */

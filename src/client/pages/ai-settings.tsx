@@ -15,9 +15,12 @@ import { Check, FlaskConical, Play, Sparkles, X } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
 import { apiGet, apiSend, errorMessage, useResourceList } from "../lib/api";
 import type { GenericRow } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { LoadError, Loading } from "../components/ui";
 import { FreeTextCombobox } from "../components/inputs";
 import type { Option } from "../components/inputs";
+import { ExpenseCategoryPicker } from "../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../components/expense-category-picker";
 import { EXPENSE_CATEGORY_CHANGE_KEYS } from "../lib/expense-query-keys";
 import { useToast } from "../components/toast";
 import { SettingsPageFrame } from "./settings/settings-nav";
@@ -130,7 +133,7 @@ export function AiSettingsPage() {
         (r) => r.items,
       ),
   });
-  const categoriesQuery = useResourceList<GenericRow>("expenseCategories");
+  const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories");
   const scanQuery = useQuery({
     queryKey: ["receipt-scan-status"],
     queryFn: () => apiGet<ReceiptScanStatus>("/api/expenses/scan-receipt"),
@@ -169,18 +172,6 @@ export function AiSettingsPage() {
   const keySaved =
     Boolean(settingsQuery.data?.apiKeySet) && settingsQuery.data?.provider === provider;
 
-  const categories = useMemo(() => {
-    const list: Array<{ id: string; name: string }> = [];
-    for (const c of categoriesQuery.data ?? []) {
-      const id = String(c.sourceId ?? "");
-      const name = String((c as Record<string, unknown>).category ?? c.title ?? "");
-      // Hidden (archived) and deleted categories aren't offered for expenses.
-      if (id && name && Number((c as Record<string, unknown>).visibilityState ?? 0) === 0)
-        list.push({ id, name });
-    }
-    return list.sort((a, b) => a.name.localeCompare(b.name));
-  }, [categoriesQuery.data]);
-
   const refresh = () =>
     Promise.all([
       qc.invalidateQueries({ queryKey: STATUS_KEY }),
@@ -216,13 +207,27 @@ export function AiSettingsPage() {
     }
     setSaving(true);
     try {
+      const saved = settingsQuery.data;
+      const changes = changedFields(
+        {
+          provider: saved?.provider ?? "",
+          model: saved?.model ?? "",
+          autoApplyThreshold: Number(saved?.autoApplyThreshold) || 85,
+        },
+        {
+          provider,
+          model: model.trim(),
+          autoApplyThreshold: Math.min(100, Math.max(50, Math.round(threshold))),
+        },
+      );
+      const key = info?.needsKey ? apiKey.trim() : null;
+      // Background categorization is switched on separately, below; a new provider starts with it off.
       await apiSend("/api/settings/ai", "PUT", {
-        provider,
-        model: model.trim(),
-        autoApplyThreshold: Math.min(100, Math.max(50, Math.round(threshold))),
-        // Background categorization is switched on separately, below; a new provider starts with it off.
-        // Write-only: "" keeps the saved key; a key for another provider is dropped.
-        apiKey: info?.needsKey ? apiKey.trim() : null,
+        ...changes,
+        // A key is for the provider and model it was typed with. Write-only: "" keeps the saved one.
+        ...(key || changes.provider !== undefined
+          ? { provider, model: model.trim(), apiKey: key }
+          : {}),
       });
       setApiKey("");
       setReport(null);
@@ -736,7 +741,7 @@ export function AiSettingsPage() {
               }}
             >
               <h2 style={{ margin: 0, fontSize: 16 }}>Status</h2>
-              <div style={{ display: "flex", gap: 8 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                 {status.counts.failed ? (
                   <button
                     type="button"
@@ -842,26 +847,27 @@ export function AiSettingsPage() {
                         <td title={s.notes ?? undefined}>{s.vendor || "—"}</td>
                         <td style={{ textAlign: "right" }}>{money(s.amount, s.currencyCode)}</td>
                         <td>
-                          <select
-                            className="input"
-                            style={{ minWidth: 180 }}
-                            aria-label={`Category for ${s.vendor || "expense"}, ${s.date}`}
+                          <ExpenseCategoryPicker
+                            compact
+                            style={{ minWidth: 200 }}
+                            ariaLabel={`Category for ${s.vendor || "expense"}, ${s.date}`}
+                            categories={categoriesQuery.data}
                             value={chosen[s.expenseSourceId] ?? s.categorySourceId ?? ""}
-                            onChange={(e) =>
-                              setChosen((c) => ({ ...c, [s.expenseSourceId]: e.target.value }))
+                            onChange={(val) =>
+                              setChosen((c) => ({ ...c, [s.expenseSourceId]: val }))
                             }
-                          >
-                            <option value="">
-                              {s.status === "none"
-                                ? "No category fits: pick one"
-                                : "Pick a category"}
-                            </option>
-                            {categories.map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.name}
-                              </option>
-                            ))}
-                          </select>
+                            leadingOption={{
+                              value: "",
+                              label:
+                                s.status === "none"
+                                  ? "No category fits: pick one"
+                                  : "Pick a category",
+                            }}
+                            placeholder={
+                              s.status === "none" ? "No category fits: pick one" : "Pick a category"
+                            }
+                            uncategorizedMode="none"
+                          />
                         </td>
                         <td style={{ textAlign: "right" }}>
                           {s.status === "none" ? "—" : pct(s.probability)}

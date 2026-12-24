@@ -5,16 +5,22 @@
  * Scoped like expenses: a template belongs to the member who set it up (staff_source_id), and
  * members who only see their own expenses (employees) only see and change their own templates.
  */
+import { assertDemoTemplateRoom } from "../demo/limits";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
-import { expenseCategories, recurringExpenses } from "../../db/schema";
+import { expenseCategories, projects, recurringExpenses } from "../../db/schema";
 import { parseFrequency } from "../recurring/recurring";
 import { deleteRecurringExpenses, resumeNextDate } from "../recurring/recurring-expenses";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
-import { actorOf, isoDateField, PathId } from "./domain-shared";
+import { actorOf, isoDateField, PathId, stringOrNull } from "./domain-shared";
 import { hasDuplicateTax } from "../repositories/validation";
 import { ExpenseWriteSchema } from "./domain-expenses";
-import { assertClientRefsVisible, ownExpensesSql } from "./record-scope";
+import {
+  assertClientRefsVisible,
+  assertExpenseProjectAssigned,
+  clientFilterOf,
+  ownExpensesSql,
+} from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 import { moneyAmountProblem } from "../../shared/money";
@@ -81,9 +87,11 @@ export const UpdateRecurringExpenseInput = z.object({
 type Template = z.infer<typeof RecurringExpenseTemplateSchema>;
 
 /** Checks the expense a template will create, so problems show now rather than on the run date. */
-function checkTemplate(ctx: OpContext, template: Template): void {
+function checkTemplate(ctx: OpContext, template: Template, currentProject?: string | null): void {
   // Each expense it makes carries the template's client and project.
   assertClientRefsVisible(ctx, template as Record<string, unknown>);
+  // A member on assigned projects only puts expenses on those, as with a single expense.
+  assertExpenseProjectAssigned(ctx, template as Record<string, unknown>, currentProject);
   const amount = Number(template.amount);
   if (template.amount === undefined || template.amount === "" || !Number.isFinite(amount))
     throw new OpError(400, "Enter the expense amount");
@@ -168,14 +176,44 @@ function present(row: Record<string, unknown>) {
 
 export type RecurringExpenseView = ReturnType<typeof present>;
 
-/** The template, or 404 when it doesn't exist or is someone else's and the member sees only their own. */
+/** Client Access check for a recurring expense template (its direct client and its project's client). */
+function templateClientVisible(
+  ctx: OpContext,
+  view: RecurringExpenseView,
+  projectClients: Map<string, string | null> = new Map(),
+): boolean {
+  const allow = clientFilterOf(ctx);
+  if (!allow) return true;
+  const tpl = (view.template ?? {}) as Record<string, unknown>;
+  const clientId = stringOrNull(tpl.clientSourceId ?? tpl.client_source_id)?.trim() || null;
+  if (clientId && !allow(clientId)) return false;
+  const projectId = stringOrNull(tpl.projectSourceId ?? tpl.project_source_id)?.trim() || null;
+  if (projectId) {
+    let projClient = projectClients.get(projectId);
+    if (projClient === undefined) {
+      projClient =
+        ctx.db
+          .select({ clientSourceId: projects.clientSourceId })
+          .from(projects)
+          .where(eq(projects.sourceId, projectId))
+          .get()?.clientSourceId ?? null;
+      projectClients.set(projectId, projClient);
+    }
+    if (projClient && !allow(projClient)) return false;
+  }
+  return true;
+}
+
+/** The template, or 404 when it doesn't exist or is outside the member's scope. */
 function findTemplate(ctx: OpContext, sourceId: string): RecurringExpenseView {
   const own = ownExpensesSql(ctx, "r");
   const row = ctx.sqlite
     .prepare(selectSql(`WHERE r.source_id = ?${own ? ` AND ${own.clause}` : ""}`))
     .get(sourceId, ...(own?.params ?? [])) as Record<string, unknown> | undefined;
   if (!row) throw new OpError(404, "Recurring expense not found");
-  return present(row);
+  const view = present(row);
+  if (!templateClientVisible(ctx, view)) throw new OpError(404, "Recurring expense not found");
+  return view;
 }
 
 export const list = defineOp({
@@ -187,7 +225,10 @@ export const list = defineOp({
         selectSql(`${own ? `WHERE ${own.clause}` : ""} ORDER BY r.created_at DESC, r.id DESC`),
       )
       .all(...(own?.params ?? [])) as Array<Record<string, unknown>>;
-    return { data: rows.map(present) };
+    const projectClients = new Map<string, string | null>();
+    return {
+      data: rows.map(present).filter((view) => templateClientVisible(ctx, view, projectClients)),
+    };
   },
 });
 
@@ -197,8 +238,27 @@ export const get = defineOp({
   run: (ctx, { sourceId }) => ({ data: findTemplate(ctx, sourceId) }),
 });
 
-function checkDates(next: string | null, end: string | null | undefined) {
+/** Maximum years in the past a new or updated recurring expense schedule may start. */
+const MAX_PAST_START_YEARS = 10;
+
+function earliestAllowedStart(ctx: OpContext): string {
+  const today = businessToday(loadReportBusinessInfo(ctx.db));
+  const year = Number(today.slice(0, 4)) - MAX_PAST_START_YEARS;
+  return `${String(year).padStart(4, "0")}${today.slice(4)}`;
+}
+
+function checkDates(
+  next: string | null,
+  end: string | null | undefined,
+  opts?: { ctx: OpContext; checkLookback: boolean },
+) {
   if (next && end && end < next) throw new OpError(400, "End date cannot be before the next date");
+  if (opts?.checkLookback && next && next < earliestAllowedStart(opts.ctx)) {
+    throw new OpError(
+      400,
+      `Next date cannot be more than ${MAX_PAST_START_YEARS} years in the past`,
+    );
+  }
 }
 
 export const create = defineOp({
@@ -206,7 +266,8 @@ export const create = defineOp({
   input: CreateRecurringExpenseInput,
   run: (ctx, input) => {
     checkTemplate(ctx, input.template);
-    checkDates(input.nextDate, input.endDate);
+    checkDates(input.nextDate, input.endDate, { ctx, checkLookback: true });
+    assertDemoTemplateRoom(ctx.db, recurringExpenses);
     const now = new Date().toISOString();
     const sourceId = `rexp-${crypto.randomUUID()}`;
     ctx.db
@@ -243,7 +304,13 @@ export const update = defineOp({
   input: UpdateRecurringExpenseInput,
   run: (ctx, { sourceId, body }) => {
     const current = findTemplate(ctx, sourceId);
-    if (body.template) checkTemplate(ctx, body.template);
+    const was = (current.template ?? {}) as Record<string, unknown>;
+    if (body.template)
+      checkTemplate(
+        ctx,
+        body.template,
+        stringOrNull(was.projectSourceId ?? was.project_source_id)?.trim() || null,
+      );
     const set: Partial<typeof recurringExpenses.$inferInsert> = {
       updatedAt: new Date().toISOString(),
     };
@@ -288,7 +355,12 @@ export const update = defineOp({
     const next = set.nextDate ?? current.nextDate;
     // A legacy schedule with inverted dates can still be paused without editing it.
     const pauseOnly = body.status === "paused" && Object.keys(body).length === 1;
-    if (!pauseOnly) checkDates(next, body.endDate === undefined ? current.endDate : body.endDate);
+    if (!pauseOnly) {
+      checkDates(next, body.endDate === undefined ? current.endDate : body.endDate, {
+        ctx,
+        checkLookback: body.nextDate !== undefined && body.nextDate !== current.nextDate,
+      });
+    }
     // A completed template that's given more to do (a new date, more expenses, a later end) runs again.
     const total = set.totalOccurrences ?? current.totalOccurrences;
     const reopened =

@@ -235,6 +235,8 @@ describe("editing an accepted estimate (#509)", () => {
     const owner = t!.getCookie();
     t!.setCookie("");
     const accepted = await t!.request("POST", `/api/public/estimates/${token}/accept`, {
+      contentHash: (await t!.request("GET", `/api/public/estimates/${token}`)).json.data
+        .contentHash,
       signerName: "Jane Doe",
     });
     expect(accepted.status).toBe(200);
@@ -263,6 +265,7 @@ describe("editing an accepted estimate (#509)", () => {
     expect(
       (
         await t!.request("POST", `/api/public/estimates/${token}/accept`, {
+          contentHash: page.json.data.contentHash,
           signerName: "Jane Doe",
         })
       ).status,

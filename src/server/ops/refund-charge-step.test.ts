@@ -135,8 +135,8 @@ async function paidInvoice(currency: string, unitCost: string, chargedStripe: nu
         currency: currency.toLowerCase(),
         payment_intent: "pi_1",
         metadata: {
-          freshbos_kind: "invoice",
-          freshbos_business: "primary",
+          bosbooks_kind: "invoice",
+          bosbooks_business: "primary",
           invoice_source_id: invoiceSourceId,
         },
       },

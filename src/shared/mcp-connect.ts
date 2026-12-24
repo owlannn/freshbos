@@ -35,7 +35,7 @@ export function mcpClientGuides(
       oauth: true,
       steps: [
         "On claude.ai, open **Customize → Connectors**, then choose **Add → Add custom connector**. (Team and Enterprise owners add it under **Organization settings → Connectors**.)",
-        "Name it Freshbos and paste the MCP URL. Click **Add**, then **Connect**.",
+        "Name it BosBooks and paste the MCP URL. Click **Add**, then **Connect**.",
         "Sign in here, choose **Read-only** or **Read & write**, and click **Allow**.",
         "The connector then works in Claude Desktop and the mobile apps too.",
       ],
@@ -46,11 +46,11 @@ export function mcpClientGuides(
       oauth: true,
       steps: [
         "Run this in your terminal.",
-        "Start Claude Code, run **/mcp**, pick freshbos and choose **Authenticate** to sign in.",
+        "Start Claude Code, run **/mcp**, pick bosbooks and choose **Authenticate** to sign in.",
       ],
       snippet: {
         label: "Terminal",
-        value: `claude mcp add --transport http freshbos ${mcpUrl}`,
+        value: `claude mcp add --transport http bosbooks ${mcpUrl}`,
       },
     },
     {
@@ -59,7 +59,7 @@ export function mcpClientGuides(
       oauth: true,
       steps: [
         "On chatgpt.com, open **Plugins**, select **+**, then **Add custom MCP server**. On Business and Enterprise plans an admin may need to allow this first.",
-        "Name it Freshbos, paste the MCP URL under **Connection** and choose **OAuth** for authentication.",
+        "Name it BosBooks, paste the MCP URL under **Connection** and choose **OAuth** for authentication.",
         "Accept the warning, select **Create as a plugin**, then install it and sign in here.",
       ],
     },
@@ -69,11 +69,11 @@ export function mcpClientGuides(
       oauth: true,
       steps: [
         "Add the server, then sign in with OAuth.",
-        'Prefer a token? Add `bearer_token_env_var = "FRESHBOS_TOKEN"` under `[mcp_servers.freshbos]` in `~/.codex/config.toml` and export your token as FRESHBOS_TOKEN.',
+        'Prefer a token? Add `bearer_token_env_var = "BOSBOOKS_TOKEN"` under `[mcp_servers.bosbooks]` in `~/.codex/config.toml` and export your token as BOSBOOKS_TOKEN.',
       ],
       snippet: {
         label: "Terminal",
-        value: `codex mcp add freshbos --url ${mcpUrl}\ncodex mcp login freshbos`,
+        value: `codex mcp add bosbooks --url ${mcpUrl}\ncodex mcp login bosbooks`,
       },
     },
     {
@@ -86,7 +86,7 @@ export function mcpClientGuides(
       ],
       snippet: {
         label: "mcp.json",
-        value: JSON.stringify({ mcpServers: { freshbos: { url: mcpUrl } } }, null, 2),
+        value: JSON.stringify({ mcpServers: { bosbooks: { url: mcpUrl } } }, null, 2),
       },
     },
     {
@@ -99,7 +99,7 @@ export function mcpClientGuides(
       ],
       snippet: {
         label: ".vscode/mcp.json",
-        value: JSON.stringify({ servers: { freshbos: { type: "http", url: mcpUrl } } }, null, 2),
+        value: JSON.stringify({ servers: { bosbooks: { type: "http", url: mcpUrl } } }, null, 2),
       },
     },
     {
@@ -115,7 +115,7 @@ export function mcpClientGuides(
         value: JSON.stringify(
           {
             mcpServers: {
-              freshbos: { url: mcpUrl, headers: { Authorization: `Bearer ${token}` } },
+              bosbooks: { url: mcpUrl, headers: { Authorization: `Bearer ${token}` } },
             },
           },
           null,

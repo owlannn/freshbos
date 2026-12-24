@@ -41,8 +41,19 @@ import {
 } from "../repositories/resources";
 import { readSettings, writeSettingsSection } from "../settings-store";
 import { newId } from "../webhooks/webhooks";
-import { actorOf, asClientError, isoDateField, PathId, sessionOf } from "./domain-shared";
-import { assertClientRefsVisible, scopedExpensesSql } from "./record-scope";
+import {
+  actorOf,
+  asClientError,
+  isoDateField,
+  PathId,
+  sessionOf,
+  stringOrNull,
+} from "./domain-shared";
+import {
+  assertClientRefsVisible,
+  assertExpenseProjectAssigned,
+  scopedExpensesSql,
+} from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -193,7 +204,13 @@ export function valueTrip(
     const unit = input.customUnit ?? "km";
     const currency = (input.customCurrency ?? "").toUpperCase();
     if (!currency) throw new OpError(400, "Choose the custom rate's currency");
-    const calc = mileageAmount({ rate, threshold: null, rateAfter: null }, distance, 0, unit);
+    const calc = mileageAmount(
+      { rate, threshold: null, rateAfter: null },
+      distance,
+      0,
+      unit,
+      currency,
+    );
     return { ...calc, unit, currency, distance };
   }
   const table = mileageSettings(ctx).rates.find((r) => r.id === input.rateId);
@@ -205,7 +222,7 @@ export function valueTrip(
       `${table.label} has no rate for ${input.date}. Add one in Expenses → Mileage → Rates.`,
     );
   const prior = priorDistance(ctx, { ...trip, date: input.date }, table.id, table.yearStart);
-  const calc = mileageAmount(period, distance, prior, table.unit);
+  const calc = mileageAmount(period, distance, prior, table.unit, table.currency);
   return { ...calc, unit: table.unit, currency: table.currency, distance };
 }
 
@@ -278,7 +295,7 @@ function revalueLaterTrips(
       !savedRates.every((rate) => sameRate(rate, period.rate) || sameRate(rate, period.rateAfter))
     )
       continue;
-    const valued = mileageAmount(period, Number(trip.distance), prior, table.unit);
+    const valued = mileageAmount(period, Number(trip.distance), prior, table.unit, table.currency);
     if (valued.amount === trip.amount) continue;
     const expTaxes = ctx.sqlite
       .prepare(
@@ -435,6 +452,7 @@ export const create = defineOp({
   input: TripWriteSchema,
   run: async (ctx, input) => {
     assertClientRefsVisible(ctx, input);
+    assertExpenseProjectAssigned(ctx, input);
     const actor = actorOf(ctx);
     const sourceId = newId("trip");
     const categorySourceId = input.categorySourceId ?? defaultMileageCategory(ctx);
@@ -513,6 +531,7 @@ export const update = defineOp({
   run: async (ctx, { sourceId, body }) => {
     assertClientRefsVisible(ctx, body);
     const existing = findTrip(ctx, sourceId);
+    assertExpenseProjectAssigned(ctx, body, stringOrNull(existing.project_source_id));
     assertNotInvoiced(existing);
     const linked = existing.expense_source_id
       ? (ctx.sqlite

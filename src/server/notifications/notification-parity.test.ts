@@ -441,7 +441,7 @@ describe("declined online payments (#572)", () => {
           amount: 50000,
           currency: "usd",
           payment_method_types: ["card"],
-          metadata: { freshbos_kind: "invoice", invoice_source_id: "inv-1" },
+          metadata: { bosbooks_kind: "invoice", invoice_source_id: "inv-1" },
           last_payment_error: {
             message: "Your card was declined.",
             decline_code: "generic_decline",
@@ -469,7 +469,7 @@ describe("declined online payments (#572)", () => {
   it("tells the owner about a bank payment that failed later, from the session event only", async () => {
     const { webhook, bell, ownerCookie, invoice } = await setup();
     invoice();
-    const meta = { freshbos_kind: "invoice", invoice_source_id: "inv-1" };
+    const meta = { bosbooks_kind: "invoice", invoice_source_id: "inv-1" };
     // The bank debit's PaymentIntent event is left to the session's.
     await webhook({
       id: "evt_pi_bank",

@@ -179,6 +179,42 @@ test("the timer stays with the business it was filled in", async ({ page, browse
   await owner.context.close();
 });
 
+test("the popped-out timer shows the business it was popped out from", async ({
+  page,
+  browser,
+}) => {
+  const owner = await newLogin(page, browser, { role: "owner", businessId: "primary" });
+  const betaName = uniq("Beta Studio");
+  await createBusiness(owner.page, betaName, owner.home.id);
+  const alpha = owner.page;
+  await alpha.goto("/timer");
+  const work = uniq("Alpha work");
+  await alpha.getByLabel("Note", { exact: true }).fill(work);
+
+  const openTimer = async (tab: typeof alpha) => {
+    await tab.getByRole("button", { name: "Help" }).click();
+    await tab.getByRole("button", { name: "Open timer" }).click();
+  };
+  const popOut = async (tab: typeof alpha) => {
+    await openTimer(tab);
+    const opened = tab.context().waitForEvent("page");
+    await tab.getByRole("button", { name: "Pop out timer" }).click();
+    return opened;
+  };
+  await alpha.goto("/");
+  const win = await popOut(alpha);
+  await expect(win.getByLabel("Note", { exact: true })).toHaveValue(work);
+
+  // The same tab switches to Beta and pops out again into the same window: Beta's timer, not Alpha's.
+  await switchTo(alpha, betaName);
+  await openTimer(alpha);
+  await alpha.getByRole("button", { name: "Pop out timer" }).click();
+  await expect(win).toHaveURL(/\/timer/);
+  await expect(win.getByLabel("Note", { exact: true })).toHaveValue("");
+  expect(owner.context.pages()).toHaveLength(2);
+  await owner.context.close();
+});
+
 test("a new expense starts in the currency last used in that business", async ({
   page,
   browser,
@@ -188,7 +224,7 @@ test("a new expense starts in the currency last used in that business", async ({
   const name = uniq("Maple Studio");
   const made = await p.request.post("/api/businesses", {
     data: { name, country: "CA", currency: "CAD", timezone: "UTC" },
-    headers: { Origin: new URL(p.url()).origin, "X-Freshbos-Business": owner.home.id },
+    headers: { Origin: new URL(p.url()).origin, "X-BosBooks-Business": owner.home.id },
   });
   expect(made.status()).toBe(201);
   const total = p.getByRole("textbox", { name: /^Total \(tax included\)/ });
@@ -275,7 +311,7 @@ test("an existing login is invited to a second business: accept, roles per busin
     .poll(async () => (await myBusinesses(pat.page, patHome)).data.map((b) => b.name))
     .not.toContain(betaName);
   const after = await pat.page.request.get("/api/resources/clients", {
-    headers: { "X-Freshbos-Business": beta },
+    headers: { "X-BosBooks-Business": beta },
     failOnStatusCode: false,
   });
   expect([403, 404]).toContain(after.status());
@@ -306,6 +342,7 @@ test("accepting needs a confirmed sign-in email; an invitation can be declined",
   await apiIn(olivia.page, quiet, "PUT", "/api/settings/emails", {
     provider: "smtp",
     smtpHost: "",
+    password: olivia.password,
   });
   const sam = await newLogin(olivia.page, browser, {
     role: "employee",
@@ -520,11 +557,11 @@ test("API tokens and the MCP address belong to one business", async ({ page, bro
   const anon = await browser.newContext({ storageState: { cookies: [], origins: [] } });
   const bearer = { Authorization: `Bearer ${made.token}` };
   const there = await anon.request.get(`${base}/api/resources/clients`, {
-    headers: { ...bearer, "X-Freshbos-Business": beta },
+    headers: { ...bearer, "X-BosBooks-Business": beta },
   });
   expect(there.status()).toBe(200);
   const elsewhere = await anon.request.get(`${base}/api/resources/clients`, {
-    headers: { ...bearer, "X-Freshbos-Business": home },
+    headers: { ...bearer, "X-BosBooks-Business": home },
     failOnStatusCode: false,
   });
   expect([401, 403]).toContain(elsewhere.status());
@@ -626,7 +663,7 @@ test("Backups work on the business you're in; BACKUP_TOKEN exports the business 
     for (;;) {
       const res = await anon.request.post(`${base}/api/admin/export`, {
         data: { table: "clients", afterRowid: after, limit: 2000 },
-        headers: { Authorization: `Bearer ${token}`, "X-Freshbos-Business": businessId },
+        headers: { Authorization: `Bearer ${token}`, "X-BosBooks-Business": businessId },
       });
       expect(res.status()).toBe(200);
       const page = (await res.json()) as { rows: unknown[]; nextAfterRowid: number | null };
@@ -639,12 +676,12 @@ test("Backups work on the business you're in; BACKUP_TOKEN exports the business 
   expect(await exportRows(home)).not.toContain(org);
   // The token reads the export only: no other admin op, and no books.
   const listed = await anon.request.get(`${base}/api/admin/export`, {
-    headers: { Authorization: `Bearer ${token}`, "X-Freshbos-Business": beta },
+    headers: { Authorization: `Bearer ${token}`, "X-BosBooks-Business": beta },
   });
   expect(listed.status()).toBe(200);
   expect(JSON.stringify(await listed.json())).toContain('"clients"');
   const books = await anon.request.get(`${base}/api/resources/clients`, {
-    headers: { Authorization: `Bearer ${token}`, "X-Freshbos-Business": beta },
+    headers: { Authorization: `Bearer ${token}`, "X-BosBooks-Business": beta },
     failOnStatusCode: false,
   });
   expect(books.status()).toBe(401);
@@ -737,7 +774,10 @@ test("a portal sign-in keeps its business through cleanup, sign-out and expired 
 }) => {
   const beta = await createBusiness(page, uniq("Studio"));
   const email = `buyer-${beta}@example.com`;
-  await apiIn(page, beta, "PUT", "/api/settings/emails", { provider: "cloudflare" });
+  await apiIn(page, beta, "PUT", "/api/settings/emails", {
+    provider: "cloudflare",
+    password: OWNER.password,
+  });
   const { data: client } = await apiIn(page, beta, "POST", "/api/resources/clients", {
     organization: "Studio Client",
     email,

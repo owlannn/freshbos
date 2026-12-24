@@ -1,5 +1,6 @@
 import type { Browser, Page } from "@playwright/test";
 import { OWNER, api, create, createClient, createInvoice, expect, test, uniq } from "./helpers";
+import { enableStripe, MOCK_STRIPE, NO_MOCK_STRIPE } from "./stripe-helpers";
 
 /** Invites a team member (as the owner), accepts the invite in a fresh browser and signs them in. */
 async function signInAs(owner: Page, browser: Browser, role: "employee" | "accountant" | "admin") {
@@ -111,6 +112,69 @@ test("an accountant sees the books but can't manage clients, the team or setting
     { financialLockDate: "" },
     { expectStatus: 403 },
   );
+  await context.close();
+});
+
+test("an accountant sees an invoice as the client does, with nothing to pay or comment", async ({
+  page,
+  browser,
+}) => {
+  test.skip(!MOCK_STRIPE, NO_MOCK_STRIPE);
+  await enableStripe(page);
+  const client = await createClient(page);
+  const invoice = await createInvoice(page, client.sourceId, 120);
+  const { page: accountant, context } = await signInAs(page, browser, "accountant");
+  const asked: string[] = [];
+  context.on("request", (r) => asked.push(new URL(r.url()).pathname));
+
+  // The list's row menu and the invoice's menu offer a share link only to those who may have one.
+  const listMenu = async (who: Page) => {
+    await who.goto("/invoices");
+    const row = who.getByRole("row").filter({ hasText: client.organization });
+    await row.hover();
+    await row.getByRole("button", { name: "More Actions" }).click();
+    await expect(who.getByRole("menuitem", { name: "Download PDF" })).toBeVisible();
+    return who.getByRole("menuitem", { name: "Share via Link" });
+  };
+  await expect(await listMenu(accountant)).toHaveCount(0);
+  await expect(await listMenu(page)).toBeVisible();
+
+  await accountant.goto(`/invoices/${invoice.sourceId}`);
+  await accountant.getByRole("button", { name: "More Actions" }).first().click();
+  await expect(accountant.getByRole("menuitem", { name: "Download PDF" })).toBeVisible();
+  await expect(accountant.getByRole("menuitem", { name: "Get Share Link" })).toHaveCount(0);
+  const opened = context.waitForEvent("page");
+  await accountant.getByRole("menuitem", { name: /Open Client Portal View/ }).click();
+  const view = await opened;
+  await expect(view.getByRole("main")).toContainText("Preview of what your client sees");
+  await expect(view.getByRole("main")).toContainText("$120.00");
+  await expect(view.getByRole("navigation", { name: "Main" })).toHaveCount(0);
+  // The client could pay online: no other way to pay is made up for the preview.
+  await expect(view.getByRole("main")).not.toContainText("How to pay");
+  await expect(view.getByRole("button", { name: "Print" })).toBeVisible();
+  await expect(view.getByRole("button")).toHaveCount(1);
+  await expect(view.getByRole("textbox")).toHaveCount(0);
+  await expect(view.getByRole("radio")).toHaveCount(0);
+  await expect(view.getByRole("link", { name: "Download PDF" })).toHaveAttribute(
+    "href",
+    `/api/invoices/${invoice.sourceId}/pdf?download=1`,
+  );
+  // Nothing went through a client link: none was asked for, and none was opened.
+  expect(
+    asked.filter((p) => /^\/api\/(public\/invoices|portal|.*share-link)|^\/view\//.test(p)),
+  ).toEqual([]);
+
+  // Those who send invoices still open the client's own page, where it can be paid.
+  await page.goto(`/invoices/${invoice.sourceId}`);
+  await page.getByRole("button", { name: "More Actions" }).first().click();
+  await expect(page.getByRole("menuitem", { name: "Get Share Link" })).toBeVisible();
+  const portal = page.context().waitForEvent("page");
+  await page.getByRole("menuitem", { name: /Open Client Portal View/ }).click();
+  const clientPage = await portal;
+  await expect(clientPage).toHaveURL(/\/view\/invoice\//);
+  await expect(clientPage.getByRole("button", { name: "Pay $120.00" })).toBeVisible();
+  await expect(clientPage.getByRole("textbox")).toBeVisible();
+  await clientPage.close();
   await context.close();
 });
 

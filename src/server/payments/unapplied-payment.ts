@@ -84,6 +84,7 @@ export function recordGatewayInvoicePayment(
           tipMinor: Math.min(p.amountMinor, Math.max(0, p.tip.minor)),
           currency: p.currency,
           date: p.date,
+          type: p.type,
           gateway: p.gateway,
           transactionId: p.transactionId,
           onCreated: p.tip.onCreated,
@@ -186,7 +187,7 @@ export function recordCardRounding(
   input: {
     inv: Pick<
       typeof invoices.$inferSelect,
-      "sourceId" | "invoiceNumber" | "organization" | "firstName" | "lastName"
+      "sourceId" | "invoiceNumber" | "organization" | "firstName" | "lastName" | "clientSourceId"
     >;
     amountMinor: number;
     currency: string;
@@ -205,6 +206,7 @@ export function recordCardRounding(
     date: input.date,
     amountMinor: input.amountMinor,
     currency: input.currency,
+    clientSourceId: inv.clientSourceId,
     note: `Card rounding on invoice ${inv.invoiceNumber ?? inv.sourceId}: ${gateway} charges ${input.currency.toUpperCase()} in larger steps than the balance (${gateway} ${input.transactionId})`,
     // The charge it came from: a refund of that payment past its invoice part gives it back (#546).
     extra: {
@@ -254,11 +256,13 @@ export function recordTip(
   input: {
     inv: Pick<
       typeof invoices.$inferSelect,
-      "sourceId" | "invoiceNumber" | "organization" | "firstName" | "lastName"
+      "sourceId" | "invoiceNumber" | "organization" | "firstName" | "lastName" | "clientSourceId"
     >;
     tipMinor: number;
     currency: string;
     date: string;
+    /** The payment's own method (ACH, Bank Transfer, Credit Card, PayPal). */
+    type: string;
     gateway: "Stripe" | "PayPal";
     transactionId: string;
     onCreated?: (sourceId: unknown) => void;
@@ -269,12 +273,13 @@ export function recordTip(
   try {
     const tip = recordSystemOtherIncome(db, {
       categoryName: TIPS_CATEGORY,
-      paymentType: input.gateway === "PayPal" ? "PayPal" : "Credit Card",
+      paymentType: input.type,
       sourceName:
         inv.organization || [inv.firstName, inv.lastName].filter(Boolean).join(" ") || "Client",
       date: input.date,
       amountMinor: input.tipMinor,
       currency: input.currency,
+      clientSourceId: inv.clientSourceId,
       note: `Tip with invoice ${inv.invoiceNumber ?? inv.sourceId} (${input.gateway} ${input.transactionId})`,
       // The charge it came from: a full refund of that payment gives the tip back too (#548).
       extra: {
@@ -397,7 +402,7 @@ export function keptCreditsOf(
  * Each gateway refund is placed once (kept by its id on the credit); a refund that fails afterwards
  * gives the credit back. What's more than is left of the credit (some was applied to an invoice), or
  * a refund that can't be placed (locked books), is told to the owner. Returns null when the charge
- * isn't a credit Freshbos kept, so the caller ignores the refund as before.
+ * isn't a credit BosBooks kept, so the caller ignores the refund as before.
  */
 export function refundUnappliedPaymentCredit(
   db: DatabaseClient,

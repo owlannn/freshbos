@@ -836,6 +836,53 @@ describe("OAuth authorization code flow", () => {
 });
 
 describe("OAuth access tokens", () => {
+  it("a read-only app never gets a client's share link", async () => {
+    const app = await setupOwner();
+    app.sqlite
+      .prepare(
+        "INSERT INTO clients (source_id, organization, currency_code, raw_json) VALUES ('c-ro', 'Example Customer', 'USD', '{}')",
+      )
+      .run();
+    app.sqlite
+      .prepare(
+        `INSERT INTO invoices (source_id, invoice_number, client_source_id, status, currency_code,
+           amount, outstanding, paid_amount, raw_json)
+         VALUES ('inv-ro', 'INV-RO', 'c-ro', 'sent', 'USD', '100.00', '100.00', '0', '{}')`,
+      )
+      .run();
+    app.sqlite
+      .prepare(
+        `INSERT INTO sent_emails (source_id, client_source_id, entity_type, entity_source_id, to_email,
+           subject, body, status, sent_at, raw_json)
+         VALUES ('se-ro', 'c-ro', 'invoice', 'inv-ro', 'client@example.com', 'Invoice',
+           'Pay it: https://books.example.com/view/invoice/inv-secret-token', 'sent',
+           '2026-12-01T12:00:00', '{}')`,
+      )
+      .run();
+    const clientId = await registerClaude(app);
+    const { tokens } = await connect(app, clientId, { readOnly: true });
+    const call = (name: string, args: Record<string, unknown>) =>
+      mcp(app, tokens.access_token, {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+    const listed = await call("list_resources", { resource: "sentEmails" });
+    const text = JSON.stringify(listed.json);
+    expect(text).toContain("se-ro");
+    expect(text).not.toContain("inv-secret-token");
+    // Nor can a search find the link's token by its first letters.
+    const searched = await call("list_resources", { resource: "sentEmails", q: "inv-secret" });
+    expect(JSON.stringify(searched.json)).not.toContain("se-ro");
+    const one = await call("get_resource", { resource: "sentEmails", sourceId: "se-ro" });
+    expect(JSON.stringify(one.json)).not.toContain("inv-secret-token");
+    // The share-link action is a write: refused.
+    const share = await call("invoice_action", { sourceId: "inv-ro", action: "share_link" });
+    expect(share.json.result.isError).toBe(true);
+    expect(JSON.stringify(share.json)).not.toMatch(/view\/invoice\//);
+  });
+
   it("read-only consent blocks write tools", async () => {
     const app = await setupOwner();
     const clientId = await registerClaude(app);

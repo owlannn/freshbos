@@ -3,11 +3,11 @@
  * point before pending migrations, recovery mode when a migration throws, and the hold a restore
  * from /recovery leaves so this version doesn't migrate the restored data again.
  */
-import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { createDatabase, WORKER_SCHEMA_DDL } from "../../db/client";
 import { MIGRATIONS, migrateDatabase } from "../../db/migrations";
 import { APP_COMMIT, APP_VERSION } from "../../shared/version";
-import { enterRecovery, MIGRATION_HOLD_KEY } from "../backups/recovery";
+import { enterRecovery, LEGACY_MIGRATION_HOLD_KEY, MIGRATION_HOLD_KEY } from "../backups/recovery";
 import { listRestorePoints, recordRestorePoint } from "../backups/restore-points";
 import type { AppServices } from "../app-context";
 
@@ -54,6 +54,7 @@ function fakeStorage(database: Database, kv = new Map<string, unknown>()) {
     put: async (key: string, value: unknown) => {
       kv.set(key, value);
     },
+    delete: async (key: string) => kv.delete(key),
     sql: {
       get databaseSize() {
         return 0;
@@ -131,7 +132,7 @@ function oldDatabase(behind = 1): Database {
   const database = createDatabase(":memory:");
   database.sqlite.exec(WORKER_SCHEMA_DDL);
   migrateDatabase(database.sqlite);
-  for (const m of MIGRATIONS.slice(-behind))
+  for (const m of MIGRATIONS.slice(MIGRATIONS.length - behind))
     database.sqlite.prepare("DELETE FROM schema_migrations WHERE id = ?").run(m.id);
   return database;
 }
@@ -211,8 +212,16 @@ describe("FreshbosDatabaseDO start-up", () => {
     expect(restored.status).toBe(200);
     expect(restored.restart).toBe(true);
     expect(storage.onNextSessionRestoreBookmark).toHaveBeenCalledWith("bookmark-1");
-    await object.restart();
+    expect(restored.carry?.doName).toBe("primary");
+    // Another business's restore never restarts this object, nor writes its carry here.
+    await object.restart("business:biz_0000000002");
+    expect(ctx.abort).not.toHaveBeenCalled();
+    await object.afterRestore({ ...restored.carry!, doName: "business:biz_0000000002" });
+    expect(listRestorePoints(database.sqlite).some((p) => p.kind === "undo")).toBe(false);
+    await object.restart(restored.carry!.doName);
     expect(ctx.abort).toHaveBeenCalled();
+    await object.afterRestore(restored.carry!);
+    expect(listRestorePoints(database.sqlite).some((p) => p.kind === "undo")).toBe(true);
   });
 
   it("doesn't migrate again while a restore holds this version back", async () => {
@@ -312,6 +321,24 @@ describe("the migration hold is per business", () => {
     expect(bucket.objects.has(MIGRATION_HOLD_KEY)).toBe(true);
     const primary = await start(oldDatabase(), { FILES: bucket }, {}, "primary");
     expect((await primary.object.call("system.health", undefined, meta)).status).toBe(503);
+  });
+
+  it("honours a hold stored before the rename (_freshbos/…), and releases it", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const bucket = fakeBucket();
+    bucket.objects.set(LEGACY_MIGRATION_HOLD_KEY, hold());
+    bucket.objects.set(`b/biz2/${LEGACY_MIGRATION_HOLD_KEY}`, hold({ businessId: "biz2" }));
+    const primary = await start(oldDatabase(), { FILES: bucket }, {}, "primary");
+    expect((await primary.object.call("system.health", undefined, meta)).status).toBe(503);
+    const second = await start(oldDatabase(), { FILES: bucket }, {}, "business:biz2");
+    expect((await second.object.call("system.health", undefined, meta)).status).toBe(503);
+    const retry = await primary.object.recoveryRequest(
+      { action: "retry", code: "a-setup-token-123" },
+      meta,
+    );
+    expect(retry.restart).toBe(true);
+    expect(bucket.objects.has(LEGACY_MIGRATION_HOLD_KEY)).toBe(false);
+    expect(bucket.objects.has(`b/biz2/${LEGACY_MIGRATION_HOLD_KEY}`)).toBe(true);
   });
 
   it("treats an old hold with no business as business #1's", async () => {
@@ -466,6 +493,100 @@ describe("a completed update", () => {
   });
 });
 
+// #1178: a FreshBooks import used up the day's writes, and the site blamed an update.
+describe("start-up at Cloudflare's free daily limit", () => {
+  const code = "a-setup-token-123";
+  /** The database's storage, refusing statements that match `refuse` while `limit.reached`. */
+  function limited(database: Database, refuse: RegExp, error: string) {
+    const limit = { reached: true };
+    const { sql } = fakeStorage(database);
+    const exec = (query: string, ...bindings: unknown[]) => {
+      if (limit.reached && refuse.test(query.trim())) throw new Error(error);
+      return sql.exec(query, ...bindings);
+    };
+    return { limit, overrides: { sql: { databaseSize: 0, exec } } };
+  }
+  const writes = /^(insert|update|delete|create|alter|replace)/i;
+  const written = "Exceeded allowed rows written in Durable Objects free tier.";
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-21T21:51:00Z") });
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it.each([
+    ["writes", writes, written],
+    ["reads", /^select/i, "Exceeded allowed rows read in Durable Objects free tier."],
+  ])("%s refused: says so, needs no code, and starts again by itself", async (_, refuse, error) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const database = oldDatabase(0);
+    const { limit, overrides } = limited(database, refuse, error);
+    const { object } = await start(database, { SETUP_TOKEN: undefined }, overrides);
+
+    const health = await object.call("system.health", undefined, meta);
+    expect(health).toMatchObject({ status: 503, details: { recovery: true, dailyLimit: true } });
+    const said = health.ok ? "" : health.error;
+    expect(said).toContain("00:00 UTC");
+    expect(said).not.toMatch(/update/i);
+    expect((await object.recoveryRequest(null, meta)).body).toMatchObject({
+      recovery: true,
+      dailyLimit: true,
+      codeKind: null,
+    });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("one-time code");
+
+    // A minute later the limit still applies; after the reset, the next visit starts it.
+    vi.setSystemTime(new Date("2026-12-21T21:52:30Z"));
+    expect((await object.call("system.health", undefined, meta)).status).toBe(503);
+    vi.setSystemTime(new Date("2026-12-22T00:01:00Z"));
+    limit.reached = false;
+    expect((await object.call("system.health", undefined, meta)).ok).toBe(true);
+    expect((await object.recoveryRequest(null, meta)).body.recovery).toBe(false);
+  });
+
+  it("tries at most once a minute", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const database = oldDatabase(0);
+    const { limit, overrides } = limited(database, writes, written);
+    const { object } = await start(database, {}, overrides);
+    limit.reached = false;
+    vi.setSystemTime(new Date("2026-12-21T21:51:30Z"));
+    expect((await object.call("system.health", undefined, meta)).status).toBe(503);
+    vi.setSystemTime(new Date("2026-12-21T21:52:00Z"));
+    expect((await object.call("system.health", undefined, meta)).ok).toBe(true);
+  });
+
+  it("doesn't make the first visit after the reset wait", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.setSystemTime(new Date("2026-12-21T23:59:40Z"));
+    const database = oldDatabase(0);
+    const { limit, overrides } = limited(database, writes, written);
+    const { object } = await start(database, {}, overrides);
+    limit.reached = false;
+    vi.setSystemTime(new Date("2026-12-22T00:00:05Z"));
+    expect((await object.call("system.health", undefined, meta)).ok).toBe(true);
+  });
+
+  it("finishes an update the limit interrupted, and offers no restore meanwhile", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const database = oldDatabase();
+    const { limit, overrides } = limited(database, writes, written);
+    const { object, storage } = await start(database, {}, overrides);
+    const restore = await object.recoveryRequest({ action: "restore", code }, meta);
+    expect(restore).toMatchObject({ status: 503, body: { dailyLimit: true } });
+    expect(storage.onNextSessionRestoreBookmark).not.toHaveBeenCalled();
+
+    limit.reached = false;
+    vi.setSystemTime(new Date("2026-12-22T00:01:00Z"));
+    expect((await object.call("system.health", undefined, meta)).ok).toBe(true);
+    expect(listRestorePoints(database.sqlite)).toMatchObject([
+      { kind: "update", completedAt: expect.any(String) },
+    ]);
+  });
+});
+
 describe("alarm scheduling", () => {
   it.each([
     { name: "keeps a nearer alarm set during delivery", during: 5000, next: 60000, expected: 5000 },
@@ -533,14 +654,18 @@ describe("which business an object is", () => {
     expect((await object.call("system.health", undefined, { ...meta, doName: "primary" })).ok).toBe(
       true,
     );
-    expect(storage.kv.get("freshbos:doName")).toBe("primary");
+    expect(storage.kv.get("bosbooks:doName")).toBe("primary");
     const wrong = await object.call("system.health", undefined, {
       ...meta,
       doName: "business:biz_abcdef0123",
     });
     expect(wrong).toMatchObject({ ok: false, status: 503 });
     // A later start (an alarm, after a deploy) knows its name without ctx.id.name.
-    const again = await start(database, {}, { kv: storage.kv, get: storage.get, put: storage.put });
+    const again = await start(
+      database,
+      {},
+      { kv: storage.kv, get: storage.get, put: storage.put, delete: storage.delete },
+    );
     expect(
       (
         await again.object.call("system.health", undefined, {
@@ -558,7 +683,28 @@ describe("which business an object is", () => {
     const { object, storage } = await start(database, {}, {}, "business:biz_abcdef0123");
     const res = await object.call("system.health", undefined, { ...meta, doName: "primary" });
     expect(res).toMatchObject({ ok: false, status: 503 });
-    expect(storage.kv.has("freshbos:doName")).toBe(false);
+    expect(storage.kv.has("bosbooks:doName")).toBe(false);
+  });
+
+  it("moves the name stored before the rename (freshbos:doName) to bosbooks:doName", async () => {
+    const database = createDatabase(":memory:");
+    database.sqlite.exec(WORKER_SCHEMA_DDL);
+    migrateDatabase(database.sqlite);
+    const kv = new Map<string, unknown>([["freshbos:doName", "primary"]]);
+    const base = fakeStorage(database, kv);
+    const { object } = await start(
+      database,
+      {},
+      { kv, get: base.get, put: base.put, delete: base.delete },
+    );
+    expect(kv.get("bosbooks:doName")).toBe("primary");
+    expect(kv.has("freshbos:doName")).toBe(false);
+    // Still refuses another business's requests, as the old key did.
+    const wrong = await object.call("system.health", undefined, {
+      ...meta,
+      doName: "business:biz_abcdef0123",
+    });
+    expect(wrong).toMatchObject({ ok: false, status: 503 });
   });
 });
 

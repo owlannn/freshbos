@@ -20,6 +20,7 @@ import {
   WEBHOOK_STEP_EVENTS,
 } from "../../shared/webhook-events";
 import { apiGet, apiSend, errorMessage } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { WEBHOOKS_GUIDE_URL } from "../lib/docs-links";
 import { Loading } from "../components/ui";
 import { useToast } from "../components/toast";
@@ -152,7 +153,8 @@ function WebhookForm({
 }: {
   initial?: Pick<Webhook, "url" | "description" | "events">;
   submitLabel: string;
-  onSubmit: (values: { url: string; description: string; events: string[] }) => Promise<void>;
+  /** Every field when adding; only what changed when editing. */
+  onSubmit: (values: { url?: string; description?: string; events?: string[] }) => Promise<void>;
   onCancel?: () => void;
 }) {
   const w = useEstimateWording();
@@ -176,6 +178,9 @@ function WebhookForm({
     ...WEBHOOK_STEP_EVENTS.map((e) => e.name),
   ];
 
+  const body = { url: url.trim(), description: description.trim(), events: [...events] };
+  const [openedBody] = useState(body);
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -185,7 +190,7 @@ function WebhookForm({
     }
     setSaving(true);
     try {
-      await onSubmit({ url: url.trim(), description: description.trim(), events: [...events] });
+      await onSubmit(initial ? changedFields(openedBody, body) : body);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -201,7 +206,7 @@ function WebhookForm({
           className="input"
           type="url"
           required
-          placeholder="https://hooks.example.com/freshbos"
+          placeholder="https://hooks.example.com/bosbooks"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
         />
@@ -659,7 +664,7 @@ export function WebhooksSettingsPage() {
       >
         <p className="muted" style={{ margin: 0, fontSize: 13.5 }}>
           {APP_NAME} sends a JSON <code>POST</code> for each event, signed with the webhook's secret
-          in the <code>{data?.signatureHeader ?? "Freshbos-Signature"}</code> header (HMAC-SHA256 of
+          in the <code>{data?.signatureHeader ?? "BosBooks-Signature"}</code> header (HMAC-SHA256 of
           the timestamp and the body). A delivery that doesn't get a 2xx answer is retried with
           backoff, up to {data?.maxAttempts ?? 8} attempts over about two days. The log keeps{" "}
           {data?.logRetentionDays ?? 30} days.{" "}

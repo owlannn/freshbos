@@ -9,6 +9,7 @@ import * as clientListPages from "./domain-list-pages-clients";
 import * as pickers from "./domain-pickers";
 import * as incomeListPages from "./domain-list-pages-income";
 import * as dashboardWidgets from "./domain-dashboard-widgets";
+import * as closedBanners from "./closed-banners";
 import * as dashboardLayout from "./dashboard-layout";
 import * as dashboardRevenueExpenses from "./dashboard-revenue-expenses";
 import * as activity from "./domain-activity";
@@ -65,6 +66,8 @@ export const domainOps = {
   "otherIncome.listPage": incomeListPages.otherIncomePage,
   "dashboard.widgets": dashboardWidgets.dashboardWidgets,
   "dashboard.unbilledTime": reporting.dashboardUnbilledTime,
+  "banners.closed": closedBanners.closedBanners,
+  "banners.close": closedBanners.closeBanner,
   "dashboard.layout": dashboardLayout.getDashboardLayout,
   "dashboard.saveLayout": dashboardLayout.saveDashboardLayout,
   "dashboard.resetLayout": dashboardLayout.resetDashboardLayout,
@@ -78,6 +81,8 @@ export const domainOps = {
 
   "clients.savedCard": savedCards.get,
   "clients.removeSavedCard": savedCards.remove,
+  "clients.removeSavedMethod": savedCards.removeMethodOp,
+  "clients.setDefaultSavedMethod": savedCards.setDefault,
   "invoices.autoPay": savedCards.autoPay,
   "invoices.retryAutoPay": savedCards.retryAutoPay,
   "invoices.chargeInfo": virtualTerminal.info,

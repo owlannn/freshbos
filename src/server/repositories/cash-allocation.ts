@@ -155,24 +155,83 @@ export function apportionMinor(
     return cmpKey(parts[i].key, parts[j].key) < 0 || (parts[i].key === parts[j].key && i < j);
   };
   let have = out.reduce((a, b) => a + b, 0n);
-  while (have < total) {
-    let best = -1;
+  if (have < total) {
+    const heap: number[] = [];
     for (let i = 0; i < sizes.length; i++) {
       if (sizes[i] === 0n || (capped && out[i] >= sizes[i])) continue;
-      if (best < 0 || before(i, best, out[i], out[best])) best = i;
+      heap.push(i);
     }
-    out[best] += 1n;
-    have += 1n;
-  }
-  while (have > total) {
+    const higher = (a: number, b: number) => before(a, b, out[a], out[b]);
+    const siftDown = (start: number) => {
+      let idx = start;
+      const len = heap.length;
+      while (true) {
+        const left = idx * 2 + 1;
+        const right = left + 1;
+        let top = idx;
+        if (left < len && higher(heap[left], heap[top])) top = left;
+        if (right < len && higher(heap[right], heap[top])) top = right;
+        if (top === idx) break;
+        const tmp = heap[idx];
+        heap[idx] = heap[top];
+        heap[top] = tmp;
+        idx = top;
+      }
+    };
+    for (let i = (heap.length >> 1) - 1; i >= 0; i--) siftDown(i);
+    while (have < total && heap.length > 0) {
+      const best = heap[0];
+      out[best] += 1n;
+      have += 1n;
+      if (capped && out[best] >= sizes[best]) {
+        const last = heap.pop()!;
+        if (heap.length > 0) {
+          heap[0] = last;
+          siftDown(0);
+        }
+      } else {
+        siftDown(0);
+      }
+    }
+  } else if (have > total) {
     // The unit ranked last among those given out: the smallest priority size / (a − ½).
-    let worst = -1;
+    const heap: number[] = [];
     for (let i = 0; i < sizes.length; i++) {
       if (out[i] === 0n) continue;
-      if (worst < 0 || before(worst, i, out[worst] - 1n, out[i] - 1n)) worst = i;
+      heap.push(i);
     }
-    out[worst] -= 1n;
-    have -= 1n;
+    const lower = (a: number, b: number) => before(b, a, out[b] - 1n, out[a] - 1n);
+    const siftDown = (start: number) => {
+      let idx = start;
+      const len = heap.length;
+      while (true) {
+        const left = idx * 2 + 1;
+        const right = left + 1;
+        let top = idx;
+        if (left < len && lower(heap[left], heap[top])) top = left;
+        if (right < len && lower(heap[right], heap[top])) top = right;
+        if (top === idx) break;
+        const tmp = heap[idx];
+        heap[idx] = heap[top];
+        heap[top] = tmp;
+        idx = top;
+      }
+    };
+    for (let i = (heap.length >> 1) - 1; i >= 0; i--) siftDown(i);
+    while (have > total && heap.length > 0) {
+      const worst = heap[0];
+      out[worst] -= 1n;
+      have -= 1n;
+      if (out[worst] === 0n) {
+        const last = heap.pop()!;
+        if (heap.length > 0) {
+          heap[0] = last;
+          siftDown(0);
+        }
+      } else {
+        siftDown(0);
+      }
+    }
   }
   return out.map((v) => sign * Number(v) * unit);
 }

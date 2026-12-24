@@ -31,8 +31,8 @@ export function parseSampleRate(value: unknown, fallback: number): number {
   return Number.isFinite(n) && n >= 0 && n <= 1 ? n : fallback;
 }
 
-/** The release name events are filed under: freshbos@<version>+<commit>. */
-export const ERROR_TRACKING_RELEASE = `freshbos@${APP_VERSION}+${APP_COMMIT}`;
+/** The release name events are filed under: bosbooks@<version>+<commit>. */
+export const ERROR_TRACKING_RELEASE = `bosbooks@${APP_VERSION}+${APP_COMMIT}`;
 
 /** Sentry settings from the Worker's vars, or null (error tracking off) when SENTRY_DSN isn't set. */
 export function errorTrackingConfig(
@@ -50,7 +50,7 @@ export function errorTrackingConfig(
 }
 
 /** The `<meta name>` the Worker puts the browser's config in (src/server.ts). */
-export const ERROR_TRACKING_META = "freshbos-error-tracking";
+export const ERROR_TRACKING_META = "bosbooks-error-tracking";
 
 /** Reads the browser config back from the meta tag's content. Null when missing or malformed. */
 export function parseBrowserConfig(content: string | null | undefined): ErrorTrackingConfig | null {

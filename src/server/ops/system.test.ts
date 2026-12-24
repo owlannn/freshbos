@@ -114,15 +114,29 @@ describe("update check", () => {
 });
 
 describe("update links", () => {
-  it("links to the copy's update pull request and workflow, never the upstream repository", () => {
-    expect(updateLinks({ FRESHBOS_REPOSITORY: "jane/freshbos" })).toEqual({
+  it("links to the copy's workflow-authored update pull request, compare branch, and workflow, never the upstream repository", () => {
+    const links = updateLinks({ BOSBOOKS_REPOSITORY: "jane/freshbos" });
+    expect(links).toEqual({
       pullRequest:
-        "https://github.com/jane/freshbos/pulls?q=is%3Apr%20is%3Aopen%20head%3Afreshbos-update",
+        "https://github.com/jane/freshbos/pulls?q=is%3Apr%20is%3Aopen%20head%3Afreshbos-update%20author%3Aapp%2Fgithub-actions",
       runWorkflow: "https://github.com/jane/freshbos/actions/workflows/update-freshbos.yml",
+      compare: "https://github.com/jane/freshbos/compare/freshbos-update",
     });
+    const query = new URL(links!.pullRequest).searchParams.get("q");
+    expect(query).toContain("head:freshbos-update");
+    expect(query).toContain("author:app/github-actions");
     const upstream = new URL(REPO_URL).pathname.slice(1);
-    expect(updateLinks({ FRESHBOS_REPOSITORY: upstream })).toBeNull();
+    expect(updateLinks({ BOSBOOKS_REPOSITORY: upstream })).toBeNull();
     // Only owner/name: never a URL (which could hold a token).
-    expect(updateLinks({ FRESHBOS_REPOSITORY: "https://github.com/jane/freshbos" })).toBeNull();
+    expect(updateLinks({ BOSBOOKS_REPOSITORY: "https://github.com/jane/freshbos" })).toBeNull();
+  });
+
+  it("still reads the repository from FRESHBOS_REPOSITORY, its name before the rename", () => {
+    expect(updateLinks({ FRESHBOS_REPOSITORY: "jane/books" })?.compare).toBe(
+      "https://github.com/jane/books/compare/freshbos-update",
+    );
+    expect(
+      updateLinks({ BOSBOOKS_REPOSITORY: "jane/new", FRESHBOS_REPOSITORY: "jane/old" })?.compare,
+    ).toBe("https://github.com/jane/new/compare/freshbos-update");
   });
 });

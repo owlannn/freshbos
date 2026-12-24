@@ -13,7 +13,8 @@
  *   Files kept in the database come from the op as before.
  */
 import { env } from "cloudflare:workers";
-import { requestBucketKey } from "./business-routing";
+import { isDemoMode } from "./demo/config";
+import { DEMO_FILE_TOO_LARGE, DEMO_MAX_FILE_BYTES } from "./demo/uploads";
 import {
   fileResponseHeaders,
   MAX_PROJECT_FILE_BYTES,
@@ -24,7 +25,7 @@ import { fileResponse, isMultipart, readBodyBytes, readUpload } from "./ops/doma
 import { PROJECT_FILE_TOO_LARGE } from "./ops/project-file-uploads";
 import type { StoredFileLocation } from "./ops/project-file-uploads";
 import type { OpResult } from "./ops/types";
-import { ApiError, opResponse } from "./rpc";
+import { ApiError, opResponse, resultBucketKey } from "./rpc";
 
 type Bucket = Pick<R2Bucket, "put" | "get" | "delete">;
 
@@ -164,7 +165,11 @@ export async function projectFileUploadResponse(
   if (length === 0 || !request.body) throw new ApiError(400, "No file payload provided");
   if (length > MAX_PROJECT_FILE_BYTES) throw new ApiError(413, PROJECT_FILE_TOO_LARGE);
 
-  const files = bucket();
+  // In the public demo the bytes go through the business's object too: it waits for its running calls
+  // before it deletes its files, and couldn't see a stream from here (docs/demo.md).
+  const demo = isDemoMode((env as { DEMO_MODE?: unknown }).DEMO_MODE);
+  if (demo && length > DEMO_MAX_FILE_BYTES) throw new ApiError(413, DEMO_FILE_TOO_LARGE);
+  const files = demo ? null : bucket();
   if (!files) {
     if (length > MAX_UPLOAD_BYTES) throw new ApiError(413, NEEDS_R2);
     const bytes = await readBodyBytes(request, MAX_UPLOAD_BYTES, "File is too large (max 10 MB)");
@@ -180,7 +185,7 @@ export async function projectFileUploadResponse(
   }
   const { mediaType } = started.data;
   // The business's own place in R2 (src/server/file-storage.ts businessBucketKey).
-  const key = await requestBucketKey(request, started.data.key);
+  const key = resultBucketKey(started, started.data.key);
   try {
     await files.put(key, withKnownLength(replayBody(reader, chunks, done, length), length), {
       httpMetadata: { contentType: mediaType, cacheControl: "private, max-age=300" },
@@ -191,8 +196,8 @@ export async function projectFileUploadResponse(
   }
   const finished = await steps
     .finish({ filename, byteLength: length, key: started.data.key, mediaType })
-    .catch((err: unknown) => {
-      void files.delete(key).catch(() => undefined);
+    .catch(async (err: unknown) => {
+      await files.delete(key).catch(() => undefined);
       throw err;
     });
   if (!finished.ok) await files.delete(key).catch(() => undefined);
@@ -213,9 +218,7 @@ export async function storedFileResponse(
   if (!located.ok) return opResponse(located);
   const files = bucket();
   const obj =
-    files && located.data.key
-      ? await files.get(await requestBucketKey(request, located.data.key))
-      : null;
+    files && located.data.key ? await files.get(resultBucketKey(located, located.data.key)) : null;
   if (obj && "body" in obj) {
     const headers = {
       ...fileResponseHeaders(located.data.mediaType, located.data.filename, obj.size),

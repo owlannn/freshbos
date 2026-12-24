@@ -9,7 +9,7 @@ export const Route = createFileRoute("/api/settings/$section")({
         callDb(request, "settings.getSection", { section: params.section }),
       PUT: async ({ request, params }) => {
         const body = await readJson(request);
-        if (typeof body !== "object" || body === null)
+        if (typeof body !== "object" || body === null || Array.isArray(body))
           throw new ApiError(400, "Body must be an object");
         return callDb(request, "settings.updateSection", {
           section: params.section,

@@ -443,13 +443,19 @@ export async function readReceipt(
 
 /** Why this file can't be scanned, or null when it can. */
 export function fileScanProblem(file: { bytes: Uint8Array; mediaType: string }): string | null {
-  if (file.mediaType === "image/heic" || file.mediaType === "image/heif")
+  return scanProblemFor(file.mediaType, file.bytes.byteLength);
+}
+
+/** Why a file of this type and size can't be scanned, or null: checked before its bytes are read. */
+export function scanProblemFor(mediaType: string, byteLength: number): string | null {
+  if (mediaType === "image/heic" || mediaType === "image/heif")
     return "HEIC photos can't be read automatically. Export the photo as JPEG and upload it again.";
-  if (!SCANNABLE_TYPES.has(file.mediaType)) return "Only PDF and image receipts can be read.";
-  if (file.bytes.byteLength > MAX_SCAN_BYTES)
-    return "This file is too large to read automatically (max 8 MB).";
+  if (!SCANNABLE_TYPES.has(mediaType)) return "Only PDF and image receipts can be read.";
+  if (byteLength > MAX_SCAN_BYTES) return TOO_LARGE_TO_SCAN;
   return null;
 }
+
+export const TOO_LARGE_TO_SCAN = "This file is too large to read automatically (max 8 MB).";
 
 /**
  * Scans a receipt if receipt scanning is set up, else says why not. Never throws: a provider error

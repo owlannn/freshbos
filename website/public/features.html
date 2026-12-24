@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Features · BosBooks</title>
+    <meta
+      name="description"
+      content="Everything BosBooks does: invoices, estimates, recurring billing, retainers, online payments, a client portal, expenses, bank feeds, time tracking, projects, accounting reports, team roles, SSO, backups and AI assistants."
+    />
+    <meta name="theme-color" content="#0067c0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#094785" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/site.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+
+    <header class="site-header">
+      <div class="wrap">
+        <a class="brand" href="/">
+          <img src="/favicon.svg" width="32" height="32" alt="" />
+          BosBooks
+        </a>
+        <nav class="site-nav" aria-label="Main">
+          <ul>
+            <li><a href="/features" aria-current="page">Features</a></li>
+            <li><a href="/#deploy">Deploy</a></li>
+            <li><a href="https://github.com/wesbos/freshbos">GitHub</a></li>
+            <li><a class="btn btn-primary btn-small" href="/demo">Try the demo</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <div class="page-head">
+        <div class="wrap">
+          <h1>Features</h1>
+          <p>
+            BosBooks aims for one-to-one parity with FreshBooks, and covers nearly all of it. The
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/freshbooks-parity.md"
+              >parity list</a
+            >
+            compares them feature by feature, including what's still missing. Email, Stripe, PayPal
+            and bank feeds stay off until you set them up.
+          </p>
+          <nav aria-label="Feature groups">
+            <ul class="toc">
+              <li><a href="#invoicing">Invoicing</a></li>
+              <li><a href="#payments">Getting paid</a></li>
+              <li><a href="#portal">Client portal</a></li>
+              <li><a href="#expenses">Expenses and bills</a></li>
+              <li><a href="#banking">Banking</a></li>
+              <li><a href="#time">Time and projects</a></li>
+              <li><a href="#accounting">Accounting and reports</a></li>
+              <li><a href="#team">Team and security</a></li>
+              <li><a href="#data">Your data</a></li>
+              <li><a href="#integrations">AI and integrations</a></li>
+              <li><a href="#freshbooks">Moving from FreshBooks</a></li>
+            </ul>
+          </nav>
+        </div>
+      </div>
+
+      <div class="wrap feature-groups">
+        <section id="invoicing" class="feature-group" aria-labelledby="invoicing-h">
+          <h2 id="invoicing-h">Invoicing</h2>
+          <ul>
+            <li>
+              <strong>Invoices</strong> from saved items and services, with up to two taxes per line
+              (including compound tax), discounts, PO numbers, notes, terms and attachments
+            </li>
+            <li>
+              <strong>Deposits and payment schedules:</strong> a percent or flat deposit, or 2 to 12
+              installments with their own due dates
+            </li>
+            <li>
+              <strong>Your brand:</strong> Modern, Classic and Simple templates with your logo,
+              accent colour and font
+            </li>
+            <li><strong>15 languages</strong> per client, and a currency per invoice</li>
+            <li>Email with a message and PDF, choose which contacts get it, or share a link</li>
+            <li>
+              <strong>Bulk actions:</strong> send, download PDFs as a ZIP, mark sent or paid, send
+              reminders; CSV export
+            </li>
+            <li>
+              <strong>Estimates and proposals</strong> with rich-text sections and images; clients
+              accept and e-sign, then convert to an invoice or a project
+            </li>
+            <li>
+              <strong>Recurring invoices</strong> issued and emailed on schedule, sent or saved as
+              drafts, with automatic card charging
+            </li>
+            <li>
+              <strong>Retainers:</strong> a fee and hours per period, invoiced automatically, with
+              excess hours billed and a Retainer Summary report
+            </li>
+            <li>
+              <strong>Reminders and late fees:</strong> up to three automatic reminders and a late
+              fee, as defaults, per client or per invoice
+            </li>
+            <li>
+              <strong>Agreements</strong> your clients e-sign, with templates, several signers, a
+              countersignature and a signed PDF with an audit trail
+            </li>
+            <li>Credit notes, client credit and overpayments applied to invoices</li>
+            <li>Items, services and <strong>inventory tracking</strong> with low-stock warnings</li>
+            <li>
+              <strong>Checkout links:</strong> share a link and get paid without sending an invoice
+            </li>
+          </ul>
+          <p class="doc-link">
+            Docs:
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/recurring-invoices.md"
+              >recurring invoices</a
+            >,
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/agreements.md">agreements</a>
+          </p>
+        </section>
+
+        <section id="payments" class="feature-group" aria-labelledby="payments-h">
+          <h2 id="payments-h">Getting paid</h2>
+          <ul>
+            <li>
+              <strong>Stripe:</strong> cards and wallets, bank debits (ACH, SEPA, PAD, BACS) and buy
+              now, pay later, whatever you turn on in Stripe
+            </li>
+            <li><strong>PayPal</strong> next to card payments on the invoice</li>
+            <li>
+              <strong>AutoPay:</strong> charge a client's saved card or bank account automatically,
+              with an email and one retry when a charge fails
+            </li>
+            <li>
+              <strong>Charge card:</strong> enter a client's card yourself, or ask them to save card
+              details without paying
+            </li>
+            <li>Partial payments and deposits, allowed per invoice</li>
+            <li>Refunds from BosBooks, and refunds made in Stripe or PayPal synced back</li>
+            <li>Record cash, cheque and transfer payments by hand, or import them from CSV</li>
+            <li>Payment receipts emailed to the client</li>
+            <li>Processing fees recorded as expenses</li>
+            <li>Prepayments and other income</li>
+          </ul>
+          <p class="doc-link">
+            Docs:
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/configuration.md"
+              >Stripe, PayPal and email setup</a
+            >
+          </p>
+        </section>
+
+        <section id="portal" class="feature-group" aria-labelledby="portal-h">
+          <h2 id="portal-h">Client portal</h2>
+          <ul>
+            <li>View, print, download and pay invoices; accept and e-sign estimates</li>
+            <li>
+              <strong>Client accounts:</strong> one sign-in by emailed link for all of a client's
+              invoices, estimates, payments and credits
+            </li>
+            <li>Pay several invoices at once, or just the deposit</li>
+            <li>Save or remove a card or bank account for AutoPay</li>
+            <li>Comment threads on invoices and estimates</li>
+            <li>Project discussions and files for invited clients</li>
+            <li>Clients invite their own team</li>
+            <li>Download several documents as one ZIP</li>
+            <li>Everything in the client's language</li>
+          </ul>
+        </section>
+
+        <section id="expenses" class="feature-group" aria-labelledby="expenses-h">
+          <h2 id="expenses-h">Expenses and bills</h2>
+          <ul>
+            <li>Vendor, category, taxes, currency and notes on every expense</li>
+            <li>
+              <strong>Receipt scanning</strong> with the AI provider you choose, and a camera button
+              on phones
+            </li>
+            <li><strong>Email receipts in</strong> through Cloudflare Email Routing</li>
+            <li><strong>Recurring expenses</strong> on a schedule</li>
+            <li>Billable expenses with markup, added to invoices</li>
+            <li>Duplicate detection, bulk edit and CSV import and export</li>
+            <li><strong>Mileage</strong> tracking at the CRA, HMRC or IRS rate, with a report</li>
+            <li>
+              <strong>Bills and vendors:</strong> bill payments, Accounts Payable Aging, and
+              scanning a bill from a document
+            </li>
+          </ul>
+          <p class="doc-link">
+            Docs:
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/receipts.md">receipts</a>,
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/recurring-expenses.md"
+              >recurring expenses</a
+            >
+          </p>
+        </section>
+
+        <section id="banking" class="feature-group" aria-labelledby="banking-h">
+          <h2 id="banking-h">Banking</h2>
+          <ul>
+            <li>
+              <strong>Bank feeds</strong> through Plaid or SimpleFIN, or import a statement file
+            </li>
+            <li>
+              <strong>Automatic categorization:</strong> your own rules first, then optional AI
+            </li>
+            <li>
+              <strong>Bank reconciliation:</strong> match transactions to one or more records, with
+              a ledger account per bank account and card
+            </li>
+          </ul>
+          <p class="doc-link">
+            Docs:
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/ai-categorization.md"
+              >AI categorization</a
+            >
+          </p>
+        </section>
+
+        <section id="time" class="feature-group" aria-labelledby="time-h">
+          <h2 id="time-h">Time tracking and projects</h2>
+          <ul>
+            <li>A <strong>timer</strong> that keeps running, with pause and resume</li>
+            <li>Day, week and month views; copy last week's timesheet</li>
+            <li>Enter time as a duration or as start and end times, with time rounding</li>
+            <li>Log time for team members, with a team summary</li>
+            <li>
+              <strong>Invoice time and expenses</strong>: a line per entry, per service or per
+              project
+            </li>
+            <li>
+              <strong>Projects:</strong> hourly or flat rate, rates by project, service or team
+              member, budgets and due dates
+            </li>
+            <li>Project managers, assigned team members, profitability and team utilization</li>
+            <li>Project discussions and files shared with the client</li>
+          </ul>
+        </section>
+
+        <section id="accounting" class="feature-group" aria-labelledby="accounting-h">
+          <h2 id="accounting-h">Accounting and reports</h2>
+          <ul>
+            <li>
+              <strong>Double-entry ledger</strong> with a default chart of accounts, custom accounts
+              and sub-accounts
+            </li>
+            <li>Manual journal entries, a lock date and your fiscal year</li>
+            <li>
+              <strong>Financial reports:</strong> Profit and Loss (cash or accrual, with period
+              comparison), Balance Sheet, Cash Flow, Trial Balance, General Ledger
+            </li>
+            <li>
+              <strong>Sales reports:</strong> Invoice Details, Revenue by Client, Payments
+              Collected, Accounts Aging, Item Sales, Recurring Revenue
+            </li>
+            <li>
+              <strong>Tax:</strong> named taxes with tax numbers, compound tax, Sales Tax Summary
+              and recorded tax payments
+            </li>
+            <li>Expense, mileage, time, profitability and team utilization reports</li>
+            <li>Bank Reconciliation Summary and an audit log</li>
+            <li><strong>Multi-currency:</strong> per client, document, expense and payment</li>
+            <li>Print and CSV export for every report</li>
+            <li>Accountant access with its own role</li>
+          </ul>
+        </section>
+
+        <section id="team" class="feature-group" aria-labelledby="team-h">
+          <h2 id="team-h">Team and security</h2>
+          <ul>
+            <li>
+              <strong>Roles:</strong> Owner, Admin, Manager, Employee, Contractor and Accountant
+            </li>
+            <li>Employees see only their own time and assigned projects</li>
+            <li>Client access: choose which clients each member can see</li>
+            <li><strong>Two-factor sign-in</strong> with an authenticator app and backup codes</li>
+            <li>
+              <strong>Single sign-on (OIDC)</strong> with Pocket ID, Authentik, Keycloak, Okta,
+              Google Workspace or any OpenID Connect provider
+            </li>
+            <li><strong>Several businesses</strong> under one login, with a role in each</li>
+          </ul>
+          <p class="doc-link">
+            Docs:
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/oidc.md">single sign-on</a>,
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/multiple-businesses.md"
+              >multiple businesses</a
+            >
+          </p>
+        </section>
+
+        <section id="data" class="feature-group" aria-labelledby="data-h">
+          <h2 id="data-h">Your data</h2>
+          <ul>
+            <li>
+              <strong>Self-hosted</strong> on your own Cloudflare account: one Worker, a SQLite
+              Durable Object and R2
+            </li>
+            <li><strong>Open source</strong> under the MIT license</li>
+            <li>
+              <strong>Restore points</strong> before every update, and backups you download and
+              restore
+            </li>
+            <li>
+              <strong>Off-site backups</strong>, encrypted, daily or weekly, to Google Drive,
+              Cloudflare R2 in another account, Backblaze B2 or AWS S3
+            </li>
+            <li>
+              <strong>Updates</strong> as a weekly pull request on your copy, with an in-app banner
+              and emails for security releases
+            </li>
+            <li>Optional error tracking with your own Sentry project; no central telemetry</li>
+            <li>Installs as an app on phones and computers, with push notifications</li>
+          </ul>
+          <p class="doc-link">
+            Docs:
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/offsite-backups.md"
+              >off-site backups</a
+            >,
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/updating.md">updating</a>
+          </p>
+        </section>
+
+        <section id="integrations" class="feature-group" aria-labelledby="integrations-h">
+          <h2 id="integrations-h">AI and integrations</h2>
+          <ul>
+            <li>
+              <strong>MCP server:</strong> connect Claude, ChatGPT, Codex, Cursor or VS Code to ask
+              about your books, run reports and draft invoices, with your role's permissions
+            </li>
+            <li>
+              <strong>AI with the provider you choose:</strong> Cloudflare Workers AI, OpenAI,
+              Gemini, OpenRouter or TypeSafe, for categorization and receipt scanning
+            </li>
+            <li><strong>REST API</strong> with personal access tokens</li>
+            <li>
+              <strong>Webhooks</strong> for Zapier, Make, n8n and your own apps: signed, retried and
+              logged
+            </li>
+            <li>
+              <strong>Your own email provider:</strong> SMTP, Cloudflare Email Service, Resend or
+              Postmark, with custom templates and a sent email log
+            </li>
+          </ul>
+          <p class="doc-link">
+            Docs:
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/mcp.md">MCP</a>,
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/webhooks.md">webhooks</a>
+          </p>
+        </section>
+
+        <section id="freshbooks" class="feature-group" aria-labelledby="freshbooks-h">
+          <h2 id="freshbooks-h">Moving from FreshBooks</h2>
+          <p>
+            BosBooks works on its own from an empty database. If you're coming from FreshBooks, you
+            can bring your data with you. BosBooks is an independent project, not affiliated with
+            FreshBooks.
+          </p>
+          <ul>
+            <li>
+              <strong>Import from FreshBooks</strong> in the app: clients and contacts, invoices,
+              estimates, payments, credit notes, expenses with receipts, items, projects and time
+            </li>
+            <li>Move your clients' saved cards from FreshBooks Payments to your Stripe account</li>
+            <li>A feature-by-feature parity list, including what's not done yet</li>
+          </ul>
+          <p class="doc-link">
+            Docs:
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/importing-from-freshbooks.md"
+              >importing</a
+            >,
+            <a
+              href="https://github.com/wesbos/freshbos/blob/main/docs/moving-saved-cards-from-freshbooks.md"
+              >moving saved cards</a
+            >,
+            <a href="https://github.com/wesbos/freshbos/blob/main/docs/freshbooks-parity.md"
+              >parity list</a
+            >
+          </p>
+        </section>
+      </div>
+
+      <section class="cta-band section-alt" aria-labelledby="cta-heading">
+        <div class="wrap">
+          <h2 id="cta-heading">Try it, then make it yours</h2>
+          <p>
+            Click around a throwaway demo business, then deploy your own copy to your Cloudflare
+            account.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="/demo">Try the demo</a>
+            <a class="btn btn-secondary" href="/#deploy">Deploy your own</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap">
+        <p>
+          BosBooks is open source under the MIT license. It is an independent project and is not
+          affiliated with or endorsed by FreshBooks.
+        </p>
+        <nav aria-label="Footer">
+          <ul>
+            <li><a href="/features">Features</a></li>
+            <li><a href="/demo">Demo</a></li>
+            <li><a href="https://github.com/wesbos/freshbos">GitHub</a></li>
+            <li><a href="https://github.com/wesbos/freshbos#docs">Docs</a></li>
+            <li><a href="https://github.com/wesbos/freshbos/issues">Feedback</a></li>
+          </ul>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

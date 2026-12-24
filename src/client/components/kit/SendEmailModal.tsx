@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ExternalLink, Mail, Paperclip, Send, X } from "lucide-react";
 import { useToast } from "../toast";
@@ -14,7 +14,7 @@ import {
   usesQuotes,
 } from "../../../shared/document-i18n";
 import type { DocumentEmailKind } from "../../../shared/document-i18n";
-import { DialogBox, ModalBackdrop } from "../form-bits";
+import { DialogBox, ModalBackdrop, useLockWhileSaving } from "../form-bits";
 
 /** Email defaults from Settings → Email (GET /api/emails/templates). */
 type EmailTemplates = {
@@ -363,12 +363,19 @@ function EmailForm({
   const attachPdf = editedPdf ?? templates?.attachPdf ?? true;
   const [includeAttachments, setIncludeAttachments] = useState(true);
   const [sending, setSending] = useState(false);
+  const lock = useLockWhileSaving(sending);
+  // Every control is off while it sends: focus stays on the dialog, not on the page behind it.
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (sending) formRef.current?.closest<HTMLElement>('[role="dialog"]')?.focus();
+  }, [sending]);
   const [error, setError] = useState<string | null>(null);
   const [sentResult, setSentResult] = useState<{ previewUrl?: string | null } | null>(null);
 
   const inFlight = useRef(false);
 
   const handleClose = () => {
+    if (inFlight.current) return;
     setSentResult(null);
     setError(null);
     onClose();
@@ -436,7 +443,7 @@ function EmailForm({
         // Only a development mail transport returns a preview link.
         setSentResult({ previewUrl });
       } else {
-        handleClose();
+        onClose();
       }
     } catch (err) {
       const msg = emailErrorMessage(err);
@@ -458,7 +465,13 @@ function EmailForm({
               Send {docName} {documentNumber}
             </h3>
           </div>
-          <button type="button" className="icon-x" onClick={handleClose} aria-label="Close">
+          <button
+            type="button"
+            className="icon-x"
+            onClick={handleClose}
+            disabled={sending}
+            aria-label="Close"
+          >
             <X size={18} />
           </button>
         </div>
@@ -532,8 +545,8 @@ function EmailForm({
             </div>
           </div>
         ) : (
-          <form onSubmit={handleSubmit}>
-            <div className="modal-body">
+          <form ref={formRef} onSubmit={handleSubmit}>
+            <div className="modal-body" {...lock}>
               {error && (
                 <div
                   role="alert"
@@ -729,7 +742,7 @@ function EmailForm({
             </div>
 
             <div className="modal-foot">
-              <button type="button" className="btn" onClick={handleClose}>
+              <button type="button" className="btn" onClick={handleClose} disabled={sending}>
                 Cancel
               </button>
               <button type="submit" className="btn primary" disabled={sending}>

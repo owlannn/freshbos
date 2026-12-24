@@ -6,6 +6,7 @@ import {
   moveWidgetTo,
   normalizeLayout,
   readLegacyHidden,
+  splitIntoColumns,
 } from "./dashboard-layout";
 
 describe("dashboard layout (#567)", () => {
@@ -33,5 +34,26 @@ describe("dashboard layout (#567)", () => {
     expect(readLegacyHidden(storage(null))).toBeNull();
     expect(readLegacyHidden(storage('{"bank":true,"pl":false}'))).toEqual(["bank"]);
     expect(readLegacyHidden(storage("not json"))).toBeNull();
+  });
+
+  it("splits the cards into columns that keep the member's order (#1203)", () => {
+    const ids = DEFAULT_LAYOUT.order;
+    expect(splitIntoColumns(ids, 1)).toEqual([ids]);
+    for (const count of [2, 3]) {
+      for (const order of [ids, [...ids].reverse()]) {
+        const columns = splitIntoColumns(order, count);
+        expect(columns).toHaveLength(count);
+        expect(columns.flat()).toEqual(order);
+        expect(columns.every((c) => c.length > 0)).toBe(true);
+      }
+    }
+    // Balanced by height: the short bank card doesn't count as much as a chart.
+    expect(splitIntoColumns(["outstanding", "bank", "pl", "spending"], 2)).toEqual([
+      ["outstanding", "bank"],
+      ["pl", "spending"],
+    ]);
+    // Fewer cards than columns leave the last ones empty.
+    expect(splitIntoColumns(["pl"], 3)).toEqual([["pl"], [], []]);
+    expect(splitIntoColumns([], 2).flat()).toEqual([]);
   });
 });

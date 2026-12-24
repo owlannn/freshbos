@@ -109,8 +109,7 @@ export function otherIncomeTaxesOf(value: unknown): OtherIncomeTax[] {
 
 /**
  * The tax each of an entry's (up to two) taxes gives on its amount, which includes them: the
- * amount is divided by the gross-up of the rates, and a compound tax beside a primary one is
- * charged on the amount plus the primary tax (lineCompounding, the invoices' rule), so a 114.45
+ * taxes are taken out of it as an expense's are (taxesInsideTotalMinor), so a 114.45
  * entry at 5% GST plus 9% compound QST gives 5.00 and 9.45. Null for a slot with no rate.
  */
 export function otherIncomeSuggestedTaxes(

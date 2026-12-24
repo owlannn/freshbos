@@ -133,7 +133,7 @@ import {
   toThousandths,
 } from "../../shared/money";
 import { stripeConvertedFeeNote } from "../../shared/gateway-amounts";
-import { spreadDiscountMinor } from "../../shared/document-math";
+import { documentLineBasesMinor, spreadDiscountMinor } from "../../shared/document-math";
 import { comparisonPeriod, mergeComparisonRows, parseCompareMode } from "./report-compare";
 import {
   breakdownBuckets,
@@ -146,7 +146,7 @@ import { daysOverdue, isReceivableInvoice } from "../../shared/receivables";
 import { invoiceListStatus } from "../../shared/invoice-list";
 import type { DepositSettings } from "../../shared/invoice-list";
 import { booksCached, memoOn, requestCached } from "./request-cache";
-import { IMPORT_ADJUSTMENT_KEY } from "../../shared/late-payments";
+import { IMPORT_ADJUSTMENT_KEY, LEGACY_IMPORT_ADJUSTMENT_KEY } from "../../shared/late-payments";
 import {
   isRecurringActive,
   loadRecurringEvents,
@@ -184,6 +184,7 @@ import {
 } from "../../shared/audit-filters";
 import type { AuditChangeType, AuditEntryType } from "../../shared/audit-filters";
 import type { ModuleKey } from "../../shared/roles";
+import { sentEmailModuleAllows } from "../../shared/account-emails";
 
 export type ReportColumn = {
   key: string;
@@ -807,7 +808,7 @@ export function userNames(db: DatabaseClient): Map<string, string> {
 
 /**
  * Who performed an app event, taken from the event payload. Never a hardcoded person. A signed-in
- * member's id is looked up in `names`; an event without one was done by Freshbos itself (a webhook,
+ * member's id is looked up in `names`; an event without one was done by BosBooks itself (a webhook,
  * the scheduler, an import).
  */
 export function eventActor(payload: unknown, names: Map<string, string> = new Map()): string {
@@ -990,7 +991,7 @@ type EnrichedInvoice = {
   /** "paid", "auto-paid", "partial" or "unpaid" (FreshBooks' payment_status). */
   paymentStatus: string | null;
   displayStatus: string | null;
-  /** Paid by an automatic charge: FreshBooks' Auto-Paid, or Freshbos's own auto-bill (#966). */
+  /** Paid by an automatic charge: FreshBooks' Auto-Paid, or BosBooks's own auto-bill (#966). */
   autoPaid: boolean;
   /** Its deposit, if it asks for one: the invoice list's Deposit Paid status needs it. */
   deposit: DepositSettings;
@@ -1082,7 +1083,7 @@ function loadEnrichedInvoicesAndLinesUncached(
       visibilityState: invoices.visibilityState,
       paymentStatus: invoices.paymentStatus,
       depositPercent: sql<unknown>`case when json_valid(${invoices.rawJson}) then coalesce(json_extract(${invoices.rawJson}, '$.depositPercent'), json_extract(${invoices.rawJson}, '$.deposit_percentage'), json_extract(${invoices.rawJson}, '$.deposit_percent')) end`,
-      depositAmount: sql<unknown>`case when json_valid(${invoices.rawJson}) then coalesce(json_extract(${invoices.rawJson}, '$.depositAmount'), json_extract(${invoices.rawJson}, '$.deposit_amount')) end`,
+      depositAmount: sql<unknown>`case when json_valid(${invoices.rawJson}) then coalesce(json_extract(${invoices.rawJson}, '$.depositAmount'), json_extract(${invoices.rawJson}, '$.deposit_amount.amount'), json_extract(${invoices.rawJson}, '$.deposit_amount')) end`,
       autoPaid: sql<number>`case when lower(coalesce(${invoices.paymentStatus}, '')) = 'auto-paid' or lower(coalesce(${invoices.autobillStatus}, '')) = 'success' or (json_valid(${invoices.rawJson}) and json_extract(${invoices.rawJson}, '$.autobill.status') = 'paid') then 1 else 0 end`,
     })
     .from(invoices)
@@ -1111,7 +1112,7 @@ function loadEnrichedInvoicesAndLinesUncached(
       taxRate2: invoiceLines.taxRate2,
       taxAmount2: invoiceLines.taxAmount2,
       lateFee: sql<number>`case when json_valid(${invoiceLines.rawJson}) and json_type(${invoiceLines.rawJson}, '$.late_fee') = 'true' then 1 else 0 end`,
-      importAdjustment: sql<number>`case when json_valid(${invoiceLines.rawJson}) and json_type(${invoiceLines.rawJson}, ${`$.${IMPORT_ADJUSTMENT_KEY}`}) = 'true' then 1 else 0 end`,
+      importAdjustment: sql<number>`case when json_valid(${invoiceLines.rawJson}) and (json_type(${invoiceLines.rawJson}, ${`$.${IMPORT_ADJUSTMENT_KEY}`}) = 'true' or json_type(${invoiceLines.rawJson}, ${`$.${LEGACY_IMPORT_ADJUSTMENT_KEY}`}) = 'true') then 1 else 0 end`,
     })
     .from(invoiceLines)
     .all()
@@ -1808,6 +1809,11 @@ export type ReportOptions = {
   ownExpenses?: { ownerIds: ReadonlySet<string> } | null;
   /** Members who may see the team's billable and cost rates (owners and admins, #935). */
   seesRates?: boolean;
+  /**
+   * Whether the member may open time entries (Time Tracking or Projects). The Retainer Summary
+   * lists a period's entries (who, notes) only then; its usage overview stays. Unset: yes.
+   */
+  seesTime?: boolean;
   /** The member running the report (the Audit Log's Your Changes, #976). */
   currentUserSourceId?: string;
   /**
@@ -3459,11 +3465,21 @@ function buildReport(
           // refund in the period), as the cash P&L gives back the refund's pre-tax share (#213).
           // A credit applied to an invoice isn't cash, like the payment it makes.
           const key = `credit:${tl.sourceId}`;
-          cashTaxLines.set(key, [...(cashTaxLines.get(key) ?? []), tl]);
+          let list = cashTaxLines.get(key);
+          if (!list) {
+            list = [];
+            cashTaxLines.set(key, list);
+          }
+          list.push(tl);
           continue;
         } else if (tl.source === "bill" && billCash) {
           const key = `bill:${tl.sourceId}`;
-          cashTaxLines.set(key, [...(cashTaxLines.get(key) ?? []), tl]);
+          let list = cashTaxLines.get(key);
+          if (!list) {
+            list = [];
+            cashTaxLines.set(key, list);
+          }
+          list.push(tl);
           continue;
         } else if (!inRange(tl.date, period.start, period.end)) continue;
         addTaxLine(tl, tl.owedMinor);
@@ -3492,12 +3508,34 @@ function buildReport(
               )
             : cashStepsInPeriod(id);
         // Keys by content, never by line position, so the split doesn't depend on line order
-        // (#859): a line's taxes, and a tax line's name and rate.
+        // (#859): a line's taxes, and a tax line's name and rate. Computed once per lineKey.
         const taxesOnLine = new Map<string, string[]>();
-        for (const tl of lines)
-          taxesOnLine.set(tl.lineKey, [...(taxesOnLine.get(tl.lineKey) ?? []), tl.taxName]);
-        const lineSignature = (lineKey: string) =>
-          `${[...(taxesOnLine.get(lineKey) ?? [])].sort().join("+")}|${lineKey}`;
+        for (const tl of lines) {
+          let list = taxesOnLine.get(tl.lineKey);
+          if (!list) {
+            list = [];
+            taxesOnLine.set(tl.lineKey, list);
+          }
+          list.push(tl.taxName);
+        }
+        const lineSignatures = new Map<string, string>();
+        for (const [lineKey, taxNames] of taxesOnLine) {
+          const joined = [...taxNames].sort().join("+");
+          if (joined.length <= 120) {
+            lineSignatures.set(lineKey, `${joined}|${lineKey}`);
+          } else {
+            let h1 = 0x811c9dc5;
+            let h2 = 0x811c9dc5;
+            for (let i = 0; i < joined.length; i++) {
+              const ch = joined.charCodeAt(i);
+              h1 = Math.imul(h1 ^ ch, 0x01000193);
+              h2 = Math.imul(h2 ^ (ch + i), 0x01000193);
+            }
+            const digest = `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+            lineSignatures.set(lineKey, `#${digest}|${lineKey}`);
+          }
+        }
+        const lineSignature = (lineKey: string) => lineSignatures.get(lineKey) ?? `|${lineKey}`;
         const taxKeys = lines.map(
           (tl) => `${tl.taxName}|${tl.rate ?? ""}|${lineSignature(tl.lineKey)}`,
         );
@@ -7384,15 +7422,17 @@ function buildReport(
         for (const [noteId, lines] of linesByNote) {
           if (!lines.some((l) => l.pid)) continue;
           const net = getSalesCreditCash().totals.get(noteId)?.netAmount;
-          const sum = lines.reduce((s, l) => s + l.minor, 0);
-          const discount = net === undefined ? 0 : Math.max(0, sum - toMinor(net));
-          const shares = spreadDiscountMinor(
-            lines.map((l) => l.minor),
-            discount,
-          );
+          const bases =
+            net === undefined
+              ? lines.map((l) => l.minor)
+              : documentLineBasesMinor(
+                  lines.map((l) => ({ amountMinor: l.minor })),
+                  toMinor(net),
+                  currency,
+                );
           lines.forEach((l, i) => {
             if (!l.pid) return;
-            const minor = l.minor - shares[i];
+            const minor = bases[i];
             creditByProject.set(l.pid, (creditByProject.get(l.pid) ?? 0) + minor);
             addPart(l.pid, CREDIT, -minor);
           });
@@ -7403,7 +7443,11 @@ function buildReport(
       // project's cost rate for them, else their profile Cost Rate). Cost rates are in the base
       // currency, so labour is counted in the base-currency report only.
       const costRates = memberRateBook(db);
-      const countLabour = currency === baseCurrency.toUpperCase();
+      // Cost rates are for owners and admins (team.ts, #935): for anyone else Labour Cost is left
+      // out, since cost over hours gives the rate back, and Net Profit and Margin leave it out too.
+      // Unset (internal callers): shown.
+      const showLabour = options.seesRates !== false;
+      const countLabour = showLabour && currency === baseCurrency.toUpperCase();
       const labourMinorOf = (t: (typeof allEntries)[number]) => {
         if (!countLabour) return 0;
         const rate = costRates.costRate(t.projectSourceId, t.identitySourceId);
@@ -7531,7 +7575,7 @@ function buildReport(
           hoursText(f.secs),
           fromMinor(f.billedMinor),
           fromMinor(f.expMinor),
-          fromMinor(f.labourMinor),
+          showLabour ? fromMinor(f.labourMinor) : "—",
           fromMinor(profit),
           marginOf(profit, f.billedMinor),
           fromMinor(f.unbilledMinor),
@@ -7553,11 +7597,24 @@ function buildReport(
       const byClient = !isDetails && params.groupBy === "client";
       const clientTotals = new Map<string, { figures: Figures; projects: number }>();
 
+      // Grouped once: filtering every entry and expense per project took seconds at 200 projects.
+      const entriesByProject = new Map<string, typeof allEntries>();
+      for (const t of allEntries) {
+        if (!t.projectSourceId || !upTo(t.localStartedAt || t.startedAt)) continue;
+        const list = entriesByProject.get(t.projectSourceId);
+        if (list) list.push(t);
+        else entriesByProject.set(t.projectSourceId, [t]);
+      }
+      const expensesByProject = new Map<string, typeof periodExps>();
+      for (const e of periodExps) {
+        if (!e.projectSourceId) continue;
+        const list = expensesByProject.get(e.projectSourceId);
+        if (list) list.push(e);
+        else expensesByProject.set(e.projectSourceId, [e]);
+      }
       for (const p of allProjects) {
-        const pEntries = allEntries.filter(
-          (t) => t.projectSourceId === p.sourceId && upTo(t.localStartedAt || t.startedAt),
-        );
-        const pExps = periodExps.filter((e) => e.projectSourceId === p.sourceId);
+        const pEntries = entriesByProject.get(p.sourceId) ?? [];
+        const pExps = expensesByProject.get(p.sourceId) ?? [];
         const revenue = revenueByProject.get(p.sourceId) ?? [];
         // A deleted project (#378): its revenue and expenses are real, so it stays while it has
         // either, marked "(deleted)" and without a link; time alone doesn't keep it, and its time
@@ -7695,7 +7752,7 @@ function buildReport(
                 hoursText(m.secs),
                 "",
                 "",
-                fromMinor(m.labourMinor),
+                showLabour ? fromMinor(m.labourMinor) : "—",
                 "",
                 "",
                 "",
@@ -7756,7 +7813,9 @@ function buildReport(
       const footnotes = [
         "Revenue is the pre-tax amount, after discounts, of the invoice lines billed for each project on invoices dated up to this date, less credit note lines marked with the project. A line that lists time from several projects is split by hours; lines for no project (a late fee, a line added by hand) are not attributed. Draft invoices are left out.",
         "Expenses are the project's expenses dated up to this date, at their cost: less any recoverable sales tax, as Profit and Loss counts them.",
-        "Labour Cost is the time logged to the project at each team member's cost rate: their cost rate on the project, else the Cost Rate on their team member profile. Net Profit is revenue less expenses and labour.",
+        showLabour
+          ? "Labour Cost is the time logged to the project at each team member's cost rate: their cost rate on the project, else the Cost Rate on their team member profile. Net Profit is revenue less expenses and labour."
+          : "Labour Cost is shown only to members who may see the team's cost rates; Net Profit here is revenue less expenses.",
         "Unbilled is billable time and billable expenses that weren't on an invoice dated up to this date, valued at their billing rates, and what was left of each flat-rate project's price.",
       ];
       if (showTeamMembers) {
@@ -7765,7 +7824,7 @@ function buildReport(
         );
       }
       // Cost rates are in the base currency (#971): say so rather than show a silent zero.
-      if (!countLabour && total.secs > 0) {
+      if (showLabour && !countLabour && total.secs > 0) {
         footnotes.push(
           `Labour Cost is 0 in ${currency}: team member cost rates are in ${baseCurrency.toUpperCase()}, so labour is counted in the ${baseCurrency.toUpperCase()} report only.`,
         );
@@ -8239,7 +8298,8 @@ function buildReport(
       const periodEntries = retainerPeriodEntries(db, retainerId, view.periodStart, view.periodEnd);
       // Client Access: only time of a client the member sees (an entry moved to another client
       // keeps its retainer link), as with every other report.
-      const listed = periodEntries.filter(ownEntry).filter(entryVisible);
+      const listed =
+        options.seesTime === false ? [] : periodEntries.filter(ownEntry).filter(entryVisible);
       const hiddenCount = periodEntries.length - listed.length;
 
       const memberName = teamMemberNamer(db);
@@ -8543,25 +8603,33 @@ function buildReport(
         }
         return out;
       };
-      /**
-       * When a template with a set number of invoices stops counting as recurring revenue: one
-       * interval after its last invoice (the period that invoice pays for). Null when it has no end.
-       */
-      const projectionEnd = (p: Source): string | null => {
-        if (!current.has(p.sourceId) || p.totalOccurrences <= 0 || !p.nextDate) return null;
-        const remaining = p.totalOccurrences - p.occurrences;
-        // None left: it stops at its next issue date, with no further interval to count.
-        if (remaining <= 0) return p.nextDate.slice(0, 10);
-        const anchorDay = scheduleAnchorDay({ nextDate: p.nextDate, frequency: p.frequency });
-        let last: string | null = p.nextDate.slice(0, 10);
-        for (let i = 1; i < remaining && last; i++)
-          last = nextIssueDate(last, p.frequency, anchorDay);
-        return last ? nextIssueDate(last, p.frequency, anchorDay) : null;
-      };
       // MRR at each month end of the period (#635), from each template's history. Months after
       // today are projected from the templates and retainers running today (#972), until a
       // template's last invoice has run its course.
       const months = monthEnds(period.start, period.end);
+      const lastMonth = months.at(-1) ?? period.end;
+      /**
+       * When a template with a set number of invoices stops counting as recurring revenue: one
+       * interval after its last invoice (the period that invoice pays for). Null when it has no end
+       * or ends after the report period.
+       */
+      const projectionEnd = (p: Source): string | null => {
+        if (!current.has(p.sourceId) || p.totalOccurrences <= 0 || !p.nextDate) return null;
+        const remaining = Math.min(1000, p.totalOccurrences - p.occurrences);
+        // None left: it stops at its next issue date, with no further interval to count.
+        if (remaining <= 0) return p.nextDate.slice(0, 10);
+        const anchorDay = scheduleAnchorDay({ nextDate: p.nextDate, frequency: p.frequency });
+        let last: string | null = p.nextDate.slice(0, 10);
+        for (let i = 1; i < remaining && last; i++) {
+          if (last > lastMonth) return null;
+          const next = nextIssueDate(last, p.frequency, anchorDay);
+          if (!next || next <= last) return null;
+          last = next;
+        }
+        if (!last || last > lastMonth) return null;
+        const end = nextIssueDate(last, p.frequency, anchorDay);
+        return end && end > last ? end : null;
+      };
       const events = months.length ? loadRecurringEvents(db) : new Map();
       const monthlyByProfile = new Map<string, number[]>();
       let projectionStops = false;
@@ -9423,6 +9491,14 @@ function buildReport(
             records.find("invoice", idText(payload.invoiceSourceId)).clientId ||
             records.find("estimate", idText(payload.estimateSourceId)).clientId ||
             records.find("project", idText(payload.projectSourceId)).clientId;
+          // An email event needs the module of the email's document, as Sent Emails does (an
+          // estimate's email needs Estimates, not just Invoices).
+          if (
+            entryType === "email" &&
+            limitedTypes &&
+            !sentEmailModuleAllows(idText(payload.entityType) || "custom", options.modules ?? {})
+          )
+            continue;
           // A merge is the deleted duplicate's event too.
           const mergedId = idText(payload.mergedClientSourceId);
           if (
@@ -9446,7 +9522,7 @@ function buildReport(
         if (page.length < AUDIT_EVENT_PAGE) break;
       }
 
-      // An estimate's own history, as imported from FreshBooks. Entries Freshbos wrote itself (they
+      // An estimate's own history, as imported from FreshBooks. Entries BosBooks wrote itself (they
       // carry `createdAt`, or `via` for a client accepting in the portal) are already app events
       // above, so they'd show twice.
       for (const est of ests) {

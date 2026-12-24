@@ -1,4 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { isDemoDatabase } from "../demo/outbox";
 import { giveNewBankAccountLedgerAccount } from "../banking/ledger-account";
 import { nonPrimaryBusinessId } from "../business-context";
 import type { DatabaseClient } from "../../db/client";
@@ -20,10 +21,10 @@ import {
   inclusiveTaxMinor,
   normalizeMoney,
   parseMinor,
-  roundMinorToCurrency,
   storedMoney,
 } from "../../shared/money";
 import { countryToCode } from "../../shared/countries";
+import { MAX_DUPLICATE_DAYS } from "../../shared/expense-duplicates";
 import { canonicalUncategorized, UNCATEGORIZED_LABEL } from "../../shared/uncategorized";
 import {
   isBeforeImportFrom,
@@ -55,6 +56,8 @@ import { fieldDateFormat } from "../../shared/field-date-format";
 import { isRealIsoDate } from "../../shared/iso-date";
 import {
   detectDecimalComma,
+  DEMO_MAX_STATEMENT_ROWS,
+  MAX_STATEMENT_DESCRIPTION,
   MAX_STATEMENT_ROWS,
   parseCsvStatement,
   parseMoneyCell,
@@ -100,7 +103,10 @@ export type ParsedStatementTransaction = {
   confidence: number;
   matchedRule: string;
   isDuplicate?: boolean;
-  /** The date of a row in the account that is the same but for day and month, read the other way. */
+  /**
+   * The date of a row in the account this may be: the same but for day and month, read the other
+   * way, or a FreshBooks expense of the same amount on a nearby date.
+   */
   possibleDuplicateOf?: string | null;
   /** The account has this row with money in and money out the other way around. */
   isOppositeImported?: boolean;
@@ -132,7 +138,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Worker vars/secrets for the banking integrations (FRESHBOS_ENCRYPTION_KEY, PLAID_*,
+ * Worker vars/secrets for the banking integrations (BOSBOOKS_ENCRYPTION_KEY, PLAID_*,
  * SIMPLEFIN_ALLOWED_HOSTS). Set from RuntimeEnv.vars by the banking ops; nothing is read from
  * `process.env`.
  */
@@ -346,12 +352,16 @@ export function clearMerchantModelCache(db: object): void {
   modelCache.delete(db);
 }
 
+const MAX_MERCHANT_TEXT = 300;
+const MAX_DATE_TEXT = 120;
+
 export function normalizeMerchantKey(raw: string | null | undefined): string {
   if (!raw) return "";
   return raw
+    .slice(0, MAX_MERCHANT_TEXT)
     .toLowerCase()
-    .replaceAll(/\d{4}[x*]{4,}\d{4}|[x*]{4,}\d{4}/gi, " ")
-    .replaceAll(/\d+\.\d+\s*[a-z]{3}\s*@\s*[\d.x]+/gi, " ")
+    .replaceAll(/(?:\d{4}|(?<![x*]))[x*]{4,16}\d{4}/gi, " ")
+    .replaceAll(/(?<!\d)\d{1,12}\.\d{1,6}\s{0,4}[a-z]{3}\s{0,4}@\s{0,4}[\d.x]{1,20}/gi, " ")
     .replaceAll(/https?:\/\/\S+|httpswww\.\S+|www\.\S+/gi, " ")
     .replaceAll(/\b(?:inc|llc|ltd|limited|corp|co|com|net|org|io|gmbh|bv|sarl|pty|plc)\b/gi, " ")
     .replaceAll(/[^a-z0-9\s]/g, " ")
@@ -362,14 +372,15 @@ export function normalizeMerchantKey(raw: string | null | undefined): string {
 
 export function cleanMerchantDisplayName(raw: string | null | undefined): string {
   if (!raw) return "Merchant";
-  const cleaned = raw
-    .replaceAll(/\d{4}[X*]{4,}\d{4}|[X*]{4,}\d{4}/gi, "")
-    .replaceAll(/\d+\.\d+\s*[A-Z]{3}\s*@\s*[\d.X]+/gi, "")
+  const src = raw.slice(0, MAX_MERCHANT_TEXT);
+  const cleaned = src
+    .replaceAll(/(?:\d{4}|(?<![x*]))[x*]{4,16}\d{4}/gi, "")
+    .replaceAll(/(?<!\d)\d{1,12}\.\d{1,6}\s{0,4}[a-z]{3}\s{0,4}@\s{0,4}[\d.x]{1,20}/gi, "")
     .replaceAll(/HTTPSWWW\.\S+/gi, "")
     .replaceAll(/\*{2,}[A-Z0-9-]*/gi, " ")
     .replaceAll(/\s+/g, " ")
     .trim();
-  return cleaned || raw.trim() || "Merchant";
+  return cleaned || src.trim() || "Merchant";
 }
 
 /**
@@ -383,9 +394,7 @@ export function extractInclusiveTax(
 ): number {
   const minor = Math.abs(currencyMinor(amount, currency));
   if (minor <= 0 || !(rate > 0)) return 0;
-  return Number(
-    formatCurrencyMinor(roundMinorToCurrency(inclusiveTaxMinor(minor, rate), currency), currency),
-  );
+  return Number(formatCurrencyMinor(inclusiveTaxMinor(minor, rate, currency), currency));
 }
 
 export function buildMerchantModel(db: DatabaseClient, forceRebuild = false) {
@@ -637,19 +646,27 @@ export function duplicateHold(
   };
 }
 
+type CategorizationInput = {
+  merchant?: string | null;
+  description?: string | null;
+  amount?: number | string | null;
+  currencyCode?: string | null;
+  /** Plaid's personal_finance_category, when the bank feed sent one. */
+  plaidCategory?: PlaidCategory | null;
+};
+
 export function categorizeTransaction(
   db: DatabaseClient,
-  input: {
-    merchant?: string | null;
-    description?: string | null;
-    amount?: number | string | null;
-    currencyCode?: string | null;
-    /** Plaid's personal_finance_category, when the bank feed sent one. */
-    plaidCategory?: PlaidCategory | null;
-  },
+  input: CategorizationInput,
 ): CategorizationResult {
-  const model = buildMerchantModel(db);
-  const defaults = getBankingDefaults(db);
+  return categorize(input, buildMerchantModel(db), getBankingDefaults(db));
+}
+
+function categorize(
+  input: CategorizationInput,
+  model: ReturnType<typeof buildMerchantModel>,
+  defaults: BankingDefaults,
+): CategorizationResult {
   const amount = input.amount ?? 0;
 
   const withTax = (
@@ -1050,7 +1067,7 @@ export function createExpenseFromBankTx(
   assertDateUnlocked(db, opts.date, "expense");
   // The line gets this expense: a dead one-way transfer link would outlive it (and block a restore).
   dropOneWayTransfer(db, opts.txSourceId);
-  // "local-" ids mark records created in Freshbos; FreshBooks imports never touch them.
+  // "local-" ids mark records created in BosBooks; FreshBooks imports never touch them.
   const expId = `local-bank-${crypto.randomUUID()}`;
   const nowFb = new Date().toISOString().replace("T", " ").slice(0, 19);
   // In the transaction currency's decimals: a KWD line keeps its fils (#460).
@@ -1158,8 +1175,9 @@ function statementSignature(
   date: string | null | undefined,
   amount: number | string | null | undefined,
   merchant: string | null | undefined,
+  currency: string | null,
 ) {
-  return `${date ?? ""}|${parseMinor(amount ?? 0, 3)}|${normalizeMerchantKey(merchant)}`;
+  return `${currency?.toUpperCase()}|${date ?? ""}|${parseMinor(amount ?? 0, 3)}|${normalizeMerchantKey(merchant)}`;
 }
 
 function slugify(value: string | null | undefined): string {
@@ -1181,11 +1199,11 @@ const MONTHS =
 /** 05/06/2026: which part is the day depends on the bank. */
 const NUMERIC_DATE = /^(\d{1,2})([./-])(\d{1,2})\2(\d{2}|\d{4})$/;
 
-const withoutTime = (raw: string) =>
-  raw
-    .trim()
-    .replace(/[T\s]\d{1,2}:\d{2}.*$/i, "")
-    .trim();
+const withoutTime = (raw: string) => {
+  const s = raw.slice(0, MAX_DATE_TEXT).replaceAll("\r", " ").trim();
+  const idx = s.search(/[T\s]\d{1,2}:\d{2}/i);
+  return (idx >= 0 ? s.slice(0, idx) : s).trim();
+};
 
 /**
  * Whether a file writes the day first: one of its dates only reads that way (13/06/2026) and none
@@ -1260,16 +1278,38 @@ function statementDate(raw: string, line: number, dayFirst = false): string {
 /** OFX transaction types that are money in, used only when a file's amounts carry no sign. */
 const OFX_MONEY_IN_TYPES = new Set(["CREDIT", "DEP", "DIRECTDEP", "INT", "DIV"]);
 
+/** Where `needle` (ASCII) first appears in `hay` at or after `from`, ignoring case; -1 if nowhere. */
+function indexOfIgnoreCase(hay: string, needle: string, from = 0): number {
+  // A literal pattern scans once, and offsets are in `hay` itself: lowercasing first would move
+  // them wherever a letter changes length (Turkish "İ" lowercases to two characters).
+  // OFX tag names are letters and digits, and "<", "/" and ">" mean nothing in a pattern.
+  const re = new RegExp(needle, "gi");
+  re.lastIndex = from;
+  return re.exec(hay)?.index ?? -1;
+}
+
+/**
+ * The first `<TAG>` value in `block`, as the pattern this replaces read it: up to the first
+ * `</TAG>` after it (XML style), else to the end of its line or the next tag (SGML style). Linear:
+ * one scan for the opening tag and one for the closing one.
+ */
 function extractOfxTag(block: string, tag: string): string | null {
-  // Closed XML style <TAG>val</TAG> or SGML style <TAG>val\n
-  const closedRe = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "i");
-  const closedMatch = block.match(closedRe);
-  if (closedMatch) return closedMatch[1].trim();
-
-  const sgmlRe = new RegExp(`<${tag}>([^<\\r\\n]+)`, "i");
-  const sgmlMatch = block.match(sgmlRe);
-  if (sgmlMatch) return sgmlMatch[1].trim();
-
+  const open = `<${tag}>`;
+  const start = indexOfIgnoreCase(block, open);
+  if (start < 0) return null;
+  const valueStart = start + open.length;
+  const closeIdx = indexOfIgnoreCase(block, `</${tag}>`, valueStart);
+  if (closeIdx >= 0) return block.slice(valueStart, closeIdx).trim();
+  // SGML style: the first opening tag with a value (each scan stops at the next tag or line end).
+  for (let at = start; at >= 0; at = indexOfIgnoreCase(block, open, at + open.length)) {
+    let end = at + open.length;
+    while (end < block.length) {
+      const ch = block.charCodeAt(end);
+      if (ch === 60 || ch === 13 || ch === 10) break;
+      end += 1;
+    }
+    if (end > at + open.length) return block.slice(at + open.length, end).trim();
+  }
   return null;
 }
 
@@ -1317,6 +1357,73 @@ export function parseStatementRaw(
   return parseStatement(db, payload);
 }
 
+/**
+ * A FreshBooks import brings an account's money out as expenses (#1272), under FreshBooks' own ids
+ * and vendor names, so the bank's row for one of them is a possible duplicate by its amount and a
+ * nearby date. Match in date order so a late posting can't take the next week's only match.
+ */
+function markImportedExpenses(
+  rows: ParsedStatementTransaction[],
+  lines: Array<typeof bankTransactions.$inferSelect>,
+  taken: Set<string>,
+) {
+  const day = (date: string | null) => Date.parse(`${date?.slice(0, 10)}T00:00:00Z`) / 86_400_000;
+  const key = (currency: string | null, amount: number | string | null) =>
+    `${currency?.toUpperCase()} ${storedMoney(amount ?? 0, currency ?? "")}`;
+  const byAmount = new Map<
+    string,
+    {
+      dates: number[];
+      charges: { day: number; row: ParsedStatementTransaction }[];
+    }
+  >();
+  for (const line of lines) {
+    if (taken.has(line.sourceId)) continue;
+    const date = day(line.date);
+    if (!Number.isFinite(date)) continue;
+    const k = key(line.currencyCode, line.amount);
+    const group = byAmount.get(k) ?? { dates: [], charges: [] };
+    group.dates.push(date);
+    byAmount.set(k, group);
+  }
+  if (!byAmount.size) return;
+  for (const row of rows) {
+    if (row.isDuplicate || row.possibleDuplicateOf) continue;
+    byAmount.get(key(row.currencyCode, row.amount))?.charges.push({ day: day(row.date), row });
+  }
+
+  const closest = (first: number, last: number, distance: (index: number) => number) => {
+    while (last > first && distance(last - 1) <= distance(last)) last--;
+    return last;
+  };
+  for (const { dates, charges } of byAmount.values()) {
+    dates.sort((a, b) => a - b);
+    charges.sort((a, b) => a.day - b.day);
+    // Reserve the earliest possible pairs, without building every combination of equal amounts.
+    const pairs: [number, number][] = [];
+    let i = 0,
+      j = 0;
+    while (i < dates.length && j < charges.length) {
+      const gap = charges[j].day - dates[i];
+      if (gap > MAX_DUPLICATE_DAYS) i++;
+      else if (gap < -MAX_DUPLICATE_DAYS) j++;
+      else pairs.push([i++, j++]);
+    }
+    // Prefer a closer spare date or row where that still leaves every earlier pair intact.
+    i = dates.length - 1;
+    j = charges.length - 1;
+    for (const [firstDate, firstRow] of pairs.reverse()) {
+      i = closest(firstDate, i, (k) => Math.abs(dates[k] - charges[firstRow].day));
+      j = closest(firstRow, j, (k) => Math.abs(charges[k].day - dates[i]));
+      charges[j].row.possibleDuplicateOf = new Date(dates[i] * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
+      i--;
+      j--;
+    }
+  }
+}
+
 function parseStatement(
   db: DatabaseClient,
   payload: {
@@ -1362,36 +1469,83 @@ function parseStatement(
   // Duplicates are looked up within this account only: OFX FITIDs (and our CSV row IDs) are unique
   // per account, so another account's statement may reuse them for different transactions.
   const existingBankTxs = db.select().from(bankTransactions).all();
-  const existingExpenses = db.select().from(expenses).all();
+  const existingExpenses = db
+    .select({
+      sourceId: expenses.sourceId,
+      transactionSourceId: expenses.transactionSourceId,
+      visibilityState: expenses.visibilityState,
+      date: expenses.date,
+      amount: expenses.amount,
+      currencyCode: expenses.currencyCode,
+      vendor: expenses.vendor,
+      notes: expenses.notes,
+    })
+    .from(expenses)
+    .all();
   const txById = new Map(existingBankTxs.map((tx) => [tx.sourceId, tx]));
 
-  type ExistingLine = { txId?: string; expId?: string; moneyIn?: boolean };
+  type ExistingLine = {
+    txId?: string;
+    expId?: string;
+    moneyIn?: boolean;
+    currency?: string | null;
+  };
   const existingByFitId = new Map<string, ExistingLine[]>();
-  const existingBySig = new Map<string, ExistingLine>();
+  const existingBySig = new Map<string, ExistingLine[]>();
+  // FreshBooks ids aren't bank FITIDs. Even an exact vendor match uses up just one imported line.
+  const importedLines: typeof existingBankTxs = [];
+  const importedExpenses = new Set<string>();
   // An id made up here leaves out the sign, so a refund and its charge can share it in one account.
-  const byMadeUpId = (id: string, isCharge: boolean) =>
-    existingByFitId.get(id)?.find((line) => !line.moneyIn === isCharge);
+  const byMadeUpId = (id: string, isCharge: boolean, currency: string) =>
+    existingByFitId
+      .get(id)
+      ?.find(
+        (line) => !line.moneyIn === isCharge && (!line.currency || line.currency === currency),
+      );
 
   for (const tx of existingBankTxs) {
+    const raw = isRecord(tx.rawJson) ? tx.rawJson : {};
+    const imported =
+      typeof raw.expenseSourceId === "string" && !raw.fit_id ? raw.expenseSourceId : null;
+    if (imported) importedExpenses.add(imported);
     if (tx.bankConnectionSourceId !== bankConnectionSourceId) continue;
     const entry = {
       txId: tx.sourceId,
       expId: tx.matchedExpenseSourceId ?? undefined,
       moneyIn: Number(tx.amount) < 0,
+      currency: tx.currencyCode?.toUpperCase(),
     };
+    const sig = statementSignature(
+      tx.date,
+      tx.amount,
+      tx.merchant || tx.description,
+      tx.currencyCode,
+    );
+    const matches = existingBySig.get(sig) ?? [];
+    matches.push(entry);
+    existingBySig.set(sig, matches);
+    if (imported) {
+      importedLines.push(tx);
+      continue;
+    }
     const fitIdKey = bankTxFitId(tx);
     const list = existingByFitId.get(fitIdKey) ?? [];
     list.push(entry);
     existingByFitId.set(fitIdKey, list);
-    const sig = statementSignature(tx.date, tx.amount, tx.merchant || tx.description);
-    existingBySig.set(sig, entry);
   }
-  const oppositeImported = (date: string, amount: number, name: string) =>
-    Boolean(existingBySig.get(statementSignature(date, -amount, name))?.txId);
+  const oppositeImported = (date: string, amount: number, name: string, currency: string) => {
+    const sig = statementSignature(date, -amount, name, currency);
+    return Boolean(existingBySig.get(sig)?.[0]?.txId);
+  };
   // One of several records of another transaction: it is accounted for already.
   const matchedWithOthers = new Set(multipleMatchIds(db, "expense"));
   for (const exp of existingExpenses) {
-    if (exp.visibilityState === 1 || matchedWithOthers.has(exp.sourceId)) continue;
+    if (
+      exp.visibilityState === 1 ||
+      matchedWithOthers.has(exp.sourceId) ||
+      importedExpenses.has(exp.sourceId)
+    )
+      continue;
     if (exp.transactionSourceId) {
       const tx = txById.get(exp.transactionSourceId);
       // An expense made from another account's transaction is never a match for this account.
@@ -1408,15 +1562,55 @@ function parseStatement(
           txId: tx?.sourceId,
           expId: exp.sourceId,
           moneyIn: tx ? Number(tx.amount) < 0 : false,
+          currency: exp.currencyCode?.toUpperCase(),
         });
       existingByFitId.set(key, list);
     }
-    const sig = statementSignature(exp.date, exp.amount, exp.vendor || exp.notes);
+    const sig = statementSignature(exp.date, exp.amount, exp.vendor || exp.notes, exp.currencyCode);
     if (!existingBySig.has(sig)) {
-      existingBySig.set(sig, { expId: exp.sourceId });
+      existingBySig.set(sig, [{ expId: exp.sourceId }]);
     }
   }
 
+  // Lines of the account that a row of the file is already the same as.
+  const taken = new Set<string>();
+  function takeMatch(row: ParsedStatementTransaction, date: string) {
+    const sig = statementSignature(
+      date,
+      row.amount,
+      row.merchant || row.description,
+      row.currencyCode,
+    );
+    const matches = existingBySig.get(sig);
+    let match = matches?.pop();
+    while (match?.txId && taken.has(match.txId)) match = matches?.pop();
+    if (match?.txId) taken.add(match.txId);
+    return match;
+  }
+  // Reserve IDs first: a longer download may put an identical new row before a known one.
+  function matchRemaining(rows: ParsedStatementTransaction[]) {
+    for (const row of rows) {
+      if (row.isDuplicate || row.matchedExpenseSourceId) continue;
+      const match = takeMatch(row, row.date);
+      if (!match) continue;
+      row.matchedExpenseSourceId = match.expId ?? null;
+      if (match.txId) {
+        row.isDuplicate = true;
+        row.possibleDuplicateOf = null;
+      }
+    }
+    // An exact match elsewhere in the file takes priority over a swapped date.
+    for (const row of rows) {
+      if (row.possibleDuplicateOf && !takeMatch(row, row.possibleDuplicateOf)?.txId)
+        row.possibleDuplicateOf = null;
+    }
+    markImportedExpenses(rows, importedLines, taken);
+  }
+
+  const maxRows = isDemoDatabase(db) ? DEMO_MAX_STATEMENT_ROWS : MAX_STATEMENT_ROWS;
+  // Parsing is read-only. Every row sees the same category rules and tax settings.
+  const model = buildMerchantModel(db);
+  const defaults = getBankingDefaults(db);
   // For a file that doesn't name its currency.
   const defaultCurrency =
     payload.defaultCurrency ||
@@ -1425,7 +1619,7 @@ function parseStatement(
       .from(bankConnections)
       .where(eq(bankConnections.sourceId, bankConnectionSourceId))
       .get()?.currencyCode ||
-    getBankingDefaults(db).baseCurrency;
+    defaults.baseCurrency;
 
   if (isOfx) {
     const currencyCode = (extractOfxTag(content, "CURDEF") || defaultCurrency).toUpperCase();
@@ -1434,7 +1628,7 @@ function parseStatement(
       .split(/<STMTTRN>/i)
       .slice(1)
       .map((part) => part.split(/<\/STMTTRN>|<\/BANKTRANLIST>/i)[0]);
-    if (parts.length > MAX_STATEMENT_ROWS) throw tooManyStatementRows();
+    if (parts.length > maxRows) throw tooManyStatementRows(maxRows);
     const amounts = parts.map((block) => extractOfxTag(block, "TRNAMT") ?? "");
     const decimalComma = detectDecimalComma([...amounts, balStr ?? ""]);
     const ledgerBalance = parseMoneyCell(balStr ?? "", decimalComma, currencyCode);
@@ -1460,7 +1654,9 @@ function parseStatement(
       const legacyFitId = `ofx-${dtPosted}-${normalizeMoney(Math.abs(trnAmtRaw))}-${idx + 1}`;
       const name = extractOfxTag(rawBlock, "NAME") || "";
       const memo = extractOfxTag(rawBlock, "MEMO") || "";
-      const description = [name, memo].filter(Boolean).join(" ").trim() || "Bank Transaction";
+      const description =
+        [name, memo].filter(Boolean).join(" ").trim().slice(0, MAX_STATEMENT_DESCRIPTION) ||
+        "Bank Transaction";
       const merchant = cleanMerchantDisplayName(name || memo || description);
 
       // OFX amounts are signed from the account holder's side: negative is money out, positive is
@@ -1473,20 +1669,23 @@ function parseStatement(
           trnAmtRaw !== 0;
       const normalizedAmount = isCharge ? Math.abs(trnAmtRaw) : -Math.abs(trnAmtRaw);
 
-      const cat = categorizeTransaction(db, {
-        merchant,
-        description,
-        amount: Math.abs(trnAmtRaw),
-        currencyCode,
-      });
+      const cat = categorize(
+        {
+          merchant,
+          description,
+          amount: Math.abs(trnAmtRaw),
+          currencyCode,
+        },
+        model,
+        defaults,
+      );
 
-      const sig = statementSignature(dtPosted, normalizedAmount, merchant || description);
-      const dupMatch =
-        (bankFitId
-          ? existingByFitId.get(bankFitId)?.[0]
-          : (byMadeUpId(fitId, isCharge) ?? byMadeUpId(legacyFitId, isCharge))) ??
-        existingBySig.get(sig);
+      const dupMatch = bankFitId
+        ? existingByFitId.get(bankFitId)?.[0]
+        : (byMadeUpId(fitId, isCharge, currencyCode) ??
+          byMadeUpId(legacyFitId, isCharge, currencyCode));
 
+      if (dupMatch?.txId) taken.add(dupMatch.txId);
       if (!bankFitId) madeUpFitIds?.add(transactions.length);
       transactions.push({
         fitId,
@@ -1499,11 +1698,17 @@ function parseStatement(
         trnType,
         ...cat,
         isDuplicate: Boolean(dupMatch?.txId),
-        isOppositeImported: oppositeImported(dtPosted, normalizedAmount, merchant || description),
+        isOppositeImported: oppositeImported(
+          dtPosted,
+          normalizedAmount,
+          merchant || description,
+          currencyCode,
+        ),
         matchedExpenseSourceId: dupMatch?.expId ?? null,
       });
     }
 
+    matchRemaining(transactions);
     return {
       formatDetected: "ofx",
       bankConnectionSourceId,
@@ -1519,7 +1724,7 @@ function parseStatement(
   const currencyCode = defaultCurrency.toUpperCase();
   const transactions: ParsedStatementTransaction[] = [];
   const csv = parseCsvStatement(content, payload.amountSign ?? "auto", currencyCode);
-  if (csv.rows.length > MAX_STATEMENT_ROWS) throw tooManyStatementRows();
+  if (csv.rows.length > maxRows) throw tooManyStatementRows(maxRows);
 
   const dayFirst = isDayFirst(
     db,
@@ -1539,20 +1744,23 @@ function parseStatement(
     const merchantKey = normalizeMerchantKey(merchant).replaceAll(/\s+/g, "-");
     const fitId = `csv-${date}-${storedMoney(row.amount, rowCurrency)}-${merchantKey}-${row.line - 1}`;
     const legacyFitId = `csv-${date}-${normalizeMoney(row.amount)}-${merchantKey}-${row.line - 1}`;
-    const cat = categorizeTransaction(db, {
-      merchant,
-      description,
-      amount: row.amount,
-      currencyCode: rowCurrency,
-    });
+    const cat = categorize(
+      {
+        merchant,
+        description,
+        amount: row.amount,
+        currencyCode: rowCurrency,
+      },
+      model,
+      defaults,
+    );
 
-    const sig = statementSignature(date, amount, merchant || description);
     const dupMatch =
-      byMadeUpId(fitId, isCharge) ?? byMadeUpId(legacyFitId, isCharge) ?? existingBySig.get(sig);
+      byMadeUpId(fitId, isCharge, rowCurrency) ?? byMadeUpId(legacyFitId, isCharge, rowCurrency);
     // Read the other way by an import of another file, or by an older version.
     const swapped = dupMatch?.txId ? null : otherReading(row.rawDate, date);
-    const swappedSig = statementSignature(swapped, amount, merchant || description);
 
+    if (dupMatch?.txId) taken.add(dupMatch.txId);
     madeUpFitIds?.add(transactions.length);
     transactions.push({
       fitId,
@@ -1565,12 +1773,13 @@ function parseStatement(
       trnType: isCharge ? "DEBIT" : "CREDIT",
       ...cat,
       isDuplicate: Boolean(dupMatch?.txId),
-      possibleDuplicateOf: swapped && existingBySig.get(swappedSig)?.txId ? swapped : null,
-      isOppositeImported: oppositeImported(date, amount, merchant || description),
+      possibleDuplicateOf: swapped,
+      isOppositeImported: oppositeImported(date, amount, merchant || description, rowCurrency),
       matchedExpenseSourceId: dupMatch?.expId ?? null,
     });
   }
 
+  matchRemaining(transactions);
   return {
     formatDetected: "csv",
     bankConnectionSourceId,
@@ -1829,7 +2038,7 @@ export function parseAndImportBankStatement(
     );
   if (skippedPossibleDuplicatesCount > 0)
     warnings.push(
-      `${skippedPossibleDuplicatesCount} possible ${skippedPossibleDuplicatesCount === 1 ? "duplicate was" : "duplicates were"} left out: the account has the same amount and text on a date with day and month swapped.`,
+      `${skippedPossibleDuplicatesCount} possible ${skippedPossibleDuplicatesCount === 1 ? "duplicate was" : "duplicates were"} left out: the account has the same amount on a nearby date, or on one with day and month swapped.`,
     );
 
   return {
@@ -1879,11 +2088,14 @@ const ENCRYPTION_KEY_HELP =
 
 /**
  * Bank credentials are encrypted with SETTINGS_ENCRYPTION_KEY, the same secret that protects
- * Settings secrets. FRESHBOS_ENCRYPTION_KEY is an older, separate key: when it is set it still
- * wins, so credentials stored with it keep working.
+ * Settings secrets. BOSBOOKS_ENCRYPTION_KEY (FRESHBOS_ENCRYPTION_KEY before the rename) is an
+ * older, separate key: when it is set it still wins, so credentials stored with it keep working.
  */
 async function getEncryptionKey(): Promise<CryptoKey | null> {
-  const secret = readEnv("FRESHBOS_ENCRYPTION_KEY") ?? readEnv("SETTINGS_ENCRYPTION_KEY");
+  const secret =
+    readEnv("BOSBOOKS_ENCRYPTION_KEY") ??
+    readEnv("FRESHBOS_ENCRYPTION_KEY") ??
+    readEnv("SETTINGS_ENCRYPTION_KEY");
   if (!secret) return null;
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
   return crypto.subtle.importKey("raw", digest, "AES-GCM", false, ["encrypt", "decrypt"]);
@@ -1959,7 +2171,7 @@ async function readBankCredentials(
     return JSON.parse(new TextDecoder().decode(plain)) as BankSecret;
   } catch {
     throw new Error(
-      "Could not decrypt the stored bank credentials. FRESHBOS_ENCRYPTION_KEY may have changed; reconnect this bank account.",
+      "Could not decrypt the stored bank credentials. BOSBOOKS_ENCRYPTION_KEY may have changed; reconnect this bank account.",
     );
   }
 }
@@ -2889,7 +3101,7 @@ export async function createPlaidLinkToken(
     ...(daysRequested ? { transactions: { days_requested: daysRequested } } : {}),
     country_codes: plaidCountryCodes(defaults),
     language: "en",
-    // Plaid tells Freshbos about new transactions and sign-in problems (#285). Ignored in update mode.
+    // Plaid tells BosBooks about new transactions and sign-in problems (#285). Ignored in update mode.
     ...(plaidWebhookUrl(db) ? { webhook: plaidWebhookUrl(db) } : {}),
   });
   return { ok: true, env, updateMode: Boolean(accessToken), ...data };
@@ -2945,7 +3157,7 @@ export type PlaidItemAccount = {
   mask: string | null;
   type: string | null;
   subtype: string | null;
-  /** The bank account in Freshbos it is imported into, or null when it isn't. */
+  /** The bank account in BosBooks it is imported into, or null when it isn't. */
   connectionSourceId: string | null;
   /** Already in the books before this connect (a reconnect): it keeps its history. */
   reused?: boolean;
@@ -3317,8 +3529,8 @@ export async function refreshPlaidItemAccounts(
 }
 
 /**
- * Plaid Link update mode with account selection (#340) lets the user untick an account Freshbos
- * already imports, which takes Freshbos's access to it away (#351). After Link, each imported
+ * Plaid Link update mode with account selection (#340) lets the user untick an account BosBooks
+ * already imports, which takes BosBooks's access to it away (#351). After Link, each imported
  * account on the login that Plaid no longer returns is marked `removedAtBank`; one that is shared
  * again is cleared. Banking then offers Disconnect (keep history) or Add it back.
  */

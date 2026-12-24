@@ -40,6 +40,8 @@ function fakeStripe(
   const calls: Call[] = [];
   const queue = [...(opts.charges ?? [])];
   const byKey = new Map<string, Response>();
+  /** What each PaymentIntent made here charged, as Stripe reports it on GET. */
+  const made = new Map<string, { amount: number; currency: string; customer: string | null }>();
   let n = 0;
   vi.stubGlobal(
     "fetch",
@@ -54,6 +56,11 @@ function fakeStripe(
         // Stripe's idempotency: the same key returns the first answer.
         if (key && byKey.has(key)) return byKey.get(key)!.clone();
         n += 1;
+        made.set(`pi_${n}`, {
+          amount: Number(params.get("amount")),
+          currency: String(params.get("currency")),
+          customer: params.get("customer"),
+        });
         const outcome = queue.shift() ?? "succeed";
         const res =
           outcome === "decline"
@@ -114,6 +121,7 @@ function fakeStripe(
         return Response.json({
           id: pi[1],
           status: opts.intentStatus?.[pi[1]] ?? "requires_payment_method",
+          ...made.get(pi[1]),
         });
       }
       if (method === "GET" && u.pathname.startsWith("/v1/checkout/sessions/")) {
@@ -227,10 +235,11 @@ async function setup() {
             ? { message: "The customer's account has insufficient funds." }
             : null,
         metadata: {
-          freshbos_kind: "autobill",
+          bosbooks_kind: "autobill",
           invoice_source_id: invoiceSourceId,
           autobill_attempt: String(attempt),
           payment_method_type: methodType,
+          client_source_id: client.sourceId,
         },
       },
     },
@@ -361,8 +370,8 @@ describe("AutoPay with a saved bank account", () => {
           customer: "cus_1",
           payment_intent: "pi_checkout",
           metadata: {
-            freshbos_kind: "invoice",
-            freshbos_business: "primary",
+            bosbooks_kind: "invoice",
+            bosbooks_business: "primary",
             invoice_source_id: inv,
             save_card: "1",
           },
@@ -868,5 +877,218 @@ describe("retrying failed automatic charges", () => {
     ).toBe(200);
     expect((await s.t.request("POST", `/api/invoices/${inv}/autopay`, {})).status).toBe(403);
     expect(stripe.charges()).toHaveLength(1);
+  });
+});
+
+describe("a scheduled retry charges only the client and amount that were declined", () => {
+  /** Another client, with a saved card of their own (Stripe customer cus_2). */
+  async function otherClient(s: Awaited<ReturnType<typeof setup>>, withCard = true) {
+    const other = (
+      await s.t.request("POST", "/api/resources/clients", {
+        organization: "Initech",
+        email: "billing@example.com",
+      })
+    ).json.data as { sourceId: string };
+    if (withCard)
+      s.t.db
+        .insert(schema.clientPaymentMethods)
+        .values({
+          clientSourceId: other.sourceId,
+          provider: "stripe",
+          customerId: "cus_2",
+          paymentMethodId: "pm_card_2",
+          methodType: "card",
+          brand: "visa",
+          last4: "1111",
+          createdAt: "2027-01-01T00:00:00.000Z",
+          updatedAt: "2027-01-01T00:00:00.000Z",
+        })
+        .run();
+    return other.sourceId;
+  }
+  const due = () => later(AUTOBILL_RETRY_DELAY_MS + 1000);
+  const autopay = async (s: Awaited<ReturnType<typeof setup>>, inv: string) =>
+    (await s.t.request("GET", `/api/invoices/${inv}/autopay`)).json.data as Record<string, any>;
+
+  it("keeps the declined client and amount with the retry, and retries an unchanged invoice as before", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ charges: ["decline", "succeed"] });
+    s.saveMethod("card");
+    const inv = s.sentInvoice(100);
+    await s.charge(inv);
+    expect(s.retryRows(inv)[0]).toMatchObject({
+      status: "scheduled",
+      clientSourceId: s.client.sourceId,
+      amountMinor: 10000,
+      currency: "USD",
+    });
+    expect(await autopay(s, inv)).toMatchObject({ retryWontCharge: null, retryAmount: null });
+    await s.retries(due());
+    const charges = stripe.charges();
+    expect(charges).toHaveLength(2);
+    expect(charges[1].params.get("customer")).toBe("cus_1");
+    expect(charges[1].params.get("amount")).toBe("10000");
+    expect(charges[1].params.get("metadata[client_source_id]")).toBe(s.client.sourceId);
+  });
+
+  it("doesn't charge another client's saved card when the invoice was moved to them", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ charges: ["decline", "succeed"] });
+    s.saveMethod("card");
+    const other = await otherClient(s);
+    const inv = s.sentInvoice(100);
+    await s.charge(inv);
+    const moved = await s.t.request("PUT", `/api/resources/invoices/${inv}`, {
+      clientSourceId: other,
+    });
+    expect(moved.status, JSON.stringify(moved.json)).toBe(200);
+    expect(s.invoice(inv).clientSourceId).toBe(other);
+    // The invoice's notice says the retry won't charge.
+    expect(await autopay(s, inv)).toMatchObject({ status: "retrying", retryWontCharge: "client" });
+
+    await s.retries(due());
+    expect(stripe.charges()).toHaveLength(1);
+    expect(s.retryRows(inv)[0]).toMatchObject({ status: "skipped" });
+    expect(s.retryRows(inv)[0].detail).toMatch(/moved to another client/);
+    // Declined, so the owner can check it and use Retry payment.
+    expect(s.state(inv)).toMatchObject({ status: "failed" });
+    expect(await autopay(s, inv)).toMatchObject({ status: "failed", canRetry: true });
+    const told = s.events("invoice.autobill_failed").at(-1)!;
+    expect(told).toMatchObject({ invoiceSourceId: inv, attempted: false, attempt: 2 });
+    expect(s.payments(inv)).toHaveLength(0);
+
+    // Retry payment, by the owner, charges the client the invoice is for now.
+    const retried = await s.t.request("POST", `/api/invoices/${inv}/autopay`, {});
+    expect(retried.status, JSON.stringify(retried.json)).toBe(200);
+    expect(stripe.charges()).toHaveLength(2);
+    expect(stripe.charges()[1].params.get("customer")).toBe("cus_2");
+  });
+
+  it("charges no more than was declined when the invoice was raised", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ charges: ["decline", "succeed"] });
+    s.saveMethod("card");
+    const inv = s.sentInvoice(100);
+    await s.charge(inv);
+    const raised = await s.t.request("PUT", `/api/resources/invoices/${inv}`, {
+      lines: [{ name: "Consulting", qty: 1, unitCost: 5000 }],
+    });
+    expect(raised.status, JSON.stringify(raised.json)).toBe(200);
+    expect(Number(s.invoice(inv).outstanding)).toBe(5000);
+    expect(await autopay(s, inv)).toMatchObject({ retryWontCharge: null, retryAmount: "100.00" });
+
+    await s.retries(due());
+    expect(stripe.charges()).toHaveLength(2);
+    expect(stripe.charges()[1].params.get("amount")).toBe("10000");
+    expect(stripe.charges()[1].params.get("customer")).toBe("cus_1");
+  });
+
+  it("charges the smaller balance left after a part payment", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ charges: ["decline", "succeed"] });
+    s.saveMethod("card");
+    const inv = s.sentInvoice(100);
+    await s.charge(inv);
+    const paid = await s.t.request("POST", "/api/resources/payments", {
+      invoiceSourceId: inv,
+      amount: 40,
+      date: "2027-01-05",
+      type: "Check",
+    });
+    expect(paid.status).toBe(201);
+    await s.retries(due());
+    expect(stripe.charges()).toHaveLength(2);
+    expect(stripe.charges()[1].params.get("amount")).toBe("6000");
+  });
+
+  it("keeps a retry going when the client is merged into another", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ charges: ["decline", "succeed"] });
+    // The invoice is the duplicate's, and the duplicate's card is the one on file.
+    const dup = await otherClient(s);
+    const inv = String(
+      (
+        createTypedResource(s.t.db, "invoices", {
+          clientSourceId: dup,
+          status: "sent",
+          createDate: "2027-01-01",
+          dueDate: "2027-01-31",
+          lines: [{ name: "Consulting", qty: 1, unitCost: 100 }],
+        }) as Record<string, unknown>
+      ).sourceId,
+    );
+    await s.charge(inv);
+    expect(s.retryRows(inv)[0]).toMatchObject({ clientSourceId: dup });
+    const merged = await s.t.request("POST", `/api/clients/${s.client.sourceId}/merge`, {
+      duplicateSourceId: dup,
+    });
+    expect(merged.status, JSON.stringify(merged.json)).toBe(200);
+    expect(s.invoice(inv).clientSourceId).toBe(s.client.sourceId);
+    expect(s.retryRows(inv)[0]).toMatchObject({
+      status: "scheduled",
+      clientSourceId: s.client.sourceId,
+    });
+    await s.retries(due());
+    expect(stripe.charges()).toHaveLength(2);
+    expect(stripe.charges()[1].params.get("customer")).toBe("cus_2");
+  });
+
+  describe("a retry scheduled before the client and amount were kept", () => {
+    const forget = (s: Awaited<ReturnType<typeof setup>>, inv: string) =>
+      s.t.db
+        .update(schema.autobillRetries)
+        .set({ clientSourceId: null, amountMinor: null, currency: null })
+        .where(eq(schema.autobillRetries.invoiceSourceId, inv))
+        .run();
+
+    it("reads the declined charge in Stripe, and retries it for the same client and amount", async () => {
+      const s = await setup();
+      const stripe = fakeStripe({ charges: ["decline", "succeed"] });
+      s.saveMethod("card");
+      const inv = s.sentInvoice(100);
+      await s.charge(inv);
+      forget(s, inv);
+      await s.t.request("PUT", `/api/resources/invoices/${inv}`, {
+        lines: [{ name: "Consulting", qty: 1, unitCost: 5000 }],
+      });
+      await s.retries(due());
+      expect(stripe.charges()).toHaveLength(2);
+      expect(stripe.charges()[1].params.get("amount")).toBe("10000");
+      expect(stripe.charges()[1].params.get("customer")).toBe("cus_1");
+    });
+
+    it("doesn't charge when the invoice was moved to another client", async () => {
+      const s = await setup();
+      const stripe = fakeStripe({ charges: ["decline", "succeed"] });
+      s.saveMethod("card");
+      const other = await otherClient(s);
+      const inv = s.sentInvoice(100);
+      await s.charge(inv);
+      forget(s, inv);
+      await s.t.request("PUT", `/api/resources/invoices/${inv}`, { clientSourceId: other });
+      await s.retries(due());
+      expect(stripe.charges()).toHaveLength(1);
+      expect(s.retryRows(inv)[0]).toMatchObject({ status: "skipped" });
+      expect(s.state(inv).status).toBe("failed");
+    });
+
+    it("doesn't charge when Stripe has no record of the declined charge", async () => {
+      const s = await setup();
+      const stripe = fakeStripe({ charges: ["decline", "succeed"] });
+      s.saveMethod("card");
+      const inv = s.sentInvoice(100);
+      await s.charge(inv);
+      forget(s, inv);
+      const raw = s.invoice(inv).rawJson as Record<string, any>;
+      s.t.db
+        .update(schema.invoices)
+        .set({ rawJson: { ...raw, autobill: { ...raw.autobill, paymentIntentId: null } } })
+        .where(eq(schema.invoices.sourceId, inv))
+        .run();
+      await s.retries(due());
+      expect(stripe.charges()).toHaveLength(1);
+      expect(s.retryRows(inv)[0]).toMatchObject({ status: "skipped" });
+      expect(s.state(inv).status).toBe("failed");
+    });
   });
 });

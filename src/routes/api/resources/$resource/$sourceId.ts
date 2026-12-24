@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { query } from "../../../../server/ops/domain-http";
 import { JsonObject } from "../../../../server/ops/domain-shared";
 import { apiHandlers, callDb, readJson } from "../../../../server/rpc";
 
@@ -7,17 +8,23 @@ export const Route = createFileRoute("/api/resources/$resource/$sourceId")({
   server: {
     handlers: apiHandlers({
       GET: ({ request, params }) =>
-        callDb(request, "resources.get", { resource: params.resource, sourceId: params.sourceId }),
+        callDb(request, "resources.get", {
+          resource: params.resource,
+          sourceId: params.sourceId,
+          clientSourceId: query(request, "clientSourceId") ?? query(request, "clientid"),
+        }),
       PUT: async ({ request, params }) =>
         callDb(request, "resources.update", {
           resource: params.resource,
           sourceId: params.sourceId,
           body: await readJson(request, JsonObject),
+          clientSourceId: query(request, "clientSourceId") ?? query(request, "clientid"),
         }),
       DELETE: ({ request, params }) =>
         callDb(request, "resources.delete", {
           resource: params.resource,
           sourceId: params.sourceId,
+          clientSourceId: query(request, "clientSourceId") ?? query(request, "clientid"),
         }),
     }),
   },

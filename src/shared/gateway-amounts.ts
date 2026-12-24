@@ -1,5 +1,5 @@
 /**
- * How each payment gateway wants an amount written, per currency, in one place. Freshbos keeps
+ * How each payment gateway wants an amount written, per currency, in one place. BosBooks keeps
  * amounts as decimals; Stripe takes an integer in the currency's "minor unit" and PayPal a decimal
  * string, and both have currencies that break the ISO 4217 rules.
  *
@@ -104,7 +104,7 @@ export function stripeChargeStepMinor(currency?: string | null): number {
 
 /**
  * Minor units between two amounts PayPal can charge exactly in a currency: 100 for HUF and TWD,
- * which PayPal takes in whole units while Freshbos keeps cents (#535), else 1 (toPayPalValue).
+ * which PayPal takes in whole units while BosBooks keeps cents (#535), else 1 (toPayPalValue).
  */
 export function paypalChargeStepMinor(currency?: string | null): number {
   return 10 ** Math.max(0, moneyScale(currency) - paypalDecimals(currency ?? ""));
@@ -129,7 +129,7 @@ export function isStripeChargeable(
 
 /**
  * The step a card (or PayPal) payment in this currency is charged in, as text for a message ("0.010"
- * for KWD, "1" for JPY), or null when every amount Freshbos keeps can be charged exactly.
+ * for KWD, "1" for JPY), or null when every amount BosBooks keeps can be charged exactly.
  */
 export function stripeChargeStepText(
   currency?: string | null,
@@ -178,7 +178,7 @@ export function paypalDecimals(currency: string): number {
 }
 
 /**
- * An amount in Freshbos' minor units for the currency (moneyScale: cents, or thousandths for KWD) as
+ * An amount in BosBooks' minor units for the currency (moneyScale: cents, or thousandths for KWD) as
  * PayPal's `value` string: "12.50", or "1250" for JPY (rounded half away from zero to whole units).
  */
 export function toPayPalValue(minor: number, currency: string): string {

@@ -1,6 +1,6 @@
 /**
  * A payment recorded through the API or MCP is recorded by hand, whatever `gateway` it names
- * (#360, reported by tommyent): only Freshbos' Stripe and PayPal code records online payments.
+ * (#360, reported by tommyent): only BosBooks' Stripe and PayPal code records online payments.
  * Before, `gateway: "Stripe"` made a payment with no charge behind it that could never be
  * edited, deleted or refunded.
  */

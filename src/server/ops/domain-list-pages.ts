@@ -93,6 +93,8 @@ export const InvoicesPageInput = z.object({
    * (any case), e.g. the ones a payments CSV import names.
    */
   numbers: z.string().max(100_000).optional(),
+  /** With `numbers`: archived and deleted invoices too, whose numbers can't be used again either. */
+  anyStatus: z.boolean().optional(),
 });
 
 /** A JSON array of invoice numbers, trimmed and lower-cased (at most 1,000). */
@@ -253,7 +255,7 @@ function invoiceListRows(ctx: OpContext): InvoiceListRow[] {
         (select r.profile_source_id from ${recurringRuns} r where r.invoice_source_id = ${invoices.sourceId} limit 1),
         cast(${json("$.recurring_profile_source_id")} as text))`,
       depositPercent: sql<unknown>`coalesce(${json("$.depositPercent")}, ${json("$.deposit_percentage")}, ${json("$.deposit_percent")})`,
-      depositAmount: sql<unknown>`coalesce(${json("$.depositAmount")}, ${json("$.deposit_amount")})`,
+      depositAmount: sql<unknown>`coalesce(${json("$.depositAmount")}, ${json("$.deposit_amount.amount")}, ${json("$.deposit_amount")})`,
       rawOrganization: sql<unknown>`coalesce(nullif(trim(${json("$.current_organization")}), ''), nullif(trim(${json("$.organization")}), ''))`,
     })
     .from(invoices)
@@ -324,7 +326,8 @@ export const invoicesPage = defineOp({
   run: (ctx, input) => {
     const numbers = parseNumbers(input.numbers);
     if (numbers) {
-      // Just the active invoices with these numbers (a payments CSV import, #505).
+      // Just the active invoices with these numbers (a payments CSV import, #505), or every one (an
+      // invoices CSV import, #1251).
       const rows = ctx.db
         .select({
           sourceId: invoices.sourceId,
@@ -338,7 +341,7 @@ export const invoicesPage = defineOp({
         .from(invoices)
         .where(
           and(
-            activeInvoiceSql,
+            input.anyStatus ? undefined : activeInvoiceSql,
             inJsonArray(sql`lower(trim(coalesce(${invoices.invoiceNumber}, '')))`, numbers),
           ),
         )
@@ -700,12 +703,14 @@ function expenseListRows(ctx: OpContext): ExpenseListRow[] {
     .prepare(
       `SELECT
          e.source_id, e.vendor, e.notes, e.amount, e.currency_code, e.date, e.client_source_id,
+         e.category_source_id,
          e.billable, e.is_personal, e.has_receipt, coalesce(e.visibility_state, 0) AS vis,
          coalesce(
            nullif(c.category, ''),
            nullif(cast(${raw("$.category_name")} AS text), ''),
            (SELECT category FROM expense_categories WHERE source_id = cast(${raw("$.categoryid")} AS text))
          ) AS category_name,
+         pc.source_id AS category_parent_source_id,
          pc.category AS category_parent,
          EXISTS (SELECT 1 FROM expense_attachments ea WHERE ea.expense_source_id = e.source_id)
            OR coalesce(${raw("$.has_receipt")}, 0) IN (1, 'true')
@@ -725,11 +730,13 @@ function expenseListRows(ctx: OpContext): ExpenseListRow[] {
     currency_code: string | null;
     date: string | null;
     client_source_id: string | null;
+    category_source_id: string | null;
     billable: number | null;
     is_personal: number | null;
     has_receipt: number | null;
     vis: number;
     category_name: string | null;
+    category_parent_source_id: string | null;
     category_parent: string | null;
     any_receipt: number;
   }>;
@@ -747,7 +754,10 @@ function expenseListRows(ctx: OpContext): ExpenseListRow[] {
       !e.category_name || isUncategorizedName(e.category_name)
         ? UNCATEGORIZED_LABEL
         : e.category_name,
+    categorySourceId:
+      !e.category_name || isUncategorizedName(e.category_name) ? null : e.category_source_id,
     categoryParent: e.category_parent ?? "",
+    categoryParentSourceId: e.category_parent_source_id ?? null,
     billable: Boolean(e.billable),
     isPersonal: Boolean(e.is_personal),
     hasReceipt: Boolean(e.has_receipt) || Boolean(e.any_receipt),

@@ -9,41 +9,125 @@ import { useEffect, useRef, useState } from "react";
 import type { Translate } from "../../../shared/document-i18n";
 import { clientPayError, publicGet, publicPost } from "./portal-data";
 
-export type SavedMethod = { kind: "card" | "bank"; brand: string; last4: string };
+type MethodName = { kind: "card" | "bank"; brand: string; last4: string };
+type MethodDetail = {
+  kind?: "card" | "bank";
+  bankName?: string | null;
+  expMonth: number | null;
+  expYear: number | null;
+};
+export type SavedMethod = MethodName & MethodDetail & { id: string };
 
 /** "Visa ending 4242", "Bank account ending 6789", in the document's language. */
-export function savedMethodName(t: Translate, m: SavedMethod): string {
+export function savedMethodName(t: Translate, m: MethodName): string {
   // Its own string: "ending" agrees with "bank account", not with "card" (#661).
   if (m.kind === "bank")
     return m.last4 ? t("bankAccountEnding", { last4: m.last4 }) : t("bankAccount");
   const brandName =
     m.brand && m.brand !== "card" ? m.brand.charAt(0).toUpperCase() + m.brand.slice(1) : "";
-  return m.last4 ? t("cardEnding", { brand: brandName || "Card", last4: m.last4 }) : brandName;
+  return m.last4
+    ? t("cardEnding", { brand: brandName || "Card", last4: m.last4 })
+    : brandName || t("savedCard");
 }
 
-/**
- * The saved method the signed-in account holder can pay with, for this invoice when `token` is given;
- * null when not signed in, for another client's invoice, or with none saved. `version` re-reads it.
- */
-export function useSavedMethod(enabled: boolean, token?: string, version = 0): SavedMethod | null {
-  const [method, setMethod] = useState<SavedMethod | null>(null);
+/** "Expires 04/2031"; empty for a bank account or an unknown expiry. */
+export function savedMethodExpires(t: Translate, m: MethodDetail, locale?: string): string {
+  if (m.kind === "bank" || !m.expMonth || !m.expYear) return "";
+  const date = new Date(Date.UTC(m.expYear, m.expMonth - 1, 1));
+  return t("cardExpires", {
+    date: new Intl.DateTimeFormat(locale || undefined, {
+      month: "2-digit",
+      year: "numeric",
+      timeZone: "UTC",
+    }).format(date),
+  });
+}
+
+/** Only the signed-in holder sees saved methods. A single method needs just the pay button. */
+export function SavedMethodPay({
+  t,
+  locale,
+  token,
+  version,
+  hidden,
+  pending,
+  onPay,
+}: {
+  t: Translate;
+  locale?: string;
+  token: string;
+  version: number;
+  hidden: boolean;
+  pending: "saved" | "checkout" | null;
+  onPay: (method: SavedMethod) => void;
+}) {
+  const [methods, setMethods] = useState<SavedMethod[]>([]);
+  const [chosen, setChosen] = useState<string>();
   useEffect(() => {
-    if (!enabled) {
-      setMethod(null);
-      return;
-    }
     let live = true;
-    publicGet<{ data: SavedMethod | null }>(
-      `/api/portal/pay-saved${token ? `?token=${encodeURIComponent(token)}` : ""}`,
+    setMethods([]);
+    publicGet<{ methods: SavedMethod[] }>(
+      `/api/portal/pay-saved?token=${encodeURIComponent(token)}`,
     )
-      .then((res) => live && setMethod(res.data ?? null))
-      // Not signed in (401) or anything else: just no button.
-      .catch(() => live && setMethod(null));
+      .then((res) => live && setMethods(res.methods ?? []))
+      .catch(() => live && setMethods([]));
     return () => {
       live = false;
     };
-  }, [enabled, token, version]);
-  return method;
+  }, [token, version]);
+  const method = methods.find((m) => m.id === chosen) ?? methods[0];
+  // A renewed card often keeps its number: only the expiry (or the bank) tells the two apart.
+  const choiceName = (m: SavedMethod) => {
+    const name = savedMethodName(t, m);
+    if (methods.filter((other) => savedMethodName(t, other) === name).length < 2) return name;
+    const detail = m.kind === "bank" ? m.bankName : savedMethodExpires(t, m, locale);
+    return detail ? `${name} · ${detail}` : name;
+  };
+  // Keep the choice while a client corrects an invalid amount.
+  if (hidden || !method) return null;
+  const button = (
+    <button
+      type="button"
+      className="btn"
+      disabled={!!pending}
+      style={methods.length > 1 ? { whiteSpace: "normal" } : undefined}
+      onClick={() => onPay(method)}
+    >
+      {t(pending === "saved" ? "payingWithSaved" : "payWithSaved", {
+        method: savedMethodName(t, method),
+      })}
+    </button>
+  );
+  if (methods.length === 1) return button;
+  return (
+    <div
+      className="card"
+      role="group"
+      aria-label={t("savedPaymentMethods")}
+      style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: 8 }}
+    >
+      <div
+        role="radiogroup"
+        aria-label={t("savedPaymentMethods")}
+        style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px 16px" }}
+      >
+        {methods.map((m) => (
+          <label key={m.id} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <input
+              type="radio"
+              name="saved-method"
+              value={m.id}
+              checked={m.id === method.id}
+              disabled={!!pending}
+              onChange={() => setChosen(m.id)}
+            />
+            {choiceName(m)}
+          </label>
+        ))}
+      </div>
+      {button}
+    </div>
+  );
 }
 
 /**
@@ -118,16 +202,13 @@ export async function payWithSavedMethod(
   try {
     const res = await publicPost<{
       data?: { status?: string; amount?: string };
-    }>(
-      "/api/portal/pay-saved",
-      input.invoices
-        ? { invoices: input.invoices, requestId: requestId() }
-        : {
-            token: input.token,
-            requestId: requestId(),
-            ...(input.amount ? { amount: input.amount } : {}),
-          },
-    );
+    }>("/api/portal/pay-saved", {
+      requestId: requestId(),
+      savedMethodId: method.id,
+      invoices: input.invoices,
+      token: input.token,
+      amount: input.amount || undefined,
+    });
     if (!res.ok) return { kind: "error", message: clientPayError(t, res) };
     const data = res.data.data ?? {};
     const amount = input.formatAmount(String(data.amount ?? ""));

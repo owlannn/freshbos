@@ -360,7 +360,7 @@ describe("paying several invoices from the client portal", () => {
     expect(session.params.get("success_url")).toBe(
       "https://books.example.com/portal?checkout=success",
     );
-    expect(session.params.get("metadata[freshbos_kind]")).toBe("portal_invoices");
+    expect(session.params.get("metadata[bosbooks_kind]")).toBe("portal_invoices");
     expect(session.params.get("metadata[client_source_id]")).toBe("c-acme");
     expect(session.params.get("metadata[invoice_count]")).toBe("2");
     expect(session.params.get("metadata[inv_0]")).toBe("100.00:a1");
@@ -793,6 +793,38 @@ describe("the webhook for a portal payment", () => {
     expect(card).toMatchObject({ paymentMethodId: "pm_new", last4: "4242" });
   });
 
+  it("never saves an invited team member's card as the client's AutoPay method", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    s.t.db
+      .insert(schema.recurringProfiles)
+      .values({ sourceId: "rp-1", clientSourceId: "c-acme", autoBill: true, rawJson: {} })
+      .run();
+    s.t.db
+      .insert(schema.clientPortalMembers)
+      .values({
+        sourceId: "m-lee",
+        clientSourceId: "c-acme",
+        email: "lee@acme.example.com",
+        createdAt: "2026-12-01T00:00:00.000Z",
+      })
+      .run();
+    const lee = `${CLIENT_PORTAL_COOKIE_NAME}=${encodeURIComponent(createClientPortalSession(s.t.sqlite, "c-acme", "lee@acme.example.com").token)}`;
+    expect((await s.checkout([{ token: s.tokens.a1 }], lee)).status).toBe(200);
+    const params = stripe.sessions.get("cs_1")!.params;
+    expect(params.get("payment_intent_data[setup_future_usage]")).toBeNull();
+    expect(params.get("metadata[save_card]")).toBeNull();
+    await s.webhook(s.completedEvent(stripe, "cs_1"));
+    expect(s.paymentsOf("a1")).toHaveLength(1);
+    expect(
+      s.t.db
+        .select()
+        .from(schema.clientPaymentMethods)
+        .where(eq(schema.clientPaymentMethods.clientSourceId, "c-acme"))
+        .get(),
+    ).toBeUndefined();
+  });
+
   it("refunds one invoice's part of a shared charge from the app, in full (#698)", async () => {
     const s = await setup();
     const stripe = fakeStripe();
@@ -813,7 +845,7 @@ describe("the webhook for a portal payment", () => {
     expect(stripe.refundPosts).toHaveLength(1);
     expect(stripe.refundPosts[0].get("payment_intent")).toBe("pi_cs_1");
     expect(stripe.refundPosts[0].get("amount")).toBe("25050");
-    expect(stripe.refundPosts[0].get("metadata[freshbos_payment_source_id]")).toBe(p2.sourceId);
+    expect(stripe.refundPosts[0].get("metadata[bosbooks_payment_source_id]")).toBe(p2.sourceId);
     expect(s.paymentsOf("a2")[0].amount).toBe("0.00");
     expect(s.inv("a2").outstanding).toBe("250.50");
     expect(s.paymentsOf("a1")[0].amount).toBe("100.00");
@@ -972,6 +1004,79 @@ describe("the saved card in the portal", () => {
     expect(
       (await s.call("GET", "/api/portal/saved-card", undefined, s.globex)).json.data.last4,
     ).toBe("1881");
+  });
+
+  it("lists every saved card; the holder picks the default and removes one (#1252)", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    storeSavedCard(s.t.db, "c-acme", card("4242", "pm_acme"));
+    storeSavedCard(
+      s.t.db,
+      "c-acme",
+      { ...card("1881", "pm_acme2"), brand: "mastercard" },
+      {
+        makeDefault: false,
+      },
+    );
+    storeSavedCard(s.t.db, "c-globex", card("5556", "pm_globex"));
+    const got = await s.call("GET", "/api/portal/saved-card", undefined, s.acme);
+    expect(got.json).toMatchObject({ canManage: true, data: { last4: "4242" } });
+    const methods = got.json.methods as Array<{ id: string; last4: string; isDefault: boolean }>;
+    expect(methods.map((m) => [m.last4, m.isDefault])).toEqual([
+      ["4242", true],
+      ["1881", false],
+    ]);
+    const globexId = (await s.call("GET", "/api/portal/saved-card", undefined, s.globex)).json
+      .methods[0].id as string;
+
+    // Another client's card is never theirs to touch.
+    expect(
+      (await s.call("POST", `/api/portal/saved-cards/${globexId}/default`, {}, s.acme)).status,
+    ).toBe(404);
+    expect(
+      (await s.call("DELETE", `/api/portal/saved-cards/${globexId}`, undefined, s.acme)).status,
+    ).toBe(404);
+
+    // An invited team member sees them but can't change them.
+    s.t.db
+      .insert(schema.clientPortalMembers)
+      .values({
+        sourceId: "m-lee",
+        clientSourceId: "c-acme",
+        email: "lee@acme.example.com",
+        createdAt: "2026-12-01T00:00:00.000Z",
+      })
+      .run();
+    const lee = `${CLIENT_PORTAL_COOKIE_NAME}=${encodeURIComponent(createClientPortalSession(s.t.sqlite, "c-acme", "lee@acme.example.com").token)}`;
+    expect((await s.call("GET", "/api/portal/saved-card", undefined, lee)).json.canManage).toBe(
+      false,
+    );
+    expect(
+      (await s.call("POST", `/api/portal/saved-cards/${methods[1]!.id}/default`, {}, lee)).status,
+    ).toBe(403);
+    expect(
+      (await s.call("DELETE", `/api/portal/saved-cards/${methods[1]!.id}`, undefined, lee)).status,
+    ).toBe(403);
+
+    const set = await s.call(
+      "POST",
+      `/api/portal/saved-cards/${methods[1]!.id}/default`,
+      {},
+      s.acme,
+    );
+    expect(set.status).toBe(200);
+    expect(set.json.methods[0]).toMatchObject({ last4: "1881", isDefault: true });
+
+    const removed = await s.call(
+      "DELETE",
+      `/api/portal/saved-cards/${methods[1]!.id}`,
+      undefined,
+      s.acme,
+    );
+    expect(removed.status).toBe(200);
+    expect(stripe.detached).toEqual(["pm_acme2"]);
+    expect(removed.json.methods).toMatchObject([{ last4: "4242", isDefault: true }]);
+    expect(stripe.detached).not.toContain("pm_globex");
   });
 
   it("needs a client portal session", async () => {

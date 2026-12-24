@@ -93,7 +93,8 @@ test("expense form: the amount stays invalid on a second save", async ({ page })
 test("expenses Advanced Search: every filter has a label", async ({ page }) => {
   await page.goto("/expenses");
   await page.getByRole("button", { name: "Advanced Search" }).click();
-  for (const name of ["Category", "Client", "Receipt Attachment", "Billable"]) {
+  await expect(page.getByRole("button", { name: "Category", exact: true })).toBeVisible();
+  for (const name of ["Client", "Receipt Attachment", "Billable"]) {
     await expect(page.getByRole("combobox", { name, exact: true })).toBeVisible();
   }
 });

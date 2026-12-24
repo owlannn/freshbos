@@ -60,7 +60,9 @@ describe("sanitizeRichText", () => {
     ["<math><mi xlink:href=javascript:alert(1)>x</mi></math>", ""],
     ["<!-- <script>alert(1)</script> -->ok", "ok"],
     ["<![CDATA[<script>alert(1)</script>]]>", "alert(1)]]&gt;"],
-    ["<scr<script>ipt>alert(1)</script>", "ipt&gt;alert(1)"],
+    // A "<" inside a tag ends it (so a tag is found in linear time): "<scr" is text, and the
+    // <script> after it is dropped with its content.
+    ["<scr<script>ipt>alert(1)</script>", "&lt;scr"],
     ["<p>unclosed <strong>bold", "<p>unclosed <strong>bold</strong></p>"],
     ["</p></strong>stray", "stray"],
     ["<form action=x><input name=a><button>Go</button></form>", "Go"],

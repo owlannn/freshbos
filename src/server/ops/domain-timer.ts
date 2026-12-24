@@ -14,8 +14,14 @@ import type { ServerTimerState, TimerPreset } from "../../shared/timer";
 import { isSyncedTimerRow } from "../../shared/timer";
 import { loadReportBusinessInfo } from "../repositories/business-info";
 import { nextNumericSourceId } from "../repositories/resources";
-import { canSeeProject, isOwnTimeEntry } from "../services/record-scope";
-import { canSeeClient, scopeOf } from "./record-scope";
+import { canSeeProject } from "../services/record-scope";
+import {
+  assertClientRefsVisible,
+  assertVisible,
+  canSeeClient,
+  scopeOf,
+  scopeWriteBody,
+} from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -219,14 +225,17 @@ function clearUserTimers(ctx: OpContext, keepScratchId?: string): void {
   }
 }
 
+function activeTimer(ctx: OpContext, serverNowMs: number): ServerTimerState | null {
+  const rows = userActiveTimerRows(ctx);
+  const active = rows.find((r) => isSyncedTimerRow(r.rawJson)) ?? rows[0];
+  return active ? rowToServerTimer(ctx, active, serverNowMs) : null;
+}
+
 export const get = defineOp({
   access: "session",
   run: (ctx) => {
     const serverNowMs = Date.now();
-    const rows = userActiveTimerRows(ctx);
-    const active = rows.find((r) => isSyncedTimerRow(r.rawJson)) ?? rows[0];
-    if (!active) return { data: null, serverNowMs };
-    return { data: rowToServerTimer(ctx, active, serverNowMs), serverNowMs };
+    return { data: activeTimer(ctx, serverNowMs), serverNowMs };
   },
 });
 
@@ -246,10 +255,16 @@ export const save = defineOp({
     if (projectSourceId && !canSeeProject(scope, projectSourceId)) {
       throw new OpError(404, "Not found");
     }
-    const resolvedClient =
-      projectClientId(ctx, projectSourceId || null) ?? input.clientSourceId.trim();
-    if (resolvedClient && !canSeeClient(ctx, resolvedClient)) {
-      throw new OpError(404, "Not found");
+    const rawClient = input.clientSourceId.trim();
+    assertClientRefsVisible(
+      ctx,
+      { clientSourceId: rawClient || null, projectSourceId: projectSourceId || null },
+      { scope },
+    );
+    const resolvedClient = projectClientId(ctx, projectSourceId || null) ?? rawClient;
+    if (resolvedClient) {
+      if (!canSeeClient(ctx, resolvedClient)) throw new OpError(404, "Not found");
+      assertClientRefsVisible(ctx, { clientSourceId: resolvedClient }, { scope });
     }
     const resumeEntryId = input.resumeEntryId?.trim() || null;
     if (resumeEntryId) {
@@ -258,9 +273,9 @@ export const save = defineOp({
         .from(timeEntries)
         .where(eq(timeEntries.sourceId, resumeEntryId))
         .get();
-      if (target && scope.timeEntries === "own" && !isOwnTimeEntry(scope, target)) {
-        throw new OpError(404, "Not found");
-      }
+      if (!target) throw new OpError(404, "Not found");
+      assertVisible(ctx, "timeEntries", target);
+      scopeWriteBody(ctx, "timeEntries", {}, target);
     }
 
     const existingRows = userActiveTimerRows(ctx);
@@ -391,10 +406,16 @@ export const save = defineOp({
   },
 });
 
+/** With `updatedAtMs`, only that very timer: a clear sent again mustn't take one started since. */
+export const ClearTimerInput = z.object({ updatedAtMs: z.number().optional() });
+
 export const clear = defineOp({
   access: "session",
-  run: (ctx) => {
-    clearUserTimers(ctx);
-    return { ok: true, data: null, serverNowMs: Date.now() };
+  input: ClearTimerInput,
+  run: (ctx, { updatedAtMs }) => {
+    const serverNowMs = Date.now();
+    if (updatedAtMs === undefined || activeTimer(ctx, serverNowMs)?.updatedAtMs === updatedAtMs)
+      clearUserTimers(ctx);
+    return { ok: true, data: null, serverNowMs };
   },
 });

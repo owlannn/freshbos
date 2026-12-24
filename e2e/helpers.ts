@@ -158,7 +158,7 @@ function safeReaddir(dir: string): string[] {
  * take each other's (single-use) link: one at a time, across workers, with a lock directory.
  */
 export async function signInToPortal(clientPage: Page, email: string): Promise<void> {
-  const lock = join(tmpdir(), `freshbos-e2e-portal-sign-in-${process.env.E2E_PORT ?? "4391"}`);
+  const lock = join(tmpdir(), `bosbooks-e2e-portal-sign-in-${process.env.E2E_PORT ?? "4391"}`);
   const deadline = Date.now() + 60_000;
   for (;;) {
     try {

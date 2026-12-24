@@ -19,6 +19,7 @@ import { Route as appBankingRouteImport } from "./routes/app/banking"
 import { Route as appBillsRouteImport } from "./routes/app/bills"
 import { Route as appCheckoutLinksRouteImport } from "./routes/app/checkout-links"
 import { Route as appClientsRouteImport } from "./routes/app/clients"
+import { Route as appDemoOutboxRouteImport } from "./routes/app/demo-outbox"
 import { Route as appEstimatesRouteImport } from "./routes/app/estimates"
 import { Route as appExpensesRouteImport } from "./routes/app/expenses"
 import { Route as appInvoicesRouteImport } from "./routes/app/invoices"
@@ -51,6 +52,7 @@ import { Route as ApiAgreementsRouteImport } from "./routes/api/agreements"
 import { Route as ApiBackupsRouteImport } from "./routes/api/backups"
 import { Route as ApiBusinessProfileRouteImport } from "./routes/api/business-profile"
 import { Route as ApiBusinessesRouteImport } from "./routes/api/businesses"
+import { Route as ApiClosedBannersRouteImport } from "./routes/api/closed-banners"
 import { Route as ApiDashboardRouteImport } from "./routes/api/dashboard"
 import { Route as ApiEmailsRouteImport } from "./routes/api/emails"
 import { Route as ApiExpensesRouteImport } from "./routes/api/expenses"
@@ -137,6 +139,10 @@ import { Route as ApiDashboardLayoutRouteImport } from "./routes/api/dashboard/l
 import { Route as ApiDashboardRevenueExpensesRouteImport } from "./routes/api/dashboard/revenue-expenses"
 import { Route as ApiDashboardUnbilledTimeRouteImport } from "./routes/api/dashboard/unbilled-time"
 import { Route as ApiDashboardWidgetsRouteImport } from "./routes/api/dashboard/widgets"
+import { Route as ApiDemoEndRouteImport } from "./routes/api/demo/end"
+import { Route as ApiDemoOutboxRouteImport } from "./routes/api/demo/outbox"
+import { Route as ApiDemoStartRouteImport } from "./routes/api/demo/start"
+import { Route as ApiDemoStatusRouteImport } from "./routes/api/demo/status"
 import { Route as ApiEmailsSendRouteImport } from "./routes/api/emails/send"
 import { Route as ApiEmailsTemplatesRouteImport } from "./routes/api/emails/templates"
 import { Route as ApiEstimatesListRouteImport } from "./routes/api/estimates/list"
@@ -184,6 +190,7 @@ import { Route as ApiPortalVerifyRouteImport } from "./routes/api/portal/verify"
 import { Route as ApiPublicLogoRouteImport } from "./routes/api/public/logo"
 import { Route as ApiReportsTypeRouteImport } from "./routes/api/reports/$type"
 import { Route as ApiResourcesResourceRouteImport } from "./routes/api/resources/$resource"
+import { Route as ApiRetainersSetupRouteImport } from "./routes/api/retainers/setup"
 import { Route as ApiSettingsSectionRouteImport } from "./routes/api/settings/$section"
 import { Route as ApiSettingsOidcRouteImport } from "./routes/api/settings/oidc"
 import { Route as ApiSetupStatusRouteImport } from "./routes/api/setup/status"
@@ -201,6 +208,7 @@ import { Route as appBankingDotreconcileDotreconciliationIdRouteImport } from ".
 import { Route as appClientsDotclientIdDoteditRouteImport } from "./routes/app/clients.$clientId.edit"
 import { Route as appEstimatesDotestimateIdDoteditRouteImport } from "./routes/app/estimates.$estimateId.edit"
 import { Route as appExpensesDotexpenseIdDoteditRouteImport } from "./routes/app/expenses.$expenseId.edit"
+import { Route as appInvoicesDotinvoiceIdDotclientViewRouteImport } from "./routes/app/invoices.$invoiceId.client-view"
 import { Route as appInvoicesDotinvoiceIdDoteditRouteImport } from "./routes/app/invoices.$invoiceId.edit"
 import { Route as appItemsDotitemIdDoteditRouteImport } from "./routes/app/items.$itemId.edit"
 import { Route as appPortalDotagreementsDotagreementIdRouteImport } from "./routes/app/portal.agreements.$agreementId"
@@ -284,12 +292,14 @@ import { Route as ApiIntegrationsWebhooksIdRouteImport } from "./routes/api/inte
 import { Route as ApiInvoicesSourceIdAttachmentsRouteImport } from "./routes/api/invoices/$sourceId/attachments"
 import { Route as ApiInvoicesSourceIdAutopayRouteImport } from "./routes/api/invoices/$sourceId/autopay"
 import { Route as ApiInvoicesSourceIdChargeRouteImport } from "./routes/api/invoices/$sourceId/charge"
+import { Route as ApiInvoicesSourceIdClientViewRouteImport } from "./routes/api/invoices/$sourceId/client-view"
 import { Route as ApiInvoicesSourceIdCommentsRouteImport } from "./routes/api/invoices/$sourceId/comments"
 import { Route as ApiInvoicesSourceIdPdfRouteImport } from "./routes/api/invoices/$sourceId/pdf"
 import { Route as ApiInvoicesSourceIdShareLinkRouteImport } from "./routes/api/invoices/$sourceId/share-link"
 import { Route as ApiPaymentsSourceIdRefundRouteImport } from "./routes/api/payments/$sourceId/refund"
 import { Route as ApiPaymentsSourceIdThankYouRouteImport } from "./routes/api/payments/$sourceId/thank-you"
 import { Route as ApiPortalAgreementsSourceIdRouteImport } from "./routes/api/portal/agreements/$sourceId"
+import { Route as ApiPortalSavedCardsMethodIdRouteImport } from "./routes/api/portal/saved-cards/$methodId"
 import { Route as ApiPortalTeamIdRouteImport } from "./routes/api/portal/team/$id"
 import { Route as ApiProjectsSourceIdCommentsRouteImport } from "./routes/api/projects/$sourceId/comments"
 import { Route as ApiProjectsSourceIdFilesRouteImport } from "./routes/api/projects/$sourceId/files"
@@ -300,6 +310,7 @@ import { Route as ApiPublicEstimatesTokenRouteImport } from "./routes/api/public
 import { Route as ApiPublicInvoicesTokenRouteImport } from "./routes/api/public/invoices/$token"
 import { Route as ApiReportsTypeSendRouteImport } from "./routes/api/reports/$type/send"
 import { Route as ApiResourcesResourceSourceIdRouteImport } from "./routes/api/resources/$resource/$sourceId"
+import { Route as ApiRetainersSetupDismissRouteImport } from "./routes/api/retainers/setup/dismiss"
 import { Route as ApiSettingsOidcTestRouteImport } from "./routes/api/settings/oidc/test"
 import { Route as ApiSettingsPaymentOptionsFeeExpensesPreviewRouteImport } from "./routes/api/settings/payment-options/fee-expenses-preview"
 import { Route as ApiSettingsStripeSavedCardsApplyRouteImport } from "./routes/api/settings/stripe-saved-cards/apply"
@@ -334,6 +345,7 @@ import { Route as ApiBankingTransactionsTransactionIdTransferRouteImport } from 
 import { Route as ApiBankingTransactionsTransactionIdUnmatchRouteImport } from "./routes/api/banking/transactions/$transactionId/unmatch"
 import { Route as ApiBillsSourceIdFilesFileSourceIdRouteImport } from "./routes/api/bills/$sourceId/files/$fileSourceId"
 import { Route as ApiClientsSourceIdPortalTeamMemberIdRouteImport } from "./routes/api/clients/$sourceId/portal-team/$memberId"
+import { Route as ApiClientsSourceIdSavedCardsMethodIdRouteImport } from "./routes/api/clients/$sourceId/saved-cards/$methodId"
 import { Route as ApiEstimatesSourceIdAttachmentsFileSourceIdRouteImport } from "./routes/api/estimates/$sourceId/attachments/$fileSourceId"
 import { Route as ApiExpensesAiSuggestionsExpenseSourceIdRouteImport } from "./routes/api/expenses/ai/suggestions/$expenseSourceId"
 import { Route as ApiIntegrationsWebhookDeliveriesDeliveryIdRedeliverRouteImport } from "./routes/api/integrations/webhook-deliveries/$deliveryId/redeliver"
@@ -350,6 +362,7 @@ import { Route as ApiPortalAgreementsSourceIdSignRouteImport } from "./routes/ap
 import { Route as ApiPortalAgreementsSourceIdViewedRouteImport } from "./routes/api/portal/agreements/$sourceId/viewed"
 import { Route as ApiPortalProjectsProjectSourceIdCommentsRouteImport } from "./routes/api/portal/projects/$projectSourceId/comments"
 import { Route as ApiPortalProjectsProjectSourceIdFilesRouteImport } from "./routes/api/portal/projects/$projectSourceId/files"
+import { Route as ApiPortalSavedCardsMethodIdDefaultRouteImport } from "./routes/api/portal/saved-cards/$methodId/default"
 import { Route as ApiProjectsSourceIdFilesFileSourceIdRouteImport } from "./routes/api/projects/$sourceId/files/$fileSourceId"
 import { Route as ApiPublicAgreementsTokenDeclineRouteImport } from "./routes/api/public/agreements/$token/decline"
 import { Route as ApiPublicAgreementsTokenPdfRouteImport } from "./routes/api/public/agreements/$token/pdf"
@@ -369,6 +382,7 @@ import { Route as ApiPublicInvoicesTokenPaypalCaptureRouteImport } from "./route
 import { Route as ApiPublicInvoicesTokenPdfRouteImport } from "./routes/api/public/invoices/$token/pdf"
 import { Route as ApiPublicInvoicesTokenViewedRouteImport } from "./routes/api/public/invoices/$token/viewed"
 import { Route as ApiResourcesResourceSourceIdHistoryRouteImport } from "./routes/api/resources/$resource/$sourceId/history"
+import { Route as ApiClientsSourceIdSavedCardsMethodIdDefaultRouteImport } from "./routes/api/clients/$sourceId/saved-cards/$methodId/default"
 import { Route as ApiPortalAgreementsSourceIdImagesFileSourceIdRouteImport } from "./routes/api/portal/agreements/$sourceId/images/$fileSourceId"
 import { Route as ApiPortalProjectsProjectSourceIdFilesFileSourceIdRouteImport } from "./routes/api/portal/projects/$projectSourceId/files/$fileSourceId"
 import { Route as ApiPublicAgreementsTokenImagesFileSourceIdRouteImport } from "./routes/api/public/agreements/$token/images/$fileSourceId"
@@ -425,6 +439,11 @@ const appCheckoutLinksRoute = appCheckoutLinksRouteImport.update({
 const appClientsRoute = appClientsRouteImport.update({
   id: "/clients",
   path: "/clients",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const appDemoOutboxRoute = appDemoOutboxRouteImport.update({
+  id: "/demo-outbox",
+  path: "/demo-outbox",
   getParentRoute: () => rootRouteImport,
 } as any)
 const appEstimatesRoute = appEstimatesRouteImport.update({
@@ -586,6 +605,11 @@ const ApiBusinessProfileRoute = ApiBusinessProfileRouteImport.update({
 const ApiBusinessesRoute = ApiBusinessesRouteImport.update({
   id: "/api/businesses",
   path: "/api/businesses",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiClosedBannersRoute = ApiClosedBannersRouteImport.update({
+  id: "/api/closed-banners",
+  path: "/api/closed-banners",
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiDashboardRoute = ApiDashboardRouteImport.update({
@@ -1027,6 +1051,26 @@ const ApiDashboardWidgetsRoute = ApiDashboardWidgetsRouteImport.update({
   path: "/widgets",
   getParentRoute: () => ApiDashboardRoute,
 } as any)
+const ApiDemoEndRoute = ApiDemoEndRouteImport.update({
+  id: "/api/demo/end",
+  path: "/api/demo/end",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiDemoOutboxRoute = ApiDemoOutboxRouteImport.update({
+  id: "/api/demo/outbox",
+  path: "/api/demo/outbox",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiDemoStartRoute = ApiDemoStartRouteImport.update({
+  id: "/api/demo/start",
+  path: "/api/demo/start",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiDemoStatusRoute = ApiDemoStatusRouteImport.update({
+  id: "/api/demo/status",
+  path: "/api/demo/status",
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiEmailsSendRoute = ApiEmailsSendRouteImport.update({
   id: "/send",
   path: "/send",
@@ -1266,6 +1310,11 @@ const ApiResourcesResourceRoute = ApiResourcesResourceRouteImport.update({
   path: "/api/resources/$resource",
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiRetainersSetupRoute = ApiRetainersSetupRouteImport.update({
+  id: "/api/retainers/setup",
+  path: "/api/retainers/setup",
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSettingsSectionRoute = ApiSettingsSectionRouteImport.update({
   id: "/$section",
   path: "/$section",
@@ -1354,6 +1403,12 @@ const appExpensesDotexpenseIdDoteditRoute =
   appExpensesDotexpenseIdDoteditRouteImport.update({
     id: "/expenses/$expenseId/edit",
     path: "/expenses/$expenseId/edit",
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const appInvoicesDotinvoiceIdDotclientViewRoute =
+  appInvoicesDotinvoiceIdDotclientViewRouteImport.update({
+    id: "/invoices/$invoiceId/client-view",
+    path: "/invoices/$invoiceId/client-view",
     getParentRoute: () => rootRouteImport,
   } as any)
 const appInvoicesDotinvoiceIdDoteditRoute =
@@ -1832,6 +1887,12 @@ const ApiInvoicesSourceIdChargeRoute =
     path: "/api/invoices/$sourceId/charge",
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiInvoicesSourceIdClientViewRoute =
+  ApiInvoicesSourceIdClientViewRouteImport.update({
+    id: "/api/invoices/$sourceId/client-view",
+    path: "/api/invoices/$sourceId/client-view",
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiInvoicesSourceIdCommentsRoute =
   ApiInvoicesSourceIdCommentsRouteImport.update({
     id: "/api/invoices/$sourceId/comments",
@@ -1866,6 +1927,12 @@ const ApiPortalAgreementsSourceIdRoute =
     id: "/$sourceId",
     path: "/$sourceId",
     getParentRoute: () => ApiPortalAgreementsRoute,
+  } as any)
+const ApiPortalSavedCardsMethodIdRoute =
+  ApiPortalSavedCardsMethodIdRouteImport.update({
+    id: "/api/portal/saved-cards/$methodId",
+    path: "/api/portal/saved-cards/$methodId",
+    getParentRoute: () => rootRouteImport,
   } as any)
 const ApiPortalTeamIdRoute = ApiPortalTeamIdRouteImport.update({
   id: "/$id",
@@ -1922,6 +1989,12 @@ const ApiResourcesResourceSourceIdRoute =
     id: "/$sourceId",
     path: "/$sourceId",
     getParentRoute: () => ApiResourcesResourceRoute,
+  } as any)
+const ApiRetainersSetupDismissRoute =
+  ApiRetainersSetupDismissRouteImport.update({
+    id: "/dismiss",
+    path: "/dismiss",
+    getParentRoute: () => ApiRetainersSetupRoute,
   } as any)
 const ApiSettingsOidcTestRoute = ApiSettingsOidcTestRouteImport.update({
   id: "/test",
@@ -2124,6 +2197,12 @@ const ApiClientsSourceIdPortalTeamMemberIdRoute =
     path: "/$memberId",
     getParentRoute: () => ApiClientsSourceIdPortalTeamRoute,
   } as any)
+const ApiClientsSourceIdSavedCardsMethodIdRoute =
+  ApiClientsSourceIdSavedCardsMethodIdRouteImport.update({
+    id: "/api/clients/$sourceId/saved-cards/$methodId",
+    path: "/api/clients/$sourceId/saved-cards/$methodId",
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiEstimatesSourceIdAttachmentsFileSourceIdRoute =
   ApiEstimatesSourceIdAttachmentsFileSourceIdRouteImport.update({
     id: "/$fileSourceId",
@@ -2219,6 +2298,12 @@ const ApiPortalProjectsProjectSourceIdFilesRoute =
     id: "/api/portal/projects/$projectSourceId/files",
     path: "/api/portal/projects/$projectSourceId/files",
     getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiPortalSavedCardsMethodIdDefaultRoute =
+  ApiPortalSavedCardsMethodIdDefaultRouteImport.update({
+    id: "/default",
+    path: "/default",
+    getParentRoute: () => ApiPortalSavedCardsMethodIdRoute,
   } as any)
 const ApiProjectsSourceIdFilesFileSourceIdRoute =
   ApiProjectsSourceIdFilesFileSourceIdRouteImport.update({
@@ -2334,6 +2419,12 @@ const ApiResourcesResourceSourceIdHistoryRoute =
     path: "/history",
     getParentRoute: () => ApiResourcesResourceSourceIdRoute,
   } as any)
+const ApiClientsSourceIdSavedCardsMethodIdDefaultRoute =
+  ApiClientsSourceIdSavedCardsMethodIdDefaultRouteImport.update({
+    id: "/default",
+    path: "/default",
+    getParentRoute: () => ApiClientsSourceIdSavedCardsMethodIdRoute,
+  } as any)
 const ApiPortalAgreementsSourceIdImagesFileSourceIdRoute =
   ApiPortalAgreementsSourceIdImagesFileSourceIdRouteImport.update({
     id: "/images/$fileSourceId",
@@ -2388,6 +2479,7 @@ export interface FileRoutesByFullPath {
   "/bills": typeof appBillsRoute
   "/checkout-links": typeof appCheckoutLinksRoute
   "/clients": typeof appClientsRoute
+  "/demo-outbox": typeof appDemoOutboxRoute
   "/estimates": typeof appEstimatesRoute
   "/expenses": typeof appExpensesRoute
   "/invoices": typeof appInvoicesRoute
@@ -2420,6 +2512,7 @@ export interface FileRoutesByFullPath {
   "/api/backups": typeof ApiBackupsRouteWithChildren
   "/api/business-profile": typeof ApiBusinessProfileRoute
   "/api/businesses": typeof ApiBusinessesRouteWithChildren
+  "/api/closed-banners": typeof ApiClosedBannersRoute
   "/api/dashboard": typeof ApiDashboardRouteWithChildren
   "/api/emails": typeof ApiEmailsRouteWithChildren
   "/api/expenses": typeof ApiExpensesRouteWithChildren
@@ -2506,6 +2599,10 @@ export interface FileRoutesByFullPath {
   "/api/dashboard/revenue-expenses": typeof ApiDashboardRevenueExpensesRoute
   "/api/dashboard/unbilled-time": typeof ApiDashboardUnbilledTimeRoute
   "/api/dashboard/widgets": typeof ApiDashboardWidgetsRoute
+  "/api/demo/end": typeof ApiDemoEndRoute
+  "/api/demo/outbox": typeof ApiDemoOutboxRoute
+  "/api/demo/start": typeof ApiDemoStartRoute
+  "/api/demo/status": typeof ApiDemoStatusRoute
   "/api/emails/send": typeof ApiEmailsSendRoute
   "/api/emails/templates": typeof ApiEmailsTemplatesRoute
   "/api/estimates/list": typeof ApiEstimatesListRoute
@@ -2553,6 +2650,7 @@ export interface FileRoutesByFullPath {
   "/api/public/logo": typeof ApiPublicLogoRoute
   "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
+  "/api/retainers/setup": typeof ApiRetainersSetupRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
   "/api/settings/oidc": typeof ApiSettingsOidcRouteWithChildren
   "/api/setup/status": typeof ApiSetupStatusRoute
@@ -2570,6 +2668,7 @@ export interface FileRoutesByFullPath {
   "/clients/$clientId/edit": typeof appClientsDotclientIdDoteditRoute
   "/estimates/$estimateId/edit": typeof appEstimatesDotestimateIdDoteditRoute
   "/expenses/$expenseId/edit": typeof appExpensesDotexpenseIdDoteditRoute
+  "/invoices/$invoiceId/client-view": typeof appInvoicesDotinvoiceIdDotclientViewRoute
   "/invoices/$invoiceId/edit": typeof appInvoicesDotinvoiceIdDoteditRoute
   "/items/$itemId/edit": typeof appItemsDotitemIdDoteditRoute
   "/portal/agreements/$agreementId": typeof appPortalDotagreementsDotagreementIdRoute
@@ -2653,12 +2752,14 @@ export interface FileRoutesByFullPath {
   "/api/invoices/$sourceId/attachments": typeof ApiInvoicesSourceIdAttachmentsRouteWithChildren
   "/api/invoices/$sourceId/autopay": typeof ApiInvoicesSourceIdAutopayRoute
   "/api/invoices/$sourceId/charge": typeof ApiInvoicesSourceIdChargeRouteWithChildren
+  "/api/invoices/$sourceId/client-view": typeof ApiInvoicesSourceIdClientViewRoute
   "/api/invoices/$sourceId/comments": typeof ApiInvoicesSourceIdCommentsRoute
   "/api/invoices/$sourceId/pdf": typeof ApiInvoicesSourceIdPdfRoute
   "/api/invoices/$sourceId/share-link": typeof ApiInvoicesSourceIdShareLinkRoute
   "/api/payments/$sourceId/refund": typeof ApiPaymentsSourceIdRefundRoute
   "/api/payments/$sourceId/thank-you": typeof ApiPaymentsSourceIdThankYouRoute
   "/api/portal/agreements/$sourceId": typeof ApiPortalAgreementsSourceIdRouteWithChildren
+  "/api/portal/saved-cards/$methodId": typeof ApiPortalSavedCardsMethodIdRouteWithChildren
   "/api/portal/team/$id": typeof ApiPortalTeamIdRoute
   "/api/projects/$sourceId/comments": typeof ApiProjectsSourceIdCommentsRoute
   "/api/projects/$sourceId/files": typeof ApiProjectsSourceIdFilesRouteWithChildren
@@ -2669,6 +2770,7 @@ export interface FileRoutesByFullPath {
   "/api/public/invoices/$token": typeof ApiPublicInvoicesTokenRouteWithChildren
   "/api/reports/$type/send": typeof ApiReportsTypeSendRoute
   "/api/resources/$resource/$sourceId": typeof ApiResourcesResourceSourceIdRouteWithChildren
+  "/api/retainers/setup/dismiss": typeof ApiRetainersSetupDismissRoute
   "/api/settings/oidc/test": typeof ApiSettingsOidcTestRoute
   "/api/settings/payment-options/fee-expenses-preview": typeof ApiSettingsPaymentOptionsFeeExpensesPreviewRoute
   "/api/settings/stripe-saved-cards/apply": typeof ApiSettingsStripeSavedCardsApplyRoute
@@ -2703,6 +2805,7 @@ export interface FileRoutesByFullPath {
   "/api/banking/transactions/$transactionId/unmatch": typeof ApiBankingTransactionsTransactionIdUnmatchRoute
   "/api/bills/$sourceId/files/$fileSourceId": typeof ApiBillsSourceIdFilesFileSourceIdRoute
   "/api/clients/$sourceId/portal-team/$memberId": typeof ApiClientsSourceIdPortalTeamMemberIdRoute
+  "/api/clients/$sourceId/saved-cards/$methodId": typeof ApiClientsSourceIdSavedCardsMethodIdRouteWithChildren
   "/api/estimates/$sourceId/attachments/$fileSourceId": typeof ApiEstimatesSourceIdAttachmentsFileSourceIdRoute
   "/api/expenses/ai/suggestions/$expenseSourceId": typeof ApiExpensesAiSuggestionsExpenseSourceIdRoute
   "/api/integrations/webhook-deliveries/$deliveryId/redeliver": typeof ApiIntegrationsWebhookDeliveriesDeliveryIdRedeliverRoute
@@ -2719,6 +2822,7 @@ export interface FileRoutesByFullPath {
   "/api/portal/agreements/$sourceId/viewed": typeof ApiPortalAgreementsSourceIdViewedRoute
   "/api/portal/projects/$projectSourceId/comments": typeof ApiPortalProjectsProjectSourceIdCommentsRoute
   "/api/portal/projects/$projectSourceId/files": typeof ApiPortalProjectsProjectSourceIdFilesRouteWithChildren
+  "/api/portal/saved-cards/$methodId/default": typeof ApiPortalSavedCardsMethodIdDefaultRoute
   "/api/projects/$sourceId/files/$fileSourceId": typeof ApiProjectsSourceIdFilesFileSourceIdRoute
   "/api/public/agreements/$token/decline": typeof ApiPublicAgreementsTokenDeclineRoute
   "/api/public/agreements/$token/pdf": typeof ApiPublicAgreementsTokenPdfRoute
@@ -2738,6 +2842,7 @@ export interface FileRoutesByFullPath {
   "/api/public/invoices/$token/pdf": typeof ApiPublicInvoicesTokenPdfRoute
   "/api/public/invoices/$token/viewed": typeof ApiPublicInvoicesTokenViewedRoute
   "/api/resources/$resource/$sourceId/history": typeof ApiResourcesResourceSourceIdHistoryRoute
+  "/api/clients/$sourceId/saved-cards/$methodId/default": typeof ApiClientsSourceIdSavedCardsMethodIdDefaultRoute
   "/api/portal/agreements/$sourceId/images/$fileSourceId": typeof ApiPortalAgreementsSourceIdImagesFileSourceIdRoute
   "/api/portal/projects/$projectSourceId/files/$fileSourceId": typeof ApiPortalProjectsProjectSourceIdFilesFileSourceIdRoute
   "/api/public/agreements/$token/images/$fileSourceId": typeof ApiPublicAgreementsTokenImagesFileSourceIdRoute
@@ -2757,6 +2862,7 @@ export interface FileRoutesByTo {
   "/bills": typeof appBillsRoute
   "/checkout-links": typeof appCheckoutLinksRoute
   "/clients": typeof appClientsRoute
+  "/demo-outbox": typeof appDemoOutboxRoute
   "/estimates": typeof appEstimatesRoute
   "/expenses": typeof appExpensesRoute
   "/invoices": typeof appInvoicesRoute
@@ -2789,6 +2895,7 @@ export interface FileRoutesByTo {
   "/api/backups": typeof ApiBackupsRouteWithChildren
   "/api/business-profile": typeof ApiBusinessProfileRoute
   "/api/businesses": typeof ApiBusinessesRouteWithChildren
+  "/api/closed-banners": typeof ApiClosedBannersRoute
   "/api/dashboard": typeof ApiDashboardRouteWithChildren
   "/api/emails": typeof ApiEmailsRouteWithChildren
   "/api/expenses": typeof ApiExpensesRouteWithChildren
@@ -2875,6 +2982,10 @@ export interface FileRoutesByTo {
   "/api/dashboard/revenue-expenses": typeof ApiDashboardRevenueExpensesRoute
   "/api/dashboard/unbilled-time": typeof ApiDashboardUnbilledTimeRoute
   "/api/dashboard/widgets": typeof ApiDashboardWidgetsRoute
+  "/api/demo/end": typeof ApiDemoEndRoute
+  "/api/demo/outbox": typeof ApiDemoOutboxRoute
+  "/api/demo/start": typeof ApiDemoStartRoute
+  "/api/demo/status": typeof ApiDemoStatusRoute
   "/api/emails/send": typeof ApiEmailsSendRoute
   "/api/emails/templates": typeof ApiEmailsTemplatesRoute
   "/api/estimates/list": typeof ApiEstimatesListRoute
@@ -2922,6 +3033,7 @@ export interface FileRoutesByTo {
   "/api/public/logo": typeof ApiPublicLogoRoute
   "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
+  "/api/retainers/setup": typeof ApiRetainersSetupRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
   "/api/settings/oidc": typeof ApiSettingsOidcRouteWithChildren
   "/api/setup/status": typeof ApiSetupStatusRoute
@@ -2939,6 +3051,7 @@ export interface FileRoutesByTo {
   "/clients/$clientId/edit": typeof appClientsDotclientIdDoteditRoute
   "/estimates/$estimateId/edit": typeof appEstimatesDotestimateIdDoteditRoute
   "/expenses/$expenseId/edit": typeof appExpensesDotexpenseIdDoteditRoute
+  "/invoices/$invoiceId/client-view": typeof appInvoicesDotinvoiceIdDotclientViewRoute
   "/invoices/$invoiceId/edit": typeof appInvoicesDotinvoiceIdDoteditRoute
   "/items/$itemId/edit": typeof appItemsDotitemIdDoteditRoute
   "/portal/agreements/$agreementId": typeof appPortalDotagreementsDotagreementIdRoute
@@ -3022,12 +3135,14 @@ export interface FileRoutesByTo {
   "/api/invoices/$sourceId/attachments": typeof ApiInvoicesSourceIdAttachmentsRouteWithChildren
   "/api/invoices/$sourceId/autopay": typeof ApiInvoicesSourceIdAutopayRoute
   "/api/invoices/$sourceId/charge": typeof ApiInvoicesSourceIdChargeRouteWithChildren
+  "/api/invoices/$sourceId/client-view": typeof ApiInvoicesSourceIdClientViewRoute
   "/api/invoices/$sourceId/comments": typeof ApiInvoicesSourceIdCommentsRoute
   "/api/invoices/$sourceId/pdf": typeof ApiInvoicesSourceIdPdfRoute
   "/api/invoices/$sourceId/share-link": typeof ApiInvoicesSourceIdShareLinkRoute
   "/api/payments/$sourceId/refund": typeof ApiPaymentsSourceIdRefundRoute
   "/api/payments/$sourceId/thank-you": typeof ApiPaymentsSourceIdThankYouRoute
   "/api/portal/agreements/$sourceId": typeof ApiPortalAgreementsSourceIdRouteWithChildren
+  "/api/portal/saved-cards/$methodId": typeof ApiPortalSavedCardsMethodIdRouteWithChildren
   "/api/portal/team/$id": typeof ApiPortalTeamIdRoute
   "/api/projects/$sourceId/comments": typeof ApiProjectsSourceIdCommentsRoute
   "/api/projects/$sourceId/files": typeof ApiProjectsSourceIdFilesRouteWithChildren
@@ -3038,6 +3153,7 @@ export interface FileRoutesByTo {
   "/api/public/invoices/$token": typeof ApiPublicInvoicesTokenRouteWithChildren
   "/api/reports/$type/send": typeof ApiReportsTypeSendRoute
   "/api/resources/$resource/$sourceId": typeof ApiResourcesResourceSourceIdRouteWithChildren
+  "/api/retainers/setup/dismiss": typeof ApiRetainersSetupDismissRoute
   "/api/settings/oidc/test": typeof ApiSettingsOidcTestRoute
   "/api/settings/payment-options/fee-expenses-preview": typeof ApiSettingsPaymentOptionsFeeExpensesPreviewRoute
   "/api/settings/stripe-saved-cards/apply": typeof ApiSettingsStripeSavedCardsApplyRoute
@@ -3072,6 +3188,7 @@ export interface FileRoutesByTo {
   "/api/banking/transactions/$transactionId/unmatch": typeof ApiBankingTransactionsTransactionIdUnmatchRoute
   "/api/bills/$sourceId/files/$fileSourceId": typeof ApiBillsSourceIdFilesFileSourceIdRoute
   "/api/clients/$sourceId/portal-team/$memberId": typeof ApiClientsSourceIdPortalTeamMemberIdRoute
+  "/api/clients/$sourceId/saved-cards/$methodId": typeof ApiClientsSourceIdSavedCardsMethodIdRouteWithChildren
   "/api/estimates/$sourceId/attachments/$fileSourceId": typeof ApiEstimatesSourceIdAttachmentsFileSourceIdRoute
   "/api/expenses/ai/suggestions/$expenseSourceId": typeof ApiExpensesAiSuggestionsExpenseSourceIdRoute
   "/api/integrations/webhook-deliveries/$deliveryId/redeliver": typeof ApiIntegrationsWebhookDeliveriesDeliveryIdRedeliverRoute
@@ -3088,6 +3205,7 @@ export interface FileRoutesByTo {
   "/api/portal/agreements/$sourceId/viewed": typeof ApiPortalAgreementsSourceIdViewedRoute
   "/api/portal/projects/$projectSourceId/comments": typeof ApiPortalProjectsProjectSourceIdCommentsRoute
   "/api/portal/projects/$projectSourceId/files": typeof ApiPortalProjectsProjectSourceIdFilesRouteWithChildren
+  "/api/portal/saved-cards/$methodId/default": typeof ApiPortalSavedCardsMethodIdDefaultRoute
   "/api/projects/$sourceId/files/$fileSourceId": typeof ApiProjectsSourceIdFilesFileSourceIdRoute
   "/api/public/agreements/$token/decline": typeof ApiPublicAgreementsTokenDeclineRoute
   "/api/public/agreements/$token/pdf": typeof ApiPublicAgreementsTokenPdfRoute
@@ -3107,6 +3225,7 @@ export interface FileRoutesByTo {
   "/api/public/invoices/$token/pdf": typeof ApiPublicInvoicesTokenPdfRoute
   "/api/public/invoices/$token/viewed": typeof ApiPublicInvoicesTokenViewedRoute
   "/api/resources/$resource/$sourceId/history": typeof ApiResourcesResourceSourceIdHistoryRoute
+  "/api/clients/$sourceId/saved-cards/$methodId/default": typeof ApiClientsSourceIdSavedCardsMethodIdDefaultRoute
   "/api/portal/agreements/$sourceId/images/$fileSourceId": typeof ApiPortalAgreementsSourceIdImagesFileSourceIdRoute
   "/api/portal/projects/$projectSourceId/files/$fileSourceId": typeof ApiPortalProjectsProjectSourceIdFilesFileSourceIdRoute
   "/api/public/agreements/$token/images/$fileSourceId": typeof ApiPublicAgreementsTokenImagesFileSourceIdRoute
@@ -3127,6 +3246,7 @@ export interface FileRoutesById {
   "/bills": typeof appBillsRoute
   "/checkout-links": typeof appCheckoutLinksRoute
   "/clients": typeof appClientsRoute
+  "/demo-outbox": typeof appDemoOutboxRoute
   "/estimates": typeof appEstimatesRoute
   "/expenses": typeof appExpensesRoute
   "/invoices": typeof appInvoicesRoute
@@ -3159,6 +3279,7 @@ export interface FileRoutesById {
   "/api/backups": typeof ApiBackupsRouteWithChildren
   "/api/business-profile": typeof ApiBusinessProfileRoute
   "/api/businesses": typeof ApiBusinessesRouteWithChildren
+  "/api/closed-banners": typeof ApiClosedBannersRoute
   "/api/dashboard": typeof ApiDashboardRouteWithChildren
   "/api/emails": typeof ApiEmailsRouteWithChildren
   "/api/expenses": typeof ApiExpensesRouteWithChildren
@@ -3245,6 +3366,10 @@ export interface FileRoutesById {
   "/api/dashboard/revenue-expenses": typeof ApiDashboardRevenueExpensesRoute
   "/api/dashboard/unbilled-time": typeof ApiDashboardUnbilledTimeRoute
   "/api/dashboard/widgets": typeof ApiDashboardWidgetsRoute
+  "/api/demo/end": typeof ApiDemoEndRoute
+  "/api/demo/outbox": typeof ApiDemoOutboxRoute
+  "/api/demo/start": typeof ApiDemoStartRoute
+  "/api/demo/status": typeof ApiDemoStatusRoute
   "/api/emails/send": typeof ApiEmailsSendRoute
   "/api/emails/templates": typeof ApiEmailsTemplatesRoute
   "/api/estimates/list": typeof ApiEstimatesListRoute
@@ -3292,6 +3417,7 @@ export interface FileRoutesById {
   "/api/public/logo": typeof ApiPublicLogoRoute
   "/api/reports/$type": typeof ApiReportsTypeRouteWithChildren
   "/api/resources/$resource": typeof ApiResourcesResourceRouteWithChildren
+  "/api/retainers/setup": typeof ApiRetainersSetupRouteWithChildren
   "/api/settings/$section": typeof ApiSettingsSectionRoute
   "/api/settings/oidc": typeof ApiSettingsOidcRouteWithChildren
   "/api/setup/status": typeof ApiSetupStatusRoute
@@ -3309,6 +3435,7 @@ export interface FileRoutesById {
   "/clients/$clientId/edit": typeof appClientsDotclientIdDoteditRoute
   "/estimates/$estimateId/edit": typeof appEstimatesDotestimateIdDoteditRoute
   "/expenses/$expenseId/edit": typeof appExpensesDotexpenseIdDoteditRoute
+  "/invoices/$invoiceId/client-view": typeof appInvoicesDotinvoiceIdDotclientViewRoute
   "/invoices/$invoiceId/edit": typeof appInvoicesDotinvoiceIdDoteditRoute
   "/items/$itemId/edit": typeof appItemsDotitemIdDoteditRoute
   "/portal/agreements/$agreementId": typeof appPortalDotagreementsDotagreementIdRoute
@@ -3392,12 +3519,14 @@ export interface FileRoutesById {
   "/api/invoices/$sourceId/attachments": typeof ApiInvoicesSourceIdAttachmentsRouteWithChildren
   "/api/invoices/$sourceId/autopay": typeof ApiInvoicesSourceIdAutopayRoute
   "/api/invoices/$sourceId/charge": typeof ApiInvoicesSourceIdChargeRouteWithChildren
+  "/api/invoices/$sourceId/client-view": typeof ApiInvoicesSourceIdClientViewRoute
   "/api/invoices/$sourceId/comments": typeof ApiInvoicesSourceIdCommentsRoute
   "/api/invoices/$sourceId/pdf": typeof ApiInvoicesSourceIdPdfRoute
   "/api/invoices/$sourceId/share-link": typeof ApiInvoicesSourceIdShareLinkRoute
   "/api/payments/$sourceId/refund": typeof ApiPaymentsSourceIdRefundRoute
   "/api/payments/$sourceId/thank-you": typeof ApiPaymentsSourceIdThankYouRoute
   "/api/portal/agreements/$sourceId": typeof ApiPortalAgreementsSourceIdRouteWithChildren
+  "/api/portal/saved-cards/$methodId": typeof ApiPortalSavedCardsMethodIdRouteWithChildren
   "/api/portal/team/$id": typeof ApiPortalTeamIdRoute
   "/api/projects/$sourceId/comments": typeof ApiProjectsSourceIdCommentsRoute
   "/api/projects/$sourceId/files": typeof ApiProjectsSourceIdFilesRouteWithChildren
@@ -3408,6 +3537,7 @@ export interface FileRoutesById {
   "/api/public/invoices/$token": typeof ApiPublicInvoicesTokenRouteWithChildren
   "/api/reports/$type/send": typeof ApiReportsTypeSendRoute
   "/api/resources/$resource/$sourceId": typeof ApiResourcesResourceSourceIdRouteWithChildren
+  "/api/retainers/setup/dismiss": typeof ApiRetainersSetupDismissRoute
   "/api/settings/oidc/test": typeof ApiSettingsOidcTestRoute
   "/api/settings/payment-options/fee-expenses-preview": typeof ApiSettingsPaymentOptionsFeeExpensesPreviewRoute
   "/api/settings/stripe-saved-cards/apply": typeof ApiSettingsStripeSavedCardsApplyRoute
@@ -3442,6 +3572,7 @@ export interface FileRoutesById {
   "/api/banking/transactions/$transactionId/unmatch": typeof ApiBankingTransactionsTransactionIdUnmatchRoute
   "/api/bills/$sourceId/files/$fileSourceId": typeof ApiBillsSourceIdFilesFileSourceIdRoute
   "/api/clients/$sourceId/portal-team/$memberId": typeof ApiClientsSourceIdPortalTeamMemberIdRoute
+  "/api/clients/$sourceId/saved-cards/$methodId": typeof ApiClientsSourceIdSavedCardsMethodIdRouteWithChildren
   "/api/estimates/$sourceId/attachments/$fileSourceId": typeof ApiEstimatesSourceIdAttachmentsFileSourceIdRoute
   "/api/expenses/ai/suggestions/$expenseSourceId": typeof ApiExpensesAiSuggestionsExpenseSourceIdRoute
   "/api/integrations/webhook-deliveries/$deliveryId/redeliver": typeof ApiIntegrationsWebhookDeliveriesDeliveryIdRedeliverRoute
@@ -3458,6 +3589,7 @@ export interface FileRoutesById {
   "/api/portal/agreements/$sourceId/viewed": typeof ApiPortalAgreementsSourceIdViewedRoute
   "/api/portal/projects/$projectSourceId/comments": typeof ApiPortalProjectsProjectSourceIdCommentsRoute
   "/api/portal/projects/$projectSourceId/files": typeof ApiPortalProjectsProjectSourceIdFilesRouteWithChildren
+  "/api/portal/saved-cards/$methodId/default": typeof ApiPortalSavedCardsMethodIdDefaultRoute
   "/api/projects/$sourceId/files/$fileSourceId": typeof ApiProjectsSourceIdFilesFileSourceIdRoute
   "/api/public/agreements/$token/decline": typeof ApiPublicAgreementsTokenDeclineRoute
   "/api/public/agreements/$token/pdf": typeof ApiPublicAgreementsTokenPdfRoute
@@ -3477,6 +3609,7 @@ export interface FileRoutesById {
   "/api/public/invoices/$token/pdf": typeof ApiPublicInvoicesTokenPdfRoute
   "/api/public/invoices/$token/viewed": typeof ApiPublicInvoicesTokenViewedRoute
   "/api/resources/$resource/$sourceId/history": typeof ApiResourcesResourceSourceIdHistoryRoute
+  "/api/clients/$sourceId/saved-cards/$methodId/default": typeof ApiClientsSourceIdSavedCardsMethodIdDefaultRoute
   "/api/portal/agreements/$sourceId/images/$fileSourceId": typeof ApiPortalAgreementsSourceIdImagesFileSourceIdRoute
   "/api/portal/projects/$projectSourceId/files/$fileSourceId": typeof ApiPortalProjectsProjectSourceIdFilesFileSourceIdRoute
   "/api/public/agreements/$token/images/$fileSourceId": typeof ApiPublicAgreementsTokenImagesFileSourceIdRoute
@@ -3498,6 +3631,7 @@ export interface FileRouteTypes {
     | "/bills"
     | "/checkout-links"
     | "/clients"
+    | "/demo-outbox"
     | "/estimates"
     | "/expenses"
     | "/invoices"
@@ -3530,6 +3664,7 @@ export interface FileRouteTypes {
     | "/api/backups"
     | "/api/business-profile"
     | "/api/businesses"
+    | "/api/closed-banners"
     | "/api/dashboard"
     | "/api/emails"
     | "/api/expenses"
@@ -3616,6 +3751,10 @@ export interface FileRouteTypes {
     | "/api/dashboard/revenue-expenses"
     | "/api/dashboard/unbilled-time"
     | "/api/dashboard/widgets"
+    | "/api/demo/end"
+    | "/api/demo/outbox"
+    | "/api/demo/start"
+    | "/api/demo/status"
     | "/api/emails/send"
     | "/api/emails/templates"
     | "/api/estimates/list"
@@ -3663,6 +3802,7 @@ export interface FileRouteTypes {
     | "/api/public/logo"
     | "/api/reports/$type"
     | "/api/resources/$resource"
+    | "/api/retainers/setup"
     | "/api/settings/$section"
     | "/api/settings/oidc"
     | "/api/setup/status"
@@ -3680,6 +3820,7 @@ export interface FileRouteTypes {
     | "/clients/$clientId/edit"
     | "/estimates/$estimateId/edit"
     | "/expenses/$expenseId/edit"
+    | "/invoices/$invoiceId/client-view"
     | "/invoices/$invoiceId/edit"
     | "/items/$itemId/edit"
     | "/portal/agreements/$agreementId"
@@ -3763,12 +3904,14 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/attachments"
     | "/api/invoices/$sourceId/autopay"
     | "/api/invoices/$sourceId/charge"
+    | "/api/invoices/$sourceId/client-view"
     | "/api/invoices/$sourceId/comments"
     | "/api/invoices/$sourceId/pdf"
     | "/api/invoices/$sourceId/share-link"
     | "/api/payments/$sourceId/refund"
     | "/api/payments/$sourceId/thank-you"
     | "/api/portal/agreements/$sourceId"
+    | "/api/portal/saved-cards/$methodId"
     | "/api/portal/team/$id"
     | "/api/projects/$sourceId/comments"
     | "/api/projects/$sourceId/files"
@@ -3779,6 +3922,7 @@ export interface FileRouteTypes {
     | "/api/public/invoices/$token"
     | "/api/reports/$type/send"
     | "/api/resources/$resource/$sourceId"
+    | "/api/retainers/setup/dismiss"
     | "/api/settings/oidc/test"
     | "/api/settings/payment-options/fee-expenses-preview"
     | "/api/settings/stripe-saved-cards/apply"
@@ -3813,6 +3957,7 @@ export interface FileRouteTypes {
     | "/api/banking/transactions/$transactionId/unmatch"
     | "/api/bills/$sourceId/files/$fileSourceId"
     | "/api/clients/$sourceId/portal-team/$memberId"
+    | "/api/clients/$sourceId/saved-cards/$methodId"
     | "/api/estimates/$sourceId/attachments/$fileSourceId"
     | "/api/expenses/ai/suggestions/$expenseSourceId"
     | "/api/integrations/webhook-deliveries/$deliveryId/redeliver"
@@ -3829,6 +3974,7 @@ export interface FileRouteTypes {
     | "/api/portal/agreements/$sourceId/viewed"
     | "/api/portal/projects/$projectSourceId/comments"
     | "/api/portal/projects/$projectSourceId/files"
+    | "/api/portal/saved-cards/$methodId/default"
     | "/api/projects/$sourceId/files/$fileSourceId"
     | "/api/public/agreements/$token/decline"
     | "/api/public/agreements/$token/pdf"
@@ -3848,6 +3994,7 @@ export interface FileRouteTypes {
     | "/api/public/invoices/$token/pdf"
     | "/api/public/invoices/$token/viewed"
     | "/api/resources/$resource/$sourceId/history"
+    | "/api/clients/$sourceId/saved-cards/$methodId/default"
     | "/api/portal/agreements/$sourceId/images/$fileSourceId"
     | "/api/portal/projects/$projectSourceId/files/$fileSourceId"
     | "/api/public/agreements/$token/images/$fileSourceId"
@@ -3867,6 +4014,7 @@ export interface FileRouteTypes {
     | "/bills"
     | "/checkout-links"
     | "/clients"
+    | "/demo-outbox"
     | "/estimates"
     | "/expenses"
     | "/invoices"
@@ -3899,6 +4047,7 @@ export interface FileRouteTypes {
     | "/api/backups"
     | "/api/business-profile"
     | "/api/businesses"
+    | "/api/closed-banners"
     | "/api/dashboard"
     | "/api/emails"
     | "/api/expenses"
@@ -3985,6 +4134,10 @@ export interface FileRouteTypes {
     | "/api/dashboard/revenue-expenses"
     | "/api/dashboard/unbilled-time"
     | "/api/dashboard/widgets"
+    | "/api/demo/end"
+    | "/api/demo/outbox"
+    | "/api/demo/start"
+    | "/api/demo/status"
     | "/api/emails/send"
     | "/api/emails/templates"
     | "/api/estimates/list"
@@ -4032,6 +4185,7 @@ export interface FileRouteTypes {
     | "/api/public/logo"
     | "/api/reports/$type"
     | "/api/resources/$resource"
+    | "/api/retainers/setup"
     | "/api/settings/$section"
     | "/api/settings/oidc"
     | "/api/setup/status"
@@ -4049,6 +4203,7 @@ export interface FileRouteTypes {
     | "/clients/$clientId/edit"
     | "/estimates/$estimateId/edit"
     | "/expenses/$expenseId/edit"
+    | "/invoices/$invoiceId/client-view"
     | "/invoices/$invoiceId/edit"
     | "/items/$itemId/edit"
     | "/portal/agreements/$agreementId"
@@ -4132,12 +4287,14 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/attachments"
     | "/api/invoices/$sourceId/autopay"
     | "/api/invoices/$sourceId/charge"
+    | "/api/invoices/$sourceId/client-view"
     | "/api/invoices/$sourceId/comments"
     | "/api/invoices/$sourceId/pdf"
     | "/api/invoices/$sourceId/share-link"
     | "/api/payments/$sourceId/refund"
     | "/api/payments/$sourceId/thank-you"
     | "/api/portal/agreements/$sourceId"
+    | "/api/portal/saved-cards/$methodId"
     | "/api/portal/team/$id"
     | "/api/projects/$sourceId/comments"
     | "/api/projects/$sourceId/files"
@@ -4148,6 +4305,7 @@ export interface FileRouteTypes {
     | "/api/public/invoices/$token"
     | "/api/reports/$type/send"
     | "/api/resources/$resource/$sourceId"
+    | "/api/retainers/setup/dismiss"
     | "/api/settings/oidc/test"
     | "/api/settings/payment-options/fee-expenses-preview"
     | "/api/settings/stripe-saved-cards/apply"
@@ -4182,6 +4340,7 @@ export interface FileRouteTypes {
     | "/api/banking/transactions/$transactionId/unmatch"
     | "/api/bills/$sourceId/files/$fileSourceId"
     | "/api/clients/$sourceId/portal-team/$memberId"
+    | "/api/clients/$sourceId/saved-cards/$methodId"
     | "/api/estimates/$sourceId/attachments/$fileSourceId"
     | "/api/expenses/ai/suggestions/$expenseSourceId"
     | "/api/integrations/webhook-deliveries/$deliveryId/redeliver"
@@ -4198,6 +4357,7 @@ export interface FileRouteTypes {
     | "/api/portal/agreements/$sourceId/viewed"
     | "/api/portal/projects/$projectSourceId/comments"
     | "/api/portal/projects/$projectSourceId/files"
+    | "/api/portal/saved-cards/$methodId/default"
     | "/api/projects/$sourceId/files/$fileSourceId"
     | "/api/public/agreements/$token/decline"
     | "/api/public/agreements/$token/pdf"
@@ -4217,6 +4377,7 @@ export interface FileRouteTypes {
     | "/api/public/invoices/$token/pdf"
     | "/api/public/invoices/$token/viewed"
     | "/api/resources/$resource/$sourceId/history"
+    | "/api/clients/$sourceId/saved-cards/$methodId/default"
     | "/api/portal/agreements/$sourceId/images/$fileSourceId"
     | "/api/portal/projects/$projectSourceId/files/$fileSourceId"
     | "/api/public/agreements/$token/images/$fileSourceId"
@@ -4236,6 +4397,7 @@ export interface FileRouteTypes {
     | "/bills"
     | "/checkout-links"
     | "/clients"
+    | "/demo-outbox"
     | "/estimates"
     | "/expenses"
     | "/invoices"
@@ -4268,6 +4430,7 @@ export interface FileRouteTypes {
     | "/api/backups"
     | "/api/business-profile"
     | "/api/businesses"
+    | "/api/closed-banners"
     | "/api/dashboard"
     | "/api/emails"
     | "/api/expenses"
@@ -4354,6 +4517,10 @@ export interface FileRouteTypes {
     | "/api/dashboard/revenue-expenses"
     | "/api/dashboard/unbilled-time"
     | "/api/dashboard/widgets"
+    | "/api/demo/end"
+    | "/api/demo/outbox"
+    | "/api/demo/start"
+    | "/api/demo/status"
     | "/api/emails/send"
     | "/api/emails/templates"
     | "/api/estimates/list"
@@ -4401,6 +4568,7 @@ export interface FileRouteTypes {
     | "/api/public/logo"
     | "/api/reports/$type"
     | "/api/resources/$resource"
+    | "/api/retainers/setup"
     | "/api/settings/$section"
     | "/api/settings/oidc"
     | "/api/setup/status"
@@ -4418,6 +4586,7 @@ export interface FileRouteTypes {
     | "/clients/$clientId/edit"
     | "/estimates/$estimateId/edit"
     | "/expenses/$expenseId/edit"
+    | "/invoices/$invoiceId/client-view"
     | "/invoices/$invoiceId/edit"
     | "/items/$itemId/edit"
     | "/portal/agreements/$agreementId"
@@ -4501,12 +4670,14 @@ export interface FileRouteTypes {
     | "/api/invoices/$sourceId/attachments"
     | "/api/invoices/$sourceId/autopay"
     | "/api/invoices/$sourceId/charge"
+    | "/api/invoices/$sourceId/client-view"
     | "/api/invoices/$sourceId/comments"
     | "/api/invoices/$sourceId/pdf"
     | "/api/invoices/$sourceId/share-link"
     | "/api/payments/$sourceId/refund"
     | "/api/payments/$sourceId/thank-you"
     | "/api/portal/agreements/$sourceId"
+    | "/api/portal/saved-cards/$methodId"
     | "/api/portal/team/$id"
     | "/api/projects/$sourceId/comments"
     | "/api/projects/$sourceId/files"
@@ -4517,6 +4688,7 @@ export interface FileRouteTypes {
     | "/api/public/invoices/$token"
     | "/api/reports/$type/send"
     | "/api/resources/$resource/$sourceId"
+    | "/api/retainers/setup/dismiss"
     | "/api/settings/oidc/test"
     | "/api/settings/payment-options/fee-expenses-preview"
     | "/api/settings/stripe-saved-cards/apply"
@@ -4551,6 +4723,7 @@ export interface FileRouteTypes {
     | "/api/banking/transactions/$transactionId/unmatch"
     | "/api/bills/$sourceId/files/$fileSourceId"
     | "/api/clients/$sourceId/portal-team/$memberId"
+    | "/api/clients/$sourceId/saved-cards/$methodId"
     | "/api/estimates/$sourceId/attachments/$fileSourceId"
     | "/api/expenses/ai/suggestions/$expenseSourceId"
     | "/api/integrations/webhook-deliveries/$deliveryId/redeliver"
@@ -4567,6 +4740,7 @@ export interface FileRouteTypes {
     | "/api/portal/agreements/$sourceId/viewed"
     | "/api/portal/projects/$projectSourceId/comments"
     | "/api/portal/projects/$projectSourceId/files"
+    | "/api/portal/saved-cards/$methodId/default"
     | "/api/projects/$sourceId/files/$fileSourceId"
     | "/api/public/agreements/$token/decline"
     | "/api/public/agreements/$token/pdf"
@@ -4586,6 +4760,7 @@ export interface FileRouteTypes {
     | "/api/public/invoices/$token/pdf"
     | "/api/public/invoices/$token/viewed"
     | "/api/resources/$resource/$sourceId/history"
+    | "/api/clients/$sourceId/saved-cards/$methodId/default"
     | "/api/portal/agreements/$sourceId/images/$fileSourceId"
     | "/api/portal/projects/$projectSourceId/files/$fileSourceId"
     | "/api/public/agreements/$token/images/$fileSourceId"
@@ -4606,6 +4781,7 @@ export interface RootRouteChildren {
   appBillsRoute: typeof appBillsRoute
   appCheckoutLinksRoute: typeof appCheckoutLinksRoute
   appClientsRoute: typeof appClientsRoute
+  appDemoOutboxRoute: typeof appDemoOutboxRoute
   appEstimatesRoute: typeof appEstimatesRoute
   appExpensesRoute: typeof appExpensesRoute
   appInvoicesRoute: typeof appInvoicesRoute
@@ -4638,6 +4814,7 @@ export interface RootRouteChildren {
   ApiBackupsRoute: typeof ApiBackupsRouteWithChildren
   ApiBusinessProfileRoute: typeof ApiBusinessProfileRoute
   ApiBusinessesRoute: typeof ApiBusinessesRouteWithChildren
+  ApiClosedBannersRoute: typeof ApiClosedBannersRoute
   ApiDashboardRoute: typeof ApiDashboardRouteWithChildren
   ApiEmailsRoute: typeof ApiEmailsRouteWithChildren
   ApiExpensesRoute: typeof ApiExpensesRouteWithChildren
@@ -4712,6 +4889,10 @@ export interface RootRouteChildren {
   ApiClientsListRoute: typeof ApiClientsListRoute
   ApiClientsPickRoute: typeof ApiClientsPickRoute
   ApiCreditNotesListRoute: typeof ApiCreditNotesListRoute
+  ApiDemoEndRoute: typeof ApiDemoEndRoute
+  ApiDemoOutboxRoute: typeof ApiDemoOutboxRoute
+  ApiDemoStartRoute: typeof ApiDemoStartRoute
+  ApiDemoStatusRoute: typeof ApiDemoStatusRoute
   ApiEstimatesListRoute: typeof ApiEstimatesListRoute
   ApiEstimatesNextNumberRoute: typeof ApiEstimatesNextNumberRoute
   ApiEstimatesRecentRoute: typeof ApiEstimatesRecentRoute
@@ -4740,6 +4921,7 @@ export interface RootRouteChildren {
   ApiPublicLogoRoute: typeof ApiPublicLogoRoute
   ApiReportsTypeRoute: typeof ApiReportsTypeRouteWithChildren
   ApiResourcesResourceRoute: typeof ApiResourcesResourceRouteWithChildren
+  ApiRetainersSetupRoute: typeof ApiRetainersSetupRouteWithChildren
   ApiSystemErrorTrackingTestRoute: typeof ApiSystemErrorTrackingTestRoute
   ApiSystemRunAlarmRoute: typeof ApiSystemRunAlarmRoute
   ApiSystemUpdateRoute: typeof ApiSystemUpdateRoute
@@ -4751,6 +4933,7 @@ export interface RootRouteChildren {
   appClientsDotclientIdDoteditRoute: typeof appClientsDotclientIdDoteditRoute
   appEstimatesDotestimateIdDoteditRoute: typeof appEstimatesDotestimateIdDoteditRoute
   appExpensesDotexpenseIdDoteditRoute: typeof appExpensesDotexpenseIdDoteditRoute
+  appInvoicesDotinvoiceIdDotclientViewRoute: typeof appInvoicesDotinvoiceIdDotclientViewRoute
   appInvoicesDotinvoiceIdDoteditRoute: typeof appInvoicesDotinvoiceIdDoteditRoute
   appItemsDotitemIdDoteditRoute: typeof appItemsDotitemIdDoteditRoute
   appPortalDotagreementsDotagreementIdRoute: typeof appPortalDotagreementsDotagreementIdRoute
@@ -4789,11 +4972,13 @@ export interface RootRouteChildren {
   ApiInvoicesSourceIdAttachmentsRoute: typeof ApiInvoicesSourceIdAttachmentsRouteWithChildren
   ApiInvoicesSourceIdAutopayRoute: typeof ApiInvoicesSourceIdAutopayRoute
   ApiInvoicesSourceIdChargeRoute: typeof ApiInvoicesSourceIdChargeRouteWithChildren
+  ApiInvoicesSourceIdClientViewRoute: typeof ApiInvoicesSourceIdClientViewRoute
   ApiInvoicesSourceIdCommentsRoute: typeof ApiInvoicesSourceIdCommentsRoute
   ApiInvoicesSourceIdPdfRoute: typeof ApiInvoicesSourceIdPdfRoute
   ApiInvoicesSourceIdShareLinkRoute: typeof ApiInvoicesSourceIdShareLinkRoute
   ApiPaymentsSourceIdRefundRoute: typeof ApiPaymentsSourceIdRefundRoute
   ApiPaymentsSourceIdThankYouRoute: typeof ApiPaymentsSourceIdThankYouRoute
+  ApiPortalSavedCardsMethodIdRoute: typeof ApiPortalSavedCardsMethodIdRouteWithChildren
   ApiProjectsSourceIdCommentsRoute: typeof ApiProjectsSourceIdCommentsRoute
   ApiProjectsSourceIdFilesRoute: typeof ApiProjectsSourceIdFilesRouteWithChildren
   ApiProjectsSourceIdTeamRatesRoute: typeof ApiProjectsSourceIdTeamRatesRoute
@@ -4808,6 +4993,7 @@ export interface RootRouteChildren {
   ApiBankingTransactionsTransactionIdMatchSeveralRoute: typeof ApiBankingTransactionsTransactionIdMatchSeveralRoute
   ApiBankingTransactionsTransactionIdTransferRoute: typeof ApiBankingTransactionsTransactionIdTransferRoute
   ApiBankingTransactionsTransactionIdUnmatchRoute: typeof ApiBankingTransactionsTransactionIdUnmatchRoute
+  ApiClientsSourceIdSavedCardsMethodIdRoute: typeof ApiClientsSourceIdSavedCardsMethodIdRouteWithChildren
   ApiIntegrationsWebhookDeliveriesDeliveryIdRedeliverRoute: typeof ApiIntegrationsWebhookDeliveriesDeliveryIdRedeliverRoute
   ApiPortalProjectsProjectSourceIdCommentsRoute: typeof ApiPortalProjectsProjectSourceIdCommentsRoute
   ApiPortalProjectsProjectSourceIdFilesRoute: typeof ApiPortalProjectsProjectSourceIdFilesRouteWithChildren
@@ -4883,6 +5069,13 @@ declare module "@tanstack/react-router" {
       path: "/clients"
       fullPath: "/clients"
       preLoaderRoute: typeof appClientsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/demo-outbox": {
+      id: "/demo-outbox"
+      path: "/demo-outbox"
+      fullPath: "/demo-outbox"
+      preLoaderRoute: typeof appDemoOutboxRouteImport
       parentRoute: typeof rootRouteImport
     }
     "/estimates": {
@@ -5107,6 +5300,13 @@ declare module "@tanstack/react-router" {
       path: "/api/businesses"
       fullPath: "/api/businesses"
       preLoaderRoute: typeof ApiBusinessesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/api/closed-banners": {
+      id: "/api/closed-banners"
+      path: "/api/closed-banners"
+      fullPath: "/api/closed-banners"
+      preLoaderRoute: typeof ApiClosedBannersRouteImport
       parentRoute: typeof rootRouteImport
     }
     "/api/dashboard": {
@@ -5711,6 +5911,34 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiDashboardWidgetsRouteImport
       parentRoute: typeof ApiDashboardRoute
     }
+    "/api/demo/end": {
+      id: "/api/demo/end"
+      path: "/api/demo/end"
+      fullPath: "/api/demo/end"
+      preLoaderRoute: typeof ApiDemoEndRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/api/demo/outbox": {
+      id: "/api/demo/outbox"
+      path: "/api/demo/outbox"
+      fullPath: "/api/demo/outbox"
+      preLoaderRoute: typeof ApiDemoOutboxRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/api/demo/start": {
+      id: "/api/demo/start"
+      path: "/api/demo/start"
+      fullPath: "/api/demo/start"
+      preLoaderRoute: typeof ApiDemoStartRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/api/demo/status": {
+      id: "/api/demo/status"
+      path: "/api/demo/status"
+      fullPath: "/api/demo/status"
+      preLoaderRoute: typeof ApiDemoStatusRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     "/api/emails/send": {
       id: "/api/emails/send"
       path: "/send"
@@ -6040,6 +6268,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiResourcesResourceRouteImport
       parentRoute: typeof rootRouteImport
     }
+    "/api/retainers/setup": {
+      id: "/api/retainers/setup"
+      path: "/api/retainers/setup"
+      fullPath: "/api/retainers/setup"
+      preLoaderRoute: typeof ApiRetainersSetupRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     "/api/settings/$section": {
       id: "/api/settings/$section"
       path: "/$section"
@@ -6157,6 +6392,13 @@ declare module "@tanstack/react-router" {
       path: "/expenses/$expenseId/edit"
       fullPath: "/expenses/$expenseId/edit"
       preLoaderRoute: typeof appExpensesDotexpenseIdDoteditRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/invoices/$invoiceId/client-view": {
+      id: "/invoices/$invoiceId/client-view"
+      path: "/invoices/$invoiceId/client-view"
+      fullPath: "/invoices/$invoiceId/client-view"
+      preLoaderRoute: typeof appInvoicesDotinvoiceIdDotclientViewRouteImport
       parentRoute: typeof rootRouteImport
     }
     "/invoices/$invoiceId/edit": {
@@ -6740,6 +6982,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiInvoicesSourceIdChargeRouteImport
       parentRoute: typeof rootRouteImport
     }
+    "/api/invoices/$sourceId/client-view": {
+      id: "/api/invoices/$sourceId/client-view"
+      path: "/api/invoices/$sourceId/client-view"
+      fullPath: "/api/invoices/$sourceId/client-view"
+      preLoaderRoute: typeof ApiInvoicesSourceIdClientViewRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     "/api/invoices/$sourceId/comments": {
       id: "/api/invoices/$sourceId/comments"
       path: "/api/invoices/$sourceId/comments"
@@ -6781,6 +7030,13 @@ declare module "@tanstack/react-router" {
       fullPath: "/api/portal/agreements/$sourceId"
       preLoaderRoute: typeof ApiPortalAgreementsSourceIdRouteImport
       parentRoute: typeof ApiPortalAgreementsRoute
+    }
+    "/api/portal/saved-cards/$methodId": {
+      id: "/api/portal/saved-cards/$methodId"
+      path: "/api/portal/saved-cards/$methodId"
+      fullPath: "/api/portal/saved-cards/$methodId"
+      preLoaderRoute: typeof ApiPortalSavedCardsMethodIdRouteImport
+      parentRoute: typeof rootRouteImport
     }
     "/api/portal/team/$id": {
       id: "/api/portal/team/$id"
@@ -6851,6 +7107,13 @@ declare module "@tanstack/react-router" {
       fullPath: "/api/resources/$resource/$sourceId"
       preLoaderRoute: typeof ApiResourcesResourceSourceIdRouteImport
       parentRoute: typeof ApiResourcesResourceRoute
+    }
+    "/api/retainers/setup/dismiss": {
+      id: "/api/retainers/setup/dismiss"
+      path: "/dismiss"
+      fullPath: "/api/retainers/setup/dismiss"
+      preLoaderRoute: typeof ApiRetainersSetupDismissRouteImport
+      parentRoute: typeof ApiRetainersSetupRoute
     }
     "/api/settings/oidc/test": {
       id: "/api/settings/oidc/test"
@@ -7090,6 +7353,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof ApiClientsSourceIdPortalTeamMemberIdRouteImport
       parentRoute: typeof ApiClientsSourceIdPortalTeamRoute
     }
+    "/api/clients/$sourceId/saved-cards/$methodId": {
+      id: "/api/clients/$sourceId/saved-cards/$methodId"
+      path: "/api/clients/$sourceId/saved-cards/$methodId"
+      fullPath: "/api/clients/$sourceId/saved-cards/$methodId"
+      preLoaderRoute: typeof ApiClientsSourceIdSavedCardsMethodIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     "/api/estimates/$sourceId/attachments/$fileSourceId": {
       id: "/api/estimates/$sourceId/attachments/$fileSourceId"
       path: "/$fileSourceId"
@@ -7201,6 +7471,13 @@ declare module "@tanstack/react-router" {
       fullPath: "/api/portal/projects/$projectSourceId/files"
       preLoaderRoute: typeof ApiPortalProjectsProjectSourceIdFilesRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    "/api/portal/saved-cards/$methodId/default": {
+      id: "/api/portal/saved-cards/$methodId/default"
+      path: "/default"
+      fullPath: "/api/portal/saved-cards/$methodId/default"
+      preLoaderRoute: typeof ApiPortalSavedCardsMethodIdDefaultRouteImport
+      parentRoute: typeof ApiPortalSavedCardsMethodIdRoute
     }
     "/api/projects/$sourceId/files/$fileSourceId": {
       id: "/api/projects/$sourceId/files/$fileSourceId"
@@ -7334,6 +7611,13 @@ declare module "@tanstack/react-router" {
       fullPath: "/api/resources/$resource/$sourceId/history"
       preLoaderRoute: typeof ApiResourcesResourceSourceIdHistoryRouteImport
       parentRoute: typeof ApiResourcesResourceSourceIdRoute
+    }
+    "/api/clients/$sourceId/saved-cards/$methodId/default": {
+      id: "/api/clients/$sourceId/saved-cards/$methodId/default"
+      path: "/default"
+      fullPath: "/api/clients/$sourceId/saved-cards/$methodId/default"
+      preLoaderRoute: typeof ApiClientsSourceIdSavedCardsMethodIdDefaultRouteImport
+      parentRoute: typeof ApiClientsSourceIdSavedCardsMethodIdRoute
     }
     "/api/portal/agreements/$sourceId/images/$fileSourceId": {
       id: "/api/portal/agreements/$sourceId/images/$fileSourceId"
@@ -8059,6 +8343,17 @@ const ApiResourcesResourceRouteChildren: ApiResourcesResourceRouteChildren = {
 const ApiResourcesResourceRouteWithChildren =
   ApiResourcesResourceRoute._addFileChildren(ApiResourcesResourceRouteChildren)
 
+interface ApiRetainersSetupRouteChildren {
+  ApiRetainersSetupDismissRoute: typeof ApiRetainersSetupDismissRoute
+}
+
+const ApiRetainersSetupRouteChildren: ApiRetainersSetupRouteChildren = {
+  ApiRetainersSetupDismissRoute: ApiRetainersSetupDismissRoute,
+}
+
+const ApiRetainersSetupRouteWithChildren =
+  ApiRetainersSetupRoute._addFileChildren(ApiRetainersSetupRouteChildren)
+
 interface ApiWebhooksPaypalRouteChildren {
   ApiWebhooksPaypalBusinessIdRoute: typeof ApiWebhooksPaypalBusinessIdRoute
 }
@@ -8199,6 +8494,21 @@ const ApiInvoicesSourceIdChargeRouteWithChildren =
     ApiInvoicesSourceIdChargeRouteChildren,
   )
 
+interface ApiPortalSavedCardsMethodIdRouteChildren {
+  ApiPortalSavedCardsMethodIdDefaultRoute: typeof ApiPortalSavedCardsMethodIdDefaultRoute
+}
+
+const ApiPortalSavedCardsMethodIdRouteChildren: ApiPortalSavedCardsMethodIdRouteChildren =
+  {
+    ApiPortalSavedCardsMethodIdDefaultRoute:
+      ApiPortalSavedCardsMethodIdDefaultRoute,
+  }
+
+const ApiPortalSavedCardsMethodIdRouteWithChildren =
+  ApiPortalSavedCardsMethodIdRoute._addFileChildren(
+    ApiPortalSavedCardsMethodIdRouteChildren,
+  )
+
 interface ApiProjectsSourceIdFilesRouteChildren {
   ApiProjectsSourceIdFilesFileSourceIdRoute: typeof ApiProjectsSourceIdFilesFileSourceIdRoute
 }
@@ -8310,6 +8620,21 @@ const ApiPublicInvoicesTokenRouteWithChildren =
     ApiPublicInvoicesTokenRouteChildren,
   )
 
+interface ApiClientsSourceIdSavedCardsMethodIdRouteChildren {
+  ApiClientsSourceIdSavedCardsMethodIdDefaultRoute: typeof ApiClientsSourceIdSavedCardsMethodIdDefaultRoute
+}
+
+const ApiClientsSourceIdSavedCardsMethodIdRouteChildren: ApiClientsSourceIdSavedCardsMethodIdRouteChildren =
+  {
+    ApiClientsSourceIdSavedCardsMethodIdDefaultRoute:
+      ApiClientsSourceIdSavedCardsMethodIdDefaultRoute,
+  }
+
+const ApiClientsSourceIdSavedCardsMethodIdRouteWithChildren =
+  ApiClientsSourceIdSavedCardsMethodIdRoute._addFileChildren(
+    ApiClientsSourceIdSavedCardsMethodIdRouteChildren,
+  )
+
 interface ApiPortalProjectsProjectSourceIdFilesRouteChildren {
   ApiPortalProjectsProjectSourceIdFilesFileSourceIdRoute: typeof ApiPortalProjectsProjectSourceIdFilesFileSourceIdRoute
 }
@@ -8336,6 +8661,7 @@ const rootRouteChildren: RootRouteChildren = {
   appBillsRoute: appBillsRoute,
   appCheckoutLinksRoute: appCheckoutLinksRoute,
   appClientsRoute: appClientsRoute,
+  appDemoOutboxRoute: appDemoOutboxRoute,
   appEstimatesRoute: appEstimatesRoute,
   appExpensesRoute: appExpensesRoute,
   appInvoicesRoute: appInvoicesRoute,
@@ -8368,6 +8694,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiBackupsRoute: ApiBackupsRouteWithChildren,
   ApiBusinessProfileRoute: ApiBusinessProfileRoute,
   ApiBusinessesRoute: ApiBusinessesRouteWithChildren,
+  ApiClosedBannersRoute: ApiClosedBannersRoute,
   ApiDashboardRoute: ApiDashboardRouteWithChildren,
   ApiEmailsRoute: ApiEmailsRouteWithChildren,
   ApiExpensesRoute: ApiExpensesRouteWithChildren,
@@ -8443,6 +8770,10 @@ const rootRouteChildren: RootRouteChildren = {
   ApiClientsListRoute: ApiClientsListRoute,
   ApiClientsPickRoute: ApiClientsPickRoute,
   ApiCreditNotesListRoute: ApiCreditNotesListRoute,
+  ApiDemoEndRoute: ApiDemoEndRoute,
+  ApiDemoOutboxRoute: ApiDemoOutboxRoute,
+  ApiDemoStartRoute: ApiDemoStartRoute,
+  ApiDemoStatusRoute: ApiDemoStatusRoute,
   ApiEstimatesListRoute: ApiEstimatesListRoute,
   ApiEstimatesNextNumberRoute: ApiEstimatesNextNumberRoute,
   ApiEstimatesRecentRoute: ApiEstimatesRecentRoute,
@@ -8471,6 +8802,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPublicLogoRoute: ApiPublicLogoRoute,
   ApiReportsTypeRoute: ApiReportsTypeRouteWithChildren,
   ApiResourcesResourceRoute: ApiResourcesResourceRouteWithChildren,
+  ApiRetainersSetupRoute: ApiRetainersSetupRouteWithChildren,
   ApiSystemErrorTrackingTestRoute: ApiSystemErrorTrackingTestRoute,
   ApiSystemRunAlarmRoute: ApiSystemRunAlarmRoute,
   ApiSystemUpdateRoute: ApiSystemUpdateRoute,
@@ -8483,6 +8815,8 @@ const rootRouteChildren: RootRouteChildren = {
   appClientsDotclientIdDoteditRoute: appClientsDotclientIdDoteditRoute,
   appEstimatesDotestimateIdDoteditRoute: appEstimatesDotestimateIdDoteditRoute,
   appExpensesDotexpenseIdDoteditRoute: appExpensesDotexpenseIdDoteditRoute,
+  appInvoicesDotinvoiceIdDotclientViewRoute:
+    appInvoicesDotinvoiceIdDotclientViewRoute,
   appInvoicesDotinvoiceIdDoteditRoute: appInvoicesDotinvoiceIdDoteditRoute,
   appItemsDotitemIdDoteditRoute: appItemsDotitemIdDoteditRoute,
   appPortalDotagreementsDotagreementIdRoute:
@@ -8530,11 +8864,14 @@ const rootRouteChildren: RootRouteChildren = {
     ApiInvoicesSourceIdAttachmentsRouteWithChildren,
   ApiInvoicesSourceIdAutopayRoute: ApiInvoicesSourceIdAutopayRoute,
   ApiInvoicesSourceIdChargeRoute: ApiInvoicesSourceIdChargeRouteWithChildren,
+  ApiInvoicesSourceIdClientViewRoute: ApiInvoicesSourceIdClientViewRoute,
   ApiInvoicesSourceIdCommentsRoute: ApiInvoicesSourceIdCommentsRoute,
   ApiInvoicesSourceIdPdfRoute: ApiInvoicesSourceIdPdfRoute,
   ApiInvoicesSourceIdShareLinkRoute: ApiInvoicesSourceIdShareLinkRoute,
   ApiPaymentsSourceIdRefundRoute: ApiPaymentsSourceIdRefundRoute,
   ApiPaymentsSourceIdThankYouRoute: ApiPaymentsSourceIdThankYouRoute,
+  ApiPortalSavedCardsMethodIdRoute:
+    ApiPortalSavedCardsMethodIdRouteWithChildren,
   ApiProjectsSourceIdCommentsRoute: ApiProjectsSourceIdCommentsRoute,
   ApiProjectsSourceIdFilesRoute: ApiProjectsSourceIdFilesRouteWithChildren,
   ApiProjectsSourceIdTeamRatesRoute: ApiProjectsSourceIdTeamRatesRoute,
@@ -8556,6 +8893,8 @@ const rootRouteChildren: RootRouteChildren = {
     ApiBankingTransactionsTransactionIdTransferRoute,
   ApiBankingTransactionsTransactionIdUnmatchRoute:
     ApiBankingTransactionsTransactionIdUnmatchRoute,
+  ApiClientsSourceIdSavedCardsMethodIdRoute:
+    ApiClientsSourceIdSavedCardsMethodIdRouteWithChildren,
   ApiIntegrationsWebhookDeliveriesDeliveryIdRedeliverRoute:
     ApiIntegrationsWebhookDeliveriesDeliveryIdRedeliverRoute,
   ApiPortalProjectsProjectSourceIdCommentsRoute:

@@ -1,4 +1,4 @@
-// Small localStorage helpers. All app keys use the "freshbos:" prefix; older builds used "fb:" keys,
+// Small localStorage helpers. All app keys use the "bosbooks:" prefix (see legacy-storage.ts for "freshbos:"); older builds used "fb:" keys,
 // which are migrated on first read.
 
 /** Read a value, migrating it from `legacyKey` (then deleting the legacy key) when the new key is empty. */

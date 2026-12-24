@@ -16,7 +16,7 @@
  * What a payload holds: the record as the API returns it, minus FreshBooks' raw import data and any
  * credential-like field, and only when the team member who set up the webhook could open that record
  * themselves (their role's permissions and record scope). If they no longer can, or are no longer an
- * active owner or admin, nothing is sent.
+ * active owner or admin, nothing is sent. The delivery log shows each member only such records too.
  *
  * Destinations must be public https URLs; redirects aren't followed (./destination.ts).
  */
@@ -27,8 +27,13 @@ import { agreementSigners, agreements } from "../../db/schema";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { APP_NAME } from "../../shared/app-info";
 import { ROLE_DEFINITIONS } from "../../shared/roles";
-import { WEBHOOK_TEST_EVENT, webhookResourceFor } from "../../shared/webhook-events";
+import {
+  WEBHOOK_TEST_EVENT,
+  webhookResourceFor,
+  webhookResourceForNoun,
+} from "../../shared/webhook-events";
 import type { WebhookAction } from "../../shared/webhook-events";
+import { withoutClientBalances } from "../ops/client-balance-visibility";
 import { assertVisible, canSeeClient } from "../ops/record-scope";
 import type { OpContext } from "../ops/types";
 import { getResource, stripCredentialKeys } from "../repositories/resources";
@@ -40,7 +45,13 @@ import type { TeamMemberRecord } from "../services/auth-service";
 import { checkDestination, dohResolver } from "./destination";
 import type { HostResolver } from "./destination";
 
-export const SIGNATURE_HEADER = "Freshbos-Signature";
+export const SIGNATURE_HEADER = "BosBooks-Signature";
+/**
+ * Every delivery also carries the headers under their names from before the rename to BosBooks
+ * (`Freshbos-Signature`, …), with the same values, so receivers written for them keep working.
+ * Deprecated: receivers should read the `BosBooks-` names.
+ */
+export const LEGACY_HEADER_PREFIX = "Freshbos-";
 /** Retry delays after each failed attempt. The last failure (attempt 8) marks the delivery failed. */
 export const RETRY_DELAYS_MS = [
   60_000,
@@ -107,18 +118,28 @@ export function generateWebhookSecret(): string {
   return `whsec_${randomBytes(32).toString("base64url")}`;
 }
 
+/** `BosBooks-<name>` headers, each also sent as the deprecated `Freshbos-<name>`. */
+function deliveryHeaders(values: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(values)) {
+    headers[`BosBooks-${name}`] = value;
+    headers[`${LEGACY_HEADER_PREFIX}${name}`] = value;
+  }
+  return headers;
+}
+
 /** Hex HMAC-SHA256 of `<timestamp>.<body>` with the webhook's secret. */
 export function signWebhookPayload(secret: string, timestamp: number, body: string): string {
   return createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
 }
 
-/** The `Freshbos-Signature` header value: `t=<unix seconds>,v1=<hex signature>`. */
+/** The `BosBooks-Signature` header value: `t=<unix seconds>,v1=<hex signature>`. */
 export function signatureHeader(secret: string, timestamp: number, body: string): string {
   return `t=${timestamp},v1=${signWebhookPayload(secret, timestamp, body)}`;
 }
 
 /**
- * Checks a `Freshbos-Signature` header the way a receiver should: the signature matches and the
+ * Checks a `BosBooks-Signature` header the way a receiver should: the signature matches and the
  * timestamp is within `toleranceSeconds` of now (default five minutes), so an old request can't be
  * replayed. Exported for tests and as the reference for docs/webhooks.md.
  */
@@ -296,6 +317,27 @@ export function memberCanSee(
 }
 
 /**
+ * Whether `member` could open the record a queued or logged event holds: the check made when it was
+ * queued, made again for whoever reads the log, redelivers it or has saved the webhook since.
+ */
+export function memberCanSeeDelivery(
+  deps: Deps,
+  member: TeamMemberRecord,
+  row: Pick<DeliveryRow, "event_name" | "object_id" | "payload">,
+): boolean {
+  if (row.event_name === WEBHOOK_TEST_EVENT) return true;
+  const noun = row.event_name.split(".")[0]!;
+  const resource = noun === "agreement" ? "agreements" : webhookResourceForNoun(noun)?.resource;
+  if (!resource) return false;
+  try {
+    const { data } = JSON.parse(row.payload) as { data?: unknown };
+    return memberCanSee(deps, member, resource, row.object_id ?? "", data);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * An agreement as sent in a payload: the agreement (without its text, which can be long: fetch it
  * from the API) and its signers' names, emails, statuses and decline reasons. No signature images,
  * IP addresses or signing links.
@@ -434,27 +476,34 @@ export function queueWebhookEvents(
           ? agreementPayload(deps.db, ev.objectId)
           : (getResource(deps.db, ev.resource, ev.objectId) ?? null);
       const eventId = newId("evt");
-      const body = JSON.stringify({
-        id: eventId,
-        name,
-        object: ev.noun,
-        action: ev.action,
-        object_id: ev.objectId,
-        user_id: text(payload.userSourceId) || null,
-        created_at: new Date().toISOString(),
-        data: payloadData(row),
-      });
+      const createdAt = new Date().toISOString();
+      const bodyOf = (data: unknown) =>
+        JSON.stringify({
+          id: eventId,
+          name,
+          object: ev.noun,
+          action: ev.action,
+          object_id: ev.objectId,
+          user_id: text(payload.userSourceId) || null,
+          created_at: createdAt,
+          data: payloadData(data),
+        });
+      const body = bodyOf(row);
       for (const hook of subscribed) {
         const userId = hook.created_by_user_source_id;
         if (!owners.has(userId)) owners.set(userId, webhookOwner(deps.db, userId));
         const owner = owners.get(userId);
         if (!owner || !memberCanSee(deps, owner, ev.resource, ev.objectId, row)) continue;
+        // A client's balances are for members with Invoices (#681): a webhook made by an admin
+        // whose Invoices module is off gets the client without them, as the API would send it.
+        const hidesBalances =
+          ev.resource === "clients" && owner.permissions.modules.invoices !== true;
         insertDelivery(deps.sqlite, {
           webhookSourceId: hook.source_id,
           eventId,
           eventName: name,
           objectId: ev.objectId,
-          payload: body,
+          payload: hidesBalances ? bodyOf(withoutClientBalances(row)) : body,
         });
         queued += 1;
       }
@@ -537,12 +586,19 @@ async function attempt(
     .get(row.webhook_source_id) as WebhookRow | undefined;
   if (!hook) return { ok: false, retry: false, error: "The webhook was deleted." };
   if (!hook.active) return { ok: false, retry: false, error: "The webhook is turned off." };
-  if (!webhookOwner(deps.db, hook.created_by_user_source_id))
+  const owner = webhookOwner(deps.db, hook.created_by_user_source_id);
+  if (!owner)
     return {
       ok: false,
       retry: false,
       error:
         "The team member who set up this webhook is no longer an active owner or admin. Delete it and set it up again.",
+    };
+  if (!memberCanSeeDelivery(deps, owner, row))
+    return {
+      ok: false,
+      retry: false,
+      error: "The team member this webhook acts for can't open this record, so it wasn't sent.",
     };
   const secret = webhookSecret(hook);
   if (!secret)
@@ -571,10 +627,12 @@ async function attempt(
       headers: {
         "content-type": "application/json",
         "user-agent": `${APP_NAME}-Webhooks/1.0`,
-        [SIGNATURE_HEADER]: signatureHeader(secret, timestamp, row.payload),
-        "Freshbos-Event": row.event_name,
-        "Freshbos-Event-Id": row.event_id,
-        "Freshbos-Delivery": row.source_id,
+        ...deliveryHeaders({
+          Signature: signatureHeader(secret, timestamp, row.payload),
+          Event: row.event_name,
+          "Event-Id": row.event_id,
+          Delivery: row.source_id,
+        }),
       },
       body: row.payload,
     });

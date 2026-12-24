@@ -8,8 +8,9 @@ import { configureAiBinding } from "../ai/decider";
 import type { WorkersAiBinding } from "../ai/decider";
 import { ensureDefaultExpenseCategories } from "../repositories/expense-categories";
 import { createTeamMemberRecord } from "../services/auth-service";
+import { resetRateLimit } from "../services/auth-store";
 import { writeSettingsSection } from "../settings-store";
-import { createTestApp } from "../test-utils";
+import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { opCaller } from "../ops/domain-test-helpers";
 import { dmarcPassed, handleReceiptEmail, MAX_EMAIL_BYTES } from "./email-handler";
 import type { IncomingEmail } from "./email-handler";
@@ -374,6 +375,30 @@ describe("receipts emailed in", () => {
         message(mime({ fromHeaders: ["From: sam@example.com, jane.roe@example.org"] })),
         { deliver, skipDmarc: true },
       ],
+      // Group syntax: DMARC passes for the outsider's domain, and the envelope names a member.
+      [
+        "group From",
+        message(
+          mime({
+            fromHeaders: ["From: Receipts: jane.roe@example.org;"],
+            auth: CF_AUTH.replace("header.from=example.com", "header.from=example.org"),
+          }),
+          { from: "sam@example.com" },
+        ),
+        { deliver },
+      ],
+      [
+        "group From, DMARC skipped",
+        message(mime({ fromHeaders: ["From: Receipts: sam@example.com;"] }), {
+          from: "sam@example.com",
+        }),
+        { deliver, skipDmarc: true },
+      ],
+      [
+        "no From header",
+        message(mime({ fromHeaders: [] }), { from: "sam@example.com" }),
+        { deliver, skipDmarc: true },
+      ],
       [
         "two From headers",
         message(mime({ fromHeaders: ["From: sam@example.com", "From: jane.roe@example.org"] })),
@@ -399,6 +424,58 @@ describe("receipts emailed in", () => {
     expect(drafts()).toHaveLength(0);
     expect(fileCount()).toBe(0);
     expect(calls).toHaveLength(0);
+  });
+
+  it("records messages from outsiders once a day, not once each", async () => {
+    const { deliver, t } = setup();
+    for (let i = 0; i < 5; i++) {
+      const result = await deliver({
+        from: "jane.roe@example.org",
+        subject: "Hello",
+        messageId: `<m-${i}@example.org>`,
+        attachments: [{ filename: "receipt.png", bytes: PNG }],
+      });
+      expect(result.ok).toBe(false);
+    }
+    const rows = t.sqlite
+      .prepare("SELECT COUNT(*) AS n FROM app_events WHERE type = 'receipts.email.rejected'")
+      .get() as { n: number };
+    expect(rows.n).toBe(1);
+    // The object restarts (its memory is gone): the day's limit is still kept.
+    resetRateLimit(t.sqlite, "receipts:rejected:not-a-member");
+    await deliver({
+      from: "jane.roe@example.org",
+      subject: "Hello",
+      messageId: "<m-after-restart@example.org>",
+      attachments: [{ filename: "receipt.png", bytes: PNG }],
+    });
+    const after = t.sqlite
+      .prepare("SELECT COUNT(*) AS n FROM app_events WHERE type = 'receipts.email.rejected'")
+      .get() as { n: number };
+    expect(after.n).toBe(1);
+  });
+
+  it("keeps the team's notifications in the bell however many outsiders write", async () => {
+    const t = createTestApp();
+    expect(
+      (await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER }))
+        .status,
+    ).toBe(200);
+    t.services.recordEvent("recurring.error", "recurring", {
+      profileSourceId: "rp-1",
+      label: "Acme Inc.",
+      message: "The template has no lines.",
+    });
+    // More than the bell reads, all newer than the real notice (from before the daily limit).
+    const now = new Date().toISOString();
+    const insert = t.sqlite.prepare(
+      "INSERT INTO app_events (type, source, payload_json, received_at) VALUES ('receipts.email.rejected', 'receipt-inbox', '{\"reason\":\"not-a-member\"}', ?)",
+    );
+    for (let i = 0; i < 5200; i++) insert.run(now);
+    const bell = await t.request("GET", "/api/notifications");
+    expect(bell.status).toBe(200);
+    expect(JSON.stringify(bell.json.data)).toContain("The template has no lines.");
+    t.close();
   });
 
   it("skips the DMARC check only when told to (local development)", async () => {

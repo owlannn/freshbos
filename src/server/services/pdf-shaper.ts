@@ -3,7 +3,7 @@
  * and Arabic run right to left, and Devanagari and Thai stack vowel signs and tone marks on a letter.
  *
  * - HarfBuzz (harfbuzzjs, MIT) turns such text into glyphs and positions, following the rules in the
- *   font's own GSUB, GPOS and GDEF tables. Freshbos calls the package's harfbuzz.wasm directly: its
+ *   font's own GSUB, GPOS and GDEF tables. BosBooks calls the package's harfbuzz.wasm directly: its
  *   JavaScript entry point fetches the WASM file itself, which Workers don't allow, and would add
  *   24 KB to the Worker for a dozen calls.
  * - bidi-js (MIT) gives the order a line of mixed directions is drawn in (UAX #9).
@@ -164,12 +164,15 @@ function shape(
 ): ShapedCluster[] {
   try {
     const hb = harfbuzz!;
-    const chars = allocate(hb, text.length * 2);
+    // Copy only the run plus a small neighbor context window for Arabic joining across run edges.
+    const ctxStart = Math.max(0, start - 8);
+    const ctxEnd = Math.min(text.length, end + 8);
+    const ctxLen = ctxEnd - ctxStart;
+    const chars = allocate(hb, ctxLen * 2);
     const buffer = hb.hb_buffer_create();
-    const units = new Uint16Array(hb.memory.buffer, chars, text.length);
-    for (let i = 0; i < text.length; i++) units[i] = text.charCodeAt(i);
-    // The whole line, so a letter joins one in the next run.
-    hb.hb_buffer_add_utf16(buffer, chars, text.length, start, end - start);
+    const units = new Uint16Array(hb.memory.buffer, chars, ctxLen);
+    for (let i = 0; i < ctxLen; i++) units[i] = text.charCodeAt(ctxStart + i);
+    hb.hb_buffer_add_utf16(buffer, chars, ctxLen, start - ctxStart, end - start);
     hb.hb_buffer_set_direction(buffer, rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
     hb.hb_buffer_set_script(buffer, SCRIPTS[script].tag);
     hb.hb_buffer_guess_segment_properties(buffer); // the language, the only one still unset
@@ -188,7 +191,7 @@ function shape(
     for (let i = 0; i < count; i++) {
       const info = infos + i * HB_GLYPH_BYTES;
       const position = positions + i * HB_GLYPH_BYTES;
-      const from = view.getUint32(info + 8, true);
+      const from = ctxStart + view.getUint32(info + 8, true);
       const cluster = clusters.get(from) ?? { text: "", advance: 0, glyphs: [] };
       clusters.set(from, cluster);
       cluster.glyphs.push({
@@ -222,6 +225,51 @@ const bidi = () => (bidiInstance ??= bidiFactory());
 /** Text of a line in one font: shaped, or drawn a character at a time. */
 export type LinePiece = { font: TrueTypeFont; clusters: ShapedCluster[] } | string;
 
+/** Explicit bidi embedding and isolate controls that require matching closers. */
+const EXPLICIT_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/;
+const MAX_BIDI_NESTING = 16;
+
+/**
+ * Removes unmatched or excessively nested bidi isolate/embedding controls in linear time so
+ * bidi-js does not scan to the end of a long line for every unmatched opener.
+ */
+function sanitizeBidiControls(text: string): string {
+  if (!EXPLICIT_BIDI_RE.test(text)) return text;
+  const keep = new Uint8Array(text.length);
+  keep.fill(1);
+  const isolateStack: number[] = [];
+  const embedStack: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x2066 && code <= 0x2068) {
+      if (isolateStack.length >= MAX_BIDI_NESTING) keep[i] = 0;
+      else isolateStack.push(i);
+    } else if (code === 0x2069) {
+      if (isolateStack.length > 0) isolateStack.pop();
+      else keep[i] = 0;
+    } else if (code === 0x202a || code === 0x202b || code === 0x202d || code === 0x202e) {
+      if (embedStack.length >= MAX_BIDI_NESTING) keep[i] = 0;
+      else embedStack.push(i);
+    } else if (code === 0x202c) {
+      if (embedStack.length > 0) embedStack.pop();
+      else keep[i] = 0;
+    }
+  }
+  for (const idx of isolateStack) keep[idx] = 0;
+  for (const idx of embedStack) keep[idx] = 0;
+  let out = "";
+  let chunkStart = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (keep[i] === 0) {
+      if (i > chunkStart) out += text.slice(chunkStart, i);
+      chunkStart = i + 1;
+    }
+  }
+  if (chunkStart === 0) return text;
+  if (chunkStart < text.length) out += text.slice(chunkStart);
+  return out;
+}
+
 /**
  * One line as pieces from left to right, and its width in 1/1000 em. `fonts` are the shaped fonts of
  * the document, and `charWidth` the width of a character that isn't shaped.
@@ -231,7 +279,7 @@ export function layOutLine(
   fonts: ReadonlyMap<ShapedScript, TrueTypeFont>,
   charWidth: (ch: string) => number,
 ): { pieces: LinePiece[]; width: number } {
-  const text = line.replaceAll(/[\n\r\t]/g, " ");
+  const text = sanitizeBidiControls(line.replaceAll(/[\n\r\t]/g, " "));
   const levels =
     RTL_RE.test(text) || DIRECTION_MARK_RE.test(text)
       ? bidi().getEmbeddingLevels(text).levels
@@ -294,8 +342,9 @@ export function layOutLine(
 export function spokenLine(line: string): { text: string; lang?: string } | null {
   const [letter] = RTL_RE.exec(line) ?? [];
   if (!letter) return null;
-  const text = line.replaceAll(new RegExp(DIRECTION_MARK_RE, "gu"), "");
-  if (bidi().getEmbeddingLevels(line).paragraphs[0].level === 0) return { text };
+  const cleanLine = sanitizeBidiControls(line);
+  const text = cleanLine.replaceAll(new RegExp(DIRECTION_MARK_RE, "gu"), "");
+  if (bidi().getEmbeddingLevels(cleanLine).paragraphs[0].level === 0) return { text };
   return { text, lang: shapedScriptOf(letter) === "hebrew" ? "he" : "ar" };
 }
 
@@ -308,20 +357,40 @@ export function spokenLine(line: string): { text: string; lang?: string } | null
 export function keepParagraphDirection(lines: string[]): string[] {
   if (lines.length < 2 || !lines.some((line) => RTL_RE.test(line))) return lines;
   const marks: Record<string, string> = { L: "\u200E", R: "\u200F", AL: "\u061C" };
-  const strong = lines.map((line) =>
-    Array.from(line, (ch) => marks[bidi().getBidiCharTypeName(ch)]).filter(Boolean),
-  );
-  const paragraph = strong.flat()[0] === marks.L ? marks.L : marks.R;
+  const firstOfLine = new Array<string>(lines.length).fill("");
+  const lastOfLine = new Array<string>(lines.length).fill("");
+  let firstStrong = "";
+  for (let i = 0; i < lines.length; i++) {
+    let first = "";
+    let last = "";
+    for (const ch of lines[i]) {
+      const m = marks[bidi().getBidiCharTypeName(ch)];
+      if (!m) continue;
+      if (!first) first = m;
+      last = m;
+    }
+    firstOfLine[i] = first;
+    lastOfLine[i] = last;
+    if (!firstStrong && first) firstStrong = first;
+  }
+  const paragraph = firstStrong === marks.L ? marks.L : marks.R;
+  const nextStrong = new Array<string>(lines.length).fill("");
+  let after = "";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    nextStrong[i] = after;
+    if (firstOfLine[i]) after = firstOfLine[i];
+  }
   let before = "";
   return lines.map((line, i) => {
-    const after = strong.slice(i + 1).find((s) => s.length > 0)?.[0] ?? "";
-    const marked = `${paragraph}${before}${line}${after}`;
-    before = strong[i].at(-1) ?? before;
+    const marked = `${paragraph}${before}${line}${nextStrong[i]}`;
+    if (lastOfLine[i]) before = lastOfLine[i];
     return marked;
   });
 }
 
 let thaiWords: Intl.Segmenter | null = null;
+const THAI_TAIL_CHAR_RE = /^[\p{Script=Thai}\u200B]$/u;
+const THAI_HEAD_CHAR_RE = /^\p{Script=Thai}/u;
 
 /**
  * `word` in pieces a line may end between. Thai puts no spaces between words, so the pieces are the
@@ -331,13 +400,15 @@ export function splitThaiWords(word: string): string[] {
   if (!SCRIPTS.thai.chars.test(word)) return [word];
   thaiWords ??= new Intl.Segmenter("th", { granularity: "word" });
   const pieces: string[] = [];
+  let lastEndsThai = false;
   for (const { segment } of thaiWords.segment(word)) {
-    const last = pieces.at(-1);
     // Only between two Thai letters: a bracket, digit or Latin letter stays with its neighbour.
-    const breaks =
-      last && /[\p{Script=Thai}\u200B]$/u.test(last) && /^\p{Script=Thai}/u.test(segment);
-    if (last === undefined || breaks) pieces.push(segment);
+    const breaks = pieces.length > 0 && lastEndsThai && THAI_HEAD_CHAR_RE.test(segment);
+    if (pieces.length === 0 || breaks) pieces.push(segment);
     else pieces[pieces.length - 1] += segment;
+    if (segment.length > 0) {
+      lastEndsThai = THAI_TAIL_CHAR_RE.test(segment.slice(-1));
+    }
   }
   return pieces;
 }

@@ -183,7 +183,7 @@ export function RecurringExpensesPage() {
   return (
     <>
       <PageHeader
-        title="Expenses"
+        title="Recurring Expenses"
         actions={
           <button
             type="button"
@@ -213,7 +213,7 @@ export function RecurringExpensesPage() {
         onEditRow={edit}
         onQuickAdd={() => navigate({ to: "/expenses/new", search: { recurring: true } })}
         quickAddTitle="New Recurring Expense"
-        searchPlaceholder="Search recurring expenses"
+        searchPlaceholder="Search expenses"
         filterPredicate={(r, q) =>
           [r.vendor, r.categoryName, r.staffName, r.amount, frequencyLabel(r.frequency)].some((v) =>
             String(v ?? "")

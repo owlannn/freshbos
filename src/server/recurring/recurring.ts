@@ -58,7 +58,13 @@ import type { StripeConfig } from "../stripe";
 
 type Profile = typeof recurringProfiles.$inferSelect;
 /** `stripe`: the Stripe config when online payments are ready (needed to auto-bill). */
-export type Deps = { db: DatabaseClient; sqlite: SqliteDatabase; stripe?: StripeConfig | null };
+export type Deps = {
+  db: DatabaseClient;
+  sqlite: SqliteDatabase;
+  stripe?: StripeConfig | null;
+  /** Asked before each invoice or expense; false stops there, and the dates left stay due. The public demo's limit. */
+  takeRecord?: () => boolean;
+};
 export type RecordEvent = (type: string, source: string, payload: Record<string, unknown>) => void;
 
 /** Most invoices one template issues in one run (catch-up after a long idle period). */
@@ -801,6 +807,7 @@ export async function runProfile(
   // An issue date whose invoice couldn't be made (it threw): the schedule stops there, so that date
   // is tried again (once a day, or as soon as the template is saved) instead of being skipped (#313).
   let failed: { issueDate: string; error: unknown } | null = null;
+  let stoppedAt: string | null = null;
   for (let i = 0; i < dates.length; i++) {
     const latest = !more && i === dates.length - 1;
     // A missed date in locked books (Settings → Accounting) isn't back-dated into the closed period.
@@ -815,6 +822,10 @@ export async function runProfile(
         dates[i],
       );
       continue;
+    }
+    if (deps.takeRecord?.() === false) {
+      stoppedAt = dates[i];
+      break;
     }
     try {
       results.push(
@@ -838,7 +849,7 @@ export async function runProfile(
   const issued = (now.occurrences ?? 0) + results.filter((r) => r.invoiceSourceId).length;
   const total = now.totalOccurrences ?? 0;
   const finished = !failed && total > 0 && issued >= total;
-  const due = failed ? failed.issueDate : next;
+  const due = failed ? failed.issueDate : (stoppedAt ?? next);
   const nextDate = finished ? null : moved ? now.nextDate : due;
   const { issue_error: _previous, ...rest } = isRecord(now.rawJson) ? now.rawJson : {};
   deps.db

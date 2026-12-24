@@ -23,7 +23,7 @@ describe("first-run setup and sessions", () => {
   it("reports needsSetup on an empty database and refuses API access without a session", async () => {
     t = createTestApp();
     const status = await t.request("GET", "/api/setup/status");
-    expect(status.json).toMatchObject({ needsSetup: true, appName: "Freshbos" });
+    expect(status.json).toMatchObject({ needsSetup: true, appName: "BosBooks" });
     const session = await t.request("GET", "/api/auth/session");
     expect(session.json).toMatchObject({ authenticated: false, user: null, needsSetup: true });
     for (const path of [
@@ -48,7 +48,7 @@ describe("first-run setup and sessions", () => {
   it("creates the owner and business, logs in with an HttpOnly secure cookie, and locks setup", async () => {
     await setupOwner();
     const setCookie = t!.getCookie();
-    expect(setCookie).toMatch(/^freshbos_session=/);
+    expect(setCookie).toMatch(/^bosbooks_session=/);
     const session = await t!.request("GET", "/api/auth/session");
     expect(session.json.authenticated).toBe(true);
     expect(session.json.user.email).toBe(TEST_OWNER.email);
@@ -123,7 +123,7 @@ describe("first-run setup and sessions", () => {
       "base64url",
     );
     const res = await t!.request("GET", "/api/settings", undefined, {
-      Cookie: `freshbos_session=${forged}.sig`,
+      Cookie: `bosbooks_session=${forged}.sig`,
     });
     expect(res.status).toBe(401);
     const csrf = await t!.request(
@@ -215,11 +215,45 @@ describe("first-run setup and sessions", () => {
 });
 
 describe("settings secrets", () => {
+  it("drops the SMTP password when the server or user changes without a new one", async () => {
+    await setupOwner();
+    const put = (body: Record<string, unknown>) =>
+      t!.request("PUT", "/api/settings/emails", { ...body, password: TEST_OWNER.password });
+    expect(
+      (
+        await put({
+          smtpHost: "smtp.example.com",
+          smtpPort: 587,
+          smtpUser: "mailer",
+          smtpPass: "s3cret",
+        })
+      ).status,
+    ).toBe(200);
+    const passSet = async () =>
+      (await t!.request("GET", "/api/settings/emails")).json.smtpPassSet as boolean;
+    // Saving the same server keeps it.
+    await put({ smtpHost: "smtp.example.com", smtpPort: 587, smtpUser: "mailer", smtpPass: "" });
+    expect(await passSet()).toBe(true);
+    // A different host, port or user without a password: dropped, never sent to that server.
+    await put({ smtpHost: "smtp.elsewhere.example.com", smtpPass: "" });
+    expect(await passSet()).toBe(false);
+    await put({ smtpHost: "smtp.example.com", smtpPass: "s3cret" });
+    await put({ smtpPort: 2525 });
+    expect(await passSet()).toBe(false);
+    await put({ smtpPass: "s3cret" });
+    await put({ smtpUser: "someone-else" });
+    expect(await passSet()).toBe(false);
+    // With a new password, it's kept.
+    await put({ smtpHost: "smtp.elsewhere.example.com", smtpPass: "n3w" });
+    expect(await passSet()).toBe(true);
+  });
+
   it("never returns secrets, keeps them on empty writes and clears them on null", async () => {
     await setupOwner();
     await t!.request("PUT", "/api/settings/emails", {
       smtpHost: "smtp.example.com",
       smtpPass: "s3cret",
+      password: TEST_OWNER.password,
     });
     let emails = await t!.request("GET", "/api/settings/emails");
     expect(emails.json.smtpPass).toBe("");
@@ -231,7 +265,10 @@ describe("settings secrets", () => {
     emails = await t!.request("GET", "/api/settings/emails");
     expect(emails.json.smtpPassSet).toBe(true);
 
-    await t!.request("PUT", "/api/settings/emails", { smtpPass: null });
+    await t!.request("PUT", "/api/settings/emails", {
+      smtpPass: null,
+      password: TEST_OWNER.password,
+    });
     emails = await t!.request("GET", "/api/settings/emails");
     expect(emails.json.smtpPassSet).toBe(false);
 
@@ -250,6 +287,7 @@ describe("settings secrets", () => {
     await t!.request("PUT", "/api/settings/emails", {
       smtpHost: "smtp.example.com",
       smtpPass: "plain-before-key",
+      password: TEST_OWNER.password,
     });
     const rawBefore = (t!.db.select().from(businessSettings).get()!.rawJson as any).settings.emails
       .smtpPass;
@@ -262,7 +300,11 @@ describe("settings secrets", () => {
       expect(sealed).toMatch(/^enc:v1:/);
       expect(resolveSmtpConfig(t!.db).pass).toBe("plain-before-key");
 
-      await t!.request("PUT", "/api/settings/emails", { smtpUser: "mailer", apiKey: "re_new" });
+      await t!.request("PUT", "/api/settings/emails", {
+        smtpFrom: "books@example.com",
+        apiKey: "re_new",
+        password: TEST_OWNER.password,
+      });
       const stored = (t!.db.select().from(businessSettings).get()!.rawJson as any).settings.emails;
       expect(stored.smtpPass).toMatch(/^enc:v1:/);
       expect(stored.apiKey).toMatch(/^enc:v1:/);
@@ -353,6 +395,7 @@ describe("team invites respect rank", () => {
       firstName: "Olive",
       email: "olive@example.com",
       role: "owner",
+      password: TEST_OWNER.password,
     });
     expect(coOwner.status).toBe(201);
 
@@ -378,6 +421,7 @@ describe("team invites respect rank", () => {
     const resend = await t!.request(
       "POST",
       `/api/team-members/${coOwner.json.member.userSourceId}/invite`,
+      { password: TEST_OWNER.password },
     );
     expect(resend.status).toBe(200);
     expect(resend.json.inviteUrl).toMatch(/invite=1$/);

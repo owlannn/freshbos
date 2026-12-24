@@ -34,14 +34,14 @@ describe("browser Sentry", () => {
     initBrowserSentry({
       dsn: "https://0123456789abcdef@o123.ingest.example.com/456",
       environment: "production",
-      release: "freshbos@1.0.0+abc1234",
+      release: "bosbooks@1.0.0+abc1234",
       sampleRate: 1,
       tracesSampleRate: 0,
     });
     Sentry.setUser({ id: "user_1", email: "jane@example.com", ip_address: "203.0.113.9" });
     await sendClientTestError();
 
-    const envelope = envelopes.find((body) => body.includes("Freshbos test error"));
+    const envelope = envelopes.find((body) => body.includes("BosBooks test error"));
     expect(envelope).toBeDefined();
     const [, itemHeader, item] = envelope!.split("\n");
     expect(JSON.parse(itemHeader!)).toMatchObject({ type: "event" });

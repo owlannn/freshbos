@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import type { CSSProperties } from "react";
 import { useEstimateWording } from "../lib/estimate-wording";
 import { LinkedAgreements } from "../components/linked-agreements";
 import { BILLING_METHODS, normalizeBillingMethod } from "../../shared/time-rates";
@@ -46,6 +47,7 @@ import {
   EmptyState,
   Loading,
   PageHeader,
+  rowKeys,
   StatusBadge,
   useMenuDismiss,
 } from "../components/ui";
@@ -854,7 +856,10 @@ export function ProjectsPage() {
                 <X size={16} />
               </button>
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+            <div
+              className="phone-stack"
+              style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}
+            >
               <div className="field">
                 <label>Date</label>
                 <DatePicker aria-label="Date" value={logDate} onChange={(v) => setLogDate(v)} />
@@ -1678,6 +1683,7 @@ export function ProjectDetailPage() {
 
           {showNewEntry && visibility === 0 && (
             <div
+              className="time-entry-fields phone-stack"
               style={{
                 padding: 16,
                 background: "var(--surface-subtle)",
@@ -1688,90 +1694,100 @@ export function ProjectDetailPage() {
                 alignItems: "end",
               }}
             >
-              {timeLog.canPick ? (
-                <TeamMemberSelect
-                  id="project-new-entry-member"
-                  value={newMemberId || currentUser.id}
-                  onChange={setNewMemberId}
-                  members={timeLog.members}
-                  currentUserId={currentUser.id}
-                />
-              ) : null}
-              <div className="field">
-                <label>Date</label>
-                <DatePicker aria-label="Date" value={newDate} onChange={(v) => setNewDate(v)} />
-              </div>
-              <div className="field">
-                <label htmlFor="project-new-entry-service">Service</label>
-                <select
-                  id="project-new-entry-service"
-                  className="select"
-                  value={newServiceId}
-                  onChange={(e) => setNewServiceId(e.target.value)}
-                >
-                  <option value="">No service</option>
-                  {projectServices.map((s) => (
-                    <option key={String(s.id)} value={String(s.id)}>
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field">
-                <label htmlFor="project-new-entry-note">Note</label>
-                <input
-                  id="project-new-entry-note"
-                  className="input"
-                  placeholder="Add a description of your work…"
-                  value={newNote}
-                  onChange={(e) => setNewNote(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <label htmlFor="project-new-entry-duration">Duration</label>
-                <input
-                  id="project-new-entry-duration"
-                  className="input"
-                  value={newDuration}
-                  onChange={(e) => setNewDuration(e.target.value)}
-                  placeholder="H:MM"
-                />
-              </div>
-              <label
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 6,
-                  height: 36,
-                  fontSize: 13,
-                }}
+              <div
+                className="time-entry-boxes"
+                style={{ "--columns": timeLog.canPick ? 3 : 2 } as CSSProperties}
               >
-                <input
-                  type="checkbox"
-                  className="ui-checkbox"
-                  checked={newBillable}
-                  onChange={(e) => setNewBillable(e.target.checked)}
-                />
-                Billable
-              </label>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn primary sm"
-                  style={{ height: 36 }}
-                  onClick={handleAddInlineTime}
-                  disabled={createTimeEntry.isPending}
+                {timeLog.canPick ? (
+                  <TeamMemberSelect
+                    id="project-new-entry-member"
+                    value={newMemberId || currentUser.id}
+                    onChange={setNewMemberId}
+                    members={timeLog.members}
+                    currentUserId={currentUser.id}
+                  />
+                ) : null}
+                <div className="field">
+                  <label>Date</label>
+                  <DatePicker aria-label="Date" value={newDate} onChange={(v) => setNewDate(v)} />
+                </div>
+                <div className="field">
+                  <label htmlFor="project-new-entry-service">Service</label>
+                  <select
+                    id="project-new-entry-service"
+                    className="select"
+                    value={newServiceId}
+                    onChange={(e) => setNewServiceId(e.target.value)}
+                  >
+                    <option value="">No service</option>
+                    {projectServices.map((s) => (
+                      <option key={String(s.id)} value={String(s.id)}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div
+                  className="field time-entry-note"
+                  style={{ "--span": timeLog.canPick ? 2 : 1 } as CSSProperties}
                 >
-                  Save
-                </button>
-                <button
-                  type="button"
-                  className="btn sm"
-                  style={{ height: 36 }}
-                  onClick={() => setShowNewEntry(false)}
+                  <label htmlFor="project-new-entry-note">Note</label>
+                  <input
+                    id="project-new-entry-note"
+                    className="input"
+                    placeholder="Add a description of your work…"
+                    value={newNote}
+                    onChange={(e) => setNewNote(e.target.value)}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="project-new-entry-duration">Duration</label>
+                  <input
+                    id="project-new-entry-duration"
+                    className="input"
+                    value={newDuration}
+                    onChange={(e) => setNewDuration(e.target.value)}
+                    placeholder="H:MM"
+                  />
+                </div>
+              </div>
+              <div className="time-entry-actions">
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    height: 36,
+                    fontSize: 13,
+                  }}
                 >
-                  Cancel
-                </button>
+                  <input
+                    type="checkbox"
+                    className="ui-checkbox"
+                    checked={newBillable}
+                    onChange={(e) => setNewBillable(e.target.checked)}
+                  />
+                  Billable
+                </label>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    style={{ height: 36 }}
+                    onClick={handleAddInlineTime}
+                    disabled={createTimeEntry.isPending}
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    style={{ height: 36 }}
+                    onClick={() => setShowNewEntry(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -2057,12 +2073,12 @@ export function ProjectDetailPage() {
                   {projInvoices.map((inv) => (
                     <tr
                       key={inv.sourceId}
-                      onClick={() =>
+                      {...rowKeys(() =>
                         navigate({
                           to: "/invoices/$invoiceId",
                           params: (pp) => ({ ...pp, invoiceId: inv.sourceId }),
-                        })
-                      }
+                        }),
+                      )}
                     >
                       <td className="cell-main">
                         {inv.invoiceNumber ?? inv.sourceId}
@@ -2116,12 +2132,12 @@ export function ProjectDetailPage() {
                   {projEstimates.map((est) => (
                     <tr
                       key={est.sourceId}
-                      onClick={() =>
+                      {...rowKeys(() =>
                         navigate({
                           to: "/estimates/$estimateId",
                           params: (pp) => ({ ...pp, estimateId: est.sourceId }),
-                        })
-                      }
+                        }),
+                      )}
                     >
                       <td>{est.estimateNumber ?? est.sourceId}</td>
                       <td>{formatDate(est.createDate)}</td>

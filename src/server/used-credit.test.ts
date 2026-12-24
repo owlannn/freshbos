@@ -74,6 +74,20 @@ const credit = (clientSourceId: string, line: Record<string, unknown> = {}) =>
     description: "Adjustment",
     lines: [{ name: "Work", qty: 1, unitCost: 100, ...line }],
   });
+it("keeps a credit's discount and tax when the saved lines come back unchanged", async () => {
+  const clientSourceId = await client("Example Co");
+  const line = { name: "Work", qty: 1, unitCost: 200, taxName1: "GST", taxPercent1: 5 };
+  const note = await add("creditNotes", { clientSourceId, lines: [line], discountPercent: 5 });
+  const path = "resources/creditNotes/" + note.sourceId;
+  const saved = await api("GET", path);
+  expect(saved.amount).toBe("199.50");
+  const edited = await api("PUT", path, { ...saved, notes: "Updated" });
+  expect(edited.amount).toBe(saved.amount);
+  expect(edited.lines).toEqual(saved.lines);
+  const changed = await api("PUT", path, { lines: [{ ...line, taxPercent1: 7 }] });
+  expect(changed.amount).toBe("214.00");
+});
+
 const apply = async (owner: string, creditId: string, amount: number, unitCost = 100) => {
   const inv = await sale(owner, unitCost);
   return add("payments", {

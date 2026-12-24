@@ -18,7 +18,7 @@ import type { EmailBinding } from "../services/email-service";
 import { writeSettingsSection } from "../settings-store";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { cardSetupPendingAt, runCardSetupReconcileStep } from "./card-setup";
-import { autoBillInvoice, getSavedCard, storeSavedCard } from "./saved-cards";
+import { autoBillInvoice, getSavedCard, listSavedCards, storeSavedCard } from "./saved-cards";
 
 let apps: Array<ReturnType<typeof createTestApp>> = [];
 afterEach(() => {
@@ -260,7 +260,7 @@ const sessionCompleted = (sessionId: string, intentId: string, eventId = `evt_${
       status: "complete",
       payment_status: "no_payment_required",
       setup_intent: intentId,
-      metadata: { freshbos_kind: "card_setup", client_source_id: "c-acme" },
+      metadata: { bosbooks_kind: "card_setup", client_source_id: "c-acme" },
     },
   },
 });
@@ -285,7 +285,7 @@ describe("Add a payment method in the client account", () => {
 
     const customer = stripe.calls.find((c) => c.path === "/v1/customers")!;
     expect(customer.params.get("email")).toBe("ap@acme.example.com");
-    expect(customer.params.get("metadata[freshbos_client_source_id]")).toBe("c-acme");
+    expect(customer.params.get("metadata[bosbooks_client_source_id]")).toBe("c-acme");
     expect(customer.headers.get("Idempotency-Key")).toBe("freshbos-customer-c-acme");
     const p = stripe.sessions.get("cs_setup_1")!.params;
     expect(p.get("mode")).toBe("setup");
@@ -293,7 +293,7 @@ describe("Add a payment method in the client account", () => {
     expect(p.get("customer")).toBe("cus_1");
     expect(p.get("success_url")).toBe("https://books.example.com/portal?card=saved");
     expect(p.get("cancel_url")).toBe("https://books.example.com/portal?card=cancelled");
-    expect(p.get("setup_intent_data[metadata][freshbos_kind]")).toBe("card_setup");
+    expect(p.get("setup_intent_data[metadata][bosbooks_kind]")).toBe("card_setup");
     expect(p.get("setup_intent_data[metadata][client_source_id]")).toBe("c-acme");
     // PAD needs its mandate options and currency in setup mode; Acme is a business.
     expect(p.get("payment_method_options[acss_debit][currency]")).toBe("usd");
@@ -443,7 +443,7 @@ describe("Add a payment method in the client account", () => {
     });
   });
 
-  it("replaces the method on file and removes the old one from Stripe", async () => {
+  it("adds the new method next to the one on file and makes it the default (#1252)", async () => {
     const s = await setup();
     const stripe = fakeStripe();
     storeSavedCard(s.t.db, "c-acme", {
@@ -461,7 +461,52 @@ describe("Add a payment method in the client account", () => {
     const intentId = stripe.complete("cs_setup_1", VISA);
     expect((await s.webhook(sessionCompleted("cs_setup_1", intentId))).status).toBe(200);
     expect(getSavedCard(s.t.db, "c-acme")?.paymentMethodId).toBe("pm_visa");
-    expect(stripe.detached).toEqual(["pm_old"]);
+    // The old card stays saved (and in Stripe): the client can keep using it for a template.
+    expect(listSavedCards(s.t.db, "c-acme").map((m) => [m.paymentMethodId, m.isDefault])).toEqual([
+      ["pm_visa", true],
+      ["pm_old", false],
+    ]);
+    expect(stripe.detached).toEqual([]);
+  });
+
+  it("keeps the default when the client unticks Make this my default", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    storeSavedCard(s.t.db, "c-acme", {
+      customerId: "cus_old",
+      paymentMethodId: "pm_old",
+      brand: "mastercard",
+      last4: "4444",
+      expMonth: 1,
+      expYear: 2027,
+    });
+    await s.call("POST", "/api/portal/card-setup", { makeDefault: false }, s.acme);
+    const intentId = stripe.complete("cs_setup_1", VISA);
+    expect((await s.webhook(sessionCompleted("cs_setup_1", intentId))).status).toBe(200);
+    expect(getSavedCard(s.t.db, "c-acme")?.paymentMethodId).toBe("pm_old");
+    const methods = (await s.call("GET", "/api/portal/saved-card", undefined, s.acme)).json.methods;
+    expect(methods.map((m: { last4: string }) => m.last4)).toEqual(["4444", "4242"]);
+  });
+
+  it("replaces the same card saved again, keeping its id, and detaches the old copy", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    storeSavedCard(s.t.db, "c-acme", {
+      customerId: "cus_old",
+      paymentMethodId: "pm_visa_old",
+      brand: "visa",
+      last4: "4242",
+      expMonth: 4,
+      expYear: 2031,
+    });
+    const id = getSavedCard(s.t.db, "c-acme")!.id;
+    await s.call("POST", "/api/portal/card-setup", {}, s.acme);
+    const intentId = stripe.complete("cs_setup_1", VISA);
+    await s.webhook(sessionCompleted("cs_setup_1", intentId));
+    expect(listSavedCards(s.t.db, "c-acme")).toMatchObject([
+      { id, paymentMethodId: "pm_visa", isDefault: true },
+    ]);
+    expect(stripe.detached).toEqual(["pm_visa_old"]);
   });
 
   it("saves a bank account under its mandate, verified later by micro-deposits", async () => {
@@ -498,6 +543,27 @@ describe("Add a payment method in the client account", () => {
     );
   });
 
+  it("records a setup started before the rename, whose metadata says freshbos_kind", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    await s.call("POST", "/api/portal/card-setup", {}, s.acme);
+    const intentId = stripe.complete("cs_setup_1", VISA);
+    // As Stripe holds a SetupIntent and Checkout Session an older version made.
+    const intent = stripe.intents.get(intentId)!;
+    intent.metadata = { freshbos_kind: "card_setup", client_source_id: "c-acme" };
+    const event = sessionCompleted("cs_setup_1", intentId);
+    event.data.object.metadata = {
+      freshbos_kind: "card_setup",
+      client_source_id: "c-acme",
+    } as never;
+    const first = await s.webhook(event);
+    expect(first.status, JSON.stringify(first.json)).toBe(200);
+    expect(first.json.setup).toBe("saved");
+    expect(getSavedCard(s.t.db, "c-acme")).toMatchObject({ paymentMethodId: "pm_visa" });
+    // setup_intent.succeeded for the same setup, with the old key: nothing new.
+    expect((await s.webhook(setupSucceeded(intent))).json.duplicate).toBe(true);
+  });
+
   it("marks a bank account that couldn't be verified as failed", async () => {
     const s = await setup();
     const stripe = fakeStripe();
@@ -510,7 +576,7 @@ describe("Add a payment method in the client account", () => {
       data: {
         object: {
           id: intentId,
-          metadata: { freshbos_kind: "card_setup", client_source_id: "c-acme" },
+          metadata: { bosbooks_kind: "card_setup", client_source_id: "c-acme" },
           last_setup_error: { message: "Micro-deposits failed" },
         },
       },
@@ -521,7 +587,7 @@ describe("Add a payment method in the client account", () => {
     expect(s.events().some((e) => e.type === "clients.card_setup_failed")).toBe(true);
   });
 
-  it("ignores setups Freshbos didn't start", async () => {
+  it("ignores setups BosBooks didn't start", async () => {
     const s = await setup();
     const stripe = fakeStripe();
     const res = await s.webhook({
@@ -864,7 +930,7 @@ describe("AutoPay with a method saved without a payment", () => {
           currency: "usd",
           status: "succeeded",
           metadata: {
-            freshbos_kind: "autobill",
+            bosbooks_kind: "autobill",
             invoice_source_id: "inv-1",
             autobill_attempt: "1",
             payment_method_type: "card",

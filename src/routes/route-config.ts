@@ -15,6 +15,7 @@ export const routeConfig = rootRoute("__root.tsx", [
   route("/bills/new", "app/bills.new.tsx"),
   route("/", "app/index.tsx"),
   route("/login", "app/login.tsx"),
+  route("/demo-outbox", "app/demo-outbox.tsx"),
   route("/clients/new", "app/clients.new.tsx"),
   route("/invoices/new", "app/invoices.new.tsx"),
   route("/recurring-templates/new", "app/recurring-templates.new.tsx"),
@@ -48,6 +49,7 @@ export const routeConfig = rootRoute("__root.tsx", [
   route("/estimates/$estimateId", "app/estimates.$estimateId.tsx"),
   route("/invoices", "app/invoices.tsx"),
   route("/invoices/$invoiceId", "app/invoices.$invoiceId.tsx"),
+  route("/invoices/$invoiceId/client-view", "app/invoices.$invoiceId.client-view.tsx"),
   route("/recurring-templates", "app/recurring-templates.tsx"),
   route(
     "/recurring-expenses/$recurringExpenseId/edit",

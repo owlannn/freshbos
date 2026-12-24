@@ -453,7 +453,7 @@ describe("bell leftovers (#762)", () => {
         amount_received: 2000,
         currency: "usd",
         metadata: {
-          freshbos_kind: "virtual_terminal",
+          bosbooks_kind: "virtual_terminal",
           invoice_source_id: "inv-1",
           charged_by: "Admin",
           charged_by_user: admin.userSourceId,

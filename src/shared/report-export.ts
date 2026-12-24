@@ -97,6 +97,8 @@ function numeric(v: string | number | undefined): number {
   if (typeof v === "number") return v;
   if (typeof v !== "string") return Number.NaN;
   const s = v.trim();
+  // A long cell (an item named with a run of digits) isn't a number, and the test below backtracks.
+  if (s.length > 40) return Number.NaN;
   return /^[-+]?[\d,]*\.?\d+%?$/.test(s) ? Number(s.replaceAll(/[,%]/g, "")) : Number.NaN;
 }
 

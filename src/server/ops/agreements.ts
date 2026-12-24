@@ -5,7 +5,7 @@
  */
 import { desc, eq, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
-import { agreementSigners, agreements, clients } from "../../db/schema";
+import { agreementSigners, agreements, clients, recurringProfiles } from "../../db/schema";
 import { isRecord } from "../app-helpers";
 import {
   AgreementError,
@@ -47,9 +47,10 @@ import { richTextFileIds } from "../../shared/rich-text";
 import { assertInlineImagesAllowed } from "./inline-images";
 import { publicRateLimit } from "./public-shared";
 import type { BinaryResult } from "./public";
-import { canSeeClient } from "./record-scope";
+import { assertClientRefsVisible, canSeeClient } from "./record-scope";
 import { emailLinkBase } from "./session";
-import { sessionOf } from "./domain-shared";
+import { mayRead, requirePermission, sessionOf, stringOrNull } from "./domain-shared";
+import { assertEmailHourlyLimit } from "./domain-activity";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -166,7 +167,11 @@ async function detail(ctx: OpContext, row: AgreementRow) {
     userAgent: s.userAgent,
     completionEmail: completionEmails.get(s.sourceId) ?? null,
   }));
-  const preview = row.status === "draft" ? renderAgreement(ctx.db, row) : null;
+  // The preview fills in the linked records' details: not for a member who can't open them.
+  const preview =
+    row.status === "draft" && !linkedRecordsReadable(ctx, row as unknown as Record<string, unknown>)
+      ? renderAgreement(ctx.db, row)
+      : null;
   const client = row.clientSourceId
     ? ctx.db.select().from(clients).where(eq(clients.sourceId, row.clientSourceId)).get()
     : undefined;
@@ -300,6 +305,70 @@ export const get = defineOp({
   }),
 });
 
+/**
+ * The routes whose module opens each record an agreement can link. Its merge fields fill in the
+ * client's email and address, the project's name and the template's amount, so a member links
+ * (and previews) only records their modules let them open.
+ */
+const AGREEMENT_LINK_ROUTES = [
+  ["clientSourceId", "/api/resources/clients", "Client not found"],
+  ["projectSourceId", "/api/resources/projects", "Project not found"],
+  ["recurringProfileSourceId", "/api/resources/recurringProfiles", "Recurring template not found"],
+  ["invoiceSourceId", "/api/resources/invoices", "Invoice not found"],
+] as const;
+
+function linkedRecordsReadable(ctx: OpContext, data: Record<string, unknown>): string | null {
+  for (const [key, route, error] of AGREEMENT_LINK_ROUTES) {
+    const id = stringOrNull(data[key])?.trim();
+    if (id && !mayRead(ctx, route)) return error;
+  }
+  return null;
+}
+
+/** Checks every client and linked-record reference in an agreement create or update body. */
+function assertAgreementRefsVisible(ctx: OpContext, data: AgreementInput): void {
+  const unreadable = linkedRecordsReadable(ctx, data as Record<string, unknown>);
+  if (unreadable) throw new OpError(404, unreadable);
+  const clientId = stringOrNull(data.clientSourceId)?.trim() || null;
+  if (clientId && !canSeeClient(ctx, clientId)) throw new OpError(404, "Client not found");
+  assertClientRefsVisible(ctx, data as Record<string, unknown>);
+  const recurringId = stringOrNull(data.recurringProfileSourceId)?.trim() || null;
+  if (recurringId) {
+    const profile = ctx.db
+      .select({ clientSourceId: recurringProfiles.clientSourceId })
+      .from(recurringProfiles)
+      .where(eq(recurringProfiles.sourceId, recurringId))
+      .get();
+    if (profile?.clientSourceId && !canSeeClient(ctx, profile.clientSourceId))
+      throw new OpError(404, "Recurring template not found");
+  }
+}
+
+const INVOICE_WRITE = ["PUT", "/api/resources/invoices/_"] as const;
+const RECURRING_WRITE = ["PUT", "/api/resources/recurringProfiles/_"] as const;
+
+/**
+ * An agreement's "when signed" actions email its invoice and restart its recurring template, with
+ * no further check, so they need the member to be able to do that themselves: Invoices with Create
+ * Invoices. Linking one needs reading it. `data` is a create or update body, or a stored agreement.
+ */
+function assertAgreementActionsAllowed(
+  ctx: OpContext,
+  data: {
+    invoiceSourceId?: unknown;
+    recurringProfileSourceId?: unknown;
+    onSignedSendInvoice?: unknown;
+    onSignedActivateRecurring?: unknown;
+  },
+): void {
+  if (data.onSignedSendInvoice === true) requirePermission(ctx, ...INVOICE_WRITE);
+  else if (stringOrNull(data.invoiceSourceId)?.trim())
+    requirePermission(ctx, "GET", "/api/resources/invoices");
+  if (data.onSignedActivateRecurring === true) requirePermission(ctx, ...RECURRING_WRITE);
+  else if (stringOrNull(data.recurringProfileSourceId)?.trim())
+    requirePermission(ctx, "GET", "/api/resources/recurringProfiles");
+}
+
 /** POST /api/agreements: a new draft (optionally from a template). */
 export const create = defineOp({
   access: "session",
@@ -307,8 +376,8 @@ export const create = defineOp({
   run: async (ctx, body) => {
     const data = input(body);
     assertImagesReadable(ctx, data.bodyHtml);
-    if (typeof data.clientSourceId === "string" && !canSeeClient(ctx, data.clientSourceId))
-      throw new OpError(404, "Client not found");
+    assertAgreementRefsVisible(ctx, data);
+    assertAgreementActionsAllowed(ctx, data);
     const row = await run(() => createAgreement(ctx.db, data, actor(ctx)));
     ctx.services.recordEvent("agreements.create", "agreements", {
       userSourceId: actor(ctx).userSourceId,
@@ -330,8 +399,8 @@ export const update = defineOp({
     const existing = visible(ctx, sourceId);
     const data = input(body);
     assertImagesReadable(ctx, data.bodyHtml, existing.bodyHtml);
-    if (typeof data.clientSourceId === "string" && !canSeeClient(ctx, data.clientSourceId))
-      throw new OpError(404, "Client not found");
+    assertAgreementRefsVisible(ctx, data);
+    assertAgreementActionsAllowed(ctx, data);
     const row = await run(() => updateAgreement(ctx.db, sourceId, data));
     ctx.services.recordEvent("agreements.update", "agreements", {
       userSourceId: actor(ctx).userSourceId,
@@ -379,7 +448,10 @@ export const send = defineOp({
   access: "session",
   input: GetInput,
   run: async (ctx, { sourceId }) => {
-    visible(ctx, sourceId);
+    // Checked on the stored agreement too: someone else may have linked the invoice.
+    assertAgreementActionsAllowed(ctx, visible(ctx, sourceId));
+    // Emails the signers: counted in the member's hourly email limit.
+    assertEmailHourlyLimit(ctx);
     const result = await run(() => sendAgreement(deps(ctx), sourceId, actor(ctx)));
     return {
       ok: true as const,
@@ -401,6 +473,8 @@ export const remind = defineOp({
   input: RemindInput,
   run: async (ctx, { sourceId, signerSourceId }) => {
     visible(ctx, sourceId);
+    // Emails the signers: counted in the member's hourly email limit.
+    assertEmailHourlyLimit(ctx);
     const result = await run(() =>
       remindSigners(deps(ctx), sourceId, actor(ctx), { signerSourceId: signerSourceId ?? null }),
     );
@@ -419,6 +493,8 @@ export const resendCompletion = defineOp({
   input: ResendCompletionInput,
   run: async (ctx, { sourceId, signerSourceId }) => {
     visible(ctx, sourceId);
+    // Emails the signers: counted in the member's hourly email limit.
+    assertEmailHourlyLimit(ctx);
     const result = await run(() =>
       resendCompletionEmail(deps(ctx), sourceId, signerSourceId, actor(ctx)),
     );
@@ -438,6 +514,8 @@ export const voidOp = defineOp({
   input: VoidInput,
   run: async (ctx, { sourceId, reason }) => {
     visible(ctx, sourceId);
+    // Emails the signers: counted in the member's hourly email limit.
+    assertEmailHourlyLimit(ctx);
     const row = await run(() => voidAgreement(deps(ctx), sourceId, actor(ctx), reason ?? null));
     return { ok: true as const, data: await detail(ctx, row) };
   },
@@ -469,7 +547,7 @@ export const duplicate = defineOp({
   access: "session",
   input: GetInput,
   run: async (ctx, { sourceId }) => {
-    visible(ctx, sourceId);
+    assertAgreementActionsAllowed(ctx, visible(ctx, sourceId));
     const row = await run(() => duplicateAgreement(ctx.db, sourceId, actor(ctx)));
     ctx.setStatus(201);
     return { ok: true as const, data: await detail(ctx, row) };
@@ -497,8 +575,11 @@ export const signers = defineOp({
   access: "session",
   input: SuggestInput,
   run: (ctx, { clientSourceId }) => {
-    if (!canSeeClient(ctx, clientSourceId)) throw new OpError(404, "Client not found");
-    return { ok: true as const, data: suggestedSigners(ctx.db, clientSourceId) };
+    const trimmed = clientSourceId.trim();
+    // The client's contacts (names and emails): only for members who may open the client.
+    if (!canSeeClient(ctx, trimmed) || !mayRead(ctx, "/api/resources/clients"))
+      throw new OpError(404, "Client not found");
+    return { ok: true as const, data: suggestedSigners(ctx.db, trimmed) };
   },
 });
 
@@ -657,10 +738,14 @@ export const publicPdf = defineOp({
   input: TokenInput,
   run: async (ctx, { token }): Promise<BinaryResult> => {
     publicRateLimit(ctx, "pdf", 30);
-    const { row } = await run(() => signerForToken(deps(ctx), token));
+    const { row, signer } = await run(() => signerForToken(deps(ctx), token));
     const signed = row.status === "completed";
+    // Before completion, one signer's link doesn't show the others' emails, signatures or the
+    // audit trail (as the signing page doesn't).
     const bytes = await run(() =>
-      signed ? signedPdf(deps(ctx), row) : renderAgreementPdf(deps(ctx), row),
+      signed
+        ? signedPdf(deps(ctx), row)
+        : renderAgreementPdf(deps(ctx), row, { forSigner: signer.sourceId }),
     );
     return { bytes, filename: pdfFilename(row, signed), mediaType: "application/pdf" };
   },

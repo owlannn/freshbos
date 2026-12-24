@@ -19,6 +19,8 @@ import type { Principal } from "../directory/service";
 import { isMcpPath } from "../auth/mcp-http";
 import { normalizeApiPath } from "../../shared/api-permissions";
 import { NOT_MEMBER_HEADER } from "../business-id";
+import { assertDemoLines, countDemoWrite } from "../demo/limits";
+import { assertDemoAllows } from "../demo/policy";
 import { ops } from "./index";
 import type { OpName } from "./index";
 import { OpError } from "./types";
@@ -227,6 +229,9 @@ export async function executeOp(
                 userSourceId: active.userSourceId,
                 member: active,
                 token: principal.token,
+                ...(principal.sessionCreatedAt
+                  ? { sessionCreatedAt: principal.sessionCreatedAt }
+                  : {}),
                 ...(principal.apiTokenId
                   ? { readOnly: principal.readOnly, apiTokenId: principal.apiTokenId }
                   : {}),
@@ -280,6 +285,13 @@ export async function executeOp(
             });
           }
         }
+      }
+
+      // The public demo: what costs money or reaches outside is off (src/server/demo/policy.ts).
+      if (services.env.demo) {
+        assertDemoAllows(name, rawInput, session);
+        if (meta.method !== "GET" && meta.method !== "HEAD") assertDemoLines(rawInput);
+        countDemoWrite(services.sqlite, name, meta.method);
       }
 
       let status = 200;

@@ -154,8 +154,8 @@ describe("auth-service", () => {
     expect(checkApiEndpointPermission("GET", "/api/admin/set-password", perms).allowed).toBe(false);
   });
 
-  it("reads tokens only from the freshbos_session cookie or a bearer header", () => {
-    expect(parseSessionTokenFromHeaders({ cookie: "a=1; freshbos_session=abc" })).toBe("abc");
+  it("reads tokens only from the bosbooks_session cookie or a bearer header", () => {
+    expect(parseSessionTokenFromHeaders({ cookie: "a=1; bosbooks_session=abc" })).toBe("abc");
     expect(parseSessionTokenFromHeaders({ authorization: "Bearer xyz" })).toBe("xyz");
     expect(parseSessionTokenFromHeaders({ cookie: "fb_session=old" })).toBeNull();
   });

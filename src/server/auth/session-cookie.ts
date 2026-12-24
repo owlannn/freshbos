@@ -1,5 +1,5 @@
 /**
- * The staff session cookie (`freshbos_session`) is Better Auth's session cookie: the session token
+ * The staff session cookie (`bosbooks_session`, `freshbos_session` before the rename) is Better Auth's session cookie: the session token
  * followed by `.` and a base64 HMAC-SHA256 signature made with Better Auth's secret. These
  * synchronous helpers let `executeOp` read and write it without calling into Better Auth.
  */

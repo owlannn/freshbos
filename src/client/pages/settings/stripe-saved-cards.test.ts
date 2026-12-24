@@ -1,6 +1,12 @@
 /** #657: a Stripe customer no client matched can still be linked, to a client picked by hand. */
 import { describe, expect, it } from "vite-plus/test";
-import { linkable, replacedMethodOf, statusText } from "./stripe-saved-cards";
+import {
+  currentDefaultOf,
+  initialChoices,
+  linkable,
+  rowKey,
+  statusText,
+} from "./stripe-saved-cards";
 
 const row = (over: Record<string, unknown>) =>
   ({
@@ -39,20 +45,50 @@ describe("linkable", () => {
   });
 });
 
-describe("replacedMethodOf (#664)", () => {
-  it("uses the hand-picked client's saved card once it's looked up", () => {
+describe("currentDefaultOf", () => {
+  it("uses the hand-picked client's default card once it's looked up", () => {
     const r = row({});
-    expect(replacedMethodOf(r, { clientSourceId: "102", label: "Amex ending 0005" })).toBe(
+    expect(currentDefaultOf(r, { clientSourceId: "102", label: "Amex ending 0005" })).toBe(
       "Amex ending 0005",
     );
-    expect(replacedMethodOf(r, { clientSourceId: "102", label: null })).toBeNull();
-    // Still loading: nothing to replace yet (and the row stays unticked meanwhile).
-    expect(replacedMethodOf(r, { clientSourceId: "102" })).toBeNull();
+    expect(currentDefaultOf(r, { clientSourceId: "102", label: null })).toBeNull();
+    expect(currentDefaultOf(r, { clientSourceId: "102" })).toBeNull();
   });
   it("a hand pick overrides the matched client's card from the preview", () => {
     const r = row({ status: "ambiguous", currentMethod: "Visa ending 1111" });
-    expect(replacedMethodOf(r, undefined)).toBe("Visa ending 1111");
-    expect(replacedMethodOf(r, { clientSourceId: "104", label: null })).toBeNull();
+    expect(currentDefaultOf(r, undefined)).toBe("Visa ending 1111");
+    expect(currentDefaultOf(r, { clientSourceId: "104", label: null })).toBeNull();
+  });
+});
+
+describe("rows per card (#1252)", () => {
+  const client = { sourceId: "101", name: "Acme Inc.", currency: "USD" };
+  const pm = (id: string) => ({
+    paymentMethodId: id,
+    label: "Visa ending 4242",
+    expired: false,
+    methodType: "card",
+  });
+  it("keys a row by customer and card", () => {
+    expect(rowKey(row({ method: pm("pm_2") }))).toBe("cus_1:pm_2");
+    expect(rowKey(row({ method: null, status: "no_method" }))).toBe("cus_1");
+  });
+  it("ticks every ready card of a matched client, even one that already has a card", () => {
+    const rows = [
+      row({ status: "ready", candidates: [client], method: pm("pm_1") }),
+      row({
+        status: "ready",
+        candidates: [client],
+        method: pm("pm_2"),
+        currentMethod: "Amex ending 0005",
+      }),
+      row({ status: "expired", candidates: [client], method: pm("pm_3") }),
+      row({ status: "ambiguous", candidates: [client, client], method: pm("pm_4") }),
+    ];
+    const { checked, picked } = initialChoices(rows);
+    expect([...checked].sort()).toEqual(["cus_1:pm_1", "cus_1:pm_2"]);
+    expect(picked.get("cus_1:pm_3")).toBe("101");
+    expect(picked.has("cus_1:pm_4")).toBe(false);
   });
 });
 

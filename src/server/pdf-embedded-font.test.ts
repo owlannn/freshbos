@@ -220,8 +220,8 @@ describe("Greek and Russian clients", () => {
       .run();
     const { text, fonts, missing } = extractText(generateInvoicePdfBuffer(t.db, "53")!);
     expect(fonts).toEqual([
-      expect.stringMatching(/^[A-Z]{6}\+FreshbosPDFSans$/),
-      expect.stringMatching(/^[A-Z]{6}\+FreshbosPDFSans-Bold$/),
+      expect.stringMatching(/^[A-Z]{6}\+BosBooksPDFSans$/),
+      expect.stringMatching(/^[A-Z]{6}\+BosBooksPDFSans-Bold$/),
     ]);
     expect(missing).toEqual([]);
     expect(text).toContain("Société Générale");
@@ -455,7 +455,7 @@ describe("embedded WinAnsi fonts (#464, #452)", () => {
     const pdf = generateInvoicePdfBuffer(t.db, "70")!;
     const { text, fonts, missing } = extractText(pdf);
     expect(missing).toEqual([]);
-    expect(fonts.every((name) => /^[A-Z]{6}\+FreshbosPDFSans(-Bold)?$/.test(name))).toBe(true);
+    expect(fonts.every((name) => /^[A-Z]{6}\+BosBooksPDFSans(-Bold)?$/.test(name))).toBe(true);
     expect(text).toContain("€€€ every month");
     expect(pdf.length).toBeLessThan(30_000);
     // The CIDFont's /W gives the euro sign the same 556 the layout used.

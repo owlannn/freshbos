@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>BosBooks: open-source invoicing and accounting on your own Cloudflare account</title>
+    <meta
+      name="description"
+      content="BosBooks is open-source, self-hosted invoicing and accounting for freelancers and small businesses. Invoices, payments, expenses, time tracking and reports, running on your own Cloudflare account."
+    />
+    <meta name="theme-color" content="#0067c0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#094785" media="(prefers-color-scheme: dark)" />
+    <meta property="og:title" content="BosBooks" />
+    <meta
+      property="og:description"
+      content="Open-source invoicing and accounting that runs on your own Cloudflare account."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="/screenshots/dashboard-light.webp" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/site.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+
+    <header class="site-header">
+      <div class="wrap">
+        <a class="brand" href="/">
+          <img src="/favicon.svg" width="32" height="32" alt="" />
+          BosBooks
+        </a>
+        <nav class="site-nav" aria-label="Main">
+          <ul>
+            <li><a href="/features">Features</a></li>
+            <li><a href="#deploy">Deploy</a></li>
+            <li><a href="https://github.com/wesbos/freshbos">GitHub</a></li>
+            <li><a class="btn btn-primary btn-small" href="/demo">Try the demo</a></li>
+          </ul>
+        </nav>
+      </div>
+    </header>
+
+    <main id="main">
+      <div class="hero">
+        <div class="wrap">
+          <span class="eyebrow">Open source · Self-hosted · MIT licensed</span>
+          <h1>Invoicing and accounting that lives on your own Cloudflare account</h1>
+          <p class="lede">
+            BosBooks sends your invoices, takes payments, tracks expenses and time, and keeps your
+            books. It runs on Workers, a SQLite Durable Object and R2 in your own Cloudflare
+            account, so your financial data stays in a database you own. The free tier is enough for
+            most small businesses.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="/demo">Try the demo</a>
+            <a class="btn btn-secondary" href="#deploy">Deploy your own</a>
+            <a class="btn btn-secondary" href="https://github.com/wesbos/freshbos"
+              >View on GitHub</a
+            >
+          </div>
+          <p class="fine">
+            The demo gives you your own throwaway business with fictional data. No sign-up needed.
+          </p>
+          <div class="hero-shot">
+            <picture>
+              <source
+                srcset="/screenshots/dashboard-dark.webp"
+                media="(prefers-color-scheme: dark)"
+              />
+              <img
+                src="/screenshots/dashboard-light.webp"
+                width="1440"
+                height="900"
+                fetchpriority="high"
+                alt="The BosBooks dashboard: outstanding invoices by age, bank connections, and a profit and loss chart for the year."
+              />
+            </picture>
+          </div>
+        </div>
+      </div>
+
+      <section aria-labelledby="why-heading">
+        <div class="wrap">
+          <h2 id="why-heading">Your books, your account</h2>
+          <p class="section-intro">
+            BosBooks is a complete small-business accounting app you deploy yourself, in a few
+            minutes, with one button.
+          </p>
+          <div class="grid">
+            <div class="card">
+              <h3>Runs on your Cloudflare account</h3>
+              <p>
+                One Worker, a SQLite Durable Object for your books and R2 for receipts. No servers
+                to patch, no Docker, and no one else holding your data.
+              </p>
+            </div>
+            <div class="card">
+              <h3>Open source</h3>
+              <p>
+                MIT licensed and developed in the open on GitHub. Read the code, change it, and
+                update with a weekly pull request.
+              </p>
+            </div>
+            <div class="card">
+              <h3>Built for FreshBooks parity</h3>
+              <p>
+                BosBooks aims to do what FreshBooks does, feature for feature, and can import your
+                FreshBooks data. BosBooks is an independent project, not affiliated with FreshBooks.
+              </p>
+            </div>
+            <div class="card">
+              <h3>Everything a small business needs</h3>
+              <p>
+                Invoices, estimates, recurring billing, online payments, a client portal, expenses,
+                bank feeds, time tracking, projects and double-entry reports.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-alt" aria-labelledby="tour-heading">
+        <div class="wrap">
+          <h2 id="tour-heading">A quick tour</h2>
+          <p class="section-intro">
+            Every screenshot is from a local install filled with fictional demo data.
+          </p>
+          <div class="tour">
+            <div class="tour-item">
+              <div class="tour-text">
+                <h3>Invoices that get paid</h3>
+                <p>
+                  Taxes, discounts, deposits, payment schedules and attachments, with your logo,
+                  colours and templates, in your client's language.
+                </p>
+                <ul>
+                  <li>Email with a PDF, or share a link</li>
+                  <li>Automatic reminders and late fees</li>
+                  <li>Recurring invoices and retainers on a schedule</li>
+                </ul>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source
+                    srcset="/screenshots/invoice-dark.webp"
+                    media="(prefers-color-scheme: dark)"
+                  />
+                  <img
+                    src="/screenshots/invoice-light.webp"
+                    width="1440"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                    alt="An overdue invoice in BosBooks, showing the business and client addresses, the amount due and a line item with sales tax."
+                  />
+                </picture>
+              </figure>
+            </div>
+
+            <div class="tour-item">
+              <div class="tour-text">
+                <h3>A client portal your clients will use</h3>
+                <p>
+                  Clients view, comment on and pay invoices, accept and e-sign estimates, and save a
+                  card for AutoPay. They sign in with an emailed link, no password.
+                </p>
+                <ul>
+                  <li>Cards, wallets and bank debits through Stripe, or PayPal</li>
+                  <li>Pay several invoices at once, or just the deposit</li>
+                  <li>Project discussions and shared files</li>
+                </ul>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source
+                    srcset="/screenshots/portal-dark.webp"
+                    media="(prefers-color-scheme: dark)"
+                  />
+                  <img
+                    src="/screenshots/portal-light.webp"
+                    width="1440"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                    alt="What a client sees: the invoice in the client portal, with how to pay, Download PDF and Print buttons, and a sign-in link to see all their documents."
+                  />
+                </picture>
+              </figure>
+            </div>
+
+            <div class="tour-item">
+              <div class="tour-text">
+                <h3>Estimates and proposals</h3>
+                <p>
+                  Send an estimate or a full proposal, let the client accept and sign it online,
+                  then turn it into an invoice or a project in one click.
+                </p>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source
+                    srcset="/screenshots/estimates-dark.webp"
+                    media="(prefers-color-scheme: dark)"
+                  />
+                  <img
+                    src="/screenshots/estimates-light.webp"
+                    width="1440"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                    alt="The estimates list, with recently updated estimates marked Draft, Sent and Accepted."
+                  />
+                </picture>
+              </figure>
+            </div>
+
+            <div class="tour-item">
+              <div class="tour-text">
+                <h3>Expenses that organize themselves</h3>
+                <p>
+                  Snap or email in a receipt and it's read for you. Bank feeds bring transactions
+                  in, and your own rules plus optional AI categorize them.
+                </p>
+                <ul>
+                  <li>Bank feeds through Plaid, SimpleFIN or a statement file</li>
+                  <li>Recurring expenses, mileage, bills and vendors</li>
+                  <li>Billable expenses with markup, straight onto invoices</li>
+                </ul>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source
+                    srcset="/screenshots/expenses-dark.webp"
+                    media="(prefers-color-scheme: dark)"
+                  />
+                  <img
+                    src="/screenshots/expenses-light.webp"
+                    width="1440"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                    alt="The expenses page, with recently updated expenses as cards showing the vendor, category, date and amount."
+                  />
+                </picture>
+              </figure>
+            </div>
+
+            <div class="tour-item">
+              <div class="tour-text">
+                <h3>Time tracking and projects</h3>
+                <p>
+                  Run a timer or fill in a timesheet, then invoice the time. Projects track hours
+                  against the budget, hourly or flat rate, with your team's rates.
+                </p>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source
+                    srcset="/screenshots/project-dark.webp"
+                    media="(prefers-color-scheme: dark)"
+                  />
+                  <img
+                    src="/screenshots/project-light.webp"
+                    width="1440"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                    alt="A project page: hours logged against the budget, unbilled time, the billing rate, the team, and a weekly chart of hours logged."
+                  />
+                </picture>
+              </figure>
+            </div>
+
+            <div class="tour-item">
+              <div class="tour-text">
+                <h3>Real accounting and reports</h3>
+                <p>
+                  A double-entry ledger under the hood: profit and loss, balance sheet, cash flow,
+                  sales tax, aging, bank reconciliation and more, ready for your accountant.
+                </p>
+              </div>
+              <figure class="shot">
+                <picture>
+                  <source
+                    srcset="/screenshots/reports-dark.webp"
+                    media="(prefers-color-scheme: dark)"
+                  />
+                  <img
+                    src="/screenshots/reports-light.webp"
+                    width="1440"
+                    height="900"
+                    loading="lazy"
+                    decoding="async"
+                    alt="The profit and loss report with monthly columns, totals for income, cost of goods sold, expenses and net profit, and expense categories."
+                  />
+                </picture>
+              </figure>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="more-heading">
+        <div class="wrap">
+          <h2 id="more-heading">And a lot more</h2>
+          <p class="section-intro">
+            BosBooks covers nearly everything FreshBooks does, plus a few things it doesn't.
+          </p>
+          <div class="grid grid-3">
+            <div class="card">
+              <h3>Team roles and SSO</h3>
+              <p>
+                Owner, admin, manager, employee, contractor and accountant roles, two-factor sign-in
+                and single sign-on with any OpenID Connect provider.
+              </p>
+            </div>
+            <div class="card">
+              <h3>Several businesses</h3>
+              <p>One install, one login, several businesses, each with its own books.</p>
+            </div>
+            <div class="card">
+              <h3>Multi-currency and 15 languages</h3>
+              <p>Per client, document, expense and payment, in your client's language.</p>
+            </div>
+            <div class="card">
+              <h3>Connect your AI assistant</h3>
+              <p>
+                A built-in MCP server lets Claude, ChatGPT, Cursor and others ask about your books
+                and draft invoices, with your permissions.
+              </p>
+            </div>
+            <div class="card">
+              <h3>Backups you control</h3>
+              <p>
+                Restore points before every update, downloadable backups, and encrypted off-site
+                copies to Google Drive or S3-compatible storage.
+              </p>
+            </div>
+            <div class="card">
+              <h3>Import from FreshBooks</h3>
+              <p>
+                Bring your clients, invoices, payments, expenses and time, and even your clients'
+                saved cards.
+              </p>
+            </div>
+          </div>
+          <p class="doc-link"><a href="/features">See every feature →</a></p>
+        </div>
+      </section>
+
+      <section id="deploy" class="section-alt" aria-labelledby="deploy-heading">
+        <div class="wrap">
+          <h2 id="deploy-heading">Deploy your own</h2>
+          <p class="section-intro">
+            BosBooks runs on your own Cloudflare account. Pick the way that suits you; the
+            <a href="https://github.com/wesbos/freshbos#install">install guide</a> has every step.
+          </p>
+          <div class="deploy-grid">
+            <div class="card">
+              <h3>One click</h3>
+              <p>
+                Deploy straight from GitHub. Then add two secrets in the Cloudflare dashboard and
+                open your new <code>workers.dev</code> address to finish setup.
+              </p>
+              <p>
+                <a
+                  href="https://deploy.workers.cloudflare.com/?url=https://github.com/wesbos/freshbos"
+                >
+                  <img
+                    src="https://deploy.workers.cloudflare.com/button"
+                    width="171"
+                    height="32"
+                    alt="Deploy to Cloudflare"
+                  />
+                </a>
+              </p>
+              <p>
+                <a href="https://github.com/wesbos/freshbos#one-click">One-click install steps</a>
+              </p>
+            </div>
+            <div class="card">
+              <h3>Command line</h3>
+              <pre><code>git clone https://github.com/wesbos/freshbos.git
+cd freshbos
+pnpm install
+pnpm exec cf auth login
+pnpm run deploy</code></pre>
+              <p>
+                <a href="https://github.com/wesbos/freshbos#command-line">Command line steps</a>
+              </p>
+            </div>
+            <div class="card">
+              <h3>Ask your AI agent</h3>
+              <p>Paste this into Claude Code, Codex, Cursor or any coding agent:</p>
+              <pre><code>Install BosBooks for me: https://github.com/wesbos/freshbos
+Follow its AGENTS.md: deploy it to my Cloudflare
+account and walk me through setup.</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="cta-band" aria-labelledby="cta-heading">
+        <div class="wrap">
+          <h2 id="cta-heading">See it for yourself</h2>
+          <p>
+            Click around a throwaway business with fictional clients, invoices and expenses. Send an
+            invoice, pay it as the client, run a report.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="/demo">Try the demo</a>
+            <a class="btn btn-secondary" href="/features">All features</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="wrap">
+        <p>
+          BosBooks is open source under the MIT license. It is an independent project and is not
+          affiliated with or endorsed by FreshBooks.
+        </p>
+        <p>BosBooks was called Freshbos until v0.8.26.</p>
+        <nav aria-label="Footer">
+          <ul>
+            <li><a href="/features">Features</a></li>
+            <li><a href="/demo">Demo</a></li>
+            <li><a href="https://github.com/wesbos/freshbos">GitHub</a></li>
+            <li><a href="https://github.com/wesbos/freshbos#docs">Docs</a></li>
+            <li><a href="https://github.com/wesbos/freshbos/issues">Feedback</a></li>
+          </ul>
+        </nav>
+      </div>
+    </footer>
+  </body>
+</html>

@@ -5,8 +5,9 @@ import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, useSaveSettings } from "../../lib/api";
+import { changedFields } from "../../lib/changed-fields";
 import { Loading } from "../../components/ui";
-import { Field, TextField } from "../../components/form-bits";
+import { Field, TextField, useLockWhileSaving } from "../../components/form-bits";
 import { useToast } from "../../components/toast";
 import { LateFeeEditor, ReminderRowsEditor } from "../../components/late-payments";
 import {
@@ -31,24 +32,29 @@ export function RemindersSettings() {
   const toast = useToast();
   const qc = useQueryClient();
   const save = useSaveSettings("reminders");
+  const lock = useLockWhileSaving(save.isPending);
   const q = useQuery({
     queryKey: ["settings", "reminders"],
     queryFn: async () =>
       normalizeRemindersSettings(await apiGet<Record<string, unknown>>("/api/settings/reminders")),
   });
   const [form, setForm] = useState<Settings | null>(null);
+  /** The settings as the form opened with them: only what changed is saved over them. */
+  const [opened, setOpened] = useState<Settings | null>(null);
+  const load = (settings: Settings) => {
+    setForm(settings);
+    setOpened(settings);
+  };
   useEffect(() => {
-    if (q.data && !form) setForm(q.data);
+    if (q.data && !form) load(q.data);
   }, [q.data, form]);
 
-  if (q.isLoading || !form) return <Loading />;
+  if (q.isLoading || !form || !opened) return <Loading />;
 
   const doSave = async () => {
     try {
-      const res = (await save.mutateAsync(form as unknown as Record<string, unknown>)) as {
-        data?: unknown;
-      };
-      setForm(normalizeRemindersSettings(res?.data ?? form));
+      const res = (await save.mutateAsync(changedFields(opened, form))) as { data?: unknown };
+      load(normalizeRemindersSettings(res?.data ?? form));
       await qc.invalidateQueries({ queryKey: ["settings"] });
       toast("Reminders saved", "success");
     } catch (e) {
@@ -57,7 +63,7 @@ export function RemindersSettings() {
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 22 }}>
+    <div {...lock} style={{ display: "flex", flexDirection: "column", gap: 22 }}>
       <div>
         {heading(
           "Payment Reminders",

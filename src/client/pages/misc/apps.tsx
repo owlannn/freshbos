@@ -1,4 +1,4 @@
-// Integrations page (/apps): the integrations Freshbos actually has, with their real configured status.
+// Apps page (/apps): the integrations BosBooks actually has, with their real configured status.
 import { useState } from "react";
 import type { ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
@@ -178,7 +178,7 @@ export function AppsPage() {
   return (
     <>
       <PageHeader
-        title="Integrations"
+        title="Apps"
         description={`Services ${APP_NAME} can work with, and its built-in tools. The payment, email and bank cards show whether they are set up on this install.`}
       />
 

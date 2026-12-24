@@ -1,0 +1,4 @@
+# The demo's address. Every "Try the demo" link on the site points at /demo, so this is the only
+# place to change it (see docs/website.md). Placeholder until the freshbos-demo Worker is deployed:
+# replace your-subdomain with your workers.dev subdomain, or use the demo's custom domain.
+/demo https://freshbos-demo.your-subdomain.workers.dev/ 302

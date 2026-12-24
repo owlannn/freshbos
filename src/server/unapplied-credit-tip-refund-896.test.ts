@@ -109,8 +109,8 @@ async function paidAfterDelete(s: Awaited<ReturnType<typeof setup>>) {
     currency: "usd",
     payment_intent: "pi_1",
     metadata: {
-      freshbos_kind: "invoice",
-      freshbos_business: "primary",
+      bosbooks_kind: "invoice",
+      bosbooks_business: "primary",
       invoice_source_id: inv,
       tip_amount: "10.00",
     },
@@ -138,8 +138,8 @@ describe("a Checkout payment kept as the client's credit (#896)", () => {
       currency: "usd",
       payment_intent: "pi_1",
       metadata: {
-        freshbos_kind: "invoice",
-        freshbos_business: "primary",
+        bosbooks_kind: "invoice",
+        bosbooks_business: "primary",
         invoice_source_id: inv,
         tip_amount: "10.00",
       },

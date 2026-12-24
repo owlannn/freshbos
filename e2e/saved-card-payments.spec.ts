@@ -164,6 +164,81 @@ test("the client pays one invoice, then two together, with their saved card in t
   expect(refunds.map((r) => r.amount).sort((a, b) => a - b)).toEqual([3000, 5000]);
 });
 
+test("choose a saved card on an invoice and for two together without changing the default", async ({
+  page,
+  browser,
+}) => {
+  const { client, portal } = await clientWithSavedCard(page, browser);
+  const buyer = portal.page;
+  const partial = { allowPartialPayments: true };
+  const one = await createInvoice(page, client.sourceId, 80, partial);
+  const two = await createInvoice(page, client.sourceId, 45, partial);
+  const three = await createInvoice(page, client.sourceId, 30);
+  await buyer.getByLabel("Make this my default").uncheck();
+  await buyer.getByRole("button", { name: "Add another payment method" }).click();
+  await buyer.getByRole("button", { name: "Save Mastercard" }).click();
+  await expect(buyer.getByTestId("portal-saved-method")).toHaveCount(2);
+
+  const chooseMastercard = async (amount: string) => {
+    const group = buyer.getByRole("radiogroup", { name: "Saved payment methods" });
+    const visa = group.getByRole("radio", { name: "Visa ending 4242" });
+    await expect(visa).toBeChecked();
+    await visa.press("ArrowDown");
+    await expect(group.getByRole("radio", { name: "Mastercard ending 4444" })).toBeChecked();
+    // Correcting a typo in the amount must not switch the card back to Visa.
+    const field = buyer.getByRole("textbox", { name: /Amount to pay/ });
+    await field.fill("999");
+    await expect(group).toBeHidden();
+    await field.fill(amount);
+    await expect(group.getByRole("radio", { name: "Mastercard ending 4444" })).toBeChecked();
+    const saved = buyer.getByRole("button", { name: "Pay with Mastercard ending 4444" });
+    const panel = buyer.getByRole("group").filter({ has: group });
+    await expect.soft(panel.getByRole("button")).toHaveText(["Pay with Mastercard ending 4444"]);
+    const checkout = (await buyer.getByRole("button", { name: /^Pay \$/ }).boundingBox())!;
+    const onCheckoutRow = ({ y, height }: { y: number; height: number }) =>
+      y < checkout.y + checkout.height && y + height > checkout.y;
+    if (onCheckoutRow((await group.boundingBox())!))
+      expect(onCheckoutRow((await saved.boundingBox())!)).toBe(true);
+    await saved.click();
+  };
+  const { url } = await api(page, "GET", `/api/invoices/${one.sourceId}/share-link`);
+  await buyer.setViewportSize({ width: 1440, height: 900 });
+  await buyer.goto(url);
+  // On one row with the taller group, the header's own buttons keep their height.
+  const height = async (name: RegExp) =>
+    (await buyer.getByRole("button", { name }).boundingBox())!.height;
+  await expect(buyer.getByRole("radiogroup", { name: "Saved payment methods" })).toBeVisible();
+  expect(await height(/^Pay \$/)).toBe(await height(/^Pay with /));
+  await buyer.setViewportSize({ width: 320, height: 800 });
+  await chooseMastercard("80");
+  await expect(
+    buyer.getByText("Thank you! $80.00 was paid with Mastercard ending 4444."),
+  ).toBeVisible();
+  await buyer.setViewportSize({ width: 1440, height: 900 });
+  await buyer.goto("/portal");
+  await buyer.getByLabel(`Select invoice ${two.invoiceNumber}`).check();
+  await buyer.getByLabel(`Select invoice ${three.invoiceNumber}`).check();
+  await chooseMastercard("45");
+  await expect(buyer.getByRole("main")).toContainText(
+    "Thank you! $75.00 was paid with Mastercard ending 4444.",
+  );
+  const [first] = await intentsFor(page, one.sourceId);
+  const state = await mockState(page);
+  const mastercard = state.paymentMethods.find(
+    (pm) => pm.customer === first.customer && pm.card?.last4 === "4444",
+  );
+  expect(mastercard).toBeDefined();
+  expect(
+    state.paymentIntents
+      .filter((pi) => pi.payment_method === mastercard!.id)
+      .map((pi) => pi.amount),
+  ).toEqual([8000, 7500]);
+  expect((await api(page, "GET", `/api/clients/${client.sourceId}/saved-card`)).data.last4).toBe(
+    "4242",
+  );
+  await portal.context.close();
+});
+
 test("a saved-card charge left processing: Check with Stripe waits, then records it once it clears", async ({
   page,
   browser,
@@ -268,6 +343,8 @@ for (const source of ["portal", "invoice", "installment"]) {
       return route.fulfill({ json: { url: "#checkout-held" } });
     });
     const saved = buyer.getByRole("button", { name: "Pay with Visa ending 4242" });
+    await expect(saved).toBeVisible();
+    await expect(buyer.getByRole("radiogroup", { name: "Saved payment methods" })).toHaveCount(0);
     const ordinary = buyer.getByRole("button", { name: "Pay $80.00", exact: true });
     await saved.evaluate(
       (button, other) => {

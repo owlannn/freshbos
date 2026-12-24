@@ -33,7 +33,7 @@ export type ModuleKey =
  *   other business is that business's to manage).
  * - canCreateBusiness: they may create a business from this one. Owners only, unless an owner gives
  *   it to someone.
- * - canManageBilling: reserved. Freshbos is self-hosted, with no subscription or plan to manage, so
+ * - canManageBilling: reserved. BosBooks is self-hosted, with no subscription or plan to manage, so
  *   it gates nothing and Team Members doesn't show it. It stays in the data so saved permissions and
  *   the roles API keep their shape.
  */
@@ -437,4 +437,44 @@ export function permissionOverrides(
       out.capabilities[k] = capabilities[k];
   }
   return Object.keys(out.modules).length || Object.keys(out.capabilities).length ? out : null;
+}
+
+/**
+ * On a member the FreshBooks import added who hasn't been sent an invite yet. They have no way in
+ * (no invite link, password reset or sign-in) until someone who may invite them sends an invite
+ * from Team Members.
+ */
+export const NOT_INVITED_KEY = "importedUninvited";
+
+/**
+ * The role and permissions a member gets from someone who may grant at most `limits` (their own
+ * level, modules and permissions): the highest role at or below their level, with every module or
+ * permission they lack turned off. Never Owner.
+ */
+export function roleWithin(
+  requested: RoleName,
+  limits: {
+    level: number;
+    modules: Record<ModuleKey, boolean>;
+    capabilities: Record<CapabilityKey, boolean>;
+  } | null,
+): { role: RoleName; customPermissions: PermissionOverrides | null } {
+  let role: RoleName = requested === "owner" ? "admin" : requested;
+  if (!limits) return { role, customPermissions: null };
+  if (ROLE_DEFINITIONS[role].level > limits.level)
+    role =
+      ROLE_NAMES.filter((r) => r !== "owner" && ROLE_DEFINITIONS[r].level <= limits.level).sort(
+        (a, b) => ROLE_DEFINITIONS[b].level - ROLE_DEFINITIONS[a].level,
+      )[0] ?? "contractor";
+  const base = ROLE_DEFINITIONS[role];
+  const modules: Partial<Record<ModuleKey, boolean>> = {};
+  const capabilities: Partial<Record<CapabilityKey, boolean>> = {};
+  for (const k of ALL_MODULE_KEYS) if (base.modules[k] && !limits.modules[k]) modules[k] = false;
+  for (const k of ALL_CAPABILITY_KEYS)
+    if (base.capabilities[k] && !limits.capabilities[k]) capabilities[k] = false;
+  const customPermissions =
+    Object.keys(modules).length || Object.keys(capabilities).length
+      ? { modules, capabilities }
+      : null;
+  return { role, customPermissions };
 }

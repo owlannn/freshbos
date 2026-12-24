@@ -90,7 +90,7 @@ describe("recurring invoices from FreshBooks", () => {
     });
   });
 
-  it("import running templates paused, and a re-import keeps what the owner set in Freshbos", () => {
+  it("import running templates paused, and a re-import keeps what the owner set in BosBooks", () => {
     sqlite = new Database(":memory:");
     migrateDatabase(sqlite);
     const ctx = makeContext(sqlite);
@@ -112,7 +112,7 @@ describe("recurring invoices from FreshBooks", () => {
         .get() as { status: string; next_date: string | null };
     expect(row()).toEqual({ status: "paused", next_date: "2027-02-01" });
 
-    // The owner stops it in FreshBooks (no next date there any more) and runs it in Freshbos.
+    // The owner stops it in FreshBooks (no next date there any more) and runs it in BosBooks.
     sqlite
       .prepare(
         "UPDATE recurring_profiles SET status = 'Active', next_date = '2027-03-01' WHERE source_id = '50'",

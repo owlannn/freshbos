@@ -8,7 +8,14 @@ import { execSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite-plus";
+import { devServerDeniedFiles } from "./src/dev-server-files";
 import { routeConfig } from "./src/routes/route-config";
+
+// BOSBOOKS_* settings were FRESHBOS_* before the rename to BosBooks: the old names still work.
+for (const [key, value] of Object.entries(process.env)) {
+  const name = key.startsWith("FRESHBOS_") ? `BOSBOOKS_${key.slice(9)}` : null;
+  if (name && process.env[name] === undefined) process.env[name] = value;
+}
 
 /**
  * One config for everything: `vp dev` runs the real Worker (API + Durable Object) in workerd
@@ -70,7 +77,7 @@ function sentrySourceMaps(command: string, mode: string) {
       org,
       project,
       // The same release the SDKs report (src/shared/error-tracking.ts), set at runtime.
-      release: { name: `freshbos@${APP_VERSION}+${buildCommit()}`, inject: false },
+      release: { name: `bosbooks@${APP_VERSION}+${buildCommit()}`, inject: false },
       telemetry: false,
       // A failed upload never fails the build.
       errorHandler: (err) => console.warn(`[sentry] Source map upload failed: ${err.message}`),
@@ -86,7 +93,7 @@ function sentrySourceMaps(command: string, mode: string) {
  */
 function omitClientPagesFromSsr() {
   return {
-    name: "freshbos-omit-client-pages-from-ssr",
+    name: "bosbooks-omit-client-pages-from-ssr",
     enforce: "pre" as const,
     transform(this: { environment?: { name?: string } }, code: string, id: string) {
       if (this.environment?.name !== "ssr") return null;
@@ -105,12 +112,12 @@ export default defineConfig(({ mode, command }) => ({
   define: {
     // The dev server without remote bindings has an AI binding whose every call fails: Settings → AI
     // says so up front (src/server/ai/decider.ts workersAiProblem).
-    __FRESHBOS_LOCAL_WORKERS_AI__: JSON.stringify(
-      command === "serve" && mode !== "test" && process.env.FRESHBOS_REMOTE_BINDINGS !== "1",
+    __BOSBOOKS_LOCAL_WORKERS_AI__: JSON.stringify(
+      command === "serve" && mode !== "test" && process.env.BOSBOOKS_REMOTE_BINDINGS !== "1",
     ),
-    __FRESHBOS_VERSION__: JSON.stringify(APP_VERSION),
-    __FRESHBOS_COMMIT__: JSON.stringify(buildCommit()),
-    __FRESHBOS_REPOSITORY__: JSON.stringify(buildRepository()),
+    __BOSBOOKS_VERSION__: JSON.stringify(APP_VERSION),
+    __BOSBOOKS_COMMIT__: JSON.stringify(buildCommit()),
+    __BOSBOOKS_REPOSITORY__: JSON.stringify(buildRepository()),
   },
   // Agent worktrees (.claude/worktrees) hold whole copies of the repo: watching them makes the dev
   // server reload whenever an agent edits its copy.
@@ -118,6 +125,9 @@ export default defineConfig(({ mode, command }) => ({
   // contains .claude/worktrees/...) must still watch its own files.
   server: {
     watch: { ignored: [`${fileURLToPath(new URL("./.claude", import.meta.url))}/**`] },
+    // The tunnel below makes the dev server public: keep the CLI's database, FreshBooks token and
+    // backups out of what Vite serves (src/dev-server-files.ts).
+    fs: { deny: devServerDeniedFiles(fileURLToPath(new URL(".", import.meta.url))) },
     // Let an https tunnel reach the dev server (docs/importing-from-freshbooks.md, PayPal webhooks):
     // Vite answers other Host headers with 403. Quick tunnels use *.trycloudflare.com; a named tunnel
     // or another host can be added with __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS.
@@ -225,23 +235,23 @@ export default defineConfig(({ mode, command }) => ({
           cloudflare({
             viteEnvironment: { name: "ssr" },
             // Workers AI has no local simulator: with remote bindings on, `cf dev` needs a Cloudflare
-            // login. Off by default so dev and CI work without one; set FRESHBOS_REMOTE_BINDINGS=1 (and
+            // login. Off by default so dev and CI work without one; set BOSBOOKS_REMOTE_BINDINGS=1 (and
             // run `pnpm exec cf auth login`) to try AI categorization against real Workers AI locally.
-            remoteBindings: process.env.FRESHBOS_REMOTE_BINDINGS === "1",
+            remoteBindings: process.env.BOSBOOKS_REMOTE_BINDINGS === "1",
             // Several dev servers at once (tests, worktrees) would fight over the default debugger port
-            // 9229: FRESHBOS_INSPECTOR_PORT=<port> moves it, FRESHBOS_INSPECTOR_PORT=off turns it off.
-            ...(process.env.FRESHBOS_INSPECTOR_PORT
+            // 9229: BOSBOOKS_INSPECTOR_PORT=<port> moves it, BOSBOOKS_INSPECTOR_PORT=off turns it off.
+            ...(process.env.BOSBOOKS_INSPECTOR_PORT
               ? {
                   inspectorPort:
-                    process.env.FRESHBOS_INSPECTOR_PORT === "off"
+                    process.env.BOSBOOKS_INSPECTOR_PORT === "off"
                       ? (false as const)
-                      : Number(process.env.FRESHBOS_INSPECTOR_PORT),
+                      : Number(process.env.BOSBOOKS_INSPECTOR_PORT),
                 }
               : {}),
-            // Local Durable Object/R2 data lives in .cloudflare/state. Set FRESHBOS_PERSIST_DIR to use a
+            // Local Durable Object/R2 data lives in .cloudflare/state. Set BOSBOOKS_PERSIST_DIR to use a
             // throwaway directory instead (the smoke test does).
-            ...(process.env.FRESHBOS_PERSIST_DIR
-              ? { persistState: { path: process.env.FRESHBOS_PERSIST_DIR } }
+            ...(process.env.BOSBOOKS_PERSIST_DIR
+              ? { persistState: { path: process.env.BOSBOOKS_PERSIST_DIR } }
               : {}),
           }),
           tanstackStart({
@@ -281,7 +291,7 @@ export default defineConfig(({ mode, command }) => ({
   test: {
     // Unit tests only. They must not need a running server, network access or
     // an existing database: use in-memory SQLite and neutral fixtures.
-    include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
+    include: ["src/**/*.test.ts", "src/**/*.test.tsx", "website/**/*.test.ts"],
     exclude: ["node_modules", "dist", "data", ".cloudflare", ".wrangler"],
     environment: "node",
     // Durable Object SQLite's 100-parameter limit, enforced on better-sqlite3 (src/test-setup.ts).

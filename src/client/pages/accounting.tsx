@@ -11,6 +11,7 @@ import {
   useUpdateResource,
 } from "../lib/api";
 import type { GenericRow } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { ListTable as DataTable, OnboardingBanner, StackedCell } from "../components/kit";
 import type { ListColumn } from "../components/kit";
 import { Loading, useMenuDismiss } from "../components/ui";
@@ -236,7 +237,7 @@ const ACCOUNTING_REPORTS: ReportCardItem[] = [
 // 1. ACCOUNTING HUB PAGE
 // ============================================================================
 
-const STARRED_REPORTS_KEY = "freshbos:starred-accounting-reports";
+const STARRED_REPORTS_KEY = "bosbooks:starred-accounting-reports";
 const LEGACY_STARRED_REPORTS_KEY = "fb:starred-accounting-reports";
 
 export function AccountingPage() {
@@ -640,7 +641,7 @@ export function AccountingPage() {
         <h2 style={{ margin: "0 0 14px", fontSize: 20, fontWeight: 700, color: "var(--ui-navy)" }}>
           Accounting Reports
         </h2>
-        <div className="grid cols-2">
+        <div className="grid cols-2 cols-fill">
           {ACCOUNTING_REPORTS.map((rep) => {
             const isStarred = starredReports.has(rep.id);
             return (
@@ -955,6 +956,9 @@ export function JournalEntriesPage() {
   const entryDate = entryDateSel || today;
   const entryCurrency = entryCurrencySel || profile.currency;
 
+  /** The entry's fields as it was opened: only what changed is saved over it. */
+  const [openedEntry, setOpenedEntry] = useState<Record<string, unknown> | null>(null);
+
   const openNewEntry = () => {
     setEditingEntryId(null);
     setEntryName("");
@@ -994,6 +998,13 @@ export function JournalEntriesPage() {
     }));
     while (draft.length < 2) draft.push(emptyLine());
     setDraftLines(draft);
+    setOpenedEntry({
+      name: String(entry.name ?? entry.title ?? "").trim(),
+      userEnteredDate: String(entry.userEnteredDate ?? ""),
+      currencyCode: String(entry.currencyCode ?? ""),
+      description: String(entry.description ?? ""),
+      draft,
+    });
     setShowNewModal(true);
   };
 
@@ -1124,9 +1135,16 @@ export function JournalEntriesPage() {
     };
     try {
       // Editing saves the entry in place: it keeps its number (as in FreshBooks).
-      if (editingEntryId)
-        await updateManualEntry.mutateAsync({ sourceId: editingEntryId, body: entry });
-      else await createManualEntry.mutateAsync(entry);
+      if (editingEntryId) {
+        const { draft, ...opened } = openedEntry ?? {};
+        const { lines: _, ...header } = entry;
+        const changes = changedFields(opened, header);
+        const sendLines = JSON.stringify(draft) !== JSON.stringify(draftLines);
+        await updateManualEntry.mutateAsync({
+          sourceId: editingEntryId,
+          body: { ...changes, ...(sendLines ? { lines } : {}) },
+        });
+      } else await createManualEntry.mutateAsync(entry);
     } catch (err) {
       toast(apiErrorMessage(err, "Could not save the journal entry"), "error");
       return;
@@ -1418,6 +1436,7 @@ export function JournalEntriesPage() {
             </div>
 
             <div
+              className="phone-stack"
               style={{
                 display: "grid",
                 gridTemplateColumns: "1.6fr 1fr 1fr",
@@ -1467,107 +1486,115 @@ export function JournalEntriesPage() {
               />
             </div>
 
-            <table className="tbl" style={{ marginBottom: 12 }}>
-              <thead>
-                <tr>
-                  <th style={{ width: "34%" }}>Account / Sub-Account</th>
-                  <th style={{ width: "24%" }}>Line Description</th>
-                  <th className="num" style={{ width: "18%", minWidth: 120 }}>
-                    Debit ({entryCurrency})
-                  </th>
-                  <th className="num" style={{ width: "18%", minWidth: 120 }}>
-                    Credit ({entryCurrency})
-                  </th>
-                  <th style={{ width: 40 }} />
-                </tr>
-              </thead>
-              <tbody>
-                {draftLines.map((line, idx) => (
-                  <tr key={idx} style={{ cursor: "default" }}>
-                    <td>
-                      <select
-                        aria-label={`Line ${idx + 1} account`}
-                        className="select"
-                        style={{ width: "100%" }}
-                        value={line.accountKey}
-                        onChange={(e) =>
-                          setDraftLines((prev) =>
-                            prev.map((l, i) =>
-                              i === idx ? { ...l, accountKey: e.target.value } : l,
-                            ),
-                          )
-                        }
-                      >
-                        <option value="">Choose an account…</option>
-                        {accountOptions.map((o) => (
-                          <option key={o.value} value={o.value}>
-                            {o.label}
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                    <td>
-                      <input
-                        className="input"
-                        style={{ width: "100%" }}
-                        aria-label={`Line ${idx + 1} description`}
-                        placeholder="Line memo…"
-                        value={line.description}
-                        onChange={(e) =>
-                          setDraftLines((prev) =>
-                            prev.map((l, i) =>
-                              i === idx ? { ...l, description: e.target.value } : l,
-                            ),
-                          )
-                        }
-                      />
-                    </td>
-                    <td className="num">
-                      <DecimalInput
-                        currency={entryCurrency}
-                        className="input"
-                        aria-label={`Line ${idx + 1} debit`}
-                        style={{ width: "100%", textAlign: "right" }}
-                        placeholder="0.00"
-                        value={line.debit}
-                        onValueChange={(_, text) =>
-                          setDraftLines((prev) =>
-                            prev.map((l, i) => (i === idx ? { ...l, debit: text, credit: "" } : l)),
-                          )
-                        }
-                      />
-                    </td>
-                    <td className="num">
-                      <DecimalInput
-                        currency={entryCurrency}
-                        className="input"
-                        aria-label={`Line ${idx + 1} credit`}
-                        style={{ width: "100%", textAlign: "right" }}
-                        placeholder="0.00"
-                        value={line.credit}
-                        onValueChange={(_, text) =>
-                          setDraftLines((prev) =>
-                            prev.map((l, i) => (i === idx ? { ...l, credit: text, debit: "" } : l)),
-                          )
-                        }
-                      />
-                    </td>
-                    <td>
-                      {draftLines.length > 2 && (
-                        <button
-                          type="button"
-                          className="btn ghost sm"
-                          aria-label={`Remove line ${idx + 1}`}
-                          onClick={() => setDraftLines((prev) => prev.filter((_, i) => i !== idx))}
-                        >
-                          <Trash2 size={14} />
-                        </button>
-                      )}
-                    </td>
+            <div className="table-wrap" style={{ marginBottom: 12 }}>
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th style={{ width: "34%", minWidth: 190 }}>Account / Sub-Account</th>
+                    <th style={{ width: "24%", minWidth: 150 }}>Line Description</th>
+                    <th className="num" style={{ width: "18%", minWidth: 120 }}>
+                      Debit ({entryCurrency})
+                    </th>
+                    <th className="num" style={{ width: "18%", minWidth: 120 }}>
+                      Credit ({entryCurrency})
+                    </th>
+                    <th style={{ width: 40 }} />
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {draftLines.map((line, idx) => (
+                    <tr key={idx} style={{ cursor: "default" }}>
+                      <td>
+                        <select
+                          aria-label={`Line ${idx + 1} account`}
+                          className="select"
+                          style={{ width: "100%" }}
+                          value={line.accountKey}
+                          onChange={(e) =>
+                            setDraftLines((prev) =>
+                              prev.map((l, i) =>
+                                i === idx ? { ...l, accountKey: e.target.value } : l,
+                              ),
+                            )
+                          }
+                        >
+                          <option value="">Choose an account…</option>
+                          {accountOptions.map((o) => (
+                            <option key={o.value} value={o.value}>
+                              {o.label}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td>
+                        <input
+                          className="input"
+                          style={{ width: "100%" }}
+                          aria-label={`Line ${idx + 1} description`}
+                          placeholder="Line memo…"
+                          value={line.description}
+                          onChange={(e) =>
+                            setDraftLines((prev) =>
+                              prev.map((l, i) =>
+                                i === idx ? { ...l, description: e.target.value } : l,
+                              ),
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="num">
+                        <DecimalInput
+                          currency={entryCurrency}
+                          className="input"
+                          aria-label={`Line ${idx + 1} debit`}
+                          style={{ width: "100%", textAlign: "right" }}
+                          placeholder="0.00"
+                          value={line.debit}
+                          onValueChange={(_, text) =>
+                            setDraftLines((prev) =>
+                              prev.map((l, i) =>
+                                i === idx ? { ...l, debit: text, credit: "" } : l,
+                              ),
+                            )
+                          }
+                        />
+                      </td>
+                      <td className="num">
+                        <DecimalInput
+                          currency={entryCurrency}
+                          className="input"
+                          aria-label={`Line ${idx + 1} credit`}
+                          style={{ width: "100%", textAlign: "right" }}
+                          placeholder="0.00"
+                          value={line.credit}
+                          onValueChange={(_, text) =>
+                            setDraftLines((prev) =>
+                              prev.map((l, i) =>
+                                i === idx ? { ...l, credit: text, debit: "" } : l,
+                              ),
+                            )
+                          }
+                        />
+                      </td>
+                      <td>
+                        {draftLines.length > 2 && (
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            aria-label={`Remove line ${idx + 1}`}
+                            onClick={() =>
+                              setDraftLines((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
 
             <button
               type="button"

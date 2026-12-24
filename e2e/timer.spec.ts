@@ -1,3 +1,4 @@
+import type { Request } from "@playwright/test";
 import {
   OWNER_STATE,
   api,
@@ -16,10 +17,28 @@ import type { Login } from "./business-helpers";
 let timerOwner: Login;
 let timerState: Awaited<ReturnType<Login["context"]["storageState"]>>;
 
+// Timer saves on their way to the server. A test that closes a tab itself waits for them first: the
+// browser never reports the end of a closed tab's save.
+const saves = new Set<Request>();
+const savesDone = () => expect.poll(() => saves.size).toBe(0);
+
 const test = baseTest.extend({
   context: async ({ browser }, provide) => {
     const ctx = await browser.newContext({ storageState: timerState });
+    // The tests share one login, so its timer has to be gone before the next test, and a save landing
+    // after the DELETE brings it back. So: no new saves (a closing page sends the one it was holding),
+    // let those on their way finish, close the pages, then delete.
+    saves.clear();
+    ctx.on("request", (r) => {
+      if (r.method() === "PUT" && r.url().endsWith("/api/timer")) saves.add(r);
+    });
+    ctx.on("requestfinished", (r) => saves.delete(r));
+    ctx.on("requestfailed", (r) => saves.delete(r));
     await provide(ctx);
+    await ctx.setOffline(true);
+    await savesDone();
+    for (const page of ctx.pages()) await page.close();
+    await api(ctx.request, "DELETE", "/api/timer");
     await ctx.close();
   },
   page: async ({ context }, provide) => {
@@ -42,10 +61,6 @@ test.beforeAll(async ({ browser }) => {
   timerState = await timerOwner.context.storageState();
   await timerOwner.context.close();
   await bootstrapCtx.close();
-});
-
-test.afterEach(async ({ page }) => {
-  await api(page, "DELETE", "/api/timer");
 });
 
 // ▶ on a logged entry while the timer still holds time that isn't logged: the timer says so and asks
@@ -73,8 +88,8 @@ test("play on an entry while the timer holds time asks to log or discard it, the
     // The timer holds 15:30 from earlier (its saved state: one per business, and the first one's).
     await page.evaluate(() => {
       const held = JSON.stringify({ running: false, elapsedSec: 930, startedAtMs: null });
-      const keys = Object.keys(localStorage).filter((k) => k.startsWith("freshbos:timer:v2:"));
-      for (const key of ["freshbos:timer:v2", ...keys]) localStorage.setItem(key, held);
+      const keys = Object.keys(localStorage).filter((k) => k.startsWith("bosbooks:timer:v2:"));
+      for (const key of ["bosbooks:timer:v2", ...keys]) localStorage.setItem(key, held);
     });
     await page.reload();
     await play.click();
@@ -132,8 +147,8 @@ test("Pause keeps the busy-timer prompt open and Resume dismisses it", async ({ 
       elapsedSec: 930,
       startedAtMs: Date.now() - 2000,
     });
-    const keys = Object.keys(localStorage).filter((k) => k.startsWith("freshbos:timer:v2:"));
-    for (const key of ["freshbos:timer:v2", ...keys]) localStorage.setItem(key, held);
+    const keys = Object.keys(localStorage).filter((k) => k.startsWith("bosbooks:timer:v2:"));
+    for (const key of ["bosbooks:timer:v2", ...keys]) localStorage.setItem(key, held);
   });
   await page.reload();
   await play.click();
@@ -170,8 +185,8 @@ test("play loads held time from storage instead of wiping it with stale state", 
   await expect(play).toBeVisible();
   await page.evaluate(() => {
     const held = JSON.stringify({ running: false, elapsedSec: 930, startedAtMs: null });
-    const keys = Object.keys(localStorage).filter((k) => k.startsWith("freshbos:timer:v2:"));
-    for (const key of ["freshbos:timer:v2", ...keys]) localStorage.setItem(key, held);
+    const keys = Object.keys(localStorage).filter((k) => k.startsWith("bosbooks:timer:v2:"));
+    for (const key of ["bosbooks:timer:v2", ...keys]) localStorage.setItem(key, held);
   });
   await play.click();
   const ask = timer.getByRole("alert");
@@ -200,8 +215,8 @@ test("Log it first waits until a newly started timer has 1 second recorded", asy
   await expect(play).toBeVisible();
   await page.evaluate(() => {
     const held = JSON.stringify({ running: true, elapsedSec: 0, startedAtMs: Date.now() });
-    const keys = Object.keys(localStorage).filter((k) => k.startsWith("freshbos:timer:v2:"));
-    for (const key of ["freshbos:timer:v2", ...keys]) localStorage.setItem(key, held);
+    const keys = Object.keys(localStorage).filter((k) => k.startsWith("bosbooks:timer:v2:"));
+    for (const key of ["bosbooks:timer:v2", ...keys]) localStorage.setItem(key, held);
   });
   await play.click();
   const ask = timer.getByRole("alert");
@@ -237,8 +252,8 @@ test("busy-timer prompt takes focus on open and returns it to play when it close
   await expect(play).toBeVisible();
   await page.evaluate(() => {
     const held = JSON.stringify({ running: false, elapsedSec: 930, startedAtMs: null });
-    const keys = Object.keys(localStorage).filter((k) => k.startsWith("freshbos:timer:v2:"));
-    for (const key of ["freshbos:timer:v2", ...keys]) localStorage.setItem(key, held);
+    const keys = Object.keys(localStorage).filter((k) => k.startsWith("bosbooks:timer:v2:"));
+    for (const key of ["bosbooks:timer:v2", ...keys]) localStorage.setItem(key, held);
   });
   await page.reload();
   await play.focus();
@@ -300,8 +315,8 @@ test("held time with a client, same-entry resume, and cross-tab logging work tog
         clientSourceId: clientId,
         billable: true,
       });
-      const keys = Object.keys(localStorage).filter((k) => k.startsWith("freshbos:timer:v2:"));
-      for (const key of ["freshbos:timer:v2", ...keys]) localStorage.setItem(key, held);
+      const keys = Object.keys(localStorage).filter((k) => k.startsWith("bosbooks:timer:v2:"));
+      for (const key of ["bosbooks:timer:v2", ...keys]) localStorage.setItem(key, held);
     },
     { clientId: client.sourceId },
   );
@@ -318,11 +333,13 @@ test("held time with a client, same-entry resume, and cross-tab logging work tog
   const created = (await (await logged).json()).data;
   expect(created.duration).toBe(960);
   expect(created.clientSourceId).toBe(client.sourceId);
-  await popout.close();
 
-  // First tab starts the entry whose play was pressed.
+  // First tab starts the entry whose play was pressed. Only then close the pop-out: closed at once,
+  // it may not have cleared the shared timer yet.
   await expect(timer.getByRole("button", { name: "Pause" })).toBeVisible();
   await expect(timer.getByLabel("Note")).toHaveValue(note);
+  await savesDone();
+  await popout.close();
 
   // Pressing play again on the entry already being resumed carries on without asking. Minimize the
   // timer first, as a person would: the open panel can sit over the row.
@@ -365,6 +382,7 @@ test("logging a resumed entry saves the client, project, service and Billable se
       .getByRole("button", { name: "Start or resume a timer for this entry" })
       .click();
     await expect(timer).toContainText("Resuming the entry on");
+    await expect(timer.getByLabel("Note")).toHaveValue(note);
     await expect(timer).toContainText(/01:\d\d:0[1-9]/);
   };
   const log = async () => {
@@ -461,6 +479,7 @@ test("a resumed entry keeps its retainer setting, and the timer can change it", 
       .filter({ hasText: note })
       .getByRole("button", { name: "Start or resume a timer for this entry" })
       .click();
+    await expect(timer.getByLabel("Note")).toHaveValue(note);
     await expect(timer).toContainText(/01:\d\d:0[1-9]/);
     await expect(apply).not.toBeChecked();
     if (on) await apply.check();
@@ -493,6 +512,7 @@ test("logging a resumed entry that was billed meanwhile says why it can't change
     .getByRole("button", { name: "Start or resume a timer for this entry" })
     .click();
   const timer = page.getByRole("complementary", { name: "Time Tracking Timer" });
+  await expect(timer.getByLabel("Note")).toHaveValue(note);
   await expect(timer).toContainText(/01:00:0[1-9]/);
   await api(page, "PUT", `/api/resources/timeEntries/${entry.sourceId}`, { billed: true });
   await timer.getByLabel("Billable").uncheck();
@@ -525,6 +545,7 @@ test("a resumed entry deleted meanwhile: the timer says so and logs its time as 
     .getByRole("button", { name: "Start or resume a timer for this entry" })
     .click();
   const timer = page.getByRole("complementary", { name: "Time Tracking Timer" });
+  await expect(timer.getByLabel("Note")).toHaveValue(note);
   await expect(timer).toContainText(/01:00:0[1-9]/);
   await api(page, "DELETE", `/api/resources/timeEntries/${entry.sourceId}`);
 
@@ -583,6 +604,8 @@ test("the timer says which day it logged to when the calendar shows another day"
     page.getByText(`Logged 00:01:00 on ${dayLabel(today())}`, { exact: true }),
   ).toBeVisible();
 
+  // Minimize the timer, as a person would: the open panel can sit over the entry's row.
+  await timer.getByTitle("Minimize").click();
   for (let i = 0; i < 4; i++) await page.getByRole("button", { name: "Previous period" }).click();
   await page
     .getByRole("row")
@@ -610,6 +633,314 @@ test("an entry logged in one tab shows in another open tab", async ({ page, cont
   await other.getByRole("button", { name: "Log Time" }).click();
   await expect(other.getByText(/^Logged /)).toBeVisible();
   await expect(page.getByRole("row").filter({ hasText: note })).toBeVisible();
+});
+
+// Logging in one tab clears the timer on the server while another tab already starts the next one.
+// When that clear arrived last, it took the new timer with it, which vanished at the next sync.
+test("a timer started as another tab logs its time isn't cleared with it", async ({
+  page,
+  context,
+}) => {
+  const note = uniq("Next up");
+  await create(page, "timeEntries", {
+    duration: 3600,
+    isLogged: true,
+    note,
+    startedAt: `${today()}T12:00:00`,
+  });
+  const timer = page.getByRole("complementary", { name: "Time Tracking Timer" });
+  await page.goto("/time-tracking");
+  await page.evaluate(() => {
+    const held = JSON.stringify({ running: false, elapsedSec: 930, startedAtMs: null });
+    const keys = Object.keys(localStorage).filter((k) => k.startsWith("bosbooks:timer:v2:"));
+    for (const key of ["bosbooks:timer:v2", ...keys]) localStorage.setItem(key, held);
+  });
+  await page.reload();
+  await page
+    .getByRole("row")
+    .filter({ hasText: note })
+    .getByRole("button", { name: "Start or resume a timer for this entry" })
+    .click();
+  await expect(timer.getByRole("alert")).toContainText("00:15:30");
+
+  const other = await context.newPage();
+  await other.route("**/api/timer", async (route) => {
+    if (route.request().method() === "DELETE") await new Promise((r) => setTimeout(r, 1500));
+    await route.continue();
+  });
+  await other.goto("/timer");
+  const onTimer = (r: Request, method: string) =>
+    r.method() === method && r.url().endsWith("/api/timer");
+  const cleared = other.waitForResponse((r) => onTimer(r.request(), "DELETE"));
+  const started = page.waitForResponse(
+    (r) => onTimer(r.request(), "PUT") && r.request().postDataJSON().note === note,
+  );
+  await other.getByRole("button", { name: "Log Time" }).click();
+  await Promise.all([cleared, started]);
+  await other.close();
+
+  const synced = page.waitForResponse((r) => onTimer(r.request(), "GET"));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  expect((await (await synced).json()).data?.note).toBe(note);
+  await expect(timer.getByRole("button", { name: "Pause" })).toBeVisible();
+  await expect(timer.getByLabel("Note")).toHaveValue(note);
+});
+
+test("refocusing during a slow reset doesn't bring the old timer back", async ({
+  page,
+  context,
+}) => {
+  await page.goto("/timer");
+  const saved = page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().endsWith("/api/timer"),
+  );
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await saved;
+  const other = await context.newPage();
+  await other.goto("/timer");
+  await expect(other.getByRole("button", { name: "Pause" })).toBeVisible();
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  await page.route("**/api/timer", async (route) => {
+    if (route.request().method() === "DELETE") await held;
+    await route.continue();
+  });
+  const cleared = page.waitForResponse(
+    (r) => r.request().method() === "DELETE" && r.url().endsWith("/api/timer"),
+  );
+  await page.getByTitle("Reset Timer").click();
+  const start = other.getByRole("button", { name: "Start", exact: true });
+  try {
+    await expect(start).toBeVisible();
+    const pulled = other.waitForResponse(
+      (r) => r.request().method() === "GET" && r.url().endsWith("/api/timer"),
+    );
+    await other.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await (await pulled).finished();
+    await other.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => setTimeout(done, 50))),
+    );
+  } finally {
+    release();
+  }
+  await cleared;
+  await expect(start).toBeVisible({ timeout: 2000 });
+});
+
+test("leaving the pop-out after resetting doesn't let an earlier save bring the timer back", async ({
+  page,
+  context,
+}) => {
+  await page.goto("/timer");
+  const other = await context.newPage();
+  await other.goto("/timer");
+  await expect(other.getByRole("button", { name: "Start", exact: true })).toBeVisible();
+
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  await page.route("**/api/timer", async (route) => {
+    if (route.request().method() === "PUT") await held;
+    await route.continue();
+  });
+  const saving = page.waitForRequest((r) => r.method() === "PUT" && r.url().endsWith("/api/timer"));
+  const saved = page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().endsWith("/api/timer"),
+  );
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await saving;
+  try {
+    await other.getByTitle("Reset Timer").click();
+    await expect(page.getByRole("button", { name: "Start", exact: true })).toBeVisible();
+    await other.goto("about:blank");
+  } finally {
+    release();
+  }
+  await saved;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect
+    .poll(async () => (await api(page, "GET", "/api/timer")).data, { timeout: 3000 })
+    .toBeNull();
+});
+
+test("the timer still saves when the browser refuses a lock", async ({ page }) => {
+  await page.goto("/timer");
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "locks", {
+      value: { request: () => Promise.reject(new DOMException("Unavailable", "SecurityError")) },
+    });
+  });
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await expect
+    .poll(async () => (await api(page, "GET", "/api/timer")).data?.running, { timeout: 3000 })
+    .toBe(true);
+});
+
+test("a reset that couldn't reach the server is sent again", async ({ page }) => {
+  await page.goto("/timer");
+  const saved = page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().endsWith("/api/timer"),
+  );
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await saved;
+  let failed = false;
+  await page.route("**/api/timer", async (route) => {
+    if (route.request().method() !== "DELETE" || failed) return route.continue();
+    failed = true;
+    await route.abort();
+  });
+  const lost = page.waitForEvent("requestfailed", (r) => r.url().endsWith("/api/timer"));
+  await page.getByTitle("Reset Timer").click();
+  await lost;
+  await expect
+    .poll(
+      async () => {
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        return (await api(page, "GET", "/api/timer")).data;
+      },
+      { timeout: 5000 },
+    )
+    .toBeNull();
+  await expect(page.getByRole("button", { name: "Start", exact: true })).toBeVisible();
+});
+
+test("a reset sent again leaves a timer started on another device since", async ({ page }) => {
+  await page.goto("/timer");
+  const saved = page.waitForResponse(
+    (r) => r.request().method() === "PUT" && r.url().endsWith("/api/timer"),
+  );
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await saved;
+  await page.route("**/api/timer", (route) =>
+    route.request().method() === "DELETE" ? route.abort() : route.continue(),
+  );
+  const lost = page.waitForEvent("requestfailed", (r) => r.url().endsWith("/api/timer"));
+  await page.getByTitle("Reset Timer").click();
+  await lost;
+  // The other device starts its timer after this tab has asked the server, before it clears.
+  const note = uniq("Other device");
+  await page.route("**/api/timer?updatedAtMs=*", async (route) => {
+    await api(page, "PUT", "/api/timer", {
+      running: true,
+      elapsedSec: 0,
+      startedAtMs: Date.now(),
+      note,
+    });
+    await route.continue();
+  });
+  const again = page.waitForResponse((r) => r.url().includes("/api/timer?updatedAtMs="));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await again;
+  expect((await api(page, "GET", "/api/timer")).data?.note).toBe(note);
+});
+
+test("a stalled timer response doesn't block another tab's reset", async ({ page, context }) => {
+  await page.goto("/timer");
+  const other = await context.newPage();
+  await other.goto("/timer");
+  await expect(other.getByRole("button", { name: "Start", exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    const timeout = AbortSignal.timeout;
+    AbortSignal.timeout = (ms) => timeout(Math.min(ms, 1000));
+  });
+  let release!: () => void;
+  const held = new Promise<void>((done) => (release = done));
+  await page.route("**/api/timer", async (route) => {
+    if (route.request().method() !== "PUT") return route.continue();
+    const response = await route.fetch();
+    await held;
+    await route.fulfill({ response });
+  });
+  try {
+    await page.getByRole("button", { name: "Start", exact: true }).click();
+    await expect.poll(async () => (await api(page, "GET", "/api/timer")).data?.running).toBe(true);
+    await other.getByTitle("Reset Timer").click();
+    await expect
+      .poll(async () => (await api(page, "GET", "/api/timer")).data, { timeout: 4000 })
+      .toBeNull();
+  } finally {
+    release();
+  }
+});
+
+// Two tabs share one timer through localStorage (#1245): a tab that receives the timer from
+// another must never write that copy back. If it did, a slow tab could put an older note over the
+// one being typed, and letters would vanish.
+test("a second tab never writes back the timer it received from another tab", async ({
+  page,
+  context,
+}) => {
+  const note = uniq("Two tabs");
+  await page.goto("/timer");
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Pause" })).toBeVisible();
+
+  const other = await context.newPage();
+  // Record every timer write the second tab makes (before the app loads).
+  await other.addInitScript(() => {
+    const w = window as unknown as { __timerWrites: string[] };
+    w.__timerWrites = [];
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key: string, value: string) {
+      if (key.startsWith("bosbooks:timer:v2")) w.__timerWrites.push(value);
+      return setItem.call(this, key, value);
+    };
+  });
+  await other.goto("/timer");
+  await expect(other.getByRole("button", { name: "Pause" })).toBeVisible();
+
+  // Type in the first tab, a letter at a time, as a person does.
+  await page.getByLabel("Note").pressSequentially(note);
+  await expect(page.getByLabel("Note")).toHaveValue(note);
+  // The second tab shows it...
+  await expect(other.getByLabel("Note")).toHaveValue(note);
+  // ...and wrote none of the copies it received back to storage.
+  await other.evaluate(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 50))));
+  const echoed = await other.evaluate(
+    () => (window as unknown as { __timerWrites: string[] }).__timerWrites,
+  );
+  expect(echoed).toEqual([]);
+  await other.close();
+});
+
+test("an older copy of the timer from another tab doesn't undo newer typing", async ({ page }) => {
+  const note = uniq("Newer note");
+  await page.goto("/timer");
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  await page.getByLabel("Note").fill(note);
+  await expect(page.getByLabel("Note")).toHaveValue(note);
+
+  // Another tab's write of an older note lands late (a slow pop-out): its revision is older.
+  const kept = await page.evaluate(() => {
+    const key = Object.keys(localStorage).find((k) => k.startsWith("bosbooks:timer:v2"))!;
+    const current = localStorage.getItem(key)!;
+    const parsed = JSON.parse(current) as { note: string; rev: number };
+    const stale = JSON.stringify({ ...parsed, note: parsed.note.slice(0, 3), rev: 0, tabId: "z" });
+    localStorage.setItem(key, stale);
+    window.dispatchEvent(new StorageEvent("storage", { key, oldValue: current, newValue: stale }));
+    return { key };
+  });
+
+  // The tab keeps the newer note, and puts it back in storage for every other tab.
+  await expect(page.getByLabel("Note")).toHaveValue(note);
+  await expect
+    .poll(() =>
+      page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "{}").note, kept.key),
+    )
+    .toBe(note);
+
+  // A newer copy from another tab is still taken, as before (#275).
+  const newer = `${note} and more`;
+  await page.evaluate(
+    ({ key, newer }) => {
+      const current = localStorage.getItem(key)!;
+      const parsed = JSON.parse(current) as { rev: number };
+      const next = JSON.stringify({ ...parsed, note: newer, rev: parsed.rev + 1, tabId: "z" });
+      localStorage.setItem(key, next);
+      window.dispatchEvent(new StorageEvent("storage", { key, oldValue: current, newValue: next }));
+    },
+    { key: kept.key, newer },
+  );
+  await expect(page.getByLabel("Note")).toHaveValue(newer);
 });
 
 // Billable follows the client and project in the timer until set by hand; then it stays as set.

@@ -318,6 +318,7 @@ export const offsiteRestore = defineOp({
         ok: true as const,
         tables: result.tables,
         rows: result.rows,
+        ...(result.warning ? { warning: result.warning } : {}),
         queuedFiles: files.length,
         businessName: biz?.name ?? null,
       };

@@ -1,5 +1,5 @@
 // Currency choices for reporting/accounting forms: the currencies already in use first,
-// then every currency Freshbos offers (src/shared/currencies.ts), so any business currency can be used.
+// then every currency BosBooks offers (src/shared/currencies.ts), so any business currency can be used.
 import { CURRENCY_CODES } from "../../../shared/currencies";
 
 export function allCurrencyCodes(): string[] {

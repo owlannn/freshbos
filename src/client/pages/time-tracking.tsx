@@ -28,6 +28,7 @@ import {
   useUpdateResource,
 } from "../lib/api";
 import type { GenericRow, InvoiceRow, Raw } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { useClientNames } from "../lib/client-picker";
 import { ClientPicker } from "../components/client-picker";
 import { NoteField } from "../components/form-bits";
@@ -511,6 +512,8 @@ export function TimeTrackingPage() {
   const [newEnd, setNewEnd] = useState("");
   /** The start/end an edited entry opened with, so an untouched pair doesn't rewrite its duration. */
   const [editStartEnd, setEditStartEnd] = useState("");
+  /** The entry as the edit form opened with it: only what changed is saved over it. */
+  const [openedEntry, setOpenedEntry] = useState<GenericRow | null>(null);
   /** The date of the entry being edited (YYYY-MM-DD); the server keeps its time of day. */
   const [editDate, setEditDate] = useState("");
   const [newBillable, setNewBillable] = useState(Boolean(presetClientId));
@@ -865,6 +868,7 @@ export function TimeTrackingPage() {
     setView("Day");
     setShowInlineNew(false);
     setEditingEntryId(e.sourceId);
+    setOpenedEntry(e);
     setEditingInvoiceId(entryIsOnInvoice(e) ? entryInvoiceId(e) : null);
     setNewClientId(entryClientId(e));
     setNewProjectId(entryProjectId(e));
@@ -950,16 +954,16 @@ export function TimeTrackingPage() {
       : "";
 
   const handleSaveEditedEntry = async () => {
-    const entry = editingEntry;
-    if (!entry) return cancelEditEntry();
+    if (!editingEntry) return cancelEditEntry();
+    const entry = openedEntry ?? editingEntry;
     if (editingInvoiceId) {
       try {
         await updateEntry.mutateAsync({
           sourceId: entry.sourceId,
-          body: {
-            serviceSourceId: newServiceId || null,
-            note: newNote,
-          },
+          body: changedFields(
+            { serviceSourceId: entryServiceId(entry) || null, note: entryNote(entry) },
+            { serviceSourceId: newServiceId || null, note: newNote },
+          ),
         });
       } catch (err) {
         toast(
@@ -996,15 +1000,27 @@ export function TimeTrackingPage() {
       await updateEntry.mutateAsync({
         sourceId: entry.sourceId,
         body: {
-          clientSourceId: effectiveClient || null,
-          projectSourceId: newProjectId || null,
-          serviceSourceId: newServiceId || null,
-          note: newNote,
-          billable: newBillable,
+          ...changedFields(
+            {
+              clientSourceId: entryClientId(entry) || null,
+              projectSourceId: entryProjectId(entry) || null,
+              serviceSourceId: entryServiceId(entry) || null,
+              note: entryNote(entry),
+              billable: entryIsBillable(entry),
+            },
+            {
+              clientSourceId: effectiveClient || null,
+              projectSourceId: newProjectId || null,
+              serviceSourceId: newServiceId || null,
+              note: newNote,
+              billable: newBillable,
+            },
+          ),
           ...(timeLog.canPick && newMemberId && newMemberId !== entryIdentityId(entry)
             ? { identitySourceId: newMemberId }
             : {}),
           ...(newBillable &&
+          newApplyToRetainer !== entryAppliesToRetainer(entry) &&
           retainerFor(
             effectiveClient,
             newProjectId,
@@ -1038,203 +1054,186 @@ export function TimeTrackingPage() {
     onCancel: () => void;
     saving: boolean;
     style?: CSSProperties;
-  }) => (
-    <div
-      className="card pad"
-      style={{
-        margin: "6px 0 12px",
-        background: "var(--surface-subtle)",
-        display: "grid",
-        gridTemplateColumns: `repeat(${timeLog.canPick ? 4 : 3}, minmax(0, 1fr)) minmax(0, 1.4fr) ${editingEntryId ? "140px " : ""}${startEndMode ? "110px 110px" : "90px"} auto auto`,
-        gap: 10,
-        // Top-aligned, so the fields stay put as the note grows a line.
-        alignItems: "start",
-        ...opts.style,
-      }}
-    >
-      {editingInvoiceId ? (
-        <div
-          role="status"
-          style={{
-            gridColumn: "1 / -1",
-            fontSize: 13,
-            color: "var(--text-muted)",
-            background: "var(--surface-muted)",
-            border: "1px solid var(--border)",
-            borderRadius: 6,
-            padding: "8px 10px",
-          }}
-        >
-          This entry is billed on an invoice, so only its service and note can be edited. To change
-          the hours, date, client, project, team member, or billable status, remove the time from
-          its invoice, edit it, and add it back.
-        </div>
-      ) : null}
-      {timeLog.canPick ? (
-        <TeamMemberSelect
-          id="time-entry-member"
-          value={entryMemberId}
-          onChange={setNewMemberId}
-          members={timeLog.members}
-          currentUserId={currentUser.id}
-          fallbackName={memberDisplayName(userNames, currentUser, entryMemberId)}
-          disabled={billedLocked}
-        />
-      ) : null}
-      <div className="field">
-        <label htmlFor="time-entry-client">Client</label>
-        <ClientPicker
-          id="time-entry-client"
-          value={newClientId}
-          options={[{ value: "", label: internalLabel }]}
-          disabled={billedLocked}
-          onChange={(cid) => {
-            setNewClientId(cid);
-            // A project of another client no longer fits.
-            const keepProject = !(cid && newProjectId && projectClientId(newProjectId) !== cid);
-            if (!keepProject) setNewProjectId("");
-            if (!billableByHand)
-              setNewBillable(defaultBillable(cid, keepProject ? newProjectId : ""));
-          }}
-        />
-      </div>
-      <div className="field">
-        <label htmlFor="time-entry-project">Project</label>
-        <select
-          id="time-entry-project"
-          className="select"
-          value={newProjectId}
-          disabled={billedLocked}
-          onChange={(e) => {
-            setNewProjectId(e.target.value);
-            if (!billableByHand) setNewBillable(defaultBillable(newClientId, e.target.value));
-          }}
-        >
-          <option value="">No project</option>
-          {projectsForClient(projectsQuery.data ?? [], newClientId).map((p) => (
-            <option key={p.sourceId} value={p.sourceId}>
-              {p.title ?? p.sourceId}
-            </option>
-          ))}
-        </select>
-      </div>
-      <div className="field">
-        <label htmlFor="time-entry-service">Service</label>
-        <select
-          id="time-entry-service"
-          className="select"
-          value={newServiceId}
-          onChange={(e) => setNewServiceId(e.target.value)}
-        >
-          <option value="">{noServiceLabel(servicesQuery)}</option>
-          {servicesForProject(
-            servicesQuery.data ?? [],
-            projectById(newProjectId),
-            newServiceId,
-          ).map((s) => (
-            <option key={s.sourceId} value={s.sourceId}>
-              {s.title ?? s.sourceId}
-            </option>
-          ))}
-        </select>
-      </div>
-      <div className="field">
-        <label htmlFor="time-entry-note">Note</label>
-        <NoteField
-          id="time-entry-note"
-          placeholder="Add a note…"
-          value={newNote}
-          onChange={(e) => setNewNote(e.target.value)}
-        />
-      </div>
-      {editingEntryId ? (
-        <div className="field">
-          <label htmlFor="time-entry-date">Date</label>
-          <DatePicker
-            id="time-entry-date"
-            value={editDate}
-            disabled={billedLocked}
-            onChange={(v) => setEditDate(v)}
-          />
-        </div>
-      ) : null}
-      {startEndMode ? (
-        <>
-          <div className="field">
-            <label htmlFor="time-entry-start">Start</label>
-            <input
-              id="time-entry-start"
-              type="time"
-              className="input"
-              value={newStart}
-              disabled={billedLocked}
-              onChange={(e) => setNewStart(e.target.value)}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="time-entry-end">End</label>
-            <input
-              id="time-entry-end"
-              type="time"
-              className="input"
-              value={newEnd}
-              disabled={billedLocked}
-              onChange={(e) => setNewEnd(e.target.value)}
-            />
-          </div>
-        </>
-      ) : (
-        <div className="field">
-          <label htmlFor="time-entry-duration">Time (H:MM)</label>
-          <input
-            id="time-entry-duration"
-            className="input"
-            value={newDuration}
-            disabled={billedLocked}
-            onChange={(e) => setNewDuration(e.target.value)}
-            placeholder="H:MM"
-            title="1:30, 1.5 or 1h30m"
-          />
-        </div>
-      )}
-      {/* These have no label: 20px (a label and its gap) sets them level with the fields. */}
+  }) => {
+    // Where one row doesn't fit: who and what on top, the note and the time below (styles.css).
+    const top = timeLog.canPick ? 4 : 3;
+    const afterNote = (editingEntryId ? 1 : 0) + (startEndMode ? 2 : 1);
+    const columns = Math.max(top, afterNote + 1);
+    return (
       <div
+        className="card pad time-entry-fields"
         style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          columnGap: 10,
-          marginTop: 20,
+          margin: "6px 0 12px",
+          background: "var(--surface-subtle)",
+          display: "grid",
+          gridTemplateColumns: `repeat(${timeLog.canPick ? 4 : 3}, minmax(0, 1fr)) minmax(0, 1.4fr) ${editingEntryId ? "140px " : ""}${startEndMode ? "110px 110px" : "90px"} auto auto`,
+          gap: 10,
+          // Top-aligned, so the fields stay put as the note grows a line.
+          alignItems: "start",
+          ...opts.style,
         }}
       >
-        <label
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
-            height: 36,
-            fontSize: 13,
-          }}
-        >
-          <input
-            type="checkbox"
-            className="ui-checkbox"
-            checked={newBillable}
-            disabled={billedLocked}
-            onChange={(e) => {
-              setNewBillable(e.target.checked);
-              setBillableByHand(true);
+        {editingInvoiceId ? (
+          <div
+            role="status"
+            style={{
+              gridColumn: "1 / -1",
+              fontSize: 13,
+              color: "var(--text-muted)",
+              background: "var(--surface-muted)",
+              border: "1px solid var(--border)",
+              borderRadius: 6,
+              padding: "8px 10px",
             }}
-          />
-          Billable
-        </label>
-        {!billedLocked &&
-          newBillable &&
-          retainerFor(
-            newClientId || (newProjectId ? projectClientId(newProjectId) : ""),
-            newProjectId,
-            (editingEntryId && editDate) || selectedDate,
-          ) && (
+          >
+            This entry is billed on an invoice, so only its service and note can be edited. To
+            change the hours, date, client, project, team member, or billable status, remove the
+            time from its invoice, edit it, and add it back.
+          </div>
+        ) : null}
+        <div className="time-entry-boxes" style={{ "--columns": columns } as CSSProperties}>
+          {timeLog.canPick ? (
+            <TeamMemberSelect
+              id="time-entry-member"
+              value={entryMemberId}
+              onChange={setNewMemberId}
+              members={timeLog.members}
+              currentUserId={currentUser.id}
+              fallbackName={memberDisplayName(userNames, currentUser, entryMemberId)}
+              disabled={billedLocked}
+            />
+          ) : null}
+          <div className="field">
+            <label htmlFor="time-entry-client">Client</label>
+            <ClientPicker
+              id="time-entry-client"
+              value={newClientId}
+              options={[{ value: "", label: internalLabel }]}
+              disabled={billedLocked}
+              onChange={(cid) => {
+                setNewClientId(cid);
+                // A project of another client no longer fits.
+                const keepProject = !(cid && newProjectId && projectClientId(newProjectId) !== cid);
+                if (!keepProject) setNewProjectId("");
+                if (!billableByHand)
+                  setNewBillable(defaultBillable(cid, keepProject ? newProjectId : ""));
+              }}
+            />
+          </div>
+          <div className="field">
+            <label htmlFor="time-entry-project">Project</label>
+            <select
+              id="time-entry-project"
+              className="select"
+              value={newProjectId}
+              disabled={billedLocked}
+              onChange={(e) => {
+                setNewProjectId(e.target.value);
+                if (!billableByHand) setNewBillable(defaultBillable(newClientId, e.target.value));
+              }}
+            >
+              <option value="">No project</option>
+              {projectsForClient(projectsQuery.data ?? [], newClientId).map((p) => (
+                <option key={p.sourceId} value={p.sourceId}>
+                  {p.title ?? p.sourceId}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="field" style={{ "--span": columns - top + 1 } as CSSProperties}>
+            <label htmlFor="time-entry-service">Service</label>
+            <select
+              id="time-entry-service"
+              className="select"
+              value={newServiceId}
+              onChange={(e) => setNewServiceId(e.target.value)}
+            >
+              <option value="">{noServiceLabel(servicesQuery)}</option>
+              {servicesForProject(
+                servicesQuery.data ?? [],
+                projectById(newProjectId),
+                newServiceId,
+              ).map((s) => (
+                <option key={s.sourceId} value={s.sourceId}>
+                  {s.title ?? s.sourceId}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div
+            className="field time-entry-note"
+            style={{ "--span": columns - afterNote } as CSSProperties}
+          >
+            <label htmlFor="time-entry-note">Note</label>
+            <NoteField
+              id="time-entry-note"
+              placeholder="Add a note…"
+              value={newNote}
+              onChange={(e) => setNewNote(e.target.value)}
+            />
+          </div>
+          {editingEntryId ? (
+            <div className="field">
+              <label htmlFor="time-entry-date">Date</label>
+              <DatePicker
+                id="time-entry-date"
+                value={editDate}
+                disabled={billedLocked}
+                onChange={(v) => setEditDate(v)}
+              />
+            </div>
+          ) : null}
+          {startEndMode ? (
+            <>
+              <div className="field">
+                <label htmlFor="time-entry-start">Start</label>
+                <input
+                  id="time-entry-start"
+                  type="time"
+                  className="input"
+                  value={newStart}
+                  disabled={billedLocked}
+                  onChange={(e) => setNewStart(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="time-entry-end">End</label>
+                <input
+                  id="time-entry-end"
+                  type="time"
+                  className="input"
+                  value={newEnd}
+                  disabled={billedLocked}
+                  onChange={(e) => setNewEnd(e.target.value)}
+                />
+              </div>
+            </>
+          ) : (
+            <div className="field">
+              <label htmlFor="time-entry-duration">Time (H:MM)</label>
+              <input
+                id="time-entry-duration"
+                className="input"
+                value={newDuration}
+                disabled={billedLocked}
+                onChange={(e) => setNewDuration(e.target.value)}
+                placeholder="H:MM"
+                title="1:30, 1.5 or 1h30m"
+              />
+            </div>
+          )}
+        </div>
+        <div className="time-entry-actions">
+          {/* These have no label: 20px (a label and its gap) sets them level with the fields. */}
+          <div
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              columnGap: 10,
+              marginTop: 20,
+            }}
+          >
             <label
               style={{
                 display: "inline-flex",
@@ -1243,39 +1242,69 @@ export function TimeTrackingPage() {
                 height: 36,
                 fontSize: 13,
               }}
-              title="Draws down the client's retainer hours instead of billing this time hourly"
             >
               <input
                 type="checkbox"
                 className="ui-checkbox"
-                checked={newApplyToRetainer}
-                onChange={(e) => setNewApplyToRetainer(e.target.checked)}
+                checked={newBillable}
+                disabled={billedLocked}
+                onChange={(e) => {
+                  setNewBillable(e.target.checked);
+                  setBillableByHand(true);
+                }}
               />
-              Apply to retainer
+              Billable
             </label>
-          )}
-      </div>
-      <div style={{ display: "flex", gap: 6, marginTop: 20 }}>
-        <button
-          type="button"
-          className="btn primary sm"
-          style={{ height: 36 }}
-          onClick={opts.onSave}
-          disabled={opts.saving}
-        >
-          Save
-        </button>
-        <button type="button" className="btn sm" style={{ height: 36 }} onClick={opts.onCancel}>
-          Cancel
-        </button>
-      </div>
-      {overnightEnd ? (
-        <div className="cell-sub" style={{ gridColumn: "1 / -1", fontSize: 12 }}>
-          {overnightEnd}
+            {!billedLocked &&
+              newBillable &&
+              retainerFor(
+                newClientId || (newProjectId ? projectClientId(newProjectId) : ""),
+                newProjectId,
+                (editingEntryId && editDate) || selectedDate,
+              ) && (
+                <label
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    height: 36,
+                    fontSize: 13,
+                  }}
+                  title="Draws down the client's retainer hours instead of billing this time hourly"
+                >
+                  <input
+                    type="checkbox"
+                    className="ui-checkbox"
+                    checked={newApplyToRetainer}
+                    onChange={(e) => setNewApplyToRetainer(e.target.checked)}
+                  />
+                  Apply to retainer
+                </label>
+              )}
+          </div>
+          <div style={{ display: "flex", gap: 6, marginTop: 20 }}>
+            <button
+              type="button"
+              className="btn primary sm"
+              style={{ height: 36 }}
+              onClick={opts.onSave}
+              disabled={opts.saving}
+            >
+              Save
+            </button>
+            <button type="button" className="btn sm" style={{ height: 36 }} onClick={opts.onCancel}>
+              Cancel
+            </button>
+          </div>
         </div>
-      ) : null}
-    </div>
-  );
+        {overnightEnd ? (
+          <div className="cell-sub" style={{ gridColumn: "1 / -1", fontSize: 12 }}>
+            {overnightEnd}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
 
   const handleExportCsv = async () => {
     // Every entry (the member's, when one is picked), as the few fields the server lists. From the
@@ -2268,9 +2297,9 @@ export function TimeTrackingPage() {
       {/* ==================== 2. WEEK VIEW ==================== */}
       {view === "Week" && (
         <section className="card">
-          <div className="card-head">
+          <div className="card-head" style={{ flexWrap: "wrap" }}>
             <h2>Weekly Timesheet</h2>
-            <div className="actions">
+            <div className="actions" style={{ flexWrap: "wrap" }}>
               <button
                 type="button"
                 className="btn sm"
@@ -2300,7 +2329,7 @@ export function TimeTrackingPage() {
 
           {showAddRow && (
             <div
-              className="pad"
+              className="phone-stack pad"
               style={{
                 display: "grid",
                 gridTemplateColumns: "1fr 1fr 1fr auto",

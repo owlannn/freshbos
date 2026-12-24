@@ -53,7 +53,7 @@ export const Route = createFileRoute("/api/backups/download")({
         return new Response(body, {
           headers: {
             "Content-Type": "application/sql; charset=utf-8",
-            "Content-Disposition": `attachment; filename="freshbos-backup-${date}.sql"`,
+            "Content-Disposition": `attachment; filename="bosbooks-backup-${date}.sql"`,
           },
         });
       },

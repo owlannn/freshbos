@@ -216,3 +216,43 @@ test("uploading the same file again warns that it was uploaded before", async ({
   await expect(rows).toHaveCount(2);
   for (const row of await rows.all()) await expect(row).toContainText("Same file uploaded twice");
 });
+
+test("an emailed receipt in JPY opens Bill payment with whole yen", async ({ page }) => {
+  const tag = Math.random().toString(36).slice(2, 8);
+  const name = `jpy-bill-pay-${tag}.png`;
+  await upload(page, [{ name, buffer: png(`jpy bill pay ${tag}`) }]);
+  const file = await fileNamed(page, name);
+  expect(file).toBeTruthy();
+
+  await page.route("**/api/expenses/drafts", (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          {
+            sourceId: `draft-jpy-${tag}`,
+            fileSourceId: file!.source_id,
+            originalFilename: name,
+            mediaType: "image/png",
+            staffName: null,
+            createdAt: new Date().toISOString(),
+            fields: {
+              vendor: `Kyoto Line ${tag}`,
+              date: today(-1),
+              amount: "1100.00",
+              currencyCode: "JPY",
+            },
+          },
+        ],
+      },
+    }),
+  );
+  await page.goto("/uploads");
+  const inbox = await openInInbox(page, name);
+  await inbox.getByRole("button", { name: "Bill payment" }).click();
+  const dialog = page.getByRole("dialog", { name: "Record bill payment" });
+  const amount = dialog.getByRole("textbox", { name: "Payment amount" });
+  await expect(amount).toHaveValue("1100");
+  await expect(amount).not.toHaveAttribute("data-refused");
+  await amount.blur();
+  await expect(amount).toHaveValue("¥1,100");
+});

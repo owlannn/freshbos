@@ -1,4 +1,4 @@
-/* Freshbos design system. */
+/* BosBooks design system. */
 
 :root {
   color-scheme: light dark;
@@ -9,8 +9,6 @@
   --sidebar-bg-2-dark: #07386b;
   --sidebar-hover-light: rgba(0, 44, 106, 0.38);
   --sidebar-hover-dark: rgba(5, 38, 74, 0.45);
-  --sidebar-open-light: rgba(0, 44, 106, 0.55);
-  --sidebar-open-dark: rgba(5, 38, 74, 0.6);
   --sidebar-active-light: #002c6a;
   --sidebar-active-dark: #05264a;
   --sidebar-border-light: transparent;
@@ -73,6 +71,8 @@
   --text-muted-dark: #9aa4b2;
   --text-faint-light: #5f6e82;
   --text-faint-dark: #8e99a8;
+  --cat-cogs-icon-light: #000000;
+  --cat-cogs-icon-dark: #e2e8f0;
 
   --green-light: #36a803;
   --green-dark: #6ee787;
@@ -158,7 +158,6 @@
   --sidebar-bg: var(--sidebar-bg-light);
   --sidebar-bg-2: var(--sidebar-bg-2-light);
   --sidebar-hover: var(--sidebar-hover-light);
-  --sidebar-open: var(--sidebar-open-light);
   --sidebar-active: var(--sidebar-active-light);
   --sidebar-border: var(--sidebar-border-light);
 
@@ -191,6 +190,7 @@
   --text-secondary: var(--text-secondary-light);
   --text-muted: var(--text-muted-light);
   --text-faint: var(--text-faint-light);
+  --cat-cogs-icon: var(--cat-cogs-icon-light);
 
   --green: var(--green-light);
   --green-soft: var(--green-soft-light);
@@ -258,7 +258,6 @@
     --sidebar-bg: var(--sidebar-bg-dark);
     --sidebar-bg-2: var(--sidebar-bg-2-dark);
     --sidebar-hover: var(--sidebar-hover-dark);
-    --sidebar-open: var(--sidebar-open-dark);
     --sidebar-active: var(--sidebar-active-dark);
     --sidebar-border: var(--sidebar-border-dark);
     --accent: var(--accent-dark);
@@ -287,6 +286,7 @@
     --text-secondary: var(--text-secondary-dark);
     --text-muted: var(--text-muted-dark);
     --text-faint: var(--text-faint-dark);
+    --cat-cogs-icon: var(--cat-cogs-icon-dark);
     --green: var(--green-dark);
     --green-soft: var(--green-soft-dark);
     --green-text: var(--green-text-dark);
@@ -350,7 +350,6 @@
     --sidebar-bg: light-dark(var(--sidebar-bg-light), var(--sidebar-bg-dark));
     --sidebar-bg-2: light-dark(var(--sidebar-bg-2-light), var(--sidebar-bg-2-dark));
     --sidebar-hover: light-dark(var(--sidebar-hover-light), var(--sidebar-hover-dark));
-    --sidebar-open: light-dark(var(--sidebar-open-light), var(--sidebar-open-dark));
     --sidebar-active: light-dark(var(--sidebar-active-light), var(--sidebar-active-dark));
     --sidebar-border: light-dark(var(--sidebar-border-light), var(--sidebar-border-dark));
     --accent: light-dark(var(--accent-light), var(--accent-dark));
@@ -382,6 +381,7 @@
     --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
     --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
     --text-faint: light-dark(var(--text-faint-light), var(--text-faint-dark));
+    --cat-cogs-icon: light-dark(var(--cat-cogs-icon-light), var(--cat-cogs-icon-dark));
     --green: light-dark(var(--green-light), var(--green-dark));
     --green-soft: light-dark(var(--green-soft-light), var(--green-soft-dark));
     --green-text: light-dark(var(--green-text-light), var(--green-text-dark));
@@ -660,17 +660,6 @@ a {
   flex: 1;
 }
 
-.nav-group {
-  border-radius: 6px;
-  transition: background 0.12s;
-}
-.nav-group.group-open {
-  background: var(--sidebar-open);
-}
-.nav-group.group-active {
-  background: var(--sidebar-active);
-}
-
 .nav-item {
   display: flex;
   align-items: center;
@@ -697,10 +686,6 @@ a {
   color: #fff;
   font-weight: 700;
 }
-.nav-group.group-active > .nav-item {
-  background: transparent;
-  font-weight: 700;
-}
 .nav-item svg {
   width: 18px;
   height: 18px;
@@ -710,21 +695,41 @@ a {
 }
 .nav-item .chev {
   margin-left: auto;
-  transition: transform 0.15s;
   opacity: 0.85;
   width: 15px;
   height: 15px;
 }
-.nav-item .chev.open {
-  transform: rotate(180deg);
-}
 
-/* Submenu inside expanded parent */
+/* A section's links slide open and shut. Shut, they can't be focused or read out. */
+.nav-sub-slide {
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  transition:
+    grid-template-rows 0.2s ease,
+    visibility 0.2s;
+}
+.nav-group.group-open > .nav-sub-slide {
+  grid-template-rows: 1fr;
+  visibility: visible;
+}
 .nav-sub {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: 2px 0 8px;
+  min-height: 0;
+  overflow-y: clip;
+}
+/* Margins, not padding on .nav-sub: padding would keep a shut section 10px tall. */
+.nav-sub .nav-item:first-child {
+  margin-top: 2px;
+}
+.nav-sub .nav-item:last-child {
+  margin-bottom: 8px;
+}
+/* Closer than elsewhere, or .nav-sub cuts off the top of the first link's ring. */
+.nav-sub .nav-item:focus-visible {
+  outline-offset: 0;
 }
 .nav-sub .nav-item {
   padding: 6px 12px 6px 34px;
@@ -923,7 +928,7 @@ a {
   width: 15px;
   height: 15px;
   opacity: 0.85;
-  transition: transform 0.15s;
+  transition: transform 0.2s ease;
 }
 .nav-chev-btn .chev.open {
   transform: rotate(180deg);
@@ -1202,8 +1207,14 @@ a {
 
 .content {
   padding: 24px 32px 64px;
-  max-width: 1360px;
   width: 100%;
+}
+/* Pages use the whole window (#1203), except those that are hard to read or fill in when very wide:
+   forms, the document editors, and pages of text. */
+@media screen {
+  .content:has(.page-measure, .ui-paper-editor, .notif-page) {
+    max-width: 1360px;
+  }
 }
 
 /* ---------- Page header ---------- */
@@ -2255,6 +2266,70 @@ a {
   width: 100%;
   max-width: 100%;
 }
+/* The time entry forms (Time Tracking, a project's page) are one row, its columns in an inline style.
+   With the sidebar open that row needs about 1360px. Below it the fields take two rows, with Billable
+   and the buttons in two rows to their right, or in one row under them when the fields need the width. */
+.time-entry-boxes,
+.time-entry-actions {
+  display: contents;
+}
+@media (min-width: 641px) and (max-width: 1360px) {
+  .time-entry-fields {
+    display: flex !important;
+    flex-wrap: wrap;
+    align-items: flex-start !important;
+    gap: 0 10px !important;
+  }
+  /* The billed notice above the fields and the overnight note below them. */
+  .time-entry-fields > :not(.time-entry-boxes, .time-entry-actions) {
+    flex-basis: 100%;
+  }
+  .time-entry-fields > :first-child:not(.time-entry-boxes) {
+    margin-bottom: 10px;
+  }
+  .time-entry-fields > :last-child:not(.time-entry-actions) {
+    margin-top: 10px;
+  }
+  .time-entry-boxes {
+    display: grid;
+    flex: 9999 1 calc(var(--columns) * 148px - 10px);
+    grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+    gap: 10px;
+    min-width: 0;
+  }
+  .time-entry-boxes > * {
+    grid-column: span var(--span, 1);
+    min-width: 0;
+  }
+  .time-entry-boxes > .time-entry-note {
+    grid-column: 1 / span var(--span);
+  }
+  /* Beside the fields it is only as wide as the buttons, so Billable takes the line above them.
+     20px is a field's label: each line sits level with a row of fields. */
+  .time-entry-actions {
+    display: flex;
+    flex: 1 1 0;
+    flex-wrap: wrap;
+    gap: 30px 10px;
+    max-width: max-content;
+    margin-left: auto;
+    padding-top: 20px;
+  }
+  .time-entry-actions > * {
+    flex-wrap: nowrap !important;
+    margin-top: 0 !important;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 640px) {
+  .time-entry-fields {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)) !important;
+  }
+  .time-entry-boxes > *,
+  .time-entry-actions > * {
+    min-width: 0;
+  }
+}
 .field label,
 .field .field-label {
   font-size: 12px;
@@ -2409,6 +2484,10 @@ table.ui-table tbody tr {
   cursor: pointer;
   position: relative;
   transition: background 0.08s;
+}
+/* Inside the row: .table-wrap cuts off a ring drawn around it. */
+table.tbl tbody tr:focus-visible {
+  outline-offset: -2px;
 }
 table.tbl tbody tr:hover,
 table.tbl tbody tr.selected,
@@ -2783,6 +2862,7 @@ table.ui-table tbody tr:focus-within .ui-row-hover-pill,
   --text-secondary: var(--text-secondary-light);
   --text-muted: var(--text-muted-light);
   --text-faint: var(--text-faint-light);
+  --cat-cogs-icon: var(--cat-cogs-icon-light);
   --ui-navy: var(--ui-navy-light);
   --accent: var(--accent-light);
   --accent-hover: var(--accent-hover-light);
@@ -3381,7 +3461,8 @@ textarea.grow-textarea {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  width: 580px;
+  /* In the width too: a dialog with a max-width of its own still fits a phone. */
+  width: min(580px, calc(100vw - 32px));
   max-width: calc(100vw - 32px);
   box-shadow: var(--shadow-pop);
 }
@@ -3683,6 +3764,66 @@ textarea.grow-textarea {
   font-weight: 700;
 }
 
+/* Grouped expense category picker (#1179) */
+.ctl-pop--above {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+.cat-picker-pop {
+  min-width: 240px;
+  max-height: 320px;
+}
+.cat-picker--compact .ctl-trigger {
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+.cat-trigger-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.cat-trigger-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cat-group-block + .cat-group-block {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+.cat-group-heading {
+  padding: 6px 10px 4px;
+  color: var(--text-muted);
+}
+.cat-opt {
+  min-block-size: 32px;
+  padding: 6px 10px;
+}
+.cat-opt--main {
+  font-weight: 500;
+}
+.cat-opt--sub {
+  padding-left: 34px;
+  font-weight: 400;
+}
+.cat-opt--sub.selected {
+  font-weight: 600;
+}
+.cat-opt-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+@media (forced-colors: active) {
+  .ctl-opt.active,
+  .ctl-opt.selected {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
 /* toggle switch */
 .switch {
   display: inline-flex;
@@ -3941,6 +4082,43 @@ table.report tr.indent td:first-child {
   margin-bottom: 4px;
 }
 
+/* ---------- Invoice and estimate pages ---------- */
+.doc-view {
+  max-width: 960px;
+  margin: 0 auto;
+}
+/* Room for the paper at its full width and the rest of the page beside it (#1203). On screen only:
+   the document prints alone. */
+@media screen and (min-width: 1640px) {
+  .doc-view {
+    display: grid;
+    grid-template-columns: 860px minmax(0, 760px);
+    justify-content: center;
+    align-items: start;
+    gap: 32px;
+    max-width: none;
+  }
+  /* Its first card starts level with the title, below the back link. */
+  .doc-side {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    min-width: 0;
+    margin-top: 30px;
+  }
+  .doc-side > * {
+    margin-top: 0 !important;
+    margin-bottom: 0 !important;
+  }
+}
+
+/* A report at its full width leaves room for the Report Settings tab at the window's right edge. */
+@media screen and (min-width: 901px) {
+  .report-page-wide {
+    padding-right: 36px;
+  }
+}
+
 @media print {
   :root {
     color-scheme: light !important;
@@ -4024,11 +4202,12 @@ table.report tr.indent td:first-child {
     page-break-after: avoid;
   }
   /* An invoice's or estimate's page prints the document alone, as its PDF does: not the open More Actions menu, banners, attachments, conversation or payments. */
-  .doc-view > :not(:has(.ui-paper-sheet)) {
+  .doc-view > :not(:has(.ui-paper-sheet)),
+  .doc-main > :not(:has(.ui-paper-sheet)) {
     display: none !important;
   }
   /* The gap below the sheet on screen would print a blank last page when the sheet ends near the bottom of a page. */
-  .doc-view > :has(.ui-paper-sheet) {
+  .doc-main > :has(.ui-paper-sheet) {
     margin-bottom: 0 !important;
   }
 }
@@ -4137,6 +4316,13 @@ table.report tr.indent td:first-child {
   .form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+  /* A form with its columns in an inline style: one field under the other. */
+  .phone-stack {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .phone-stack.pad {
+    padding: 16px;
+  }
 }
 
 /* ---------- Auth, onboarding & loading screens ---------- */
@@ -4234,6 +4420,11 @@ table.report tr.indent td:first-child {
 .field-hint {
   font-size: 11.5px;
   color: var(--text-faint);
+}
+/* A form locked while it saves (useLockWhileSaving): dimmed only when the save takes a moment. */
+[inert][aria-busy="true"] {
+  opacity: 0.6;
+  transition: opacity 0.15s 0.3s;
 }
 .field-error {
   font-size: 12px;
@@ -4630,6 +4821,19 @@ input[data-refused]:focus {
   }
 }
 
+/* The cards' columns: as many as the window has room for (useDashboardColumnCount). */
+.dash-columns {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 32px;
+}
+.dash-column {
+  display: flex;
+  flex-direction: column;
+  gap: 32px;
+  min-width: 0;
+}
 /* ---------- Dashboard two-column widgets (stack on phones) ---------- */
 .dash-split {
   display: grid;
@@ -4920,6 +5124,17 @@ input[data-refused]:focus {
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
+.category-manage-group {
+  margin: 14px 0 6px;
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  font-weight: 700;
+}
+.category-manage-group:first-of-type {
+  margin-top: 2px;
+}
 .category-manage-row {
   display: flex;
   align-items: center;
@@ -4929,6 +5144,10 @@ input[data-refused]:focus {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   background: var(--surface-subtle);
+}
+.category-manage-row--sub {
+  margin-left: 26px;
+  background: var(--surface);
 }
 
 /* Bills → bill detail: summary and Record Payment side by side, stacked on phones. */
@@ -4954,6 +5173,7 @@ input[data-refused]:focus {
   }
   .tt-day-head {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto !important;
+    column-gap: 10px;
   }
   /* The day's entries stack: who and when, then client/project, then the time, status and
      actions on their own line, so the row is never wider than the screen (#760). */
@@ -5113,13 +5333,13 @@ input[data-refused]:focus {
   padding-right: 8px !important;
 }
 /* Spinning icon while something syncs. */
-@keyframes freshbos-spin {
+@keyframes bosbooks-spin {
   to {
     transform: rotate(360deg);
   }
 }
 .spin {
-  animation: freshbos-spin 0.9s linear infinite;
+  animation: bosbooks-spin 0.9s linear infinite;
 }
 @media (prefers-reduced-motion: reduce) {
   .spin {
@@ -5190,7 +5410,6 @@ main.content:focus {
 }
 .settings-page-frame {
   max-width: 1120px;
-  margin: 0 auto;
   padding-bottom: 48px;
 }
 .settings-standalone-solo {
@@ -5277,9 +5496,12 @@ main.content:focus {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-/* A wide window has room for the paper sheet at its full width. */
-.content:has(.settings-brand-layout) {
-  max-width: 1676px;
+/* Cards of the same kind add columns as the window grows. */
+@media (min-width: 1640px) {
+  .settings-hub-grid,
+  .cols-fill {
+    grid-template-columns: repeat(auto-fill, minmax(440px, 1fr));
+  }
 }
 @media (max-width: 820px) {
   .settings-hub-grid {
@@ -5628,6 +5850,10 @@ main.content:focus {
 .list-narrow-summary {
   display: none;
 }
+/* A form or notice above a list's rows. */
+.list-notice {
+  margin: 2px 0 6px;
+}
 @media (max-width: 640px) {
   .list-narrow-summary {
     display: flex;
@@ -5638,6 +5864,12 @@ main.content:focus {
     font-size: 13px;
     font-weight: 600;
     color: var(--ui-navy);
+  }
+  /* As wide as the page (14px on each side), not as the table, and in place while it scrolls. */
+  .list-notice {
+    position: sticky;
+    left: 0;
+    width: calc(100vw - 28px);
   }
   /* A wide list scrolls sideways inside its box: fade the right edge while there is more to see. */
   @supports (animation-timeline: scroll()) {
@@ -5677,20 +5909,11 @@ main.content:focus {
   }
 }
 
-/* Reports: two columns of report cards, one on a phone. */
+/* Reports: as many report cards across as fit: three on a desktop, one on a phone. */
 .report-list-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 360px));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
   gap: 14px;
-}
-/* Reports on a phone: the report list first when nothing is favorited. */
-@media (max-width: 640px) {
-  .report-list-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .report-favs[data-empty] {
-    display: none;
-  }
 }
 
 /* The shared date field (#504): a YYYY-MM-DD text box with a calendar button inside its right edge. */

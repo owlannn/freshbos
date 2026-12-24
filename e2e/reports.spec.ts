@@ -784,3 +784,29 @@ test("Journal Entry shows manual entries only by default and can opt in to autom
   await expect(main).toContainText("All Ledger Postings");
   await expect(main).toContainText(inv.invoiceNumber);
 });
+
+// The report cards fill the page: three across on a desktop, one on a phone. Favorite Reports is
+// there only once a report is starred.
+test("the Reports page fills its width and shows favorites once there are any", async ({
+  page,
+}) => {
+  const columns = () =>
+    page
+      .locator(".report-list-grid")
+      .first()
+      .evaluate((grid) => getComputedStyle(grid).gridTemplateColumns.split(" ").length);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/reports");
+  await expect(page.getByRole("button", { name: "Invoice Details", exact: true })).toBeVisible();
+  expect(await columns()).toBe(3);
+
+  const favorites = page.getByRole("heading", { name: "Favorite Reports" });
+  await expect(favorites).toBeHidden();
+  await page.getByRole("button", { name: "Favorite Cash Flow", exact: true }).click();
+  await expect(favorites).toBeVisible();
+  await page.getByRole("button", { name: "Unfavorite Cash Flow", exact: true }).first().click();
+  await expect(favorites).toBeHidden();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await columns()).toBe(1);
+});

@@ -1,7 +1,7 @@
 /**
  * Two businesses on one install sharing one Stripe account (#826): Stripe sends every event to every
  * endpoint on the account, so each business must record only its own payments. Every Stripe object
- * Freshbos makes names its business in metadata; an event for another business is ignored, and one
+ * BosBooks makes names its business in metadata; an event for another business is ignored, and one
  * that names no business is recorded only when it provably matches a record here.
  */
 import { createHmac } from "node:crypto";
@@ -125,10 +125,32 @@ describe("two businesses sharing a Stripe account (#826)", () => {
       ip(),
     );
     expect(res.status, JSON.stringify(res.json)).toBe(200);
-    const tag = posted[0].get("metadata[freshbos_business]");
+    const tag = posted[0].get("metadata[bosbooks_business]");
     expect(tag).toBeTruthy();
     expect(tag).not.toBe("primary");
-    expect(posted[0].get("payment_intent_data[metadata][freshbos_business]")).toBe(tag);
+    expect(posted[0].get("payment_intent_data[metadata][bosbooks_business]")).toBe(tag);
+    // Only the new key is written.
+    expect(posted[0].get("metadata[freshbos_business]")).toBeNull();
+    expect(posted[0].get("metadata[freshbos_kind]")).toBeNull();
+  });
+
+  it("routes a session made before the rename (freshbos_* metadata) to the business it names", async () => {
+    const s = await sharedAccount();
+    const globexTag = s.globex.services.businessDoName!;
+    const session = {
+      id: "cs_globex_old",
+      payment_status: "paid",
+      amount_total: 8765,
+      currency: "eur",
+      payment_intent: "pi_globex_old",
+      customer_details: { email: "ap@globex.example.com", name: "Jane Doe" },
+      metadata: { freshbos_kind: "invoice", invoice_source_id: "2", freshbos_business: globexTag },
+    };
+    expect((await s.webhook(s.acme, "/api/webhooks/stripe", session)).status).toBe(200);
+    expect(s.paymentsOf(s.acme)).toHaveLength(0);
+    expect(s.credits(s.acme)).toHaveLength(0);
+    expect((await s.webhook(s.acme, s.globexPath, session)).status).toBe(200);
+    expect(s.paymentsOf(s.globex).map((p) => p.amount)).toEqual(["87.65"]);
   });
 
   it("business #1 ignores the other business's paid session; the other records it", async () => {
@@ -141,7 +163,7 @@ describe("two businesses sharing a Stripe account (#826)", () => {
       currency: "eur",
       payment_intent: "pi_globex_1",
       customer_details: { email: "ap@globex.example.com", name: "Jane Doe" },
-      metadata: { freshbos_kind: "invoice", invoice_source_id: "2", freshbos_business: globexTag },
+      metadata: { bosbooks_kind: "invoice", invoice_source_id: "2", bosbooks_business: globexTag },
     };
     // Stripe sends it to every endpoint on the account.
     expect((await s.webhook(s.acme, "/api/webhooks/stripe", session)).status).toBe(200);
@@ -161,7 +183,7 @@ describe("two businesses sharing a Stripe account (#826)", () => {
       currency: "eur",
       payment_intent: "pi_legacy_1",
       customer_details: { email: "ap@globex.example.com", name: "Jane Doe" },
-      metadata: { freshbos_kind: "invoice", invoice_source_id: "2" },
+      metadata: { bosbooks_kind: "invoice", invoice_source_id: "2" },
     };
     expect((await s.webhook(s.acme, "/api/webhooks/stripe", legacy)).status).toBe(200);
     expect(s.paymentsOf(s.acme)).toHaveLength(0);

@@ -1,6 +1,6 @@
 # AI categorization
 
-Freshbos can categorize expenses with a **decision model**. Decision models don't write text: they pick one answer from a list you give them, with a probability for each, which is exactly what categorization needs. They are fast (a few hundred milliseconds) and cost a fraction of a cent per thousand decisions.
+BosBooks can categorize expenses with a **decision model**. Decision models don't write text: they pick one answer from a list you give them, with a probability for each, which is exactly what categorization needs. They are fast (a few hundred milliseconds) and cost a fraction of a cent per thousand decisions.
 
 The same provider can also read receipts: see [Receipt scanning and emailed receipts](receipts.md).
 
@@ -31,7 +31,7 @@ Each expense is sent to the model at most once.
 
 A bank charge that wasn't booked as an expense (held for review, like a transfer or a card payment,
 or a charge inside the lock date) has no expense for the background job to look at. When you open
-**Create expense** on it in Banking or Reconcile, Freshbos asks the model about the transaction
+**Create expense** on it in Banking or Reconcile, BosBooks asks the model about the transaction
 itself, unless your own rules already know the merchant. The dialog shows the AI's category and
 why: the model, how sure it is, and the next most likely category (decision models give
 probabilities, not explanations). When your rules suggested nothing and the AI is at least as sure
@@ -64,7 +64,7 @@ Workers AI has no local simulator, so `pnpm run dev` leaves remote bindings off 
 
 ```sh
 pnpm exec cf auth login
-FRESHBOS_REMOTE_BINDINGS=1 pnpm run dev
+BOSBOOKS_REMOTE_BINDINGS=1 pnpm run dev
 # If your login has more than one Cloudflare account, also set CLOUDFLARE_ACCOUNT_ID.
 ```
 
@@ -79,6 +79,6 @@ The other providers work locally with their API keys.
 - `POST /api/expenses/ai/suggestions/:expenseSourceId` `{ action: "accept" | "reject", categorySourceId? }`
 - `GET /api/banking/transactions/:transactionId/ai-category`: the AI's category for an unmatched bank charge, with `confident`, `probability`, `model` and `reason` (Banking access, cached on the transaction).
 
-These work on every expense in the business, so they're limited to roles that can see all expenses (not employees).
+These work on every expense in the business, so they're limited to roles that can see all expenses (not employees). Changing the provider or its key in Settings → AI also requires Banking access.
 
 Code: `src/server/ai/decider.ts` (the provider interface), `src/server/ai/categorize.ts` (the categorizer and background job), `src/server/ai/bank-category.ts` (bank transactions).

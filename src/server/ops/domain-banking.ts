@@ -43,6 +43,7 @@ import {
   sessionOf,
   stringOrNull,
 } from "./domain-shared";
+import { requireAllExpenses } from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -210,7 +211,8 @@ export const StatementInput = z.object({
   /** Skip rows before this date; null imports all; omitted uses the account's start date. */
   importFrom: ImportFrom,
   /**
-   * Import possible duplicates too: rows the account has with day and month swapped
+   * Import possible duplicates too: rows the account has with day and month swapped, or as
+   * an imported FreshBooks expense of the same amount on a nearby date
    * (`possibleDuplicateOf` in the preview). Omitted leaves them out; the answer's
    * `skippedPossibleDuplicatesCount` and `warning` say how many.
    */
@@ -427,6 +429,8 @@ export const categorizerStats = defineOp({
   access: "session",
   run: (ctx) => {
     bankingEnv(ctx);
+    // It reads (and a run changes) every expense, hidden clients' and teammates' included.
+    requireAllExpenses(ctx);
     const stats = getExpenseCategorizerStats(ctx.db);
     return { ok: true as const, data: stats, ...stats };
   },
@@ -442,6 +446,8 @@ export const categorizerRun = defineOp({
   input: CategorizerRunInput,
   run: (ctx, body) => {
     bankingEnv(ctx);
+    // It reads (and a run changes) every expense, hidden clients' and teammates' included.
+    requireAllExpenses(ctx);
     const result = runExpenseCategorizer(ctx.db, body);
     ctx.services.recordEvent("apps.expense_categorizer.run", "banking-service", {
       categorizedCount: result.categorizedCount,
@@ -467,6 +473,8 @@ export const categorizerTest = defineOp({
   input: CategorizerTestInput,
   run: (ctx, body) => {
     bankingEnv(ctx);
+    // It reads (and a run changes) every expense, hidden clients' and teammates' included.
+    requireAllExpenses(ctx);
     const result = categorizeTransaction(ctx.db, body);
     return { ok: true as const, data: result, ...result };
   },

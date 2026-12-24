@@ -44,7 +44,7 @@ export const Route = createFileRoute("/api/admin/seed-r2/$")({
             contentType,
             bytes,
           });
-        // The business's own place in R2 (`--business` sends X-Freshbos-Business).
+        // The business's own place in R2 (`--business` sends X-BosBooks-Business).
         await files.put(await requestBucketKey(request, key), bytes, {
           httpMetadata: { contentType, cacheControl: "private, max-age=300" },
         });

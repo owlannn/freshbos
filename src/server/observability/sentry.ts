@@ -94,10 +94,12 @@ export function errorTrackingEnabled(): boolean {
 /**
  * Tags the errors the current request, RPC call or alarm reports (op name, route pattern). The SDK
  * gives each invocation its own isolation scope, so tags don't leak between requests. A no-op when
- * error tracking is off.
+ * error tracking is off. Pass a function when the tags take work to build (scrubbing a URL): it's
+ * called only when error tracking is on.
  */
-export function tagErrors(tags: Record<string, string>): void {
+export function tagErrors(tags: Record<string, string> | (() => Record<string, string>)): void {
   if (!Sentry.isEnabled()) return;
+  if (typeof tags === "function") tags = tags();
   const scope = Sentry.getIsolationScope();
   scope.setTags(tags);
   scope.setTransactionName(tags.op ?? tags.route);
@@ -108,7 +110,7 @@ export async function sendTestError(): Promise<string | null> {
   if (!Sentry.isEnabled()) return null;
   const eventId = Sentry.captureException(
     // A new message each time, so the SDK never drops a repeat as a duplicate.
-    new Error(`Freshbos test error (server, ${new Date().toISOString()}). Error tracking works.`),
+    new Error(`BosBooks test error (server, ${new Date().toISOString()}). Error tracking works.`),
     { tags: { test: "true" } },
   );
   await Sentry.flush(5000);

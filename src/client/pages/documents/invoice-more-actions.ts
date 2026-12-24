@@ -2,7 +2,7 @@
  * The invoice page's More Actions menu (#1018), in FreshBooks' order. FreshBooks' items come first:
  * Print, Send Reminder, Send by Email, Mark as Sent (drafts), Download PDF, Archive or Unarchive,
  * Delete and Share via Link; then its payment and record items (Add a Payment, Mark as Paid,
- * Charge Card, Apply Credit, Duplicate, Assign to Project, View Audit Log); then Freshbos' own
+ * Charge Card, Apply Credit, Duplicate, Assign to Project, View Audit Log); then BosBooks' own
  * (Make Recurring, Open Client Portal View, Mark as Bad Debt).
  *
  * A draft has no payment items, as in FreshBooks: it is sent (or marked sent) before it is paid,
@@ -64,8 +64,9 @@ export function invoiceMoreActions(s: InvoiceMoreActionsState): InvoiceMoreActio
       [true, "downloadPdf"],
       [s.can.edit, s.archived ? "unarchive" : "archive"],
       [s.can.delete, "delete"],
-      // Sharing marks a draft sent: an archived invoice refuses it until unarchived.
-      [!s.archived, "shareLink"],
+      // Sharing marks a draft sent: an archived invoice refuses it until unarchived. Only members who
+      // may create invoices get a link (mayHoldClientLink on the server).
+      [s.can.create && !s.archived, "shareLink"],
     ],
     // Payments (never on a draft) and the record's own items.
     [
@@ -77,7 +78,7 @@ export function invoiceMoreActions(s: InvoiceMoreActionsState): InvoiceMoreActio
       [s.can.edit && !s.archived, "assignProject"],
       [true, "auditLog"],
     ],
-    // Freshbos' extras.
+    // BosBooks' extras.
     [
       [s.can.createTemplate, "makeRecurring"],
       [true, "clientPortal"],

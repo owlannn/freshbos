@@ -344,6 +344,10 @@ export async function runRetainer(
       );
       continue;
     }
+    if (deps.takeRecord?.() === false) {
+      next = dates[i];
+      break;
+    }
     results.push(
       await issuePeriod(deps, r, dates[i], {
         send: sendAutomatically && i === dates.length - 1,
@@ -355,8 +359,11 @@ export async function runRetainer(
   return results;
 }
 
+/** Retainers processed per alarm step (matching recurring invoices). */
+export const RETAINERS_PER_RUN = 25;
+
 /**
- * One alarm step: issues every due retainer period. Returns when to run next.
+ * One alarm step: issues a bounded batch of due retainer periods. Returns when to run next.
  * `onlySourceIds` limits it to those retainers, and `send: false` leaves their invoices drafts: a
  * retainer just created or edited catches up on its started periods in the same request (so the
  * list shows its real next invoice date at once), without emailing anyone as a side effect of saving.
@@ -369,7 +376,7 @@ export async function runRetainersStep(
   const due = dueRetainers(deps.db).filter(
     (r) => !onlySourceIds || onlySourceIds.includes(r.sourceId),
   );
-  for (const { sourceId } of due) {
+  for (const { sourceId } of due.slice(0, RETAINERS_PER_RUN)) {
     // Read again: it may have been paused or edited while the one before it was emailed.
     const [r] = dueRetainers(deps.db, undefined, sourceId);
     if (!r) continue;
@@ -394,6 +401,7 @@ export async function runRetainersStep(
       });
     }
   }
+  if (due.length > RETAINERS_PER_RUN) return Date.now() + 1_000;
   return retainersPendingAt(deps.db);
 }
 

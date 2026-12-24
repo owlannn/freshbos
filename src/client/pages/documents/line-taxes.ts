@@ -1,11 +1,6 @@
-import { depositProgress } from "../../../shared/deposit";
+import { depositProgress, requestedDepositMinor } from "../../../shared/deposit";
 import { isLateFeeLine, normalizeLateFee, normalizeReminders } from "../../../shared/late-payments";
-import {
-  currencyMinor,
-  formatCurrencyMinor,
-  percentOfMinor,
-  roundMinorToCurrency,
-} from "../../../shared/money";
+import { currencyMinor, formatCurrencyMinor } from "../../../shared/money";
 
 // Per-line tax fields. Lines carry up to two taxes. The rate is a percent and is stored explicitly in
 // taxPercentN / taxRateN. taxAmountN follows the FreshBooks line convention (also a percent) and is only
@@ -45,15 +40,10 @@ export function documentDeposit(
   total: number,
   currency?: string | null,
 ): { depositPercent?: number; depositAmount?: number } {
-  const percent = rate(raw.depositPercent ?? raw.deposit_percentage ?? raw.deposit_percent);
-  const saved = rate(raw.depositAmount ?? raw.deposit_amount);
-  const totalMinor = currencyMinor(total, currency);
-  const minor = roundMinorToCurrency(
-    saved > 0 ? currencyMinor(saved, currency) : percentOfMinor(totalMinor, Math.max(0, percent)),
-    currency,
-  );
-  // Never more than the total: a flat deposit saved before the lines were lowered (as Checkout charges it).
-  const amount = Number(formatCurrencyMinor(Math.min(minor, Math.max(0, totalMinor)), currency));
+  const { percent, amountMinor } = requestedDepositMinor(raw, currencyMinor(total, currency), {
+    currencyCode: currency,
+  });
+  const amount = Number(formatCurrencyMinor(amountMinor, currency));
   return amount > 0 ? { depositPercent: percent || undefined, depositAmount: amount } : {};
 }
 

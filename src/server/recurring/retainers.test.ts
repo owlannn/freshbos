@@ -18,6 +18,7 @@ import {
   invoiceRetainerExcess,
   retainersPendingAt,
   runRetainer,
+  RETAINERS_PER_RUN,
   runRetainersStep,
 } from "./retainers";
 import type { LockedSkip } from "./locked-skips";
@@ -161,6 +162,21 @@ describe("retainer periods", () => {
     await runRetainer(deps, row(r.sourceId), { today: "2027-02-28" });
     expect(row(r.sourceId).nextIssueDate).toBe("2027-03-31");
     expect(invoices()).toHaveLength(2);
+  });
+
+  it("issues a bounded batch of retainers per alarm step, and comes back soon for the rest", async () => {
+    const { deps, retainer, row } = setup();
+    const today = new Date().toISOString().slice(0, 10);
+    const ids = Array.from(
+      { length: RETAINERS_PER_RUN + 5 },
+      () => retainer({ startDate: today }).sourceId as string,
+    );
+    const issued = () => ids.filter((id) => row(id).nextIssueDate !== today).length;
+    const next = await runRetainersStep({ ...deps, recordEvent: () => {} });
+    expect(issued()).toBe(RETAINERS_PER_RUN);
+    expect(next! - Date.now()).toBeLessThan(5_000);
+    await runRetainersStep({ ...deps, recordEvent: () => {} });
+    expect(issued()).toBe(ids.length);
   });
 
   it("is idempotent: a retried alarm never issues a period twice", async () => {
