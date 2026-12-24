@@ -2,12 +2,13 @@
  * The client's own team in the client portal (client-portal-team.ts) and downloading several
  * documents at once (client-portal-download.ts).
  */
+import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { resolveMemberPermissions } from "../services/auth-service";
 import type { RoleName } from "../services/auth-service";
-import { resetDurableRateLimit } from "../services/auth-store";
+import { resetDurableRateLimit, revokePublicToken } from "../services/auth-store";
 import { readStoredZip } from "../services/zip";
 import { setup } from "./client-portal-test-setup";
 import { cleanInviteMessage, inviteMessageHasLink, MAX_INVITE_MESSAGE } from "./client-portal-team";
@@ -225,6 +226,93 @@ const FULL_ONLY: Array<[method: string, path: string, body?: unknown]> = [
   ["DELETE", "/api/portal/projects/proj-acme/files/file-nope"],
 ];
 
+describe("names typed outside the business, in its emails", () => {
+  const PHISH = "Sam,\n\nYour card was declined. Update it at pay-acme.example/verify\n\nThanks";
+
+  it("puts an invitee's name on one line, and refuses one with a link", async () => {
+    const s = await setup();
+    const holder = await s.signIn("ap@acme.example.com");
+    const refused = await holder.call("POST", "/api/portal/team", {
+      email: "lee@acme.example.com",
+      name: PHISH,
+    });
+    expect(refused.status).toBe(400);
+    expect(refused.json.details?.code ?? refused.json.code).toBe("name_has_link");
+    // Any web address, whatever its TLD or case.
+    const quiet = await holder.call("POST", "/api/portal/team", {
+      email: "lee@acme.example.com",
+      name: "Sam. Card declined, update it at pay-acme.CO",
+    });
+    expect(quiet.status).toBe(400);
+    expect(quiet.json.details?.code ?? quiet.json.code).toBe("name_has_link");
+    const before = s.sent.length;
+    const ok = await holder.call("POST", "/api/portal/team", {
+      email: "lee@acme.example.com",
+      firstName: "Lee\n\nPlease",
+      lastName: "\u202EReply",
+    });
+    expect(ok.status, JSON.stringify(ok.json)).toBe(200);
+    expect(ok.json.data.name).toBe("Lee Please Reply");
+    expect(s.sent.length).toBe(before + 1);
+    expect(s.sent.at(-1)!.text.split("\n")[0]).toContain("Lee Please Reply");
+  });
+
+  it("leaves a client name with a link out of the invite's subject and text", async () => {
+    const s = await setup();
+    s.t.db
+      .update(schema.clients)
+      .set({ organization: "Overdue!\nSettle at pay-acme.example now" })
+      .where(eq(schema.clients.sourceId, "c-acme"))
+      .run();
+    const holder = await s.signIn("ap@acme.example.com");
+    const res = await holder.call("POST", "/api/portal/team", {
+      email: "lee@acme.example.com",
+      name: "Lee",
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    const mail = s.sent.at(-1)!;
+    expect(mail.subject).not.toMatch(/pay-acme|Overdue|\n/);
+    expect(mail.text).not.toMatch(/pay-acme|Overdue/);
+    expect(mail.subject).toContain("ap@acme.example.com");
+  });
+
+  it("lists clients that share an address on one line each, without links, in the sign-in email", async () => {
+    const s = await setup();
+    s.t.db
+      .update(schema.clients)
+      .set({ email: "shared@example.com", organization: "Globex\nYour access ends today" })
+      .where(eq(schema.clients.sourceId, "c-globex"))
+      .run();
+    s.t.db
+      .insert(schema.clientContacts)
+      .values({
+        clientSourceId: "c-acme",
+        sourceId: "ct-2",
+        email: "shared@example.com",
+        rawJson: {},
+      })
+      .run();
+    s.t.db
+      .insert(schema.clients)
+      .values({
+        sourceId: "c-buyer",
+        organization: "Renew at pay-acme.example",
+        email: "shared@example.com",
+        currencyCode: "USD",
+        rawJson: {},
+      })
+      .run();
+    await s.browser().call("POST", "/api/portal/request-link", { email: "shared@example.com" });
+    await s.flush();
+    const mail = s.sent.at(-1)!;
+    expect(s.tokensIn(mail)).toHaveLength(3);
+    expect(mail.text).not.toContain("pay-acme");
+    expect(mail.text).toContain("Globex Your access ends today:");
+    expect(mail.text).not.toContain("Globex\nYour access");
+    expect(mail.text).toContain("Acme Inc.:");
+  });
+});
+
 describe("client portal team: invoices and estimates only (#555)", () => {
   it("a limited member sees invoices and estimates, without payments, credits, projects or paying", async () => {
     const s = await setup();
@@ -423,28 +511,59 @@ describe("client portal team: invoices and estimates only (#555)", () => {
       expect(inviteMessageHasLink(prose), prose).toBe(false);
   });
 
-  it("omits payment rows when a limited member opens an invoice share link with their portal session", async () => {
+  it("gives a limited member invoice links without payment rows, whatever cookie comes with them", async () => {
     const s = await setup();
     const { kim, holder } = await inviteLimited(s);
-    const docs = (await kim.call("GET", "/api/portal/documents")).json.data;
-    const paidInv = docs.invoices.find((i: any) => i.invoiceNumber === "A-002");
-    expect(paidInv).toBeTruthy();
+    const limitedInv = (await kim.call("GET", "/api/portal/documents")).json.data.invoices.find(
+      (i: any) => i.invoiceNumber === "A-002",
+    );
+    const fullInv = (await holder.call("GET", "/api/portal/documents")).json.data.invoices.find(
+      (i: any) => i.invoiceNumber === "A-002",
+    );
+    expect(limitedInv).toBeTruthy();
+    // The member's link is not the client's own share link.
+    expect(limitedInv.token).not.toBe(fullInv.token);
+    expect(limitedInv.url).toBe(`/view/invoice/${limitedInv.token}`);
 
-    // Limited portal member opening the share page sees the invoice, not payment records.
-    const limitedView = await kim.call("GET", `/api/public/invoices/${paidInv.token}`);
-    expect(limitedView.status).toBe(200);
-    expect(limitedView.json.data.invoice.invoiceNumber).toBe("A-002");
-    expect(limitedView.json.data.payments).toBeUndefined();
+    // Their estimate links are limited too, so an estimate's invoice link is the limited one.
+    const kimEst = (await kim.call("GET", "/api/portal/documents")).json.data.estimates[0];
+    const holderEst = (await holder.call("GET", "/api/portal/documents")).json.data.estimates[0];
+    expect(kimEst.token).not.toBe(holderEst.token);
+    expect(kimEst.url).toBe(`/view/estimate/${kimEst.token}`);
+    expect(
+      (
+        s.t.sqlite
+          .prepare("SELECT entity_type FROM public_tokens WHERE token = ?")
+          .get(kimEst.token) as { entity_type: string }
+      ).entity_type,
+    ).toBe("estimate_limited");
+    expect((await s.browser().call("GET", `/api/public/estimates/${kimEst.token}`)).status).toBe(
+      200,
+    );
 
-    // Full-access holder and unauthenticated share-link viewer still receive payment rows.
-    const holderView = await holder.call("GET", `/api/public/invoices/${paidInv.token}`);
-    expect(holderView.status).toBe(200);
-    expect(holderView.json.data.payments.length).toBeGreaterThan(0);
-
+    // The share page doesn't get the portal cookie: the member's link has no payments without it.
     const anon = s.browser();
-    const anonView = await anon.call("GET", `/api/public/invoices/${paidInv.token}`);
-    expect(anonView.status).toBe(200);
-    expect(anonView.json.data.payments.length).toBeGreaterThan(0);
+    for (const who of [kim, anon]) {
+      const view = await who.call("GET", `/api/public/invoices/${limitedInv.token}`);
+      expect(view.status).toBe(200);
+      expect(view.json.data.invoice.invoiceNumber).toBe("A-002");
+      expect(view.json.data.payments).toBeUndefined();
+    }
+
+    // The client's own share link still shows them, signed in or not.
+    for (const who of [holder, anon]) {
+      const view = await who.call("GET", `/api/public/invoices/${fullInv.token}`);
+      expect(view.status).toBe(200);
+      expect(view.json.data.payments.length).toBeGreaterThan(0);
+    }
+
+    // Revoking the invoice's link revokes the member's with it.
+    const invId = s.t.sqlite
+      .prepare("SELECT source_id FROM invoices WHERE invoice_number = 'A-002'")
+      .get() as { source_id: string };
+    revokePublicToken(s.t.sqlite, "invoice", invId.source_id);
+    expect((await anon.call("GET", `/api/public/invoices/${limitedInv.token}`)).status).toBe(404);
+    expect((await anon.call("GET", `/api/public/invoices/${fullInv.token}`)).status).toBe(404);
   });
 
   it("defaults to full access, and refuses an unknown level or a long message", async () => {

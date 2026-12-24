@@ -9,6 +9,7 @@ import { isValidEmail } from "../../pages/settings/options";
 import { useCreateResource } from "../../lib/api";
 import type { GenericRow } from "../../lib/api";
 import { useCanRequest } from "../../lib/can";
+import { changedFields } from "../../lib/changed-fields";
 
 function splitName(client: PaperClientInfo): { first: string; last: string } {
   const full = (client.contactName ?? "").trim();
@@ -25,8 +26,8 @@ export function EditClientModal({
   onClose,
 }: {
   client: PaperClientInfo;
-  /** Saves the client; throw to show the error. */
-  onSave: (client: EditedClient) => Promise<void>;
+  /** Saves the client; throw to show the error. `changed` has only the fields that were edited. */
+  onSave: (client: EditedClient, changed: Partial<EditedClient>) => Promise<void>;
   onClose: () => void;
 }) {
   const names = splitName(client);
@@ -43,6 +44,7 @@ export function EditClientModal({
     postalCode: client.postalCode ?? "",
     country: client.country ?? "",
   });
+  const [opened] = useState(v);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const set = (key: keyof typeof v) => (value: string) => setV((p) => ({ ...p, [key]: value }));
@@ -62,11 +64,14 @@ export function EditClientModal({
       const trimmed = Object.fromEntries(
         Object.entries(v).map(([k, val]) => [k, val.trim()]),
       ) as typeof v;
-      await onSave({
-        ...client,
-        ...trimmed,
-        contactName: [trimmed.firstName, trimmed.lastName].filter(Boolean).join(" ") || undefined,
-      });
+      await onSave(
+        {
+          ...client,
+          ...trimmed,
+          contactName: [trimmed.firstName, trimmed.lastName].filter(Boolean).join(" ") || undefined,
+        },
+        changedFields(opened, trimmed),
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't save the client.");
       setSaving(false);

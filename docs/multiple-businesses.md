@@ -1,6 +1,6 @@
 # Multiple businesses
 
-One Freshbos install can hold several businesses, each with its own books, under
+One BosBooks install can hold several businesses, each with its own books, under
 one login per person (FreshBooks: the business menu). The business you set up
 on first run is business #1. Every other business has an id like
 `biz_0123456789`.
@@ -70,7 +70,7 @@ A login is shared by all of its person's businesses, so a link that resets a
 password or changes or confirms a sign-in email goes only through mail no
 other member could read for them. A business's own email (its SMTP server or
 Resend/Postmark key, which only its Owners can change) sends them for people
-who belong to that business alone. For everyone else Freshbos uses the
+who belong to that business alone. For everyone else BosBooks uses the
 install's email (the Worker's `EMAIL_PROVIDER` / `SMTP_*` / `EMAIL_API_KEY`
 variables, or Cloudflare Email Service), else the email of a business the
 person owns, else sends nothing ("Forgot password?" still answers the same).
@@ -130,7 +130,7 @@ set up before you added a business keeps working.
   Payments**, with its own webhook URL (above). In production, add a webhook
   endpoint in Stripe for **each** business's URL.
 - Two businesses can share one Stripe or PayPal account. Every Stripe object
-  and PayPal order Freshbos makes names its business, and each business records
+  and PayPal order BosBooks makes names its business, and each business records
   only its own payments, even though Stripe sends every event to every endpoint
   on the account.
 - In development, run one `stripe listen` per business, each forwarding to that
@@ -156,8 +156,14 @@ set up before you added a business keeps working.
   change anyone's password or two-factor. Restoring a backup file signs out
   the people who sign in to that business only, and gives them the backup's
   passwords, two-factor and access tokens. Anyone who also belongs to another business keeps their sign-in as it is (password, two-factor, sessions and access tokens).
+- A backup leaves out the password and two-factor of anyone who also belongs
+  to another business on the install: they keep their own. Restored to a
+  **new** install, those people have no password there yet. The restore says
+  how many (`membersWithoutPassword`); each uses **Forgot password?** (with
+  email set up), or whoever runs the install sets one with
+  `pnpm run auth:set-password`.
 - From the command line, `pnpm run backup` and `pnpm run restore` take
-  `--business biz_...` (or `FRESHBOS_BUSINESS`). Without it they use business
+  `--business biz_...` (or `BOSBOOKS_BUSINESS`). Without it they use business
   #1. See [deploy-cloudflare.md](deploy-cloudflare.md#backups).
 - Files in R2 aren't in the database backup. Each business's files are under
   `b/<business id>/` in the bucket (business #1's are at the top level).

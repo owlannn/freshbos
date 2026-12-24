@@ -195,6 +195,46 @@ test("a row that is there with day and month swapped is imported only when its s
   await expect(page.getByText("Imported 2 transaction(s)").first()).toBeVisible();
 });
 
+test("an account from a FreshBooks import says why it has no deposits, until there is one", async ({
+  page,
+}, testInfo) => {
+  const accountName = uniq("Imported");
+  const bank = await create(page, "bankConnections", {
+    sourceId: `freshbooks-import:${accountName.toLowerCase().replaceAll(" ", "-")}`,
+    institutionName: "Example Bank",
+    accountName,
+    status: "imported",
+  });
+  const line = (merchant: string, amount: number) =>
+    create(page, "bankTransactions", {
+      bankConnectionSourceId: bank.sourceId,
+      date: "2026-05-06",
+      amount,
+      merchant,
+    });
+  await line("Example Hosting", 20);
+  const { reconciliation } = await api(page, "POST", "/api/banking/reconciliations", {
+    bankConnectionSourceId: bank.sourceId,
+    statementEndDate: "2026-05-31",
+    openingBalance: "0",
+    endingBalance: "480.00",
+  });
+
+  await page.goto(`/banking/reconcile/${reconciliation.sourceId}`);
+  const why = page.getByText("brings expenses but no deposits");
+  await expect(why).toBeVisible();
+  await expect(why).toContainText("same amount and currency within 7 days");
+  await expect(why.getByRole("link", { name: "Bank Connections" })).toHaveAttribute(
+    "href",
+    "/banking",
+  );
+  await expectNoSeriousViolations(page, "Reconcile an imported account", testInfo);
+  await line("Mobile deposit", -500);
+  await page.reload();
+  await expect(page.getByText("Mobile deposit").first()).toBeVisible();
+  await expect(why).toHaveCount(0);
+});
+
 test("one deposit matched to several payments posts them to the bank account's own ledger account", async ({
   page,
 }, testInfo) => {

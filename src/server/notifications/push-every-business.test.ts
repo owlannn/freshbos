@@ -110,7 +110,7 @@ describe("push notifications in every business", () => {
       "POST",
       "/api/auth/logout",
       { pushEndpoint: LAPTOP },
-      { "X-Freshbos-Business": await tab({ acme, globex, jane }) },
+      { "X-BosBooks-Business": await tab({ acme, globex, jane }) },
     );
     expect(res.status).toBe(200);
     expect(endpoints(acme)).toEqual([PHONE]);

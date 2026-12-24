@@ -1,6 +1,6 @@
 # API architecture
 
-Freshbos is one Cloudflare Worker built with TanStack Start. The web app and
+BosBooks is one Cloudflare Worker built with TanStack Start. The web app and
 the API are both Start routes. The books live in one SQLite-backed Durable
 Object. Sign-in identity lives in a second one, the directory.
 
@@ -35,18 +35,25 @@ picks the object from the request:
 
 - **Public links:** the token's prefix (`<business id>.<random>`).
 - **Checkout links and the client portal:** `?business=`.
-- **Staff requests:** the `X-Freshbos-Business` header, then `?business=`, then
-  the `freshbos_business` cookie.
+- **Staff requests:** the `X-BosBooks-Business` header, then `?business=`, then
+  the `bosbooks_business` cookie.
 - **Nothing named:** business #1. Every link made before there were several
   businesses still works.
 
-An unknown id answers 404. The exception is the `freshbos_business` cookie, which only
+An unknown id answers 404. The exception is the `bosbooks_business` cookie, which only
 remembers the business opened last: if that business is gone, or the person no longer belongs to
 it, the cookie is ignored and cleared, and the request goes to business #1. Signing in, the
 session check and signing out always answer, whatever business a tab names. Business #1 can be
 named by its own id too; `GET /api/businesses` gives it as `businessId`. The object checks the id again. Someone signed in who
 isn't a member of that business gets 403. Another business's R2 objects live
 under `b/<business id>/` (`businessBucketKey` in `src/server/file-storage.ts`).
+
+Cookies and headers were named `freshbos…` before the rename to BosBooks (`freshbos_session`,
+`freshbos.two_factor`, `freshbos_business`, `freshbos_client_portal`, `freshbos_oidc_state`,
+`X-Freshbos-Business`, …). Every `/api` request still accepts the old names (the new name wins
+when both are sent), an answer that sets a `bosbooks…` cookie also expires the old one the browser
+sent, and `X-BosBooks-Business-Switched` and `X-BosBooks-Not-Member` are repeated under their old
+names (`src/server/legacy-names.ts`).
 
 Someone who already has a login is invited without a second one: the invitation
 waits in their business menu. The invite's answer is the same as for a new login
@@ -241,7 +248,7 @@ that must not come back from one op call:
 | Unknown `/api/*` paths: 401 without a session, JSON 404 with one                                                                         | `src/routes/api/$.ts` (op `system.notFound`)                                       |
 | Housekeeping: expired sessions/tokens and old `app_events` are pruned when the Durable Object starts and again every 500 recorded events | `prepareDatabase` / `createServices` in `src/server/app-context.ts`                |
 
-Better Auth's endpoints (`/api/auth/two-factor/*`, the OAuth consent) also check the `Origin` header of a cookie-authenticated `POST`: a script calling them must send `Origin: <your Freshbos address>`, as a browser does, or it gets a 403 that says so. Scripts and integrations should use a personal access token (`Authorization: Bearer fbos_…`, Settings → AI Assistants) with the REST API instead; push notification endpoints are for signed-in browsers only.
+Better Auth's endpoints (`/api/auth/two-factor/*`, the OAuth consent) also check the `Origin` header of a cookie-authenticated `POST`: a script calling them must send `Origin: <your BosBooks address>`, as a browser does, or it gets a 403 that says so. Scripts and integrations should use a personal access token (`Authorization: Bearer fbos_…`, Settings → AI Assistants) with the REST API instead; push notification endpoints are for signed-in browsers only.
 
 Changes made with a personal access token or over MCP are marked in Reports → Audit Log (`Jane Doe (via API token "…")`, `(via MCP: <app>)`): `executeOp` adds `via` to the events an op records.
 
@@ -272,7 +279,7 @@ ADMIN_SEED_TOKEN=... pnpm run auth:set-password --email owner@example.com --url 
 ```
 
 The script (`src/scripts/set-password.ts`) prompts for the new password (or
-reads `FRESHBOS_NEW_PASSWORD`) and calls `POST /api/admin/set-password` with
+reads `BOSBOOKS_NEW_PASSWORD`) and calls `POST /api/admin/set-password` with
 `Authorization: Bearer <ADMIN_SEED_TOKEN>` and `{ identifier, password }`. The
 op signs the user out everywhere and activates an invited member. `--url`
 defaults to `APP_URL`, then `http://localhost:5173`.

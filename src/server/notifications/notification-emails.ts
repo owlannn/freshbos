@@ -53,6 +53,7 @@ import {
 } from "../../shared/email-templates";
 import type { EmailTemplateId } from "../../shared/email-templates";
 import { portalUrlFor } from "../services/document-assets";
+import { emailSafeFileName, emailSafeName } from "../services/email-text";
 import { portalPath } from "../business-context";
 import { clientDocumentLocale } from "../document-locale";
 import { APP_NAME, REPO_URL } from "../../shared/app-info";
@@ -68,7 +69,7 @@ import {
   sendEmail,
 } from "../services/email-service";
 import { formatMoney, getBusinessProfile, readSettings } from "../settings-store";
-import { cardLabel, getSavedCard } from "../payments/saved-cards";
+import { cardLabel, listSavedCards } from "../payments/saved-cards";
 import { chargeExtrasFor } from "../payments/refunds";
 import { fromThousandths, toThousandths } from "../../shared/money";
 import { isBankMethodType } from "../stripe";
@@ -1273,23 +1274,47 @@ function commentMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[
 
 /** Stands in for a share link in the outbox; see resolveShareLinks. */
 function shareLinkMarker(kind: "invoice" | "estimate", sourceId: string): string {
-  return `[[freshbos-share-link:${kind}:${sourceId}]]`;
+  return `[[bosbooks-share-link:${kind}:${sourceId}]]`;
 }
-const SHARE_LINK_MARKER = /\[\[freshbos-share-link:(invoice|estimate):([^\]\s]+)\]\]/g;
+/** Also matches `freshbos-share-link`, the marker emails queued before the rename to BosBooks carry. */
+const SHARE_LINK_MARKER = /\[\[(?:bosbooks|freshbos)-share-link:(invoice|estimate):([^\]\s]+)\]\]/g;
+
+/** The client a document belongs to now, or undefined when there is no such document. */
+function currentClientOf(
+  db: DatabaseClient,
+  kind: "invoice" | "estimate",
+  id: string,
+): string | null | undefined {
+  const table = kind === "invoice" ? invoices : estimates;
+  const row = db
+    .select({ clientSourceId: table.clientSourceId })
+    .from(table)
+    .where(eq(table.sourceId, id))
+    .get();
+  return row ? (row.clientSourceId ?? null) : undefined;
+}
 
 /**
  * What was sent (with the real share link) and what Sent Emails keeps (without it). An email only
- * gets the link of the document it is about (`about`).
+ * gets the link of the document it is about (`about`), and only while that document still belongs
+ * to the client the email was written for: moving it to another client revoked its link, and an
+ * email queued before the move mustn't carry a new one to the first client.
  */
 export function resolveShareLinks(
   db: DatabaseClient,
   body: string,
-  about: { entityType: string | null; entitySourceId: string | null },
+  about: {
+    entityType: string | null;
+    entitySourceId: string | null;
+    clientSourceId: string | null;
+  },
 ): { sent: string; stored: string } {
-  if (!body.includes("[[freshbos-share-link:")) return { sent: body, stored: body };
+  if (!body.includes("-share-link:")) return { sent: body, stored: body };
   return {
     sent: body.replaceAll(SHARE_LINK_MARKER, (_m, kind: "invoice" | "estimate", id: string) =>
-      kind === about.entityType && id === about.entitySourceId
+      kind === about.entityType &&
+      id === about.entitySourceId &&
+      currentClientOf(db, kind, id) === (about.clientSourceId ?? null)
         ? (portalUrlFor(db, kind, id) ?? "")
         : "",
     ),
@@ -1394,7 +1419,7 @@ function creditMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[]
 }
 
 /**
- * A refund: of an online payment (made in Freshbos or in Stripe; Settings → Notifications → "A
+ * A refund: of an online payment (made in BosBooks or in Stripe; Settings → Notifications → "A
  * refund is made"), or of a credit when "Email the client" was ticked.
  */
 function refundMessages(ctx: Context, type: string, p: Record<string, unknown>): QueuedEmail[] {
@@ -1580,7 +1605,12 @@ function updateLines(p: Record<string, unknown>): string[] {
       : []),
     ...(text(links.pullRequest)
       ? [
-          `2. Install it: ${text(links.pullRequest)} (open the ${APP_NAME} update and click Merge pull request)`,
+          `2. Install it: ${text(links.pullRequest)} (open the ${APP_NAME} update, verify it comes from your repository's freshbos-update branch, and click Merge pull request)`,
+        ]
+      : []),
+    ...(text(links.compare)
+      ? [
+          `   If GitHub Actions isn't allowed to open pull requests, open one from your repository's branch: ${text(links.compare)}`,
         ]
       : []),
     `How to update: ${REPO_URL}/blob/main/docs/updating.md`,
@@ -1853,6 +1883,11 @@ function projectCommentMessages(
   const toTeamMembers = teamEmails();
   if (!project.clientAccess || project.internal) return toTeamMembers;
   if (parent && parent.authorType !== "client") return toTeamMembers;
+  // A post of the project's earlier client (the project moved to another client): the portal hides
+  // it and its replies from this client (clientThread in src/server/ops/document-comments.ts), so a
+  // reply to it isn't emailed to them either.
+  if (parent && parent.clientSourceId && parent.clientSourceId !== project.clientSourceId)
+    return toTeamMembers;
   const clientEmail = parseAddress(text(client?.email));
   if (!clientEmail) return toTeamMembers;
   // The comment reply template (Settings → Email), with the project name as {{project}}. The link
@@ -1949,8 +1984,11 @@ function clientFileMessages(ctx: Context, p: Record<string, unknown>): QueuedEma
     : undefined;
   if (!project) return [];
   const title = project.title || project.sourceId;
-  const who = clientName(loadClient(db, project.clientSourceId), text(p.authorName));
-  const filename = text(p.filename) || "a file";
+  // The client named and uploaded it: one line each, and no links, in the system's own sentence.
+  const who =
+    emailSafeName(clientName(loadClient(db, project.clientSourceId), text(p.authorName))) ??
+    "A client";
+  const filename = emailSafeFileName(text(p.filename)) ?? "a file";
   const link = ctx.appLink(`/projects/${project.sourceId}`);
   const push = { path: `/projects/${project.sourceId}`, summary: filename };
   return toOwners(ctx, "projectComment", `client_file:${text(p.fileSourceId)}`, push, (owner) => ({
@@ -2032,7 +2070,7 @@ function autoBillFailureMessages(
               ? [
                   `The automatic ${bank ? "debit" : "charge"} for invoice ${number} (${money}) is being confirmed with Stripe. Stripe didn't answer, so it's not known yet whether ${bank ? "the account was debited" : "the card was charged"}; it may well have gone through.`,
                   "",
-                  "Freshbos checks with Stripe again shortly and records the payment if it went through. Until then the invoice's pay link is off and it isn't charged again. You can also check the payment in Stripe, then use Check with Stripe in Charge Card on the invoice.",
+                  "BosBooks checks with Stripe again shortly and records the payment if it went through. Until then the invoice's pay link is off and it isn't charged again. You can also check the payment in Stripe, then use Check with Stripe in Charge Card on the invoice.",
                   ...(link ? ["", `View the invoice: ${link}`] : []),
                 ]
               : [
@@ -2297,20 +2335,17 @@ function clientFailedPaymentEmail(
   const { language, locale, quotes } = clientDocumentLocale(db, client?.sourceId);
   const t = documentTranslator(language, { quotes });
   // "Visa ending 4242" in the client's words, while the method charged is still the saved one.
-  const saved = getSavedCard(db, client?.sourceId);
-  const method =
-    saved && cardLabel(saved) === f.card
-      ? isBankMethodType(saved.methodType)
-        ? saved.last4
-          ? t("bankAccountEnding", { last4: saved.last4 })
-          : t("bankAccount")
-        : t("cardEnding", {
-            brand: saved.brand
-              ? saved.brand.charAt(0).toUpperCase() + saved.brand.slice(1)
-              : "Card",
-            last4: saved.last4 ?? "",
-          })
-      : f.card || t(f.bank ? "bankAccount" : "savedCard");
+  const saved = listSavedCards(db, client?.sourceId).find((m) => cardLabel(m) === f.card);
+  const method = saved
+    ? isBankMethodType(saved.methodType)
+      ? saved.last4
+        ? t("bankAccountEnding", { last4: saved.last4 })
+        : t("bankAccount")
+      : t("cardEnding", {
+          brand: saved.brand ? saved.brand.charAt(0).toUpperCase() + saved.brand.slice(1) : "Card",
+          last4: saved.last4 ?? "",
+        })
+    : f.card || t(f.bank ? "bankAccount" : "savedCard");
   const retryDate = retrying ? clientDate(ctx, f.retryAt ?? null, locale) : "";
   const email = composeClientEmail(ctx, "payment_failed", {
     client,
@@ -2362,7 +2397,7 @@ function paymentMessages(ctx: Context, type: string, p: Record<string, unknown>)
     ? db.select().from(payments).where(eq(payments.sourceId, paymentId)).get()
     : undefined;
   if (!online) {
-    // A payment recorded in Freshbos: the client is emailed only when "Send client a payment
+    // A payment recorded in BosBooks: the client is emailed only when "Send client a payment
     // notification email" was ticked, and the owner, who recorded it, isn't emailed.
     const raw = isRecord(payment?.rawJson) ? payment.rawJson : {};
     if (!payment || !(payment.sendClientNotification || raw.send_client_notification === true))
@@ -2818,12 +2853,24 @@ export async function sendPaymentThankYou(
     cc?: string | null;
     subject: string;
     body: string;
+    /** False for a sender who may not open invoices: no link to the invoice goes out (left blank). */
+    includeLink?: boolean;
   },
 ) {
+  const includeLink = input.includeLink !== false;
   const links = resolveShareLinks(
     deps.db,
-    input.body.replaceAll(THANK_YOU_LINK_FIELD, shareLinkMarker("invoice", input.invoiceSourceId)),
-    { entityType: "invoice", entitySourceId: input.invoiceSourceId },
+    input.body.replaceAll(
+      THANK_YOU_LINK_FIELD,
+      includeLink ? shareLinkMarker("invoice", input.invoiceSourceId) : "",
+    ),
+    includeLink
+      ? {
+          entityType: "invoice",
+          entitySourceId: input.invoiceSourceId,
+          clientSourceId: input.clientSourceId,
+        }
+      : { entityType: null, entitySourceId: null, clientSourceId: null },
   );
   return sendEmail(deps.db, {
     toEmail: input.to,

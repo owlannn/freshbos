@@ -69,7 +69,7 @@ describe("Audit Log report", () => {
     expect(rows.indexOf(imported)).toBeLessThan(rows.indexOf(late));
     const order = rows.map((r) => r.at);
     expect(order).toEqual([...order].sort().reverse());
-    // Freshbos's own estimate history is the estimates.create event, not a second "Estimate Created".
+    // BosBooks's own estimate history is the estimates.create event, not a second "Estimate Created".
     expect(rows.filter((r) => r.action === "estimates.create")).toHaveLength(1);
     expect(rows.some((r) => r.action === "Estimate Created")).toBe(false);
     expect(rows.find((r) => r.action === "estimates.create")!.actor).not.toMatch(/^User #/);

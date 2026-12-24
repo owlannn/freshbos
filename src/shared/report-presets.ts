@@ -258,7 +258,7 @@ export const TIME_RANGE_PRESETS: readonly RangePresetKey[] = [
 
 /**
  * The options of a report's Date Range select: `keys` in order, then the three fiscal years before
- * last year, then All Time (the presets Freshbos had before #962, kept so old links still work).
+ * last year, then All Time (the presets BosBooks had before #962, kept so old links still work).
  * Custom is added by the select itself.
  */
 export function rangePresetOptions(

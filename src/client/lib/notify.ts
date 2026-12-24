@@ -1,6 +1,6 @@
 // Fire a toast from outside React (e.g. the QueryClient). ToastProvider listens for this event.
 export type NotifyKind = "default" | "success" | "error";
-export const NOTIFY_EVENT = "freshbos:toast";
+export const NOTIFY_EVENT = "bosbooks:toast";
 
 export function notify(msg: string, kind: NotifyKind = "default") {
   if (typeof window === "undefined") return;

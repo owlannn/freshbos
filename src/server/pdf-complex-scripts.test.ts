@@ -428,11 +428,11 @@ describe("documents without these scripts", () => {
     // test with -u then.
     expect(hashes).toMatchInlineSnapshot(`
       {
-        "cjk": "8744ae21ba198772",
-        "cyrillic": "6e3d60f607d65709",
-        "emoji": "fa3c8e5d1e041c31",
-        "greek": "25e78c1a23e3be54",
-        "latin": "97f65857a1c82457",
+        "cjk": "9a8426b247b8db03",
+        "cyrillic": "ebad87c8f4f23acf",
+        "emoji": "7be67fdc83751c8f",
+        "greek": "a4ef7b74a83e30f4",
+        "latin": "36fbf4d613082273",
       }
     `);
     expect(read.filter((path) => path.includes("katagami"))).toEqual([]);

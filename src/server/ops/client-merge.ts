@@ -15,8 +15,8 @@
  * - Contacts move (an address the kept client already has is not added twice). The duplicate's own
  *   email becomes a contact, so the people who used it still get documents and can still sign in.
  * - Client portal access moves: the client's invited team, open sessions and sign-in links.
- * - The saved card moves when the kept client has none. When both have one, the kept client's card
- *   stays and the duplicate's is removed (and detached in Stripe afterwards).
+ * - Saved cards and bank accounts move: the kept client has both clients' (#1252). Its default
+ *   stays the default, or the duplicate's becomes it when it had none.
  * - The duplicate's draft invoices and estimates take the kept client's name, address, tax number
  *   and email, as if they had been written for it. Sent documents keep what they were issued with.
  * - The duplicate is deleted (it stays in Deleted, marked as merged, and can't be merged again),
@@ -35,14 +35,12 @@ import {
   remapClientAccess,
 } from "../../shared/client-access";
 import { isRecord } from "../app-helpers";
-import { cardLabel, getSavedCard } from "../payments/saved-cards";
+import { getSavedCard } from "../payments/saved-cards";
 import { inTransaction, recomputeClientBalances } from "../repositories/resources";
 import { moveClientPortalRows } from "../services/client-portal-store";
 import { readSettings, writeSettingsSection } from "../settings-store";
-import { detachStripePaymentMethod } from "../stripe";
 import { clientDisplayName } from "./client-portal";
 import { sessionOf } from "./domain-shared";
-import { getStripeConfig } from "./public-shared";
 import { assertVisible } from "./record-scope";
 import { POSSIBLE_DUPLICATES } from "./stripe";
 import { defineOp, OpError } from "./types";
@@ -117,27 +115,31 @@ function rawIdJson(sourceId: string): string {
  */
 function moveClientAccess(ctx: OpContext, keep: ClientRow, dup: ClientRow): number {
   const changed = new Set<string>();
-  for (const table of ["users", "memberships"] as const) {
-    const rows = ctx.sqlite
-      .prepare(
-        `SELECT id, raw_json FROM "${table}"
-         WHERE json_valid(raw_json) AND json_type(raw_json, '$.clientAccess') = 'object'`,
-      )
-      .all() as Array<{ id: number; raw_json: string }>;
-    for (const row of rows) {
-      const raw = JSON.parse(row.raw_json) as Record<string, unknown>;
-      const next = remapClientAccess(
-        normalizeClientAccess(raw.clientAccess),
-        dup.sourceId,
-        keep.sourceId,
-      );
-      if (!next) continue;
-      ctx.sqlite
+  // A pending invite's cap (clientAccessCap: what its inviter could see) is remapped the same way,
+  // or an invite capped at "all except the duplicate" would see it once it's merged.
+  for (const key of ["clientAccess", "clientAccessCap"] as const) {
+    for (const table of ["users", "memberships"] as const) {
+      const rows = ctx.sqlite
         .prepare(
-          `UPDATE "${table}" SET raw_json = json_set(raw_json, '$.clientAccess', json(?)) WHERE id = ?`,
+          `SELECT id, raw_json FROM "${table}"
+           WHERE json_valid(raw_json) AND json_type(raw_json, '$.${key}') = 'object'`,
         )
-        .run(JSON.stringify(next), row.id);
-      changed.add(String(raw.email ?? `${table}:${row.id}`).toLowerCase());
+        .all() as Array<{ id: number; raw_json: string }>;
+      for (const row of rows) {
+        const raw = JSON.parse(row.raw_json) as Record<string, unknown>;
+        const next = remapClientAccess(
+          normalizeClientAccess(raw[key]),
+          dup.sourceId,
+          keep.sourceId,
+        );
+        if (!next) continue;
+        ctx.sqlite
+          .prepare(
+            `UPDATE "${table}" SET raw_json = json_set(raw_json, '$.${key}', json(?)) WHERE id = ?`,
+          )
+          .run(JSON.stringify(next), row.id);
+        changed.add(String(raw.email ?? `${table}:${row.id}`).toLowerCase());
+      }
     }
   }
   const teamDefault = remapClientAccess(
@@ -157,6 +159,8 @@ function moveContacts(ctx: OpContext, keep: ClientRow, dup: ClientRow): number {
     .all();
   const emails = new Set([lc(keep.email), ...existing.map((c) => lc(c.email))].filter(Boolean));
   const ids = new Set(existing.map((c) => c.sourceId).filter(Boolean));
+  const dupRestricted = isRecord(dup.rawJson) && dup.rawJson.portalRestricted === true;
+  const dupEmail = lc(dup.email);
   let moved = 0;
   for (const contact of ctx.db
     .select()
@@ -168,9 +172,20 @@ function moveContacts(ctx: OpContext, keep: ClientRow, dup: ClientRow): number {
     let sourceId = contact.sourceId;
     if (sourceId && ids.has(sourceId))
       sourceId = `${sourceId}-merged-${crypto.randomUUID().slice(0, 8)}`;
+    const contactRaw = isRecord(contact.rawJson) ? contact.rawJson : {};
+    const keepRestricted =
+      contactRaw.portalRestricted === true ||
+      (dupRestricted && Boolean(email) && email === dupEmail);
     ctx.db
       .update(clientContacts)
-      .set({ clientSourceId: keep.sourceId, sourceId, isPrimary: false })
+      .set({
+        clientSourceId: keep.sourceId,
+        sourceId,
+        isPrimary: false,
+        ...(keepRestricted && contactRaw.portalRestricted !== true
+          ? { rawJson: { ...contactRaw, portalRestricted: true } }
+          : {}),
+      })
       .where(eq(clientContacts.id, contact.id))
       .run();
     if (email) emails.add(email);
@@ -181,7 +196,6 @@ function moveContacts(ctx: OpContext, keep: ClientRow, dup: ClientRow): number {
   ctx.db.delete(clientContacts).where(eq(clientContacts.clientSourceId, dup.sourceId)).run();
 
   // The duplicate's own address carries on as a contact.
-  const dupEmail = lc(dup.email);
   if (dupEmail && !emails.has(dupEmail)) {
     const sourceId = `contact-${crypto.randomUUID()}`;
     ctx.db
@@ -201,6 +215,7 @@ function moveContacts(ctx: OpContext, keep: ClientRow, dup: ClientRow): number {
           lname: dup.lastName ?? "",
           email: dup.email?.trim() ?? "",
           merged_from_client: dup.sourceId,
+          ...(dupRestricted ? { portalRestricted: true } : {}),
         },
       })
       .run();
@@ -212,10 +227,7 @@ function moveContacts(ctx: OpContext, keep: ClientRow, dup: ClientRow): number {
 const isDraft = (...values: Array<string | null | undefined>) =>
   values.some((v) => lc(v) === "draft");
 
-type Merged = {
-  counts: Counts;
-  droppedCard: { paymentMethodId: string; label: string } | null;
-};
+type Merged = { counts: Counts };
 
 /** Moves everything of `dup` onto `keep` and deletes `dup`. Runs inside one transaction. */
 export function mergeClientRecords(ctx: OpContext, keep: ClientRow, dup: ClientRow): Merged {
@@ -279,28 +291,33 @@ export function mergeClientRecords(ctx: OpContext, keep: ClientRow, dup: ClientR
   sqlite.prepare("DELETE FROM client_portal_members WHERE client_source_id = ?").run(dup.sourceId);
   moveClientPortalRows(sqlite, dup.sourceId, keep.sourceId);
 
-  // Saved card: one per client.
-  let droppedCard: Merged["droppedCard"] = null;
-  const dupCard = getSavedCard(ctx.db, dup.sourceId);
-  if (dupCard) {
-    if (getSavedCard(ctx.db, keep.sourceId)) {
-      droppedCard = { paymentMethodId: dupCard.paymentMethodId, label: cardLabel(dupCard) };
-      sqlite
-        .prepare("DELETE FROM client_payment_methods WHERE client_source_id = ?")
-        .run(dup.sourceId);
-      counts.savedCard = 0;
-    } else {
-      sqlite
-        .prepare(
-          "UPDATE client_payment_methods SET client_source_id = ? WHERE client_source_id = ?",
-        )
-        .run(keep.sourceId, dup.sourceId);
-      counts.savedCard = 1;
-    }
-  }
+  // Saved cards and bank accounts (#1252): all of the duplicate's move to the kept client. The kept
+  // client's default stays the default (the duplicate's becomes it when the kept client had none).
+  // The same Stripe method on both is kept once. Templates that named one keep naming it.
+  const keepHasDefault = Boolean(getSavedCard(ctx.db, keep.sourceId));
+  sqlite
+    .prepare(
+      `DELETE FROM client_payment_methods WHERE client_source_id = ? AND payment_method_id IN
+        (SELECT payment_method_id FROM client_payment_methods WHERE client_source_id = ?)`,
+    )
+    .run(dup.sourceId, keep.sourceId);
+  if (keepHasDefault)
+    sqlite
+      .prepare("UPDATE client_payment_methods SET is_default = 0 WHERE client_source_id = ?")
+      .run(dup.sourceId);
+  counts.savedCard = changes(
+    sqlite
+      .prepare("UPDATE client_payment_methods SET client_source_id = ? WHERE client_source_id = ?")
+      .run(keep.sourceId, dup.sourceId),
+  );
   // Cards being saved without a payment (card-setup.ts) are recorded on the client that's kept.
   sqlite
     .prepare("UPDATE stripe_card_setups SET client_source_id = ? WHERE client_source_id = ?")
+    .run(keep.sourceId, dup.sourceId);
+  // AutoPay retries follow the client whose charge was declined: they move with the invoices, so a
+  // merge doesn't stop a retry.
+  sqlite
+    .prepare("UPDATE autobill_retries SET client_source_id = ? WHERE client_source_id = ?")
     .run(keep.sourceId, dup.sourceId);
   // Agreements (#361) move to the client that's kept.
   sqlite
@@ -322,7 +339,7 @@ export function mergeClientRecords(ctx: OpContext, keep: ClientRow, dup: ClientR
 
   recomputeClientBalances(ctx.db, keep.sourceId);
   recomputeClientBalances(ctx.db, dup.sourceId);
-  return { counts, droppedCard };
+  return { counts };
 }
 
 export const mergeClients = defineOp({
@@ -348,29 +365,9 @@ export const mergeClients = defineOp({
         mergedClientSourceId: dup.sourceId,
         mergedClientName: clientDisplayName(dup),
         moved: merged.counts,
-        removedCard: merged.droppedCard?.label ?? null,
       });
       return { ...merged, keepName: clientDisplayName(keep), dupName: clientDisplayName(dup) };
     });
-
-    // Detach the card that was dropped (the kept client's card stays). After the commit, best
-    // effort: the merge has happened either way.
-    let cardDetached: boolean | null = null;
-    if (result.droppedCard) {
-      const stripe = getStripeConfig(ctx);
-      cardDetached = false;
-      if (stripe) {
-        try {
-          await detachStripePaymentMethod(stripe, result.droppedCard.paymentMethodId);
-          cardDetached = true;
-        } catch (err) {
-          ctx.services.recordEvent("stripe.card_remove_failed", "domain-api", {
-            clientSourceId: duplicateSourceId,
-            message: (err instanceof Error ? err.message : String(err)).slice(0, 500),
-          });
-        }
-      }
-    }
 
     return {
       ok: true as const,
@@ -380,8 +377,10 @@ export const mergeClients = defineOp({
         mergedSourceId: duplicateSourceId,
         mergedName: result.dupName,
         moved: result.counts,
-        removedCard: result.droppedCard?.label ?? null,
-        cardDetached,
+        // Both clients' saved cards are kept since #1252: nothing is removed or detached. Kept
+        // (always null) for older callers.
+        removedCard: null,
+        cardDetached: null,
       },
     };
   },

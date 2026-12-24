@@ -6,6 +6,8 @@
 import { useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiGet, apiSend } from "../../lib/api";
+import { writeQueryData } from "../../lib/query-cache";
+import { useMediaQuery } from "../../lib/use-media-query";
 
 export type DashboardLayout = { order: string[]; hidden: string[] };
 
@@ -80,7 +82,59 @@ export function isDefaultLayout(layout: DashboardLayout): boolean {
   return layout.hidden.length === 0 && layout.order.join() === d.order.join();
 }
 
-const LEGACY_HIDDEN_KEY = "freshbos:dashboard:hidden-widgets";
+/**
+ * About how tall each card is, in px. Fixed, not measured: a card must not jump to another column
+ * when its data loads or its period changes.
+ */
+const CARD_HEIGHT: Record<string, number> = {
+  outstanding: 210,
+  bank: 100,
+  pl: 370,
+  "revenue-expenses": 310,
+  revenue: 300,
+  mrr: 370,
+  spending: 330,
+  unbilled: 270,
+};
+const CARD_GAP = 32;
+
+/**
+ * The cards in `count` columns, each read top to bottom before the next, so the member's order
+ * holds (#1203). Cut where the tallest column comes out shortest. A column with no card is empty,
+ * so a few cards keep a readable width.
+ */
+export function splitIntoColumns(ids: readonly string[], count: number): string[][] {
+  const heightOf = (id: string) => (CARD_HEIGHT[id] ?? 300) + CARD_GAP;
+  const best = (from: number, columns: number): { cuts: string[][]; tallest: number } => {
+    const rest = ids.slice(from);
+    if (columns <= 1 || rest.length === 0) {
+      const empty = Array.from({ length: Math.max(0, columns - 1) }, () => []);
+      return { cuts: [rest, ...empty], tallest: rest.reduce((h, id) => h + heightOf(id), 0) };
+    }
+    let found: { cuts: string[][]; tallest: number } | null = null;
+    let height = 0;
+    for (let n = 1; n <= rest.length; n++) {
+      height += heightOf(rest[n - 1]);
+      const next = best(from + n, columns - 1);
+      const tallest = Math.max(height, next.tallest);
+      // On a tie, the later cut: the first columns are the fuller ones.
+      if (!found || tallest <= found.tallest) {
+        found = { cuts: [rest.slice(0, n), ...next.cuts], tallest };
+      }
+    }
+    return found!;
+  };
+  return best(0, count).cuts;
+}
+
+/** How many columns of cards the window has room for. */
+export function useDashboardColumnCount(): number {
+  const two = useMediaQuery("(min-width: 1640px)");
+  const three = useMediaQuery("(min-width: 2300px)");
+  return three ? 3 : two ? 2 : 1;
+}
+
+const LEGACY_HIDDEN_KEY = "bosbooks:dashboard:hidden-widgets";
 
 /** The hidden widgets this browser saved before layouts moved to the server (#567), or null. */
 export function readLegacyHidden(storage: Pick<Storage, "getItem"> | undefined): string[] | null {
@@ -123,9 +177,9 @@ export function useDashboardLayout() {
             (r) => r.data,
           )
         : apiSend<{ data: null }>("/api/dashboard/layout", "DELETE").then(() => null),
-    onMutate: (layout) => {
+    onMutate: async (layout) => {
       // Show the change at once; the server's answer replaces it.
-      qc.setQueryData(QUERY_KEY, layout);
+      await writeQueryData(qc, QUERY_KEY, layout);
     },
     onSettled: () => void qc.invalidateQueries({ queryKey: QUERY_KEY }),
   });

@@ -58,6 +58,8 @@ export type TemplateSettingsValues = {
   includePdf: boolean;
   /** Charge the client's saved card when each invoice is created. */
   autoBill: boolean;
+  /** The saved card AutoPay charges (its id); "" for the client's default (#1252). */
+  savedPaymentMethodId: string;
   /** Payment due, in days after each issue date. */
   dueOffsetDays: string;
   status: string;
@@ -78,6 +80,7 @@ type TemplateRowLike = {
   sendEmail?: boolean | null;
   includePdf?: boolean | null;
   autoBill?: boolean | null;
+  savedPaymentMethodId?: string | null;
   status?: string | null;
   rawJson?: unknown;
 };
@@ -108,6 +111,7 @@ export function templateSettingsFrom(
     sendEmail: tpl ? Boolean(tpl.sendEmail) : true,
     includePdf: tpl ? tpl.includePdf !== false : true,
     autoBill: Boolean(tpl?.autoBill),
+    savedPaymentMethodId: tpl?.savedPaymentMethodId ?? "",
     dueOffsetDays:
       Number.isFinite(due) && due >= 0 ? String(Math.round(due)) : String(defaultDueDays),
     status: tpl?.status || "Active",
@@ -240,6 +244,10 @@ export function templateBody(
     includePdf: settings.sendEmail && settings.includePdf,
     // AutoPay charges online, so it needs online payments on.
     autoBill: onlinePayments && settings.autoBill,
+    // The card it charges; null for the client's default. Kept as it is while AutoPay is off.
+    ...(onlinePayments && settings.autoBill
+      ? { savedPaymentMethodId: settings.savedPaymentMethodId || null }
+      : {}),
     dueOffsetDays: Math.min(365, Math.max(0, Math.round(Number(settings.dueOffsetDays) || 0))),
     unbilled: unbilled.time || unbilled.expenses ? unbilled : null,
     email: {

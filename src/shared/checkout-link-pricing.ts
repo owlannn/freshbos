@@ -3,7 +3,7 @@
  * (moneyScale: cents, or thousandths for KWD). The server charges this and the checkout page shows
  * it, so the two can't drift apart (#523: the page once rounded tax through a float, a cent low).
  */
-import { currencyMinor, formatCurrencyMinor, percentOfMinor, roundMinorToCurrency } from "./money";
+import { formatCurrencyMinor, percentOfMinor, roundedCurrencyMinor } from "./money";
 import type { MoneyInput } from "./money";
 import { stripeCardCharge } from "./gateway-amounts";
 
@@ -29,9 +29,9 @@ export function checkoutLinkTotalsMinor(
   tip: MoneyInput,
   currency?: string | null,
 ): CheckoutLinkTotals {
-  const baseMinor = roundMinorToCurrency(currencyMinor(price, currency), currency);
-  const taxMinor = roundMinorToCurrency(percentOfMinor(baseMinor, taxRate), currency);
-  const tipMinor = roundMinorToCurrency(currencyMinor(tip, currency), currency);
+  const baseMinor = roundedCurrencyMinor(price, currency);
+  const taxMinor = percentOfMinor(baseMinor, taxRate, currency);
+  const tipMinor = roundedCurrencyMinor(tip, currency);
   const card = stripeCardCharge(baseMinor + taxMinor, tipMinor, currency);
   return {
     baseMinor,

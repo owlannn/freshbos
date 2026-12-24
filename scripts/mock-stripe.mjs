@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * A fake Stripe API for the end-to-end tests (and for trying online payments on your machine without
- * a Stripe account). Test tooling only: Freshbos itself never runs this. All data is in memory.
+ * a Stripe account). Test tooling only: BosBooks itself never runs this. All data is in memory.
  *
  *   node scripts/mock-stripe.mjs [port] [--webhook-url=URL] [--webhook-secret=whsec_...]
  *
@@ -17,7 +17,7 @@
  *   STRIPE_SECRET_KEY=sk_test_mock
  *   STRIPE_WEBHOOK_SECRET=whsec_e2e_mock_stripe
  *
- * The endpoints Freshbos calls (src/server/stripe.ts):
+ * The endpoints BosBooks calls (src/server/stripe.ts):
  *   POST /v1/checkout/sessions, GET /v1/checkout/sessions/:id, POST /v1/checkout/sessions/:id/expire
  *   POST /v1/payment_intents, GET /v1/payment_intents/:id, POST /v1/payment_intents/:id/cancel
  *   POST /v1/customers, GET /v1/customers/:id
@@ -170,14 +170,23 @@ function makeCustomer(params = {}) {
   return customer;
 }
 
-function makeCard(customerId) {
+/** A test card: the Visa 4242, or the Mastercard 4444 (the checkout page's "Save Mastercard"). */
+function makeCard(customerId, kind = "visa") {
   const pm = {
     id: newId("pm"),
     object: "payment_method",
     type: "card",
     created: now(),
     customer: customerId ?? null,
-    card: { brand: "visa", last4: "4242", exp_month: 12, exp_year: new Date().getFullYear() + 3 },
+    card:
+      kind === "mastercard"
+        ? {
+            brand: "mastercard",
+            last4: "4444",
+            exp_month: 6,
+            exp_year: new Date().getFullYear() + 2,
+          }
+        : { brand: "visa", last4: "4242", exp_month: 12, exp_year: new Date().getFullYear() + 3 },
   };
   db.paymentMethods.set(pm.id, pm);
   return pm;
@@ -290,7 +299,7 @@ function sessionJson(session, expand = []) {
 }
 
 /** Completes a Checkout Session the way paying on Stripe's page does, and sends its webhook. */
-async function completeCheckout(session, { webhook = true } = {}) {
+async function completeCheckout(session, { webhook = true, card = "visa" } = {}) {
   if (session.status !== "open") return { error: `This session is ${session.status}.` };
   const saveCard =
     session.mode === "setup" || session.payment_intent_data?.setup_future_usage === "off_session";
@@ -298,7 +307,7 @@ async function completeCheckout(session, { webhook = true } = {}) {
   if (!customer && (saveCard || session.customer_creation === "always"))
     customer = makeCustomer({ email: session.customer_email, metadata: {} }).id;
   session.customer = customer ?? null;
-  const pm = makeCard(saveCard ? customer : null);
+  const pm = makeCard(saveCard ? customer : null, card);
   if (session.mode === "setup") {
     const si = {
       id: newId("seti"),
@@ -607,7 +616,11 @@ function checkoutPage(session) {
 <p>${session.mode === "setup" ? "Save a card for later payments" : `Total: <strong>${escapeHtml(session.currency.toUpperCase())} ${amount}</strong>`}</p>
 ${
   open
-    ? `<form method="post" action="/checkout/${encodeURIComponent(session.id)}/pay"><button type="submit">${session.mode === "setup" ? "Save card" : "Pay"}</button></form>
+    ? `<form method="post" action="/checkout/${encodeURIComponent(session.id)}/pay"><button type="submit">${session.mode === "setup" ? "Save card" : "Pay"}</button></form>${
+        session.mode === "setup"
+          ? `<form method="post" action="/checkout/${encodeURIComponent(session.id)}/pay"><input type="hidden" name="card" value="mastercard"><button type="submit">Save Mastercard</button></form>`
+          : ""
+      }
 <p><a href="${escapeHtml(session.cancel_url ?? "/")}">Cancel</a></p>`
     : `<p>This checkout session is ${escapeHtml(session.status)}.</p>`
 }
@@ -638,7 +651,9 @@ const server = createServer(async (req, res) => {
     if ((m = /^\/checkout\/([^/]+)\/pay$/.exec(path)) && method === "POST") {
       const session = db.checkoutSessions.get(m[1]);
       if (!session) return send(res, 404, { error: "No such checkout session" });
-      const done = await completeCheckout(session);
+      const card =
+        new URLSearchParams(raw ?? "").get("card") === "mastercard" ? "mastercard" : "visa";
+      const done = await completeCheckout(session, { card });
       if (done.error) return send(res, 409, { error: done.error });
       res.writeHead(303, { Location: session.success_url });
       return res.end();

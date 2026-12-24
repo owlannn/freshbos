@@ -15,6 +15,7 @@ import { Check, Copy, ExternalLink } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
 import { ApiError, apiGet, apiSend, errorMessage } from "../lib/api";
 import { IMPORT_GUIDE_URL } from "../lib/docs-links";
+import { RetainerSetupNotice } from "../components/RetainerSetupNotice";
 import { Loading } from "../components/ui";
 import { useToast } from "../components/toast";
 import { SettingsPageFrame } from "./settings/settings-nav";
@@ -42,7 +43,7 @@ type ResourceProgress = {
   failed?: number;
   /** Deleted in FreshBooks since an earlier import, and marked deleted here. */
   deleted?: { count: number; ids: string[] };
-  /** Kept here as it is: deleted in FreshBooks but used in Freshbos, or a template that issued here. */
+  /** Kept here as it is: deleted in FreshBooks but used in BosBooks, or a template that issued here. */
   inUse?: number;
   notImported?: Array<{
     reason: "conflict" | "locked" | "failed" | "in_use";
@@ -135,6 +136,9 @@ function useCallbackOutcome(): { connected: boolean; error: string | null } {
   return outcome;
 }
 
+/** One column that may be narrower than its content, so a wide field or table can't widen the card. */
+const COLUMN = { display: "grid", gridTemplateColumns: "minmax(0, 1fr)" } as const;
+
 function Section({
   step,
   title,
@@ -149,7 +153,7 @@ function Section({
   return (
     <section
       className="card pad"
-      style={{ display: "grid", gap: 12 }}
+      style={{ ...COLUMN, gap: 12, overflowWrap: "anywhere" }}
       aria-labelledby={`import-step-${step}`}
     >
       <h2
@@ -286,12 +290,12 @@ export function ImportFreshBooksPage() {
         </div>
       ) : null}
       {outcome.error ? (
-        <div className="notice warn" role="alert">
+        <div className="notice warn" role="alert" style={{ overflowWrap: "anywhere" }}>
           Connecting FreshBooks failed: {outcome.error}
         </div>
       ) : null}
       {actionError ? (
-        <div className="notice warn" role="alert">
+        <div className="notice warn" role="alert" style={{ overflowWrap: "anywhere" }}>
           {actionError}
         </div>
       ) : null}
@@ -301,7 +305,7 @@ export function ImportFreshBooksPage() {
           FreshBooks only lets apps it knows read your data, so the import uses an app that{" "}
           <strong>you</strong> create in your own FreshBooks account. It takes a minute:
         </p>
-        <ol style={{ margin: 0, paddingLeft: 20, display: "grid", gap: 6 }}>
+        <ol style={{ ...COLUMN, margin: 0, paddingLeft: 20, gap: 6 }}>
           <li>
             Open the{" "}
             <a
@@ -566,7 +570,10 @@ function ConnectForm({
           {encrypted ? "Stored encrypted. It is never shown again." : "It is never shown again."}
         </span>
       </div>
-      <div className="full" style={{ display: "flex", gap: 10, alignItems: "center" }}>
+      <div
+        className="full"
+        style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}
+      >
         <button
           type="submit"
           className="btn primary"
@@ -578,7 +585,7 @@ function ConnectForm({
               ? "Reconnect FreshBooks"
               : "Connect FreshBooks"}
         </button>
-        <span className="muted" style={{ fontSize: 13 }}>
+        <span className="muted" style={{ flex: "1 1 200px", fontSize: 13 }}>
           You'll sign in to FreshBooks and approve read-only access, then come back here.
         </span>
       </div>
@@ -679,7 +686,7 @@ const NOT_IMPORTED_LABEL = {
   conflict: "Kept your record",
   locked: "Lock date",
   failed: "Could not be saved",
-  in_use: "Used in Freshbos",
+  in_use: "Used in BosBooks",
 } as const;
 
 /**
@@ -752,11 +759,12 @@ function ImportSummary({ job }: { job: Job }) {
       ) : null}
       {job.status === "completed" ? (
         <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-          Retainers aren&apos;t imported: FreshBooks&apos; API doesn&apos;t list them. Set them up
-          again from each client&apos;s page. Team members come in without access: invite them from
-          Team Members.
+          Retainers aren&apos;t imported: FreshBooks&apos; API doesn&apos;t list them. Clients that
+          had one are listed here until you set it up again. Team members come in without access:
+          invite them from Team Members.
         </p>
       ) : null}
+      <RetainerSetupNotice />
       {notImported.length || skippedResources.length ? (
         <div className="notice warn" style={{ display: "grid", gap: 6 }}>
           <strong>Skipped, and why</strong>
@@ -798,7 +806,7 @@ function JobProgressView({ job }: { job: Job }) {
   return (
     <div
       style={{
-        display: "grid",
+        ...COLUMN,
         gap: 12,
         borderTop: "1px solid var(--border)",
         paddingTop: 14,
@@ -864,7 +872,8 @@ function JobProgressView({ job }: { job: Job }) {
 
       {ACTIVE.has(job.status) ? null : <ImportSummary job={job} />}
 
-      <div className="table-wrap">
+      {/* The table scrolls sideways on a phone: its words stay whole. */}
+      <div className="table-wrap" style={{ overflowWrap: "normal" }}>
         <table className="tbl">
           <thead>
             <tr>

@@ -22,6 +22,7 @@ import {
   refundOutcomeUnknown,
   rememberRefundRequest,
 } from "../lib/refund-request";
+import { stopForRefusedAmount } from "../lib/refused-amount";
 
 type RefundInfo = {
   currencyCode: string;
@@ -126,6 +127,8 @@ export function RefundPaymentModal({
   // Set before the request goes out (state lags a render): a double click sends one request.
   const inFlight = useRef(false);
   const [gateway, setGateway] = useState<"Stripe" | "PayPal">("Stripe");
+  // "bank" when the payment was a bank debit (#363); null when the server can't tell.
+  const [method, setMethod] = useState<"bank" | null>(null);
   // One per refund attempt: the gateway returns the same refund if this request is sent again. An
   // attempt that got no clear answer is picked up again here, even after closing the form.
   const [requestId, setRequestId] = useState(
@@ -136,11 +139,17 @@ export function RefundPaymentModal({
 
   useEffect(() => {
     let live = true;
-    apiGet<{ data: RefundInfo; warning: string | null; gateway?: string }>(path)
+    apiGet<{
+      data: RefundInfo;
+      warning: string | null;
+      gateway?: string;
+      method?: "bank" | null;
+    }>(path)
       .then((res) => {
         if (!live) return;
         const gw = res.gateway === "PayPal" ? "PayPal" : "Stripe";
         setGateway(gw);
+        setMethod(res.method === "bank" ? "bank" : null);
         setInfo(res.data);
         setWarning(res.warning);
         setAmount(stepAmountText(res.data.refundable, res.data.currencyCode, gw));
@@ -203,6 +212,9 @@ export function RefundPaymentModal({
     if (!(value > 0)) return toast("Enter an amount greater than zero", "error");
     if (value > refundable)
       return toast(`You can refund up to ${money(refundable, currency)}`, "error");
+    // Stop before remembering or sending: if an earlier attempt is still pending, keep its id.
+    const refused = stopForRefusedAmount();
+    if (refused) return toast(refused, "error");
     inFlight.current = true;
     setSaving(true);
     rememberRefundRequest(payment.sourceId, requestId);
@@ -234,7 +246,7 @@ export function RefundPaymentModal({
         toast(
           err instanceof ApiError && (code === "refund_in_progress" || code === "refunds_unchecked")
             ? err.message
-            : `Freshbos couldn't confirm the refund with ${gateway}. Check the refunds below before trying again: trying again here won't refund twice.`,
+            : `BosBooks couldn't confirm the refund with ${gateway}. Check the refunds below before trying again: trying again here won't refund twice.`,
           "error",
         );
         setInfo(null);
@@ -293,14 +305,16 @@ export function RefundPaymentModal({
         <>
           {warning ? (
             <div className="notice warn" role="alert" style={{ marginBottom: 12 }}>
-              These amounts may be out of date: Freshbos couldn&apos;t bring this payment&apos;s
+              These amounts may be out of date: BosBooks couldn&apos;t bring this payment&apos;s
               refunds up to date with {gateway}. {warning}
             </div>
           ) : null}
           <p className="muted" style={{ marginTop: 0 }}>
             {gateway === "PayPal"
               ? "The money goes back to the client's PayPal account. PayPal may keep its fee."
-              : "The money goes back to the client's card through Stripe. Stripe's fee isn't returned."}{" "}
+              : method === "bank"
+                ? "The money goes back to the client's bank account through Stripe, in a few business days. Stripe's fee isn't returned."
+                : "The money goes back to the card or bank account the client paid with, through Stripe. Stripe's fee isn't returned."}{" "}
             Charged {money(info.charged, currency)}
             {Number(info.refunded) > 0 ? `, refunded ${money(info.refunded, currency)}` : ""}
             {Number(info.pending) > 0 ? `, ${money(info.pending, currency)} pending` : ""}.

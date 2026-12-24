@@ -2,6 +2,96 @@
   "announcements": [],
   "advisories": [
     {
+      "ghsaId": "GHSA-8g4r-59ww-hxvf",
+      "severity": "medium",
+      "fixedVersion": "0.8.26"
+    },
+    {
+      "ghsaId": "GHSA-q2wc-whw3-rhjm",
+      "severity": "medium",
+      "fixedVersion": "0.8.25"
+    },
+    {
+      "ghsaId": "GHSA-f9wf-5w9c-jxhm",
+      "severity": "medium",
+      "fixedVersion": "0.8.25"
+    },
+    {
+      "ghsaId": "GHSA-73rq-7rj9-w585",
+      "severity": "medium",
+      "fixedVersion": "0.8.25"
+    },
+    {
+      "ghsaId": "GHSA-936m-h8g3-j56p",
+      "severity": "medium",
+      "fixedVersion": "0.8.25"
+    },
+    {
+      "ghsaId": "GHSA-44hp-5rgc-q775",
+      "severity": "medium",
+      "fixedVersion": "0.8.24"
+    },
+    {
+      "ghsaId": "GHSA-6q5h-4627-w29m",
+      "severity": "medium",
+      "fixedVersion": "0.8.24"
+    },
+    {
+      "ghsaId": "GHSA-h43f-p8h9-x823",
+      "severity": "medium",
+      "fixedVersion": "0.8.24"
+    },
+    {
+      "ghsaId": "GHSA-jhgq-m34h-94q7",
+      "severity": "medium",
+      "fixedVersion": "0.8.24"
+    },
+    {
+      "ghsaId": "GHSA-m9r8-q63j-g2x7",
+      "severity": "medium",
+      "fixedVersion": "0.8.24"
+    },
+    {
+      "ghsaId": "GHSA-572x-m757-jm7f",
+      "severity": "medium",
+      "fixedVersion": "0.8.24"
+    },
+    {
+      "ghsaId": "GHSA-rp77-88vf-7gr8",
+      "severity": "high",
+      "fixedVersion": "0.8.23"
+    },
+    {
+      "ghsaId": "GHSA-c8jp-cj56-m683",
+      "severity": "high",
+      "fixedVersion": "0.8.23"
+    },
+    {
+      "ghsaId": "GHSA-f5jg-43cj-vgrf",
+      "severity": "medium",
+      "fixedVersion": "0.8.22"
+    },
+    {
+      "ghsaId": "GHSA-hrm3-cjqw-25pv",
+      "severity": "medium",
+      "fixedVersion": "0.8.22"
+    },
+    {
+      "ghsaId": "GHSA-vx59-673r-2xvj",
+      "severity": "high",
+      "fixedVersion": "0.8.21"
+    },
+    {
+      "ghsaId": "GHSA-33v6-v86v-wp82",
+      "severity": "high",
+      "fixedVersion": "0.8.20"
+    },
+    {
+      "ghsaId": "GHSA-g9f3-7mjj-7p47",
+      "severity": "medium",
+      "fixedVersion": "0.8.20"
+    },
+    {
       "ghsaId": "GHSA-g245-j4m4-fghg",
       "severity": "high",
       "fixedVersion": "0.8.16"

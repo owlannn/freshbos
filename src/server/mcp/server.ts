@@ -1,8 +1,8 @@
 /**
- * Freshbos MCP (Model Context Protocol) server — stateless Streamable HTTP JSON-RPC 2.0 handler.
+ * BosBooks MCP (Model Context Protocol) server — stateless Streamable HTTP JSON-RPC 2.0 handler.
  *
  * Runs inside `FreshbosDatabaseDO` via `ops["mcp.handle"]`, so auth, RBAC, read-only token
- * enforcement and the underlying Freshbos ops all execute in a single Workers RPC round trip.
+ * enforcement and the underlying BosBooks ops all execute in a single Workers RPC round trip.
  */
 import { APP_VERSION } from "../../shared/version";
 import { camelCaseKeys } from "./camel-case";
@@ -238,6 +238,20 @@ const COMMON_LIST_PROPERTIES = {
   offset: { type: "integer", minimum: 0, description: "Number of rows to skip" },
 };
 
+/**
+ * How a document's lines are sent, for an assistant. An invoice line's tax is a percent, while an
+ * expense's or a bill's `taxAmount1` is money, so each description says which. tax-fields.test.ts
+ * sends these examples as written and checks the totals beside them.
+ */
+const DOCUMENT_LINES =
+  'lines: [{"name":"Design","description":"Homepage","qty":10,"unitCost":100,"taxName1":"GST","taxPercent1":5,"taxName2":"PST","taxPercent2":7,"compoundedTax":false}] comes to 1120.00. ' +
+  "Omit compoundedTax to follow Settings. taxPercent1 and taxPercent2 are percents. For 5.00 tax on a taxable base of 200.00, send 2.5. " +
+  "A name alone means 0%, even for a configured tax. Always send the rate, including 0 for a zero-rated tax. " +
+  "taxAmount1 and taxAmount2 on these lines are also read as percents";
+const BILL_LINES =
+  'bill lines: [{"description":"Hosting","amount":100,"taxName1":"GST","taxAmount1":5}] comes to 105.00. ' +
+  "On a bill line taxAmount1 and taxAmount2 are money and taxPercent1 and taxPercent2 are percents; a tax amount is used as sent";
+
 // ---------------------------------------------------------------------------
 // Tool definitions
 // ---------------------------------------------------------------------------
@@ -247,7 +261,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "get_business_profile",
     description:
-      "Get the Freshbos business profile (name, address, base currency, tax info, timezone).",
+      "Get the BosBooks business profile (name, address, base currency, tax info, timezone).",
     readOnly: true,
     inputSchema: { type: "object", properties: {} },
     staticPermission: { method: "GET", pathname: "/api/business-profile" },
@@ -608,8 +622,7 @@ const TOOLS: ToolDef[] = [
       properties: {
         data: {
           type: "object",
-          description:
-            "Invoice fields (e.g. clientSourceId, invoiceNumber, createDate, dueDate (defaults to the client's payment terms, else Settings → Invoices), currencyCode, notes, terms, lines: [{ name, description, qty, unitCost, taxName1, taxAmount1 }])",
+          description: `Invoice fields (e.g. clientSourceId, invoiceNumber, createDate, dueDate (defaults to the client's payment terms, else Settings → Invoices), currencyCode, notes, terms, lines). ${DOCUMENT_LINES}`,
         },
       },
       required: ["data"],
@@ -627,7 +640,10 @@ const TOOLS: ToolDef[] = [
       type: "object",
       properties: {
         sourceId: { type: "string", description: "Invoice sourceId" },
-        data: { type: "object", description: "Invoice fields to update" },
+        data: {
+          type: "object",
+          description: `Invoice fields to update. Sent lines replace all of them. ${DOCUMENT_LINES}`,
+        },
       },
       required: ["sourceId", "data"],
     },
@@ -783,7 +799,7 @@ const TOOLS: ToolDef[] = [
       properties: {
         data: {
           type: "object",
-          description: "Estimate fields (clientSourceId, createDate, lines, notes, etc.)",
+          description: `Estimate fields (clientSourceId, createDate, lines, notes, etc.). ${DOCUMENT_LINES}`,
         },
       },
       required: ["data"],
@@ -801,7 +817,10 @@ const TOOLS: ToolDef[] = [
       type: "object",
       properties: {
         sourceId: { type: "string", description: "Estimate sourceId" },
-        data: { type: "object", description: "Estimate fields to update" },
+        data: {
+          type: "object",
+          description: `Estimate fields to update. Sent lines replace all of them. ${DOCUMENT_LINES}`,
+        },
       },
       required: ["sourceId", "data"],
     },
@@ -893,8 +912,15 @@ const TOOLS: ToolDef[] = [
             "Whether this is a personal expense (excluded from Profit & Loss and Dashboard Spending)",
         },
         taxName1: { type: "string", description: "Optional first tax name" },
-        taxAmount1: { type: ["number", "string"], description: "Optional first tax amount" },
-        taxPercent1: { type: ["number", "string"], description: "Optional first tax percent" },
+        taxAmount1: {
+          type: ["number", "string"],
+          description: "Optional first tax as money: 5 is 5.00, not 5%. Used as sent",
+        },
+        taxPercent1: {
+          type: ["number", "string"],
+          description:
+            "Optional first tax as a percent: 5 is 5%. The tax is worked out from it when taxAmount1 isn't sent",
+        },
       },
       required: ["amount"],
     },
@@ -913,7 +939,7 @@ const TOOLS: ToolDef[] = [
         data: {
           type: "object",
           description:
-            "Expense fields to update (vendor, amount, date, categorySourceId, notes, isPersonal, etc.)",
+            "Expense fields to update (vendor, amount, date, categorySourceId, notes, isPersonal, taxName1, taxAmount1 (money) or taxPercent1 (a percent), etc.)",
         },
       },
       required: ["sourceId", "data"],
@@ -1119,7 +1145,7 @@ const TOOLS: ToolDef[] = [
   // Generic Resources (items, taxes, expenseCategories, bills, billVendors, creditNotes, journal entries, etc.)
   {
     name: "list_resources",
-    description: `List records for any Freshbos resource type (e.g. items, taxes, expenseCategories, bills, billVendors, creditNotes, recurringProfiles, retainers, journalEntryAccounts, manualJournalEntries, bankConnections, bankTransactions, otherIncomes).`,
+    description: `List records for any BosBooks resource type (e.g. items, taxes, expenseCategories, bills, billVendors, creditNotes, recurringProfiles, retainers, journalEntryAccounts, manualJournalEntries, bankConnections, bankTransactions, otherIncomes).`,
     readOnly: true,
     inputSchema: {
       type: "object",
@@ -1173,7 +1199,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "create_resource",
     description:
-      "Create a record for any writable Freshbos resource type (e.g. items, taxes, expenseCategories, bills, billVendors, creditNotes, otherIncomes).",
+      "Create a record for any writable BosBooks resource type (e.g. items, taxes, expenseCategories, bills, billVendors, creditNotes, otherIncomes).",
     readOnly: false,
     inputSchema: {
       type: "object",
@@ -1181,8 +1207,7 @@ const TOOLS: ToolDef[] = [
         resource: { type: "string", enum: [...ALLOWED_RESOURCES], description: "Resource name" },
         data: {
           type: "object",
-          description:
-            "Record fields. For bill lines, use categorySourceId from expenseCategories to identify a category across renames.",
+          description: `Record fields. For bill lines, use categorySourceId from expenseCategories to identify a category across renames. For creditNotes and recurringProfiles, ${DOCUMENT_LINES}. For bills, ${BILL_LINES}.`,
         },
       },
       required: ["resource", "data"],
@@ -1200,7 +1225,7 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "update_resource",
-    description: "Update a record for any writable Freshbos resource type by sourceId.",
+    description: "Update a record for any writable BosBooks resource type by sourceId.",
     readOnly: false,
     inputSchema: {
       type: "object",
@@ -1209,8 +1234,7 @@ const TOOLS: ToolDef[] = [
         sourceId: { type: "string", description: "Record sourceId" },
         data: {
           type: "object",
-          description:
-            "Fields to update. When sending bill lines, keep each line’s categorySourceId (stored as categoryid) across renames and reordering. To clear a category, send category and categorySourceId as null.",
+          description: `Fields to update. When sending bill lines, keep each line’s categorySourceId (stored as categoryid) across renames and reordering. To clear a category, send category and categorySourceId as null. For creditNotes and recurringProfiles, ${DOCUMENT_LINES}. For bills, ${BILL_LINES}.`,
         },
       },
       required: ["resource", "sourceId", "data"],
@@ -1233,7 +1257,7 @@ const TOOLS: ToolDef[] = [
   {
     name: "delete_resource",
     description:
-      "Delete a record for a writable Freshbos resource type by sourceId. Requires delete permissions.",
+      "Delete a record for a writable BosBooks resource type by sourceId. Requires delete permissions.",
     readOnly: false,
     destructive: true,
     inputSchema: {
@@ -1277,15 +1301,15 @@ type McpResourceDef = {
 
 const MCP_RESOURCES: McpResourceDef[] = [
   {
-    uri: "freshbos://business",
+    uri: "bosbooks://business",
     name: "Business Profile",
-    description: "Current Freshbos business profile, currency, address, and tax configuration.",
+    description: "Current BosBooks business profile, currency, address, and tax configuration.",
     mimeType: "application/json",
     permission: { method: "GET", pathname: "/api/business-profile" },
     read: (ctx) => runOp(ctx, business.getProfile),
   },
   {
-    uri: "freshbos://dashboard",
+    uri: "bosbooks://dashboard",
     name: "Dashboard Summary",
     description:
       "High-level KPI summary (outstanding invoices, P&L by month, spending by category, unbilled time).",
@@ -1294,9 +1318,9 @@ const MCP_RESOURCES: McpResourceDef[] = [
     read: (ctx) => runOp(ctx, reporting.dashboard, {}),
   },
   {
-    uri: "freshbos://schema/resources",
-    name: "Freshbos Schema Catalog",
-    description: "Supported Freshbos resource names and financial report types.",
+    uri: "bosbooks://schema/resources",
+    name: "BosBooks Schema Catalog",
+    description: "Supported BosBooks resource names and financial report types.",
     mimeType: "application/json",
     read: () => ({
       resources: ALLOWED_RESOURCES,
@@ -1387,7 +1411,7 @@ async function handleSingleMessage(ctx: OpContext, msg: unknown): Promise<JsonRp
       },
       serverInfo: SERVER_INFO,
       instructions:
-        "Freshbos accounting & invoicing MCP server. Use get_business_profile or get_dashboard_summary for context, list_* / get_* / run_report to inspect data, and create_* / update_* / invoice_action to make changes.",
+        "BosBooks accounting & invoicing MCP server. Use get_business_profile or get_dashboard_summary for context, list_* / get_* / run_report to inspect data, and create_* / update_* / invoice_action to make changes.",
     });
   }
 
@@ -1454,7 +1478,9 @@ async function handleSingleMessage(ctx: OpContext, msg: unknown): Promise<JsonRp
 
   if (method === "resources/read") {
     const uri = typeof params.uri === "string" ? params.uri : "";
-    const resource = MCP_RESOURCES.find((r) => r.uri === uri);
+    // freshbos://… are the URIs from before the rename to BosBooks; clients may have saved them.
+    const wanted = uri.startsWith("freshbos://") ? `bosbooks://${uri.slice(11)}` : uri;
+    const resource = MCP_RESOURCES.find((r) => r.uri === wanted);
     if (!resource) {
       return rpcErr(id, ERR_INVALID_PARAMS, `Unknown resource URI: ${uri}`);
     }
@@ -1473,7 +1499,7 @@ async function handleSingleMessage(ctx: OpContext, msg: unknown): Promise<JsonRp
       return rpcOk(id, {
         contents: [
           {
-            uri: resource.uri,
+            uri,
             mimeType: resource.mimeType,
             text: JSON.stringify(data, null, 2),
           },

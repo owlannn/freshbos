@@ -422,6 +422,51 @@ export const DIRECTORY_MIGRATIONS: DirectoryMigration[] = [
       )`,
     ],
   },
+  {
+    id: 10,
+    name: "SSO provisioning limits, and joining a business only after the two-factor code",
+    sql: [
+      `ALTER TABLE oidc_config ADD COLUMN allowed_domains TEXT NOT NULL DEFAULT ''`,
+      // A member deleted from a business isn't provisioned there again by SSO: by their provider
+      // identity (issuer, subject) or their sign-in email. An owner can still invite them.
+      `CREATE TABLE IF NOT EXISTS oidc_removed (
+        business_id TEXT NOT NULL,
+        issuer TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL DEFAULT '',
+        removed_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS oidc_removed_identity_idx ON oidc_removed (business_id, issuer, subject)`,
+      `CREATE INDEX IF NOT EXISTS oidc_removed_email_idx ON oidc_removed (business_id, email)`,
+      // A password sign-in that still needs its two-factor code joins the business it was invited
+      // to only once the code is right.
+      `CREATE TABLE IF NOT EXISTS pending_joins (
+        user_id TEXT NOT NULL,
+        business_id TEXT NOT NULL,
+        role_label TEXT,
+        expires_at INTEGER NOT NULL,
+        PRIMARY KEY (user_id, business_id)
+      )`,
+    ],
+  },
+  {
+    id: 11,
+    name: "one id per invited address, whichever business invites it",
+    sql: [
+      // An address invited before it has a login gets one id, kept here per inviting business,
+      // so every business that invites it gets the same id, as it would if a login existed. The
+      // rows go once a login is set up for the id (other businesses' become pending invitations).
+      `CREATE TABLE IF NOT EXISTS invitee_ids (
+        email TEXT NOT NULL,
+        business_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        role_label TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (email, business_id)
+      )`,
+      `CREATE INDEX IF NOT EXISTS invitee_ids_user_idx ON invitee_ids (user_id)`,
+    ],
+  },
 ];
 
 /**

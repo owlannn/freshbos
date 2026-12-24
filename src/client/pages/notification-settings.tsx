@@ -270,7 +270,7 @@ export function NotificationSettings({ emailConfigured }: { emailConfigured: boo
         )}
         {row(
           "clientRefund",
-          "Email clients when an online payment is refunded (from Freshbos or in Stripe)",
+          "Email clients when an online payment is refunded (from BosBooks or in Stripe)",
         )}
       </section>
     </div>

@@ -4,7 +4,7 @@ import { qrCodeDataUrl } from "./qr";
 
 describe("qrCodeDataUrl", () => {
   const uri =
-    "otpauth://totp/Freshbos:jane%40example.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Freshbos";
+    "otpauth://totp/BosBooks:jane%40example.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=BosBooks";
 
   it("draws an SVG image of the authenticator link", () => {
     const url = qrCodeDataUrl(uri);

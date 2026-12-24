@@ -41,3 +41,7 @@ export const queryClient: QueryClient = new QueryClient({
     },
   },
 });
+
+// The app shows its own "Can't reach the server" screen without a business profile, and keeps the
+// one it has when a refresh fails. Set here because several hooks read it.
+queryClient.setQueryDefaults(["business-profile"], { meta: { silentError: true } });

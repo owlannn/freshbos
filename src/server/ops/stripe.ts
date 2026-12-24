@@ -15,13 +15,14 @@
  * dashboard: see src/server/payments/refunds.ts), and charge.updated (Stripe's fee on a payment, once
  * its balance transaction is ready: see src/server/payments/stripe-fees.ts).
  */
+import { metadataKind, metadataValue } from "../payments/metadata";
 import {
   PORTAL_SAVED_KIND,
   recordPortalSavedFailure,
   recordPortalSavedPayment,
 } from "../payments/portal-saved-multi";
 import { trackAutomaticChanges } from "../audit/record-changes";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { checkoutLinks, clients, invoices, onlinePaymentOrders, payments } from "../../db/schema";
 import { todayISO } from "../../shared/business";
@@ -41,6 +42,7 @@ import {
   detachReplacedMethod,
   forgetMandate,
   forgetPaymentMethod,
+  getSavedCard,
   paymentTypeFor,
   recordAutoBillFailure,
   setAutoBillState,
@@ -66,15 +68,15 @@ import { createTypedResource, inTransaction, withStoredAmounts } from "../reposi
 import { recordStripeEventOnce } from "../services/auth-store";
 import { getBusinessProfile } from "../settings-store";
 import {
+  checkoutOffersOtherMethods,
   fromStripeAmount,
-  getSavedCardFromPaymentIntent,
   getStripePaymentIntentFull,
   isBankMethodType,
+  paymentMethodTypeFromIntent,
   savedMethodFromPaymentIntent,
   listStripeRefunds,
   parseStripeRefund,
   verifyStripeSignature,
-  BUSINESS_METADATA_KEY,
 } from "../stripe";
 import type { SavedCardDetails, StripeConfig, StripeRefund } from "../stripe";
 import {
@@ -158,7 +160,7 @@ async function handleWebhook(
   // Another business on this install that shares the Stripe account made this object: Stripe sends
   // every event to every endpoint, and it's theirs to record, never this one's (#826).
   const object = (event.data?.object ?? {}) as Record<string, any>;
-  const owner = isRecord(object.metadata) ? object.metadata[BUSINESS_METADATA_KEY] : undefined;
+  const owner = isRecord(object.metadata) ? metadataValue(object.metadata, "business") : undefined;
   if (typeof owner === "string" && owner && owner !== businessTagOf(ctx)) {
     services.recordEvent("stripe.event_for_other_business", "stripe-webhook", {
       eventId: event.id ?? null,
@@ -176,7 +178,7 @@ async function handleWebhook(
   if (type === "checkout.session.async_payment_failed") {
     // A bank debit paid at Checkout failed days later (#572).
     const session = event.data?.object ?? {};
-    if (!isCheckoutKind(session.metadata?.freshbos_kind))
+    if (!isCheckoutKind(metadataKind(session.metadata)))
       return { ok: true as const, ignored: true };
     return checkoutDeclinedEvent(ctx, String(event.id ?? ""), null, session);
   }
@@ -186,7 +188,7 @@ async function handleWebhook(
     // A client saved a card or bank account without paying (src/server/payments/card-setup.ts).
     const session = event.data.object;
     const intentId = stringOrNull(session.setup_intent);
-    if (session.metadata?.freshbos_kind !== CARD_SETUP_KIND || !intentId)
+    if (metadataKind(session.metadata) !== CARD_SETUP_KIND || !intentId)
       return { ok: true as const, ignored: true };
     return setupIntentEvent(
       ctx,
@@ -252,9 +254,9 @@ export async function paymentIntentEvent(
   eventId: string,
   intent: Record<string, any>,
 ) {
-  if (intent.metadata?.freshbos_kind === VIRTUAL_TERMINAL_KIND)
+  if (metadataKind(intent.metadata) === VIRTUAL_TERMINAL_KIND)
     return virtualTerminalEvent(ctx, stripe, type, intent);
-  if (intent.metadata?.freshbos_kind === PORTAL_SAVED_KIND) {
+  if (metadataKind(intent.metadata) === PORTAL_SAVED_KIND) {
     // Several invoices paid together with the saved method in the client portal (#604).
     const deps = { db: ctx.db, sqlite: ctx.sqlite, recordEvent: ctx.services.recordEvent };
     const done =
@@ -263,7 +265,7 @@ export async function paymentIntentEvent(
         : recordPortalSavedFailure(deps, intent, "stripe-webhook");
     return { ok: true as const, ...(done ? {} : { ignored: true }) };
   }
-  if (type === "payment_intent.payment_failed" && isCheckoutKind(intent.metadata?.freshbos_kind))
+  if (type === "payment_intent.payment_failed" && isCheckoutKind(metadataKind(intent.metadata)))
     return checkoutDeclinedEvent(ctx, eventId, intent, null);
   return autoBillEvent(ctx, type, eventId, intent);
 }
@@ -281,7 +283,7 @@ async function setupIntentEvent(
   sessionId: string | null,
 ) {
   const intentId = stringOrNull(intent.id);
-  if (intent.metadata?.freshbos_kind !== CARD_SETUP_KIND || !intentId)
+  if (metadataKind(intent.metadata) !== CARD_SETUP_KIND || !intentId)
     return { ok: true as const, ignored: true };
   const deps = { db: ctx.db, sqlite: ctx.sqlite, recordEvent: ctx.services.recordEvent };
   if (type === "setup_intent.setup_failed") {
@@ -352,7 +354,7 @@ function checkoutBelongsHere(
       .from(invoices)
       .where(eq(invoices.sourceId, String(id ?? "")))
       .get();
-  const kind = meta.freshbos_kind;
+  const kind = metadataKind(meta);
   if (kind === "invoice") {
     const inv = load(meta.invoice_source_id);
     if (!inv) return false;
@@ -408,7 +410,11 @@ export async function recordCheckoutSession(
 ) {
   const { db, sqlite, services } = ctx;
   const type = event.type;
-  if (session.payment_status !== "paid") return { ok: true as const, ignored: true };
+  if (session.payment_status !== "paid") {
+    if (type === "checkout.session.completed" && session.payment_status === "unpaid")
+      markCheckoutClearing(db, session, true);
+    return { ok: true as const, ignored: true };
+  }
   const sessionId = String(session.id ?? "");
   if (!sessionId) throw new OpError(400, "Missing session id");
   const eventKey = `session:${sessionId}`;
@@ -454,28 +460,32 @@ export async function recordCheckoutSession(
       .run();
   };
 
-  const kind = meta.freshbos_kind;
+  const kind = metadataKind(meta);
   if (kind !== "invoice" && kind !== "checkout_link" && kind !== PORTAL_CHECKOUT_KIND)
     return { ok: true as const, ignored: true };
   // A session made before sessions named their business (#826), or by another install sharing
   // the Stripe account: recorded only when it's provably this business's, never on a record of the
   // same id that doesn't match.
-  if (!meta[BUSINESS_METADATA_KEY] && !checkoutBelongsHere(db, session, currency, amountMinor)) {
+  if (
+    !metadataValue(meta, "business") &&
+    !checkoutBelongsHere(db, session, currency, amountMinor)
+  ) {
     services.recordEvent("stripe.checkout_not_ours", "stripe-webhook", {
       checkoutSessionId: sessionId,
       kind: String(kind),
       eventId: event.id,
     });
     console.warn(
-      `[Freshbos] Ignored Checkout Session ${sessionId}: it doesn't match this business.`,
+      `[BosBooks] Ignored Checkout Session ${sessionId}: it doesn't match this business.`,
     );
     return { ok: true as const, ignored: true, notOurs: true };
   }
   // Read before the transaction (it awaits Stripe); a failed lookup never fails the payment.
-  const savedCard =
-    (kind === "invoice" || kind === PORTAL_CHECKOUT_KIND) && meta.save_card === "1"
-      ? await cardSavedBySession(ctx, stripe, session)
-      : null;
+  const checkout = await checkoutIntent(ctx, stripe, session, {
+    saveCard: (kind === "invoice" || kind === PORTAL_CHECKOUT_KIND) && meta.save_card === "1",
+  });
+  const savedCard = checkout.savedCard;
+  const methodType = checkout.methodType;
 
   // A card saved with the payment replaces the client's saved one, which is then detached in Stripe.
   let replaced: { clientSourceId: string; card: SavedCardRow } | null = null;
@@ -499,12 +509,14 @@ export async function recordCheckoutSession(
     const result = inTransaction(db, () => {
       if (!recordStripeEventOnce(sqlite, eventKey, type))
         return { ok: true as const, duplicate: true };
+      markCheckoutClearing(db, session, false);
       return recordPortalInvoicesPayment(ctx, {
         session,
         eventId: event.id,
         currency,
         amountMinor,
         savedCard,
+        methodType,
         onReplaced,
       });
     });
@@ -518,6 +530,7 @@ export async function recordCheckoutSession(
     if (!recordStripeEventOnce(sqlite, eventKey, type))
       return { ok: true as const, duplicate: true };
     if (kind === "invoice") {
+      markCheckoutClearing(db, session, false);
       const inv = db
         .select()
         .from(invoices)
@@ -539,12 +552,14 @@ export async function recordCheckoutSession(
         },
         currency,
         date: today,
-        type: "Credit Card",
+        type: paymentTypeFor(methodType),
         gateway: "Stripe",
         transactionId: chargeRef,
         note: `Paid online (Stripe ${chargeRef})`,
       });
-      if (savedCard && inv.clientSourceId) {
+      // A share-link payment saves a card only for a client without one (startInvoiceCheckout): one
+      // the holder put on file while this Checkout was open is kept.
+      if (savedCard && inv.clientSourceId && !getSavedCard(db, inv.clientSourceId)) {
         const previous = storeSavedCard(db, inv.clientSourceId, savedCard);
         if (previous) onReplaced(inv.clientSourceId, previous);
         services.recordEvent("clients.card_saved", "stripe-webhook", {
@@ -699,6 +714,7 @@ export async function recordCheckoutSession(
             organization: clientRow?.organization || fullName,
             firstName: null,
             lastName: null,
+            clientSourceId: stringOrNull(invoice.clientSourceId),
           },
           amountMinor: roundingMinor,
           currency,
@@ -716,7 +732,7 @@ export async function recordCheckoutSession(
         amount: bookedRoundingMinor > 0 ? currencyNumber(invoiceMinor, currency) : amount,
         currencyCode: currency,
         date: today,
-        type: "Credit Card",
+        type: paymentTypeFor(methodType),
         gateway: "Stripe",
         transactionId: chargeRef,
         note: `Paid online via checkout link (Stripe ${chargeRef})`,
@@ -769,22 +785,39 @@ export async function recordCheckoutSession(
   return result;
 }
 
-/** The card a Checkout payment saved for auto-bill. A failed lookup never fails the payment. */
-async function cardSavedBySession(
+/**
+ * The Checkout's PaymentIntent, read before the transaction (it awaits Stripe): the method the
+ * client paid with, so a bank debit is recorded as ACH or Bank Transfer (#1224), and the card or
+ * bank account it saved for AutoPay. A failed lookup never fails the payment.
+ */
+async function checkoutIntent(
   ctx: CheckoutRecorder,
   stripe: StripeConfig,
   session: CheckoutSession,
-): Promise<SavedCardDetails | null> {
+  opts: { saveCard: boolean },
+): Promise<{ savedCard: SavedCardDetails | null; methodType: string | null }> {
   const paymentIntentId = stringOrNull(session.payment_intent);
-  if (!paymentIntentId || !stringOrNull(session.customer)) return null;
+  if (!paymentIntentId) return { savedCard: null, methodType: null };
+  const wantsSavedCard = opts.saveCard && Boolean(stringOrNull(session.customer));
+  const needsMethod = checkoutOffersOtherMethods(session);
+  if (!wantsSavedCard && !needsMethod) return { savedCard: null, methodType: "card" };
   try {
-    return await getSavedCardFromPaymentIntent(stripe, paymentIntentId);
+    const intent = await getStripePaymentIntentFull(stripe, paymentIntentId);
+    if (!intent) return { savedCard: null, methodType: null };
+    return {
+      savedCard: wantsSavedCard ? savedMethodFromPaymentIntent(intent) : null,
+      methodType: paymentMethodTypeFromIntent(intent),
+    };
   } catch (err) {
-    ctx.services.recordEvent("stripe.card_not_saved", "stripe-webhook", {
-      invoiceSourceId: stringOrNull(session.metadata?.invoice_source_id),
-      message: (err instanceof Error ? err.message : String(err)).slice(0, 300),
-    });
-    return null;
+    ctx.services.recordEvent(
+      wantsSavedCard ? "stripe.card_not_saved" : "stripe.method_type_unknown",
+      "stripe-webhook",
+      {
+        invoiceSourceId: stringOrNull(session.metadata?.invoice_source_id),
+        message: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+      },
+    );
+    return { savedCard: null, methodType: null };
   }
 }
 
@@ -831,9 +864,30 @@ function isCheckoutKind(kind: unknown): boolean {
   return kind === "invoice" || kind === PORTAL_CHECKOUT_KIND;
 }
 
+/** Opening Checkout isn't a payment. Only a submitted debit pauses collection. A terminal
+ * answer wins over a replayed completion or a slower reconciliation of the same session. */
+export function markCheckoutClearing(
+  db: OpContext["db"],
+  session: Record<string, unknown>,
+  clearing: boolean,
+) {
+  const meta = isRecord(session.metadata) ? session.metadata : {};
+  const id = stringOrNull(session.id);
+  if (!id || !isCheckoutKind(metadataKind(meta))) return;
+  for (const invoiceId of checkoutInvoiceIds(meta)) {
+    db.update(invoices)
+      .set({
+        rawJson: sql`json_set(raw_json, '$.stripe_checkout.clearing', json(${JSON.stringify(clearing)}))`,
+      })
+      .where(sql`${invoices.sourceId} = ${invoiceId} and json_extract(raw_json, '$.stripe_checkout.id') = ${id}
+        ${clearing ? sql`and json_extract(raw_json, '$.stripe_checkout.clearing') is null` : sql``}`)
+      .run();
+  }
+}
+
 /** The invoices a Checkout session's metadata pays: `invoice_source_id`, or the portal's `inv_N`. */
 function checkoutInvoiceIds(meta: Record<string, unknown>): string[] {
-  if (meta.freshbos_kind === "invoice") {
+  if (metadataKind(meta) === "invoice") {
     const id = stringOrNull(meta.invoice_source_id);
     return id ? [id] : [];
   }
@@ -887,6 +941,7 @@ function checkoutDeclinedEvent(
   return inTransaction(db, () => {
     if (!recordStripeEventOnce(sqlite, `declined:${eventId}`, "online_payment_declined"))
       return { ok: true as const, duplicate: true };
+    if (session) markCheckoutClearing(db, session, false);
     services.recordEvent("invoice.online_payment_declined", "stripe-webhook", {
       invoiceSourceId: inv.sourceId,
       invoiceNumber: inv.invoiceNumber,
@@ -906,6 +961,20 @@ function checkoutDeclinedEvent(
   });
 }
 
+/** The client and amount an AutoPay PaymentIntent charged, as its retry keeps them. */
+function declinedOfIntent(intent: Record<string, any>, meta: Record<string, unknown>) {
+  const currency = String(intent.currency ?? "").toUpperCase();
+  const amount = Number(intent.amount);
+  return {
+    clientSourceId: stringOrNull(meta.client_source_id),
+    amountMinor:
+      currency && Number.isFinite(amount) && amount > 0
+        ? currencyMinor(fromStripeAmount(amount, currency), currency)
+        : null,
+    currency: currency || null,
+  };
+}
+
 /** payment_intent.succeeded / payment_failed for a saved card charged by auto-bill. */
 function autoBillEvent(
   ctx: IntentRecorder,
@@ -916,7 +985,7 @@ function autoBillEvent(
   const { db, sqlite, services } = ctx;
   const meta = isRecord(intent.metadata) ? intent.metadata : {};
   // Checkout payments also send payment_intent events; those are recorded from the session.
-  if (meta.freshbos_kind !== "autobill") return { ok: true as const, ignored: true };
+  if (metadataKind(meta) !== "autobill") return { ok: true as const, ignored: true };
   const paymentIntentId = String(intent.id ?? "");
   if (!paymentIntentId) throw new OpError(400, "Missing payment intent id");
   const inv = db
@@ -960,6 +1029,9 @@ function autoBillEvent(
           card: prev?.card ?? null,
           method,
           recordEvent: services.recordEvent,
+          // The retry charges only this client, for at most this amount. Charges made before the
+          // client was kept in their metadata have none: the retry then reads the charge in Stripe.
+          declined: declinedOfIntent(intent, meta),
         });
         recordStripeEventOnce(sqlite, eventKey, type);
       });
@@ -1049,9 +1121,9 @@ const REFUND_EVENTS = new Set([
 ]);
 
 /**
- * A refund made or changed in Stripe (from Freshbos or the Stripe dashboard). The payment's refunds
+ * A refund made or changed in Stripe (from BosBooks or the Stripe dashboard). The payment's refunds
  * are re-read from Stripe and reconciled by refund id, so a repeated or out-of-order event, or the
- * webhook for a refund Freshbos already recorded, never takes the amount off twice.
+ * webhook for a refund BosBooks already recorded, never takes the amount off twice.
  */
 async function refundEvent(
   ctx: OpContext,
@@ -1072,7 +1144,7 @@ async function refundEvent(
     fromEvent = refund ? [refund] : [];
   }
   if (!paymentIntentId) return { ok: true as const, ignored: true };
-  // Only payments Freshbos recorded; other charges on the Stripe account aren't ours.
+  // Only payments BosBooks recorded; other charges on the Stripe account aren't ours.
   const order = stripeOrderForPaymentIntent(db, paymentIntentId);
   const payment = order?.paymentSourceId
     ? db.select().from(payments).where(eq(payments.sourceId, order.paymentSourceId)).get()
@@ -1125,7 +1197,7 @@ async function refundEvent(
 }
 
 /**
- * A refund of a charge Freshbos kept as the client's credit (its invoice was deleted or couldn't take
+ * A refund of a charge BosBooks kept as the client's credit (its invoice was deleted or couldn't take
  * it, #896): it comes off that credit. Other charges on the Stripe account aren't ours: ignored.
  */
 async function refundKeptCredit(

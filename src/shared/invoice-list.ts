@@ -4,7 +4,8 @@
  * (status, client, template, currency, dates, the Outstanding / Overdue / Draft cards and the aging
  * buckets), the search, the sort, and the cards' totals.
  */
-import { depositProgress } from "./deposit";
+import { depositProgress, requestedDepositMinor } from "./deposit";
+import { currencyMinor, formatCurrencyMinor, toThousandths } from "./money";
 import { agingRangeFor, daysOverdue, receivableBalance, summarizeReceivables } from "./receivables";
 import type { AgingKey } from "./receivables";
 
@@ -29,19 +30,18 @@ export type InvoiceListFields = {
 /** A deposit's settings, as stored in an invoice's raw JSON. */
 export type DepositSettings = { percent?: unknown; amount?: unknown };
 
-function rate(v: unknown): number {
-  if (v && typeof v === "object" && "amount" in (v as Record<string, unknown>))
-    return rate((v as Record<string, unknown>).amount);
-  const n = Number(v);
-  return Number.isFinite(n) ? n : 0;
-}
-
-/** The deposit asked for (a flat amount, else a percent of the total), never more than the total. */
-export function depositAmountOf(settings: DepositSettings, total: number): number {
-  const percent = rate(settings.percent);
-  let amount = rate(settings.amount);
-  if (amount <= 0 && percent > 0) amount = Math.round(total * percent) / 100;
-  return Math.min(amount, Math.max(0, total));
+/** The deposit requested, in the same units as the invoice's stored amounts. */
+export function depositAmountOf(
+  settings: DepositSettings,
+  total: number,
+  currency?: string | null,
+): number {
+  const { amountMinor } = requestedDepositMinor(
+    { depositPercent: settings.percent, depositAmount: settings.amount },
+    currencyMinor(total, currency),
+    { currencyCode: currency },
+  );
+  return Number(formatCurrencyMinor(amountMinor, currency));
 }
 
 /** A deposit's settings from an invoice's raw JSON (any of the names it has been stored under). */
@@ -75,9 +75,10 @@ export function invoiceListStatus(
     if (due > 0 && daysOverdue(inv, today) > 0) return "Overdue";
     // FreshBooks moves an invoice from Sent to Deposit Paid once its deposit is paid in full.
     const total = Number(inv.amount ?? 0);
-    const paid = Math.max(0, total - Number(inv.outstanding ?? total));
-    const depositMinor = Math.round(depositAmountOf(deposit, total) * 100);
-    return depositProgress(depositMinor, Math.round(paid * 100)).status === "paid"
+    const currency = inv.currencyCode;
+    const paid = currencyMinor(total, currency) - currencyMinor(inv.outstanding ?? total, currency);
+    const depositMinor = currencyMinor(depositAmountOf(deposit, total, currency), currency);
+    return depositProgress(depositMinor, paid).status === "paid"
       ? "Deposit Paid"
       : "Partially Paid";
   }
@@ -230,11 +231,11 @@ export function invoiceListTotals(
     asOf: today,
     defaultCurrency,
   });
-  let draftCents = 0;
+  let draftMills = 0;
   for (const inv of active) {
     if (cur(inv, defaultCurrency) !== currency.toUpperCase()) continue;
     if (invoiceListStatus(inv, today, inv.deposit) === "Draft")
-      draftCents += Math.round(Number(inv.amount ?? 0) * 100);
+      draftMills += toThousandths(inv.amount);
   }
-  return { overdue: owed.overdue, outstanding: owed.total, draft: draftCents / 100 };
+  return { overdue: owed.overdue, outstanding: owed.total, draft: draftMills / 1000 };
 }

@@ -3,7 +3,8 @@
  * on, unticking a row after it keeps the rest, and the list's search, sort, paging, filters and
  * view live in the URL so Back and a link bring them back.
  */
-import { api, createClient, createInvoice, expect, test, uniq } from "./helpers";
+import { api, create, createClient, createInvoice, expect, test, uniq } from "./helpers";
+import { apiIn, newLogin } from "./business-helpers";
 
 async function books(page: import("@playwright/test").Page, count: number, drafts: number) {
   const client = await createClient(page);
@@ -117,4 +118,64 @@ test("Expenses keep their Advanced Search and search through Back", async ({ pag
   await page.getByTitle("Advanced Search").click();
   const billable = page.locator(".adv-panel select").filter({ hasText: "Non-Billable" });
   await expect(billable).toHaveValue("billable");
+});
+
+test("the selection bar has no Edit where a click on the row already edits", async ({ page }) => {
+  const bar = page.locator(".ui-bulk-bar");
+  await page.goto("/team-members");
+  await page.getByRole("checkbox", { name: "Select row 1", exact: true }).check();
+  await expect(bar.getByRole("button", { name: "Archive" })).toBeVisible();
+  await expect(bar.getByRole("button", { name: "Edit" })).toHaveCount(0);
+  await page.locator("tbody tr").first().click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+
+  // A vendor's row opens the vendor, so Edit stays there.
+  await create(page, "billVendors", { name: uniq("Vendor") });
+  await page.goto("/vendors");
+  await page.getByRole("checkbox", { name: "Select row 1", exact: true }).check();
+  await expect(bar.getByRole("button", { name: "Edit" })).toBeVisible();
+});
+
+test("Team Members has one way to view roles even with the introduction open", async ({ page }) => {
+  await page.goto("/team-members");
+  await expect(page.getByRole("region", { name: "Teams Make Collaboration Easier" })).toBeVisible();
+  const roles = page.getByRole("button", { name: /^View Roles/ });
+  await expect(roles).toHaveCount(1);
+  await roles.click();
+  await expect(page.getByRole("dialog")).toContainText("Access Matrix");
+});
+
+test("a manager can open rows without checkboxes for unavailable actions", async ({
+  page,
+  browser,
+}) => {
+  const manager = await newLogin(page, browser, { role: "manager" });
+  const p = manager.page;
+  const id = manager.home.id;
+  const { data: client } = await apiIn(p, id, "POST", "/api/resources/clients", {
+    organization: uniq("Studio"),
+  });
+  await apiIn(p, id, "POST", "/api/resources/recurringProfiles", {
+    clientSourceId: client.sourceId,
+    frequency: "m",
+    nextDate: "2099-01-01",
+    lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+  });
+  await apiIn(p, id, "POST", "/api/expenses/mileage", {
+    date: "2026-03-02",
+    distance: 8,
+    rateId: "US",
+  });
+  for (const path of ["/team-members", "/recurring-templates", "/mileage"]) {
+    await p.goto(path);
+    const row = p.locator("tbody tr").first();
+    await expect(row).toBeVisible();
+    await expect(row.getByRole("checkbox")).toHaveCount(0);
+    await expect(row.getByTitle("Delete", { exact: true })).toHaveCount(0);
+    await row.getByRole("button", { name: /^Open/ }).press("Enter");
+    if (path === "/recurring-templates")
+      await expect(p.getByRole("button", { name: "Save Recurring Template" })).toBeVisible();
+    else await expect(p.getByRole("dialog")).toBeVisible();
+  }
+  await manager.context.close();
 });

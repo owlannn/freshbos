@@ -1,11 +1,12 @@
 // Importing from FreshBooks again with "Overwrite records imported earlier": a recurring template
-// that has made invoices in Freshbos is left as it is, as FreshBooks' copy knows nothing of them. One
+// that has made invoices in BosBooks is left as it is, as FreshBooks' copy knows nothing of them. One
 // that never issued here is overwritten like any other record. The import job against the fake
 // FreshBooks, then the scheduler. Fictional data only.
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { addMonths, runProfile, runRecurringStep } from "../recurring/recurring";
+import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
 import { configureEmailBinding } from "../services/email-service";
 import { writeSettingsSection } from "../settings-store";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
@@ -26,7 +27,7 @@ afterEach(() => {
 
 /**
  * A monthly FreshBooks template that ends after `total` invoices (0: never), 3 of them already
- * issued there. It is imported, then switched on in Freshbos from January 31.
+ * issued there. It is imported, then switched on in BosBooks from January 31.
  */
 async function runningTemplate(total: number) {
   const fb = createFakeFreshBooks({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET });
@@ -92,7 +93,7 @@ async function runningTemplate(total: number) {
   return { fb, inFreshBooks, importNow, update, template, schedule };
 }
 
-describe("overwriting imported records when a template has issued in Freshbos", () => {
+describe("overwriting imported records when a template has issued in BosBooks", () => {
   it("keeps the count, so the client isn't billed past the template's limit", async () => {
     const s = await runningTemplate(6);
     await s.schedule("2031-01-31");
@@ -114,7 +115,7 @@ describe("overwriting imported records when a template has issued in Freshbos", 
   it("changes nothing on one that is paused now", async () => {
     const s = await runningTemplate(6);
     await s.schedule("2031-01-31");
-    await s.update({ status: "Paused", notes: "Changed in Freshbos" });
+    await s.update({ status: "Paused", notes: "Changed in BosBooks" });
     const before = s.template();
     expect(before).toMatchObject({ status: "Paused", occurrences: 4, nextDate: "2031-02-28" });
     await s.importNow("refresh");
@@ -129,7 +130,7 @@ describe("overwriting imported records when a template has issued in Freshbos", 
     expect(summary.notImported).toEqual([
       {
         reason: "in_use",
-        message: expect.stringContaining("Already made invoices in Freshbos"),
+        message: expect.stringContaining("Already made invoices in BosBooks"),
         count: 1,
         ids: [TEMPLATE],
       },
@@ -140,7 +141,7 @@ describe("overwriting imported records when a template has issued in Freshbos", 
 
 it("overwriting while the scheduler is emailing keeps the template it is on, and bills the next from the new copy", async () => {
   const s = await runningTemplate(6);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = businessToday(loadReportBusinessInfo(t.db));
   // The template after it in the list: due too, and never issued here.
   const waiting = "41003";
   const all = () => t.db.select().from(schema.recurringProfiles).all();
@@ -189,7 +190,7 @@ it("overwriting while the scheduler is emailing keeps the template it is on, and
   });
 });
 
-it("overwrites a template that never issued in Freshbos", async () => {
+it("overwrites a template that never issued in BosBooks", async () => {
   const s = await runningTemplate(6);
   Object.assign(s.inFreshBooks, { numberRecurring: 12, occurrences_to_date: 5 });
   const summary = await s.importNow("refresh");
@@ -198,21 +199,21 @@ it("overwrites a template that never issued in Freshbos", async () => {
   expect(summary.imported).toBe(summary.fetched);
 });
 
-// Freshbos gives its own templates the highest id + 1, which FreshBooks can give to a new one later.
+// BosBooks gives its own templates the highest id + 1, which FreshBooks can give to a new one later.
 it.each(["merge", "refresh"] as const)(
-  "keeps a template made in Freshbos when FreshBooks has another with its id (%s)",
+  "keeps a template made in BosBooks when FreshBooks has another with its id (%s)",
   async (mode) => {
     const s = await runningTemplate(6);
     const made = await t.request("POST", "/api/resources/recurringProfiles", {
       clientSourceId: s.template().clientSourceId,
       frequency: "m",
       amount: "75.00",
-      description: "Made in Freshbos",
+      description: "Made in BosBooks",
       nextDate: "2031-01-31",
     });
     expect(made.status, JSON.stringify(made.json)).toBe(201);
     const templates = () => t.db.select().from(schema.recurringProfiles).all();
-    const before = templates().find((p) => p.description === "Made in Freshbos")!;
+    const before = templates().find((p) => p.description === "Made in BosBooks")!;
     const id = Number(before.sourceId);
     s.fb.state.data.invoiceProfiles.push({
       ...s.inFreshBooks,

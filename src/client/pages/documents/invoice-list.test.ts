@@ -92,6 +92,51 @@ describe("Mark as Bad Debt", () => {
     return out?.[0] ?? null;
   };
 
+  it.each([
+    ["KWD", 1, 100.125, 0, 0, 0, -100.125],
+    ["USD", 3, 784.2844, 0, 33.33, 0, -2352.85],
+    ["JPY", 2, 143, 5, 0, 120, -171],
+  ] as const)(
+    "matches the signed %s total to payments",
+    (currency, qty, rate, tax, discountPercent, paid, reversal) => {
+      const lines = [{ qty, rate, taxName1: tax ? "GST" : null, taxPercent1: tax }];
+      const opts = { currency, discountPercent, paid };
+      const line = badDebtLine(lines, opts)!;
+      expect(line.rate).toBe(reversal);
+      const totals = computeDocumentTotals([...lines, line], opts);
+      expect(totals.subtotal - totals.discountAmount + totals.taxTotal).toBe(paid);
+    },
+  );
+
+  it.each([
+    ["USD", 0],
+    ["USD", 5],
+    ["JPY", 5],
+    ["KWD", 5],
+  ])(
+    "writes off a discounted invoice with a late fee, which has no discount (%s, %i%%)",
+    (currency, tax) => {
+      const taxes = tax ? { taxName1: "GST", taxPercent1: tax } : {};
+      const lines = [
+        { name: "Work", qty: 1, rate: 500, ...taxes },
+        { name: "Late Fee", qty: 1, rate: 30, lateFee: true, ...taxes },
+      ];
+      const opts = { currency, discountPercent: 10 };
+      const out = badDebtLines(lines, { ...opts, paid: 0 })!;
+      expect(out.map((l) => [l.rate, Boolean(l.lateFee)])).toEqual([
+        [-500, false],
+        [-30, true],
+      ]);
+      const totals = computeDocumentTotals([...lines, ...out], opts);
+      expect([totals.subtotal, totals.discountAmount, totals.taxTotal]).toEqual([0, 0, 0]);
+    },
+  );
+
+  it("requires a manual adjustment when tax rounding skips the amount paid", () => {
+    const lines = [{ qty: 1, rate: 10, taxName1: "GST", taxPercent1: 5 }];
+    expect(badDebtLines(lines, { paid: 0.11 })).toBeNull();
+  });
+
   it("writes off the unpaid amount with an untaxed line", () => {
     const lines = [{ name: "Work", qty: 1, rate: 250 }];
     const line = badDebtLine(lines, { paid: 0 })!;

@@ -25,6 +25,19 @@ describe("the business an app asks to connect to", () => {
     expect(consentBusiness("https://books.example.com/api/mcp/biz_0000000002", list)).toBeNull();
     expect(consentBusiness("https://books.example.com/api/mcp/biz_0000000003", list)).toBeNull();
   });
+
+  it("rejects authorization requests naming more than one resource", () => {
+    const both = [b("biz_0000000001", true, "active"), b("biz_0000000002", false, "active")];
+    expect(
+      consentBusiness(
+        ["https://books.example.com/api/mcp", "https://books.example.com/api/mcp/biz_0000000002"],
+        both,
+      ),
+    ).toBeNull();
+    expect(consentBusiness(["https://books.example.com/api/mcp"], both)?.businessId).toBe(
+      "biz_0000000001",
+    );
+  });
 });
 
 describe("resolveConsentScopes (#1111)", () => {

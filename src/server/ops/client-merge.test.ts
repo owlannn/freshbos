@@ -6,7 +6,12 @@ import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
-import { storeSavedCard } from "../payments/saved-cards";
+import {
+  getSavedCard,
+  getSavedCardById,
+  listSavedCards,
+  storeSavedCard,
+} from "../payments/saved-cards";
 import { resolveMemberPermissions } from "../services/auth-service";
 import type { RoleName } from "../services/auth-service";
 import { CLIENT_LINKED_TABLES } from "./client-merge";
@@ -349,7 +354,7 @@ describe("merging clients", () => {
     expect(inv("inv-a3").organization).toBeNull();
   });
 
-  it("keeps the kept client's card when both have one", async () => {
+  it("keeps both clients' saved cards, with the kept client's default (#1252)", async () => {
     const { t, staffCookie } = await setup();
     const card = (client: string, pm: string, last4: string) =>
       storeSavedCard(t.db, client, {
@@ -362,16 +367,48 @@ describe("merging clients", () => {
       });
     card("c-acme", "pm_acme", "1111");
     card("c-globex", "pm_globex", "2222");
+    card("c-globex", "pm_globex2", "3333");
+    // A Globex template that charges its second card keeps charging it after the merge.
+    const chosen = listSavedCards(t.db, "c-globex").find((m) => m.last4 === "3333")!;
     t.setCookie(staffCookie);
     const res = await t.request("POST", "/api/clients/c-acme/merge", {
       duplicateSourceId: "c-globex",
     });
     expect(res.status).toBe(200);
-    expect(res.json.data.removedCard).toContain("2222");
+    expect(res.json.data.removedCard).toBeNull();
+    expect(res.json.data.moved.savedCard).toBe(2);
     const rows = t.sqlite
-      .prepare("SELECT client_source_id, payment_method_id FROM client_payment_methods")
+      .prepare(
+        "SELECT client_source_id, payment_method_id, is_default FROM client_payment_methods ORDER BY payment_method_id",
+      )
       .all();
-    expect(rows).toEqual([{ client_source_id: "c-acme", payment_method_id: "pm_acme" }]);
+    expect(rows).toEqual([
+      { client_source_id: "c-acme", payment_method_id: "pm_acme", is_default: 1 },
+      { client_source_id: "c-acme", payment_method_id: "pm_globex", is_default: 0 },
+      { client_source_id: "c-acme", payment_method_id: "pm_globex2", is_default: 0 },
+    ]);
+    expect(getSavedCardById(t.db, "c-acme", chosen.id)?.paymentMethodId).toBe("pm_globex2");
+  });
+
+  it("makes the duplicate's default the default when the kept client has no saved card", async () => {
+    const { t, staffCookie } = await setup();
+    storeSavedCard(t.db, "c-globex", {
+      customerId: "cus_g",
+      paymentMethodId: "pm_g",
+      brand: "visa",
+      last4: "2222",
+      expMonth: 1,
+      expYear: 2030,
+    });
+    t.setCookie(staffCookie);
+    const res = await t.request("POST", "/api/clients/c-acme/merge", {
+      duplicateSourceId: "c-globex",
+    });
+    expect(res.status).toBe(200);
+    expect(getSavedCard(t.db, "c-acme")).toMatchObject({
+      paymentMethodId: "pm_g",
+      isDefault: true,
+    });
   });
 
   it("gives team members' Client Access to the duplicate to the kept client", async () => {

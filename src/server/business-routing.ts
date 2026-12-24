@@ -12,8 +12,8 @@
  *   member's choice of business never moves a client's link.
  * - Checkout links and the client portal carry `?business=` (or the header), not the staff cookie.
  * - Webhooks and the MCP endpoint carry it in the path: `/api/webhooks/stripe/<id>`, `/api/mcp/<id>`.
- * - Everything else: the `X-Freshbos-Business` header (each tab sends the business it shows), then
- *   `?business=`, then the `freshbos_business` cookie (the business switched to last).
+ * - Everything else: the `X-BosBooks-Business` header (each tab sends the business it shows), then
+ *   `?business=`, then the `bosbooks_business` cookie (the business switched to last).
  */
 import { exports } from "cloudflare:workers";
 import { requestedBusinessWithSource } from "./business-id";
@@ -123,6 +123,11 @@ export async function targetOf(businessId: string): Promise<BusinessTarget | nul
     doNames.set(businessId, { doName, at: now });
   }
   return doName ? { businessId, doName } : null;
+}
+
+/** Forgets where a business lives (a demo that was just deleted). */
+export function forgetTarget(businessId: string): void {
+  doNames.delete(businessId);
 }
 
 /** The R2 key of `key` for the request's business (src/server/file-storage.ts businessBucketKey). */

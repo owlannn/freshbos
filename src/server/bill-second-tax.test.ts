@@ -8,7 +8,7 @@ import { asc } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it } from "vite-plus/test";
 import { appEvents, bills } from "../db/schema";
 import { importDomainRecord } from "../importers";
-import { billTaxes } from "./repositories/bill-tax";
+import { billTaxBases, billTaxes } from "./repositories/bill-tax";
 import { runReport } from "./repositories/reports";
 import { createTestApp, TEST_OWNER } from "./test-utils";
 
@@ -230,6 +230,44 @@ it("takes typed amounts for both taxes", async () => {
     { amount: "50", taxName: "GST", taxAmount: "2.49", taxName2: "PST", taxAmount2: "3.51" },
   ]);
   expect(storedBill(bill.sourceId).amount).toBe("56.00");
+});
+
+it("keeps a JPY bill in whole yen: the line, its taxes and the total", async () => {
+  const jpy = (number: string, lines: unknown[]) =>
+    add("bills", {
+      vendorSourceId,
+      billNumber: number,
+      issueDate: "2026-01-10",
+      dueDate: "2026-01-10",
+      currencyCode: "JPY",
+      lines,
+    });
+  // 1.5 × ¥1,001 = 1,501.5 → 1,502; GST 75.1 → 75; QST 9.975% of 1,577 = 157.3 → 157.
+  const bill = await jpy("JP-1", [
+    { quantity: "1.5", unitCost: "1001", taxName: "GST", taxName2: "QST" },
+  ]);
+  const inYen = {
+    quantity: "1.5",
+    unit_cost: { amount: "1001.00" },
+    amount: { amount: "1502.00" },
+    tax_amount1: { amount: "75.00" },
+    tax_amount2: { amount: "157.00" },
+  };
+  expect(rawLines(bill.sourceId)[0]).toMatchObject(inYen);
+  expect(storedBill(bill.sourceId).amount).toBe("1734.00");
+  // The Sales Tax Summary knows what each tax was charged on, also when a bill still has a fraction.
+  expect(Object.fromEntries(billTaxBases(storedBill(bill.sourceId).rawJson))).toEqual({
+    GST: 150200,
+    QST: 157700,
+  });
+  const older = { amount: "1001.00", tax_name1: "CT", tax_percent1: "10", tax_amount1: "100.10" };
+  expect(billTaxBases({ lines: [older] }, "JPY").get("CT")).toBe(100100);
+  // A tax amount without a name is still matched by its rate: 5% of 1,502 is 75.
+  const unnamed = await jpy("JP-2", [{ amount: "1502", taxAmount: "75" }]);
+  expect(rawLines(unnamed.sourceId)[0]).toMatchObject({ tax_name1: "GST", tax_percent1: "5" });
+  // An edit without the lines keeps the quantity and rate.
+  await api("PUT", "resources/bills/" + bill.sourceId, { amount: "1734" });
+  expect(rawLines(bill.sourceId)[0]).toMatchObject(inYen);
 });
 
 it("imports a FreshBooks bill with two taxes on a line", () => {

@@ -1,5 +1,5 @@
 /**
- * FreshbosDatabaseDO: the single SQLite-backed Durable Object that holds the Freshbos database.
+ * FreshbosDatabaseDO: the single SQLite-backed Durable Object that holds the BosBooks database.
  *
  * - `call(op, input, meta)` is the Workers RPC entry point used by every Start server route
  *   (through `callDb()` in src/server/rpc.ts). Session checks, RBAC and the operation all run here,
@@ -67,7 +67,7 @@ import type { AppServices } from "../app-context";
 import { freshbooksHosts } from "../freshbooks/client";
 import { pendingAlarmAt, runImportStep } from "../freshbooks/import-job";
 import { directoryStub } from "../directory/directory-do";
-import { forwardAuthRequest, PRIMARY_DO_NAME } from "../directory/identity";
+import { forwardAuthRequest, PRIMARY_DO_NAME, recordMemberAuthEvent } from "../directory/identity";
 import type { DirectoryClient } from "../directory/service";
 import {
   enterRecovery,
@@ -75,7 +75,7 @@ import {
   holdApplies,
   holdBusinessForDoName,
   r2HoldStore,
-  RECOVERY_MESSAGE,
+  recoveryMessage,
   recoveryOpResult,
 } from "../backups/recovery";
 import type {
@@ -120,11 +120,46 @@ import { configurePdfFontAssets } from "../services/pdf-font";
 import { configurePdfShaper } from "../services/pdf-shaper";
 import { loadRuntimeConfig } from "./env";
 import type { RuntimeConfig, WorkerEnv } from "./env";
+import { DEMO_MAX_DATABASE_BYTES } from "../demo/uploads";
+import { demoBackgroundRoom } from "../demo/limits";
+import { demoOff } from "../demo/policy";
+import { seedDemo } from "../demo/seed";
+import type { DemoSeedInput } from "../demo/seed";
+import { deleteDemoFiles, demoBusinessId, demoEndedResult } from "../demo/lifecycle";
 import { streamListResult } from "../streamed-result";
 import type { StreamedOpResult } from "../streamed-result";
 
 /** Key in the object's own storage (not its SQL tables, so a backup never carries it). */
-const STORED_DO_NAME_KEY = "freshbos:doName";
+const STORED_DO_NAME_KEY = "bosbooks:doName";
+/** Demo mode: when this business deletes itself (epoch ms), beside its name. */
+const DEMO_EXPIRES_KEY = "bosbooks:demoExpiresAt";
+/** The keys above as versions before the rename to BosBooks stored them: moved on first read. */
+const LEGACY_STORAGE_KEYS: Record<string, string> = {
+  [STORED_DO_NAME_KEY]: "freshbos:doName",
+  [DEMO_EXPIRES_KEY]: "freshbos:demoExpiresAt",
+};
+
+/**
+ * Reads one of the object's own storage keys, moving a value stored under the name it had before
+ * the rename (`freshbos:…`) to the current one first.
+ */
+export async function readStorageKey<T>(
+  storage: Pick<DurableObjectStorage, "get" | "put" | "delete">,
+  key: string,
+): Promise<T | undefined> {
+  const value = (await storage.get(key)) as T | undefined;
+  const legacy = LEGACY_STORAGE_KEYS[key];
+  if (value !== undefined || !legacy) return value;
+  const old = (await storage.get(legacy)) as T | undefined;
+  if (old === undefined) return undefined;
+  await storage.put(key, old);
+  await storage.delete(legacy);
+  return old;
+}
+/** Demo mode: how soon a wipe that failed is tried again. */
+const DEMO_WIPE_RETRY_MS = 60_000;
+/** Demo mode: how long a wipe waits for work still running before it leaves it to the next try. */
+const DEMO_WIPE_WAIT_MS = 20_000;
 
 export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
   private db!: DatabaseClient;
@@ -134,6 +169,10 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
   /** Set when start-up failed (or a restore holds this version back): recovery mode only. */
   private recovery: RecoveryState | null = null;
   private readonly hold: HoldStore | null;
+  /** Demo mode (docs/demo.md), a visitor's business: when it ends. "ended": nothing is served any more. */
+  private demoEnds: number | "ended" | null = null;
+  /** A demo's calls and background work that haven't finished: its wipe waits for them. */
+  private readonly demoRunning = new Set<Promise<unknown>>();
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -144,9 +183,15 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     // (src/server/runtime/per-database.ts), set up in start().
     configureSecretKey(this.config.settingsEncryptionKey);
     configureEmailRuntime({ runtime: "worker", env: this.config.vars });
-    configureSmtpConnector(connect as unknown as SmtpConnector);
-    configureEmailBinding((env as { EMAIL?: unknown }).EMAIL as EmailBinding | undefined);
-    configureAiBinding((env as { AI?: unknown }).AI as WorkersAiBinding | undefined);
+    // The public demo sends nothing and asks no AI, even if its Worker were given the bindings.
+    const demo = Boolean(this.config.runtimeEnv.demo);
+    configureSmtpConnector(demo ? null : (connect as unknown as SmtpConnector));
+    configureEmailBinding(
+      demo ? null : ((env as { EMAIL?: unknown }).EMAIL as EmailBinding | undefined),
+    );
+    configureAiBinding(
+      demo ? undefined : ((env as { AI?: unknown }).AI as WorkersAiBinding | undefined),
+    );
     // The PDF writer's fallback fonts are static assets (public/pdf-fonts). The shaper for Arabic,
     // Hebrew, Devanagari and Thai has to be in the bundle: Workers can't compile WASM at runtime.
     configurePdfFontAssets((env as { ASSETS?: Fetcher }).ASSETS);
@@ -165,14 +210,15 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     try {
       // Which business this object is, as the Worker first named it (see checkRoute).
       this.storedDoName =
-        ((await this.ctx.storage.get(STORED_DO_NAME_KEY)) as string | undefined) ?? null;
+        (await readStorageKey<string>(this.ctx.storage, STORED_DO_NAME_KEY)) ?? null;
+      if (this.config.runtimeEnv.demo && !(await this.openDemo())) return;
       const database = createWorkerSqliteDatabase(this.ctx.storage);
       this.db = database.db;
       this.sqlite = database.sqlite;
       // Local development (workerd) hands out bookmarks but can't restore them: no restore points there.
       configurePitr(
         this.sqlite,
-        this.config.runtimeEnv.production
+        this.config.runtimeEnv.production && this.demoEnds === null
           ? (this.ctx.storage as unknown as Partial<PitrStorage>)
           : null,
       );
@@ -216,6 +262,26 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     }
   }
 
+  /**
+   * Recovery mode's state, or null. At Cloudflare's free daily limit nothing is broken, so a request
+   * a minute or more after the last try, or the first one after the reset at 00:00 UTC, starts the
+   * object again (#1178).
+   */
+  private async inRecovery(): Promise<RecoveryState | null> {
+    const last = this.recovery?.dailyLimit ? this.recovery.at : null;
+    const now = new Date();
+    if (
+      last &&
+      (now.getTime() - Date.parse(last) >= 60_000 ||
+        now.toISOString().slice(0, 10) !== last.slice(0, 10))
+    )
+      await this.ctx.blockConcurrencyWhile(() => {
+        this.recovery = null;
+        return this.start();
+      });
+    return this.recovery;
+  }
+
   private startServices(): void {
     const sqlite = this.sqlite!;
     prepareDatabase({ db: this.db, sqlite, env: this.config.runtimeEnv });
@@ -241,15 +307,21 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       ),
       env: businessRuntimeEnv(this.config.runtimeEnv, this.doName === PRIMARY_DO_NAME),
       scheduleAlarm: (atMs) => this.scheduleAlarm(atMs),
-      defer: (task) => this.ctx.waitUntil(task),
+      defer: (task) => this.ctx.waitUntil(this.demoWork(task)),
       directory: this.directory(),
       businessDoName: this.doName,
       stopPushIn: async (doName, userSourceId, endpoint) => {
         const businesses = exports.FreshbosDatabaseDO;
         await businesses.get(businesses.idFromName(doName)).stopPush(userSourceId, endpoint);
       },
+      recordAuthEventIn: async (doName, event) => {
+        const businesses = exports.FreshbosDatabaseDO;
+        await businesses.get(businesses.idFromName(doName)).recordAuthEvent(event);
+      },
     });
 
+    // The demo's own alarm (openDemo) does its background work.
+    if (this.config.runtimeEnv.demo) return;
     // Resume background work after a restart or deploy: re-arm the alarm if a job is still active.
     let pending = earliest(
       earliest(pendingAlarmAt(sqlite), this.aiPendingAt()),
@@ -289,6 +361,8 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
    * started as another name than the Worker's (no name was known yet), it restarts with the right one.
    */
   private async checkRoute(doName: string | null | undefined): Promise<OpResult | null> {
+    // Before anything is written: an ended demo's storage stays empty.
+    if (this.demoOver()) return demoEndedResult();
     if (!doName) return null;
     if (this.storedDoName === doName) return null;
     const refuse: OpResult = {
@@ -321,8 +395,164 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     return directoryStub();
   }
 
+  // -------------------------------------------------------------------------
+  // The public demo (docs/demo.md)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Demo mode's start-up: when this visitor's business ends, with the alarm that wipes it set before
+   * anything else is stored. False when it has ended (or never was a demo), so nothing is opened:
+   * an object woken after its wipe must not make itself a new, empty business.
+   */
+  private async openDemo(): Promise<boolean> {
+    const id = demoBusinessId(this.doName);
+    if (!id) return true;
+    const { storage } = this.ctx;
+    let expiresAt = await readStorageKey<number>(storage, DEMO_EXPIRES_KEY);
+    if (expiresAt === undefined) {
+      const demo = await this.directory().demoOf(id);
+      if (!demo) {
+        this.demoEnds = "ended";
+        return false;
+      }
+      expiresAt = demo.expiresAt;
+      await storage.put(DEMO_EXPIRES_KEY, expiresAt);
+    }
+    this.demoEnds = expiresAt;
+    if (expiresAt <= Date.now()) {
+      // Overdue: its alarm wipes it.
+      this.demoEnds = "ended";
+      await storage.setAlarm(Date.now());
+      return false;
+    }
+    if ((await storage.getAlarm()) === null) await storage.setAlarm(expiresAt);
+    return true;
+  }
+
+  /** Whether this is a demo whose time is up, wiped yet or not. */
+  private demoOver(): boolean {
+    return this.demoEnds === "ended" || (this.demoEnds !== null && this.demoEnds <= Date.now());
+  }
+
+  /** Workers RPC from POST /api/demo/start: fills a new demo, in one call. Throws when it can't. */
+  async startDemo(input: DemoSeedInput & { doName: string }): Promise<void> {
+    if (!this.config.runtimeEnv.demo) throw new Error("This isn't the demo");
+    if (this.recovery) throw new Error(recoveryMessage(this.recovery));
+    const misrouted = await this.checkRoute(input.doName);
+    if (misrouted) throw new Error(misrouted.ok ? "" : misrouted.error);
+    // Ended while it waited: the wipe has been, or is about to go, through.
+    if (this.demoOver()) throw new Error("This demo has ended");
+    seedDemo(this.services, input);
+    booksChanged(this.db);
+  }
+
+  /** Workers RPC from POST /api/demo/end ("Start over") and a start that failed: wipes it now. */
+  async endDemo(): Promise<void> {
+    if (demoBusinessId(this.doName)) await this.wipeDemo();
+  }
+
+  /**
+   * Deletes everything of a visitor's demo: its files, its directory entries (login, session,
+   * membership), then its database. The directory only ends what it has as a demo, and the expiry
+   * stays stored until the last step, so a wipe that stops half way runs again.
+   */
+  private async wipeDemo(): Promise<void> {
+    const id = this.config.runtimeEnv.demo ? demoBusinessId(this.doName) : null;
+    if (!id) return;
+    const { storage } = this.ctx;
+    this.demoEnds = "ended";
+    try {
+      // Woken for this after a wipe that finished: nothing is left to delete.
+      if ((await readStorageKey<number>(storage, DEMO_EXPIRES_KEY)) === undefined) return;
+      await storage.put(DEMO_EXPIRES_KEY, 0);
+      await storage.setAlarm(Date.now() + DEMO_WIPE_RETRY_MS);
+      // An upload still running would store its file after the bucket was listed, for good.
+      await this.demoIdle();
+      await deleteDemoFiles((this.env as { FILES?: R2Bucket }).FILES, id);
+      await this.directory().endDemo(id);
+      await storage.deleteAlarm();
+      await storage.deleteAll();
+    } catch (err) {
+      console.error(`[${APP_NAME}] A demo couldn't be deleted; trying again in a minute`, err);
+      await storage.setAlarm(Date.now() + DEMO_WIPE_RETRY_MS);
+    }
+  }
+
+  /** Keeps track of work in a demo until it settles. Does nothing on any other install. */
+  private demoWork<T>(work: Promise<T>): Promise<T> {
+    if (this.demoEnds !== null) {
+      const settled = work.then(
+        () => undefined,
+        () => undefined,
+      );
+      this.demoRunning.add(settled);
+      void settled.then(() => this.demoRunning.delete(settled));
+    }
+    return work;
+  }
+
+  /** Waits until nothing runs in an ended demo (nothing new starts there), or throws. */
+  private async demoIdle(): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("Requests to the demo are still running")),
+        DEMO_WIPE_WAIT_MS,
+      );
+    });
+    try {
+      // Again: a call may leave work behind (`defer`).
+      while (this.demoRunning.size) await Promise.race([Promise.all(this.demoRunning), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** A demo's alarm: wipes it when its time is up; until then, only work that stays inside it. */
+  private async runDemoAlarm(): Promise<void> {
+    if (demoBusinessId(this.doName) === null) return;
+    if (this.demoOver()) return this.wipeDemo();
+    return this.demoWork(this.runDemoSteps());
+  }
+
+  private async runDemoSteps(): Promise<void> {
+    // First, so nothing below can leave the demo without its end.
+    await this.ctx.storage.setAlarm(this.demoEnds as number);
+    if (await this.inRecovery()) return;
+    const { recordEvent } = this.services;
+    const room = demoBackgroundRoom(this.sqlite!, () => this.ctx.storage.sql.databaseSize);
+    const deps = {
+      db: this.db,
+      sqlite: this.sqlite!,
+      recordEvent,
+      takeRecord: room.takeRecord,
+    };
+    const stripe = getStripeCheckoutConfig(this.services);
+    let nextAt: number | null = null;
+    const steps: Array<() => Promise<number | null>> = [
+      () => runRecurringStep({ ...deps, stripe }),
+      () => runRetainersStep({ ...deps, stripe }),
+      () => runRecurringExpensesStep(deps),
+      () => runRemindersStep({ ...deps, appUrl: this.config.runtimeEnv.appUrl }),
+      () => deliverNotificationEmails(deps),
+    ];
+    for (const step of steps) {
+      // Full: background work ends here for good, and only the wipe's alarm stays.
+      if (this.demoOver() || !room.left()) return;
+      try {
+        nextAt = earliest(nextAt, await step());
+      } catch (err) {
+        console.error(`[${APP_NAME}] Demo background work failed`, err);
+      }
+    }
+    if (nextAt !== null && room.left())
+      await this.scheduleAlarm(Math.max(nextAt, Date.now() + 1000));
+  }
+
   /** Sets the alarm to `atMs` unless one is already set to fire sooner. */
   private async scheduleAlarm(atMs: number): Promise<void> {
+    // The demo's front door has no work of its own, and an ended demo only its wipe.
+    if (this.config.runtimeEnv.demo && (this.demoEnds === null || this.demoOver())) return;
     const current = await this.ctx.storage.getAlarm();
     if (current === null || current > atMs) await this.ctx.storage.setAlarm(atMs);
   }
@@ -485,7 +715,8 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
 
   /** Durable Object alarm: one step of the in-app FreshBooks import, one AI batch, any due recurring invoices and expenses, reminders and late fees, and queued notification emails, then the next alarm. */
   async alarm(): Promise<void> {
-    if (this.recovery) return;
+    if (this.config.runtimeEnv.demo) return this.runDemoAlarm();
+    if (await this.inRecovery()) return;
     tagErrors({ op: "alarm" });
     // Background work may change the books (recurring invoices, late fees, an import step).
     booksChanged(this.db);
@@ -562,6 +793,13 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     } catch (err) {
       console.error(`[${APP_NAME}] Recording skipped locked dates failed`, err);
     }
+    // Check for a missed Checkout webhook before deciding whether a late fee is due.
+    const checkoutsAt = await runCheckoutReconcileStep({
+      db: this.db,
+      sqlite: this.sqlite!,
+      services: this.services,
+      stripe: getStripeCheckoutConfig(this.services),
+    });
     // After recurring invoices, so an invoice issued today is looked at too.
     let remindersAt: number | null = null;
     try {
@@ -580,13 +818,6 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
       sqlite: this.sqlite!,
       stripe: getStripeCheckoutConfig(this.services),
       recordEvent: this.services.recordEvent,
-    });
-    // Checkouts paid while their webhook was missed are recorded; expired ones are forgotten. Never throws.
-    const checkoutsAt = await runCheckoutReconcileStep({
-      db: this.db,
-      sqlite: this.sqlite!,
-      services: this.services,
-      stripe: getStripeCheckoutConfig(this.services),
     });
     // Cards and bank accounts saved without a payment whose webhook was missed. Never throws.
     const cardSetupsAt = await runCardSetupReconcileStep({
@@ -679,7 +910,7 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
         env: this.config.runtimeEnv,
         recordEvent: this.services.recordEvent,
         mirrorForBackup: () => this.services.identity.mirrorForBackup(),
-        source: this.config.runtimeEnv.appUrl ?? "Freshbos",
+        source: this.config.runtimeEnv.appUrl ?? "BosBooks",
         appVersion: APP_VERSION,
       });
     } catch (err) {
@@ -734,10 +965,30 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
 
   /** Workers RPC: run one registered op. Never throws; errors come back as `{ ok: false, status }`. */
   async call(op: string, input: unknown, meta: RequestMeta): Promise<OpResult> {
-    if (this.recovery) return recoveryOpResult();
+    if (this.demoOver()) return demoEndedResult();
+    return this.demoWork(this.runCall(op, input, meta));
+  }
+
+  private async runCall(op: string, input: unknown, meta: RequestMeta): Promise<OpResult> {
+    const recovery = await this.inRecovery();
+    if (recovery) return recoveryOpResult(recovery);
     const misrouted = await this.checkRoute(meta.doName);
     if (misrouted) return misrouted;
-    tagErrors({ op, route: `${meta.method} ${routeOf(meta.url)}` });
+    if (
+      this.demoEnds !== null &&
+      meta.method !== "GET" &&
+      op !== "auth.logout" &&
+      this.ctx.storage.sql.databaseSize > DEMO_MAX_DATABASE_BYTES
+    )
+      return {
+        ok: false,
+        status: 413,
+        error: "This demo is full. Start over to get a fresh one.",
+        details: { demo: "limit" },
+        headers: [],
+      };
+    // Lazy: the route is built (and its URL scrubbed) only when error tracking is on.
+    tagErrors(() => ({ op, route: `${meta.method} ${routeOf(meta.url)}` }));
     const result = await executeOp(
       {
         services: this.services,
@@ -791,11 +1042,19 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
         headers: [["content-type", "application/json; charset=utf-8"]],
         body: JSON.stringify({ ok: false, error: misrouted.ok ? "" : misrouted.error }),
       };
-    if (this.recovery)
+    const recovery = await this.inRecovery();
+    if (recovery)
       return {
         status: 503,
         headers: [["content-type", "application/json; charset=utf-8"]],
-        body: JSON.stringify({ ok: false, recovery: true, error: RECOVERY_MESSAGE }),
+        body: JSON.stringify({ ok: false, recovery: true, error: recoveryMessage(recovery) }),
+      };
+    // The demo has no passwords, two-factor or connected apps: only "who am I" is answered.
+    if (this.config.runtimeEnv.demo && new URL(request.url).pathname !== "/api/auth/get-session")
+      return {
+        status: 403,
+        headers: [["content-type", "application/json; charset=utf-8"]],
+        body: JSON.stringify({ ok: false, demo: "off", error: demoOff("This").message }),
       };
     return forwardAuthRequest(this.services, request);
   }
@@ -805,7 +1064,10 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
    * emailed in by a team member becomes an expense draft to review, or an upload.
    */
   async receiveReceiptEmail(email: InboundReceiptEmail): Promise<IngestResult> {
-    if (this.recovery) return { ok: false, reason: RECOVERY_MESSAGE };
+    if (this.config.runtimeEnv.demo)
+      return { ok: false, reason: "The demo doesn't receive email." };
+    const recovery = await this.inRecovery();
+    if (recovery) return { ok: false, reason: recoveryMessage(recovery) };
     return ingestReceiptEmail(this.services, email);
   }
 
@@ -814,8 +1076,21 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
    * browser's push subscription) or their password changed (null: all of theirs).
    */
   async stopPush(userSourceId: string, endpoint: string | null): Promise<void> {
-    if (this.recovery) return;
+    if (this.demoOver() || (await this.inRecovery())) return;
     stopPush(this.db, userSourceId, endpoint);
+  }
+
+  /**
+   * Workers RPC from another business's object: a sign-in event (two-factor, app consent) of
+   * someone the request there named this business for. Recorded only if they're on this team.
+   */
+  async recordAuthEvent(event: {
+    type: string;
+    source: string;
+    payload: Record<string, unknown>;
+  }): Promise<void> {
+    if (this.recovery) return;
+    recordMemberAuthEvent(this.services, event);
   }
 
   /** Workers RPC for /api/recovery (src/routes/api/recovery.ts): GET with no input, POST with input. */
@@ -823,27 +1098,44 @@ export class FreshbosDatabaseDO extends DurableObject<WorkerEnv> {
     input: RecoveryInput | null,
     meta: Pick<RequestMeta, "clientIp">,
   ): Promise<RecoveryResponse> {
-    return handleRecovery(this.recovery, input, {
+    if (this.config.runtimeEnv.demo)
+      return { status: 404, body: { ok: false, error: "Not found" } };
+    return handleRecovery(await this.inRecovery(), input, {
       sqlite: this.sqlite,
       clientIp: meta.clientIp,
       setupToken: this.config.runtimeEnv.setupToken,
       hold: this.hold,
       current: { appVersion: APP_VERSION, commit: APP_COMMIT },
+      doName: this.doName,
     });
   }
 
   /**
    * Workers RPC: restarts the object, which applies a restore set with
-   * `onNextSessionRestoreBookmark`. Only called by routes after an op allowed it. The call itself
+   * `onNextSessionRestoreBookmark`. Only called by routes after an op allowed it, naming the object
+   * whose op scheduled the restore (`carry.doName`): any other object refuses. The call itself
    * rejects (the object is gone); the caller ignores that.
    */
-  async restart(): Promise<void> {
+  async restart(doName: string): Promise<void> {
+    if (doName !== this.doName) {
+      console.error(`[${APP_NAME}] A restart meant for ${doName} reached ${this.doName}: refused.`);
+      return;
+    }
     this.ctx.abort("Restarting to restore the database");
   }
 
-  /** Workers RPC, on the restarted object: puts back the restore points list and logs the restore. */
+  /**
+   * Workers RPC, on the restarted object: puts back the restore points list and logs the restore.
+   * Only the carry this object's own op made (`carry.doName`): another business's is refused.
+   */
   async afterRestore(carry: RestoreCarry): Promise<void> {
     if (!this.sqlite) return;
+    if (carry.doName !== this.doName) {
+      console.error(
+        `[${APP_NAME}] A restore carry from ${carry.doName} reached ${this.doName}: refused.`,
+      );
+      return;
+    }
     applyRestoreCarry(this.sqlite, carry, this.recovery ? undefined : this.services.recordEvent);
   }
 }

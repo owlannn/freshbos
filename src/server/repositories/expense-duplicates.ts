@@ -17,6 +17,7 @@ import { toMinor as toMinorAt } from "../../shared/business";
 /** Amounts are compared in thousandths: exact for cents and for KWD's fils (#460). */
 const toMinor = (v: number | string | null | undefined): number => toMinorAt(v, 3);
 import {
+  createDuplicateMatcher,
   findDuplicateGroups,
   findDuplicatesOf,
   MAX_DUPLICATE_DAYS,
@@ -340,20 +341,12 @@ export function findImportDuplicates(
   }
   loadDraftPool(deps.sqlite, base, opts.draftScope ?? null, null, pool, byId);
 
-  // Compare each row only with what costs the same, in the same currency.
-  const buckets = new Map<string, DuplicateCandidate[]>();
-  for (const p of pool) {
-    const key = `${p.currency.toUpperCase()}|${p.amountMinor}`;
-    const list = buckets.get(key) ?? [];
-    list.push(p);
-    buckets.set(key, list);
-  }
+  // Prepare the pool once and compare each row only within its amount + currency bucket.
+  const match = createDuplicateMatcher(pool, sensitivity);
   const limit = opts.limit ?? 3;
   return rows.map((row) => {
     const currency = (row.currency || base).toUpperCase();
-    const bucket = buckets.get(`${currency}|${row.amountMinor}`);
-    if (!bucket) return [];
-    return findDuplicatesOf({ ...row, currency }, bucket, sensitivity)
+    return match({ ...row, currency })
       .slice(0, limit)
       .map((m) => ({ ...byId.get(m.sourceId)!, score: m.score, reasons: m.reasons }));
   });

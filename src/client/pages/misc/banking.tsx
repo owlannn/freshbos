@@ -382,7 +382,7 @@ export function BankingPage() {
 
   /**
    * "New accounts available" (#340): one notice per Plaid login. Add accounts opens Plaid Link in
-   * update mode with account selection, so the user shares the new accounts with Freshbos, then
+   * update mode with account selection, so the user shares the new accounts with BosBooks, then
    * fetches the login's accounts again and opens Choose accounts with the shared ones ticked.
    */
   const newAccountLogins = useMemo(() => {
@@ -1210,7 +1210,7 @@ const accountLabel = (c: BankConnection) =>
     .join(" · ");
 
 /**
- * Before Plaid Link's account selection (#351): an account Freshbos imports that is unticked there
+ * Before Plaid Link's account selection (#351): an account BosBooks imports that is unticked there
  * is no longer shared, so it stops syncing.
  */
 function KeepAccountsTickedModal({
@@ -1717,7 +1717,7 @@ type PreviewRow = {
   currencyCode: string;
   categoryName: string;
   isDuplicate?: boolean;
-  /** The date of the row in the account it may be the same as, day and month swapped. */
+  /** The date of the row in the account it may be the same as. */
   possibleDuplicateOf?: string;
   isOppositeImported?: boolean;
 };
@@ -2075,7 +2075,13 @@ function ImportBankStatementModal({
             </div>
             {previewInfo?.amountSign ? (
               <div
-                style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}
+                style={{
+                  display: "flex",
+                  flexWrap: "wrap",
+                  gap: 8,
+                  alignItems: "center",
+                  marginBottom: 8,
+                }}
                 className="muted"
               >
                 <span style={{ fontSize: 12.5 }}>Amounts:</span>
@@ -2114,7 +2120,7 @@ function ImportBankStatementModal({
                 <Toggle
                   checked={importPossible}
                   onChange={setImportPossible}
-                  label={`Also import ${possibleCount} possible ${possibleCount === 1 ? "duplicate" : "duplicates"} (same amount and text, day and month swapped)`}
+                  label={`Also import ${possibleCount} possible ${possibleCount === 1 ? "duplicate" : "duplicates"} (same amount, on a nearby date or with day and month swapped)`}
                 />
               </div>
             ) : null}

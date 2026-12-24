@@ -17,6 +17,7 @@ import { clientPortalDownloadOps } from "./client-portal-download";
 import { clientPortalPayOps } from "./client-portal-pay";
 import { clientPortalSavedPayOps } from "./client-portal-saved-pay";
 import { clientPortalTeamOps } from "./client-portal-team";
+import * as demo from "./demo";
 import { documentCommentOps } from "./document-comments";
 import { domainOps } from "./domain";
 import { freshbooksImportOps } from "./freshbooks-import";
@@ -25,6 +26,7 @@ import * as accessReview from "./access-review";
 import * as connectedApps from "./connected-apps";
 import { projectTeamRateOps } from "./project-team-rates";
 import { publicOps } from "./public-registry";
+import { retainerSetupOps } from "./retainer-setup";
 import * as setup from "./setup";
 import { feeExpensesPreview } from "./fee-expenses-preview";
 import { stripeCardLinkOps } from "./stripe-card-link";
@@ -38,6 +40,7 @@ export const ops = {
   "system.notFound": system.notFound,
   "system.errorTrackingTest": system.errorTrackingTest,
   "system.runAlarm": system.runAlarm,
+  "demo.outbox": demo.outbox,
   "setup.status": setup.setupStatus,
   "setup.complete": setup.completeSetup,
   "setup.offsiteList": setup.offsiteList,
@@ -77,6 +80,7 @@ export const ops = {
   ...clientPortalDownloadOps,
   ...clientPortalAgreementOps,
   ...clientMergeOps,
+  ...retainerSetupOps,
   ...documentCommentOps,
   ...agreementOps,
   ...authOps,

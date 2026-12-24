@@ -1,13 +1,17 @@
 /**
- * "A new Freshbos release is out" banner for owners and admins (the people who can update).
+ * "A new BosBooks release is out" banner for owners and admins (the people who can update).
  * The server checks GitHub at most every 12 hours (GET /api/system/update); dismissing hides
  * the banner until the next release. Update opens a panel with the two steps on GitHub (the Worker
  * holds no GitHub token: docs/updating.md), or the How to update page when the repository isn't known.
+ *
+ * Just after a deploy the server can still run the previous version (#1212): the banner then says the
+ * update is finishing, and never offers the version that's already installed.
  */
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowUpCircle, ExternalLink, ShieldAlert, X } from "lucide-react";
+import { ArrowUpCircle, ExternalLink, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { APP_NAME } from "../../shared/app-info";
+import { APP_VERSION, versionSkew } from "../../shared/version";
 import { apiGet } from "../lib/api";
 import { useCanRead } from "../lib/can";
 import { Modal } from "./form-bits";
@@ -20,10 +24,12 @@ type UpdateInfo = {
   security?: boolean;
   howToUpdateUrl?: string;
   /** This copy's Update Freshbos pull request and workflow, when the repository is known. */
-  updateLinks?: { pullRequest: string; runWorkflow: string } | null;
+  updateLinks?: { pullRequest: string; runWorkflow: string; compare?: string } | null;
 };
 
-const DISMISS_KEY = "freshbos:update-dismissed";
+const DISMISS_KEY = "bosbooks:update-dismissed";
+/** How often to ask again while the server finishes an update. */
+const UPDATING_REFETCH_MS = 30_000;
 
 export function UpdateBanner({ role }: { role: string | undefined }) {
   // Owners, and admins whose Settings module is on (src/shared/api-permissions.ts).
@@ -43,7 +49,43 @@ export function UpdateBanner({ role }: { role: string | undefined }) {
     enabled: canUpdate,
     staleTime: 12 * 60 * 60 * 1000,
     retry: false,
+    refetchInterval: (query) =>
+      versionSkew(APP_VERSION, query.state.data?.current.version) === "server-updating"
+        ? UPDATING_REFETCH_MS
+        : false,
   });
+  const skew = canUpdate ? versionSkew(APP_VERSION, data?.current.version) : null;
+  if (skew)
+    return (
+      <div className="update-banner" role="status">
+        <RefreshCw size={16} aria-hidden="true" />
+        {skew === "server-updating" ? (
+          <span>
+            <strong>
+              {APP_NAME} {APP_VERSION}
+            </strong>{" "}
+            is installed and finishing its update. This can take up to 5 minutes. If it takes
+            longer, reload the page.
+          </span>
+        ) : (
+          <>
+            <span>
+              <strong>
+                {APP_NAME} {data?.current.version}
+              </strong>{" "}
+              is installed. Reload the page to use it.
+            </span>
+            <button
+              type="button"
+              className="btn primary sm"
+              onClick={() => window.location.reload()}
+            >
+              Reload
+            </button>
+          </>
+        )}
+      </div>
+    );
   if (!canUpdate || !data?.updateAvailable || !data.latest || dismissed === data.latest.version)
     return null;
   const latest = data.latest;
@@ -151,9 +193,20 @@ export function UpdateBanner({ role }: { role: string | undefined }) {
                 Install it <ExternalLink size={14} aria-hidden="true" />
               </a>
               <p>
-                Open the {APP_NAME} update and click the green <strong>Merge pull request</strong>{" "}
-                button. Cloudflare installs it in a minute or two, and your data updates itself.
+                Open the {APP_NAME} update, verify it comes from your repository&apos;s{" "}
+                <code>freshbos-update</code> branch, and click the green{" "}
+                <strong>Merge pull request</strong> button. Cloudflare installs it in a minute or
+                two, and your data updates itself.
               </p>
+              {links.compare ? (
+                <p className="muted">
+                  If GitHub Actions isn&apos;t allowed to open pull requests, open one from{" "}
+                  <a href={links.compare} target="_blank" rel="noopener noreferrer">
+                    your repository&apos;s update branch
+                  </a>{" "}
+                  instead.
+                </p>
+              ) : null}
             </li>
           </ol>
           <p className="muted update-panel-note">

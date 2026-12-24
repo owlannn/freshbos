@@ -1,4 +1,4 @@
-// Cloudflare config for Freshbos, read by the `cf` CLI and the Cloudflare Vite plugin.
+// Cloudflare config for BosBooks, read by the `cf` CLI and the Cloudflare Vite plugin.
 // See README.md and docs/deploy-cloudflare.md.
 //
 // One Worker serves everything: the web app (TanStack Start) and the API (Start server routes
@@ -31,7 +31,7 @@
 //                             required, then switch Stripe on in Settings → Payments
 //   PLAID_CLIENT_ID, PLAID_SECRET   Plaid bank feeds (or set them in Settings → Payments)
 //   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   Google Drive off-site backups (docs/offsite-backups.md)
-//   FRESHBOS_ENCRYPTION_KEY   optional, 32+ chars; older separate key for bank credentials. Bank credentials
+//   BOSBOOKS_ENCRYPTION_KEY   optional, 32+ chars; older separate key for bank credentials. Bank credentials
 //                             use SETTINGS_ENCRYPTION_KEY when it is unset; one of the two is required for
 //                             live bank connections
 // More vars:
@@ -44,11 +44,13 @@
 //                             receipts@books.example.com; mail to other addresses is refused (docs/receipts.md)
 //   SETUP_TOKEN               12+ chars; the setup wizard and the /recovery page ask for it (otherwise for a
 //                             one-time code in the log)
-//   FRESHBOS_REPOSITORY       your copy's GitHub repository, e.g. jane/freshbos, so the update banner links to its
+//   BOSBOOKS_REPOSITORY       your copy's GitHub repository, e.g. jane/freshbos, so the update banner links to its
 //                             Update Freshbos pull request (found from the build when unset)
 //   ADMIN_SEED_TOKEN          16+ chars; enables /api/admin/* (seeding a FreshBooks import). 404 when unset.
 //   BACKUP_TOKEN              16+ chars; works only for /api/admin/export (`pnpm run backup`), for scheduled
 //                             backups that shouldn't hold ADMIN_SEED_TOKEN. See docs/deploy-cloudflare.md
+//   DEMO_MODE, DEMO_TTL_HOURS, DEMO_MAX_ACTIVE, DEMO_MAX_PER_IP_PER_DAY, TURNSTILE_SITE_KEY, TURNSTILE_SECRET_KEY
+//                             the public demo only (`pnpm run deploy:demo`, docs/demo.md). Never on a real install
 //   SENTRY_DSN                optional error tracking with your own Sentry project (off when unset; no default).
 //                             SENTRY_SAMPLE_RATE (default 1) and SENTRY_TRACES_SAMPLE_RATE (default 0) tune it.
 //                             See docs/configuration.md, "Error tracking (Sentry)"
@@ -64,6 +66,12 @@ import { parseEnv } from "node:util";
 import { bindings, defineConfig, exports } from "cf/config";
 import * as entrypoint from "./src/server" with { type: "cf-worker" };
 
+// BOSBOOKS_* settings were FRESHBOS_* before the rename to BosBooks: the old names still work.
+for (const [key, value] of Object.entries(process.env)) {
+  const name = key.startsWith("FRESHBOS_") ? `BOSBOOKS_${key.slice(9)}` : null;
+  if (name && process.env[name] === undefined) process.env[name] = value;
+}
+
 // Under `cf dev` / `vp dev` the Cloudflare Vite plugin only passes declared `bindings.secret()` values
 // from .dev.vars to the Worker (Wrangler passed every key). Declaring each key the file sets keeps
 // .dev.vars working as documented, including overriding ENVIRONMENT. Typed as `{}` so these
@@ -78,17 +86,35 @@ function localDevVars(mode: string | undefined): {} {
 }
 
 // End-to-end tests only (e2e/playwright.config.ts): a fake Stripe for the online payment specs.
-const e2eStripe = process.env.FRESHBOS_E2E_STRIPE_API_BASE_URL
+const e2eStripe = process.env.BOSBOOKS_E2E_STRIPE_API_BASE_URL
   ? {
-      apiBase: process.env.FRESHBOS_E2E_STRIPE_API_BASE_URL,
-      secretKey: process.env.FRESHBOS_E2E_STRIPE_SECRET_KEY || "sk_test_e2e_mock_stripe",
-      webhookSecret: process.env.FRESHBOS_E2E_STRIPE_WEBHOOK_SECRET || "whsec_e2e_mock_stripe",
+      apiBase: process.env.BOSBOOKS_E2E_STRIPE_API_BASE_URL,
+      secretKey: process.env.BOSBOOKS_E2E_STRIPE_SECRET_KEY || "sk_test_e2e_mock_stripe",
+      webhookSecret: process.env.BOSBOOKS_E2E_STRIPE_WEBHOOK_SECRET || "whsec_e2e_mock_stripe",
     }
   : null;
 
+/**
+ * The public demo (docs/demo.md): `pnpm run deploy:demo` (scripts/deploy-demo.mjs) sets
+ * BOSBOOKS_DEMO=1. It is another Worker, with its own Durable Objects and its own bucket, so it can't
+ * reach a real install's books or files. It gets no email or AI binding at all.
+ */
+const demo = process.env.BOSBOOKS_DEMO === "1";
+const demoLimits = ["DEMO_TTL_HOURS", "DEMO_MAX_ACTIVE", "DEMO_MAX_PER_IP_PER_DAY"] as const;
+const demoVars = () => ({
+  DEMO_MODE: bindings.text("1"),
+  ...Object.fromEntries(
+    demoLimits.flatMap((name) => {
+      const value = process.env[name];
+      return value ? [[name, bindings.text(value)]] : [];
+    }),
+  ),
+  ...(process.env.DEMO_APP_URL ? { APP_URL: bindings.text(process.env.DEMO_APP_URL) } : {}),
+});
+
 export default defineConfig((ctx) => ({
   worker: {
-    name: "freshbos",
+    name: demo ? "freshbos-demo" : "freshbos",
     // Custom TanStack Start server entry: it also exports the Durable Object class.
     entrypoint,
     compatibilityDate: "2026-12-01",
@@ -100,34 +126,39 @@ export default defineConfig((ctx) => ({
       // `cf dev` runs in development mode without needing a .dev.vars. So does the end-to-end tests'
       // build when they point Stripe at their fake one (below): STRIPE_API_BASE_URL is development only.
       ENVIRONMENT: bindings.text(
-        ctx.mode === "development" || e2eStripe ? "development" : "production",
+        ctx.mode === "development" || e2eStripe || process.env.BOSBOOKS_E2E_DEMO === "1"
+          ? "development"
+          : "production",
       ),
       APP_URL: bindings.text("https://books.strixitservices.com"),
       // Static assets (the client build and public/), read by the PDF writer for its fallback
       // fonts (public/pdf-fonts, see src/server/services/pdf-font.ts).
       ASSETS: bindings.assets(),
       FILES: bindings.r2({
-        name: "freshbos-receipts",
+        name: demo ? "freshbos-demo-files" : "freshbos-receipts",
       }),
       // Cloudflare Email Service (Settings → Email → "Cloudflare Email Service", or EMAIL_PROVIDER=cloudflare).
       // Unused unless that provider is chosen. Sending to any recipient needs the Workers Paid plan and a
       // From domain onboarded under Email Service → Email Sending. `pnpm run dev` simulates it (logs only).
-      EMAIL: bindings.sendEmail(),
+      ...(demo ? {} : { EMAIL: bindings.sendEmail() }),
       // Workers AI (Settings → AI → "Cloudflare Workers AI"): decision models such as Cloudflare's Clef
       // categorize expenses, and a vision model reads receipts, with no API key. Unused unless that
       // provider is chosen.
-      // FRESHBOS_REMOTE_BINDINGS=1 sends it to the real Workers AI during `pnpm run dev` (Workers AI
+      // BOSBOOKS_REMOTE_BINDINGS=1 sends it to the real Workers AI during `pnpm run dev` (Workers AI
       // has no local simulator); without it, AI calls fail locally with "needs to be run remotely".
-      AI: bindings.ai({ dev: { remote: process.env.FRESHBOS_REMOTE_BINDINGS === "1" } }),
+      ...(demo
+        ? {}
+        : { AI: bindings.ai({ dev: { remote: process.env.BOSBOOKS_REMOTE_BINDINGS === "1" } }) }),
+      ...(demo ? demoVars() : {}),
       ...localDevVars(ctx.mode),
       // End-to-end tests only (e2e/playwright.config.ts): the throwaway test server's address, so
       // links in emails (client sign-in) work in the production build they run against.
-      ...(process.env.FRESHBOS_E2E_APP_URL
-        ? { APP_URL: bindings.text(process.env.FRESHBOS_E2E_APP_URL) }
+      ...(process.env.BOSBOOKS_E2E_APP_URL
+        ? { APP_URL: bindings.text(process.env.BOSBOOKS_E2E_APP_URL) }
         : {}),
       // End-to-end tests only: a test-only BACKUP_TOKEN, for the backup export spec (businesses.spec.ts).
-      ...(process.env.FRESHBOS_E2E_BACKUP_TOKEN
-        ? { BACKUP_TOKEN: bindings.text(process.env.FRESHBOS_E2E_BACKUP_TOKEN) }
+      ...(process.env.BOSBOOKS_E2E_BACKUP_TOKEN
+        ? { BACKUP_TOKEN: bindings.text(process.env.BOSBOOKS_E2E_BACKUP_TOKEN) }
         : {}),
       // End-to-end tests only: Stripe goes to scripts/mock-stripe.mjs, with test-only keys.
       ...(e2eStripe

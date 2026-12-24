@@ -119,18 +119,18 @@ function watchForLocalOnly(binding: WorkersAiBinding): WorkersAiBinding {
   };
 }
 
-/** Set by vite.config.ts: true under `pnpm run dev` without FRESHBOS_REMOTE_BINDINGS=1. */
-declare const __FRESHBOS_LOCAL_WORKERS_AI__: boolean | undefined;
+/** Set by vite.config.ts: true under `pnpm run dev` without BOSBOOKS_REMOTE_BINDINGS=1. */
+declare const __BOSBOOKS_LOCAL_WORKERS_AI__: boolean | undefined;
 
 export const WORKERS_AI_LOCAL_MESSAGE =
-  "Workers AI isn't available in local development. Run `pnpm exec cf auth login`, then restart `pnpm run dev` with FRESHBOS_REMOTE_BINDINGS=1, or choose a provider that uses an API key.";
+  "Workers AI isn't available in local development. Run `pnpm exec cf auth login`, then restart `pnpm run dev` with BOSBOOKS_REMOTE_BINDINGS=1, or choose a provider that uses an API key.";
 
 /**
  * The local dev server has an `AI` binding, but without remote bindings every call to it fails
  * ("needs to be run remotely"). Known from the dev-server flag, or learned from the first failure.
  */
 let workersAiLocalOnly =
-  typeof __FRESHBOS_LOCAL_WORKERS_AI__ === "boolean" && __FRESHBOS_LOCAL_WORKERS_AI__;
+  typeof __BOSBOOKS_LOCAL_WORKERS_AI__ === "boolean" && __BOSBOOKS_LOCAL_WORKERS_AI__;
 
 /** True when the error is Workers AI refusing to run locally; remembered for the status check. */
 export function isWorkersAiLocalError(err: unknown): boolean {

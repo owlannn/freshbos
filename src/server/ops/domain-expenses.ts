@@ -28,9 +28,11 @@ import {
   isoDateField,
   PathId,
   requirePermission,
+  stringOrNull,
 } from "./domain-shared";
 import {
   assertClientRefsVisible,
+  assertExpenseProjectAssigned,
   assertMayDelete,
   ownExpensesSql,
   scopedExpensesSql,
@@ -331,6 +333,7 @@ export const create = defineOp({
   input: ExpenseWriteSchema,
   run: async (ctx, body) => {
     assertClientRefsVisible(ctx, body);
+    assertExpenseProjectAssigned(ctx, body);
     assertReceiptAllowed(ctx, body);
     const created = await asClientError(() =>
       // Settings → Accounting → Lock Date: an expense dated in the locked period is rolled back.
@@ -441,7 +444,7 @@ export const update = defineOp({
   access: "session",
   input: UpdateExpenseInput,
   run: async (ctx, { sourceId, body }) => {
-    findExpense(ctx, sourceId);
+    const current = findExpense(ctx, sourceId);
     // An update that sets the deleted state (1) is a delete: same permission and guards as DELETE.
     if (body.visibilityState === 1) {
       requirePermission(ctx, "DELETE", `/api/expenses/${encodeURIComponent(sourceId)}`);
@@ -449,6 +452,7 @@ export const update = defineOp({
       return { ok: true as const, data: getResource(ctx.db, "expenses", sourceId) };
     }
     assertClientRefsVisible(ctx, body);
+    assertExpenseProjectAssigned(ctx, body, stringOrNull(current.project_source_id));
     assertReceiptAllowed(ctx, body);
     assertTransactionUnlocked(ctx.db, "expenses", sourceId);
     const before = auditSnapshot(ctx.db, "expenses", sourceId);
@@ -548,6 +552,8 @@ export const bulkUpdate = defineOp({
     const rows = ids.map((id) => findExpense(ctx, id));
     // The client and project set on them: ones the member can see, as when editing one expense.
     assertClientRefsVisible(ctx, body);
+    for (const row of rows)
+      assertExpenseProjectAssigned(ctx, body, stringOrNull(row.project_source_id));
     for (const row of rows) {
       const invoiced = Boolean(row.invoice_source_id) || Number(row.status ?? 0) >= 2;
       if (invoiced && (touchesTax || body.clientSourceId !== undefined || body.billable === false))
@@ -607,11 +613,21 @@ export const ExportReceiptsInput = z
     path: ["end"],
   });
 
+function trimEdgeDotsAndDashes(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && (s.charCodeAt(start) === 45 || s.charCodeAt(start) === 46)) start += 1;
+  while (end > start && (s.charCodeAt(end - 1) === 45 || s.charCodeAt(end - 1) === 46)) end -= 1;
+  return s.slice(start, end);
+}
+
 /** A file name part: letters, digits, dot, dash and underscore. */
-const safePart = (value: unknown) =>
-  String(value ?? "")
-    .replaceAll(/[^\p{L}\p{N}._-]+/gu, "-")
-    .replaceAll(/^[-.]+|[-.]+$/g, "");
+export const safePart = (value: unknown) =>
+  trimEdgeDotsAndDashes(
+    String(value ?? "")
+      .slice(0, 200)
+      .replaceAll(/[^\p{L}\p{N}._-]+/gu, "-"),
+  );
 
 async function readBytes(body: Uint8Array | ReadableStream): Promise<Uint8Array> {
   if (body instanceof Uint8Array) return body;

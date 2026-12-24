@@ -94,6 +94,15 @@ describe("acceptDecimalText", () => {
     expect(decimalChange("abc", "0.00", MONEY, null, true).text).toBe("abc");
   });
 
+  it("takes only a currency code off a pasted amount, not any three capitals", () => {
+    expect(decimalChange("EUR100", "", MONEY, null, true)).toEqual({ text: "100" });
+    expect(decimalChange("100 CAD", "", MONEY, null, true)).toEqual({ text: "100" });
+    expect(decimalChange("-USD5", "", RATE, null, true)).toEqual({ text: "-5" });
+    // An invoice number or a unit pasted by mistake is refused, not read as 100.
+    expect(decimalChange("INV100", "", MONEY, null, true).refused).toBeTruthy();
+    expect(decimalChange("100PCS", "", MONEY, null, true).refused).toBeTruthy();
+  });
+
   it("keeps a pasted number refused for its decimals (#701)", () => {
     // Pasted over 75.55: one character longer, so only the browser's inputType says it's a paste.
     expect(decimalChange("75.555", "75.55", MONEY, null, true)).toEqual({

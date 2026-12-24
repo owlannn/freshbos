@@ -1,6 +1,7 @@
 /**
  * Business profile and the businesses list: GET/PUT /api/business-profile, GET /api/businesses.
  */
+import { emailTransportFingerprint, isEmailConfigured } from "../services/email-service";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import { businesses } from "../../db/schema";
@@ -27,6 +28,7 @@ import {
   updateBusinessProfile,
   writeSettingsSection,
 } from "../settings-store";
+import { assertBusinessEmailChangeAllowed } from "./settings";
 import { defineOp, OpError } from "./types";
 
 /** GET /api/business-profile: the BusinessProfile from settings, with neutral defaults. */
@@ -67,6 +69,7 @@ export const updateProfile = defineOp({
       throw new OpError(400, "Unknown currency code");
     if (body.timezone && !isValidTimezone(body.timezone))
       throw new OpError(400, "Unknown timezone");
+    assertBusinessEmailChangeAllowed(ctx, body.email);
     const profile = updateBusinessProfile(ctx.db, body as Record<string, string>);
     // Other businesses' menus list this one by name (#861).
     if (body.name) await ctx.services.identity.setBusinessName(profile.name);
@@ -106,7 +109,7 @@ export const listBusinesses = defineOp({
       data,
       current,
       activeBusiness: data.find((b) => b.current) ?? null,
-      canCreate: mayCreateBusiness(auth),
+      canCreate: !ctx.env.demo && mayCreateBusiness(auth),
     };
   },
 });
@@ -188,7 +191,7 @@ export const createBusiness = defineOp({
     const auth = ctx.session!;
     // A personal access token or a connected app acts in this business only: never makes another.
     if (auth.apiTokenId || auth.oauthGrantId)
-      throw new OpError(403, "Create a business while signed in to Freshbos.");
+      throw new OpError(403, "Create a business while signed in to BosBooks.");
     if (!mayCreateBusiness(auth))
       throw new OpError(
         403,
@@ -205,10 +208,11 @@ export const createBusiness = defineOp({
       ok: true as const,
       businessId: created.businessId,
       /** For the new business's own setup (src/routes/api/businesses.ts); never sent to the browser. */
-      // Only someone who manages this business's settings takes its mail server along.
+      // Only an owner of this business takes its mail server along: an admin can't read or change
+      // its password or server here, and would own the new business, where they could.
       emails:
-        auth.member.level >= ROLE_DEFINITIONS.admin.level
-          ? emailSetupToCopy(ctx.db, { includeOwnerConfirmation: auth.member.role === "owner" })
+        auth.member.role === "owner"
+          ? emailSetupToCopy(ctx.db, { includeOwnerConfirmation: true })
           : null,
       owner: {
         firstName: auth.member.firstName || auth.member.fullName || "Owner",
@@ -257,6 +261,11 @@ export const initializeBusiness = defineOp({
           : {}),
         ...(replyTo ? { replyToEmail: replyTo } : {}),
       });
+      if (input.emails.transportChangedByRole === "owner" && isEmailConfigured(ctx.db))
+        await ctx.services.identity.noteMailTransportSaver(
+          userId,
+          emailTransportFingerprint(ctx.db),
+        );
     }
     ctx.services.recordEvent("setup.completed", "auth-api", { userSourceId: userId });
     return { ok: true as const, businessId: await ctx.services.identity.businessId() };

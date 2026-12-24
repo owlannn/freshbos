@@ -2,7 +2,7 @@
 // Never put real business or personal data here.
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useResourceList } from "../../lib/api";
+import { ensureOk, useResourceList } from "../../lib/api";
 import type { GenericRow } from "../../lib/api";
 import { useBusinessProfile } from "../../lib/business";
 import { useSession } from "../../lib/session";
@@ -74,8 +74,7 @@ export function useCurrentUser(): { id: string; name: string } {
   const q = useQuery({
     queryKey: ["ops", "session-user"],
     queryFn: async (): Promise<SessionPayload> => {
-      const res = await fetch("/api/auth/session", { credentials: "same-origin" });
-      if (!res.ok) return {};
+      const res = await ensureOk(await fetch("/api/auth/session", { credentials: "same-origin" }));
       return (await res.json()) as SessionPayload;
     },
     staleTime: 60_000,
@@ -113,7 +112,8 @@ export function useTeamMemberRecords(): Array<Record<string, unknown>> {
     queryKey: ["team-members", "names"],
     queryFn: async () => {
       const res = await fetch("/api/team-members", { credentials: "same-origin" });
-      if (!res.ok) return [];
+      if (res.status === 403) return [];
+      await ensureOk(res);
       const json = (await res.json()) as { data?: Array<Record<string, unknown>> };
       return json.data ?? [];
     },

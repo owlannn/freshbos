@@ -1,5 +1,5 @@
-Freshbos
-Copyright (c) 2026 Freshbos contributors. MIT License (see LICENSE).
+BosBooks
+Copyright (c) 2026 BosBooks contributors. MIT License (see LICENSE).
 
 This product bundles the following third-party fonts, which the PDF writer
 (src/server/services/pdf-font.ts) embeds, as subsets, in the PDFs it creates.
@@ -35,7 +35,7 @@ Katagami Sans (Regular)
   down to Arabic, Hebrew, Devanagari and Thai, one file each. Built by
   scripts/build-pdf-complex-fonts.py.
 
-Freshbos PDF Sans, Freshbos PDF Serif, Freshbos PDF Mono (Regular and Bold)
+BosBooks PDF Sans, BosBooks PDF Serif, BosBooks PDF Mono (Regular and Bold)
   Modified Versions of Liberation Sans, Liberation Serif and Liberation Mono 2.1.5
   (https://github.com/liberationfonts/liberation-fonts).
   Digitized data copyright (c) 2010 Google Corporation, with Reserved Font

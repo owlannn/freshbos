@@ -1,6 +1,6 @@
 /**
  * Browser side of the optional Sentry error tracking (docs/configuration.md, "Error tracking
- * (Sentry)"). The Worker adds a `<meta name="freshbos-error-tracking">` tag only when the operator set
+ * (Sentry)"). The Worker adds a `<meta name="bosbooks-error-tracking">` tag only when the operator set
  * SENTRY_DSN (src/server/observability/browser-config.ts). Without it nothing here loads or sends
  * anything; with it the SDK is loaded lazily, in its own chunk, after the app has started.
  */

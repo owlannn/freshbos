@@ -24,7 +24,7 @@ describe("errorTrackingConfig", () => {
       sampleRate: 1,
       tracesSampleRate: 0,
     });
-    expect(ERROR_TRACKING_RELEASE).toMatch(/^freshbos@\d+\.\d+\.\d+\+\w+$/);
+    expect(ERROR_TRACKING_RELEASE).toMatch(/^bosbooks@\d+\.\d+\.\d+\+\w+$/);
   });
 
   it("reads ENVIRONMENT and the sample rates", () => {

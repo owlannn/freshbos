@@ -6,6 +6,10 @@
  * - /api/recovery (src/routes/api/recovery.ts) shows the error and the restore point saved before
  *   the update, and can restore the database to it. Nothing else.
  *
+ * Cloudflare's free daily limit stops start-up too, with nothing broken (#1178). Then it says that
+ * instead, asks for nothing, and a later request starts the object again (`inRecovery` in
+ * src/server/runtime/database-do.ts).
+ *
  * It needs the SETUP_TOKEN secret or, without one, a one-time code printed to the Worker log, the
  * same proof first-run setup asks for (src/server/ops/setup.ts).
  *
@@ -38,12 +42,27 @@ export const RECOVERY_DOCS_URL = `${REPO_URL}/blob/main/docs/updating.md#if-an-u
 
 export const RECOVERY_MESSAGE = `${APP_NAME} couldn't start after an update. An owner can restore the database at /recovery.`;
 
+const START_FAILED_MESSAGE = `${APP_NAME} couldn't start. An owner can see why at /recovery.`;
+
+const DAILY_LIMIT_MESSAGE = `${APP_NAME} has used up the database reads or writes Cloudflare's free plan allows in a day. It works again after 00:00 UTC, when the limit resets, or sooner on the Workers Paid plan.`;
+
+/**
+ * Cloudflare's docs don't give the error's text. Reports quote "Exceeded allowed rows written in
+ * Durable Objects free tier." and "rows read" (#20), so match it loosely. Drizzle keeps it as `cause`.
+ */
+function isDailyLimitError(err: unknown): boolean {
+  const text = err instanceof Error ? `${err.message} ${String(err.cause)}` : String(err);
+  return /rows[ _](read|written)/i.test(text) && /free tier/i.test(text);
+}
+
 /**
  * Where business #1's hold lives in the R2 bucket. Another business keeps its own hold under its
  * prefix (`b/<id>/…`, migrationHoldKey), so restoring one business never holds back, or releases,
  * another (#290).
  */
-export const MIGRATION_HOLD_KEY = "_freshbos/migration-hold.json";
+export const MIGRATION_HOLD_KEY = "_bosbooks/migration-hold.json";
+/** Where versions before the rename to BosBooks kept the hold: still read, and deleted with it. */
+export const LEGACY_MIGRATION_HOLD_KEY = "_freshbos/migration-hold.json";
 
 /** The business a hold belongs to: business #1's is "primary". */
 export const PRIMARY_HOLD_BUSINESS = "primary";
@@ -74,11 +93,13 @@ export function holdBusinessForDoName(doName: string, primaryDoName: string): st
   return doName.startsWith("business:") ? doName.slice("business:".length) : doName;
 }
 
-/** The R2 key of a business's hold: business #1's is MIGRATION_HOLD_KEY, as it always was. */
-export function migrationHoldKey(businessId: string): string {
-  return businessId === PRIMARY_HOLD_BUSINESS
-    ? MIGRATION_HOLD_KEY
-    : `b/${businessId}/${MIGRATION_HOLD_KEY}`;
+/**
+ * The R2 key of a business's hold: business #1's is MIGRATION_HOLD_KEY, at the top of the bucket.
+ * `legacy` gives the key versions before the rename wrote (`_freshbos/…`).
+ */
+export function migrationHoldKey(businessId: string, legacy = false): string {
+  const key = legacy ? LEGACY_MIGRATION_HOLD_KEY : MIGRATION_HOLD_KEY;
+  return businessId === PRIMARY_HOLD_BUSINESS ? key : `b/${businessId}/${key}`;
 }
 
 /** Whether a stored hold is `businessId`'s (one with no business is business #1's). */
@@ -98,7 +119,9 @@ export function r2HoldStore(
   return {
     async get() {
       const business = businessId();
-      const object = await bucket.get(migrationHoldKey(business));
+      const object =
+        (await bucket.get(migrationHoldKey(business))) ??
+        (await bucket.get(migrationHoldKey(business, true)));
       if (!object) return null;
       try {
         const hold = (await object.json()) as MigrationHold;
@@ -116,7 +139,9 @@ export function r2HoldStore(
       );
     },
     async delete() {
-      await bucket.delete(migrationHoldKey(businessId()));
+      const business = businessId();
+      await bucket.delete(migrationHoldKey(business));
+      await bucket.delete(migrationHoldKey(business, true));
     },
   };
 }
@@ -144,9 +169,11 @@ export type RecoveryState = {
    * isn't the update's doing, so no restore point is offered.
    */
   updateFailed: boolean;
+  /** Start-up hit Cloudflare's free daily limit: nothing to repair, it starts again after the reset. */
+  dailyLimit: boolean;
   /** The restore point saved before this update (never an earlier one's), if there is one. */
   restorePoint: RestorePoint | null;
-  /** The one-time code printed to the log (null when SETUP_TOKEN is set). */
+  /** The one-time code printed to the log (null when SETUP_TOKEN is set, or at the daily limit). */
   code: string | null;
 };
 
@@ -165,6 +192,7 @@ export function enterRecovery(
   let schemaFrom: number | null = null;
   let schemaTo: number | null = null;
   let updateFailed = Boolean(options.held);
+  const dailyLimit = !options.held && isDailyLimitError(err);
   if (sqlite) {
     try {
       const status = schemaStatus(sqlite);
@@ -182,13 +210,15 @@ export function enterRecovery(
     console.warn(
       `[${APP_NAME}] The database was restored to before the update: roll the Worker back to the previous version (dashboard → Deployments). Serving recovery mode only (/recovery).`,
     );
+  else if (dailyLimit) console.warn(`[${APP_NAME}] ${DAILY_LIMIT_MESSAGE}`, err);
   else console.error(`[${APP_NAME}] Start-up failed; serving recovery mode only (/recovery).`, err);
-  const code = options.setupToken
-    ? null
-    : printOneTimeCode(
-        (c) =>
-          `${APP_NAME} is in recovery mode. Enter this one-time code at /recovery to restore the database: ${c}`,
-      );
+  const code =
+    options.setupToken || dailyLimit
+      ? null
+      : printOneTimeCode(
+          (c) =>
+            `${APP_NAME} is in recovery mode. Enter this one-time code at /recovery to see what went wrong: ${c}`,
+        );
   return {
     held: Boolean(options.held),
     error,
@@ -197,18 +227,30 @@ export function enterRecovery(
     schemaFrom,
     schemaTo,
     updateFailed,
+    dailyLimit,
     restorePoint,
     code,
   };
 }
 
+/** What people and API clients are told in recovery mode. */
+export function recoveryMessage(state: RecoveryState): string {
+  if (state.dailyLimit) return DAILY_LIMIT_MESSAGE;
+  return state.updateFailed ? RECOVERY_MESSAGE : START_FAILED_MESSAGE;
+}
+
 /** What every op answers in recovery mode. */
-export function recoveryOpResult(): OpResult {
+export function recoveryOpResult(state: RecoveryState): OpResult {
   return {
     ok: false,
     status: 503,
-    error: RECOVERY_MESSAGE,
-    details: { recovery: true, recoveryUrl: "/recovery" },
+    error: recoveryMessage(state),
+    details: {
+      recovery: true,
+      recoveryUrl: "/recovery",
+      updateFailed: state.updateFailed,
+      dailyLimit: state.dailyLimit,
+    },
     headers: [["Retry-After", "60"]],
   };
 }
@@ -257,6 +299,8 @@ export async function handleRecovery(
     setupToken: string | null | undefined;
     hold: HoldStore | null;
     current: { appVersion: string; commit: string };
+    /** This object's name, stamped on the restore's carry (only it may take it). */
+    doName: string;
   },
 ): Promise<RecoveryResponse> {
   const codeKind = deps.setupToken ? "token" : "code";
@@ -265,7 +309,9 @@ export async function handleRecovery(
       status: 200,
       body: {
         recovery: Boolean(state),
-        codeKind: state ? codeKind : null,
+        updateFailed: Boolean(state?.updateFailed),
+        dailyLimit: Boolean(state?.dailyLimit),
+        codeKind: state && !state.dailyLimit ? codeKind : null,
         docsUrl: RECOVERY_DOCS_URL,
       },
     };
@@ -274,6 +320,11 @@ export async function handleRecovery(
     return {
       status: 409,
       body: { ok: false, recovery: false, error: `${APP_NAME} is running normally.` },
+    };
+  if (state.dailyLimit)
+    return {
+      status: 503,
+      body: { ok: false, recovery: true, dailyLimit: true, error: DAILY_LIMIT_MESSAGE },
     };
   if (!rateLimit(state, `recovery-ip:${rateLimitIp(deps.clientIp)}`, 10, FIFTEEN_MIN))
     return {
@@ -314,12 +365,17 @@ export async function handleRecovery(
   if (input.action === "status") return { status: 200, body: details };
 
   if (input.action === "retry") {
-    await deps.hold?.delete();
-    console.warn(`[${APP_NAME}] Recovery: trying the update again.`);
+    if (state.held) await deps.hold?.delete();
+    console.warn(`[${APP_NAME}] Recovery: starting again.`);
     return {
       status: 200,
       restart: true,
-      body: { ...details, message: "Restarting: the update runs again." },
+      body: {
+        ...details,
+        message: state.updateFailed
+          ? "Restarting: the update runs again."
+          : `${APP_NAME} is starting again. Open it to see whether it works now.`,
+      },
     };
   }
 
@@ -367,6 +423,7 @@ export async function handleRecovery(
       appVersion: state.appVersion,
       by: null,
       reason: "recovery",
+      doName: deps.doName,
     });
   } catch (err) {
     await deps.hold?.delete().catch(() => {});

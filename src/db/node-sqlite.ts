@@ -12,12 +12,22 @@ import { migrateDatabase } from "./migrations";
 import * as schema from "./schema";
 
 /**
+ * The local database file in `dir`: `bosbooks.sqlite`, or `freshbos.sqlite` when only that one
+ * exists (made before the rename to BosBooks), so an existing local database keeps being used.
+ */
+export function localDatabasePath(dir: string): string {
+  const current = path.join(dir, "bosbooks.sqlite");
+  const legacy = path.join(dir, "freshbos.sqlite");
+  return !fs.existsSync(current) && fs.existsSync(legacy) ? legacy : current;
+}
+
+/**
  * Open the SQLite database. By default the schema is created/upgraded on open (versioned
  * migrations, see ./migrations.ts), so every script works on a fresh database without a separate
  * `db:migrate` step. In-memory databases (tests) are not migrated unless `migrate: true` is passed.
  */
 export function createDatabase(
-  databaseUrl = process.env.DATABASE_URL ?? "./data/freshbos.sqlite",
+  databaseUrl = process.env.DATABASE_URL ?? localDatabasePath("./data"),
   options: { migrate?: boolean } = {},
 ): {
   sqlite: Database.Database;

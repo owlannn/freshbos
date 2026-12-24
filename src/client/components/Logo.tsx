@@ -1,7 +1,7 @@
 import { APP_NAME } from "../../shared/app-info";
 
 /**
- * Freshbos logo mark: a stacked-ledger glyph (three offset bars over a rounded tile).
+ * BosBooks logo mark: a stacked-ledger glyph (three offset bars over a rounded tile).
  * Original artwork; keep in sync with public/favicon.svg.
  */
 export function LogoMark({ size = 28, title = APP_NAME }: { size?: number; title?: string }) {

@@ -385,7 +385,7 @@ describe("password reset access review", () => {
             "POST",
             "/api/auth/tokens",
             { name: "Globex bot" },
-            { "x-freshbos-business": globexId },
+            { "x-bosbooks-business": globexId },
           )
         ).status,
       ).toBe(201);

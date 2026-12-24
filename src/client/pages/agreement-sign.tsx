@@ -501,7 +501,7 @@ function AgreementSigning({ url, portal }: { url: string; portal?: string }) {
                 <textarea
                   ref={reasonRef}
                   id="decline-reason"
-                  className="input"
+                  className="textarea"
                   rows={3}
                   maxLength={1000}
                   value={reason}

@@ -108,11 +108,11 @@ describe("mileage", () => {
       billable: 1,
     });
     expect(exp.notes).toMatch(/40 mi × 0.725.*Client meeting \(Office → Acme Inc\.\)/);
-    // Travel is the default category when there's no vehicle category.
+    // FreshBooks' starter set includes Car & Truck Expenses → Mileage, so mileage trips use it.
     const cat = t.sqlite
       .prepare("SELECT category FROM expense_categories WHERE source_id = ?")
       .get(exp.category_source_id) as { category: string };
-    expect(cat.category).toBe("Travel");
+    expect(cat.category).toBe("Mileage");
     // The expense is announced like any other (webhooks: expense.create).
     expect(events("expenses.create").some((e) => e.sourceId === trip.expense_source_id)).toBe(true);
 

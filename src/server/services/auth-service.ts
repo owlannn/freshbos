@@ -1,9 +1,10 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { createDatabase } from "../../db/client";
 import { businessSettings, businesses, memberships, permissions, users } from "../../db/schema";
 import {
   ALL_CAPABILITY_KEYS,
   ALL_MODULE_KEYS,
+  NOT_INVITED_KEY,
   ROLE_DEFINITIONS,
   parseRoleName,
 } from "../../shared/roles";
@@ -40,7 +41,7 @@ export function normalizeRoleName(input: unknown): RoleName {
   return parseRoleName(input) ?? "employee";
 }
 
-/** Reads the session token from the `freshbos_session` cookie or an `Authorization: Bearer` header. */
+/** Reads the session token from the `bosbooks_session` cookie (or the older `freshbos_session`) or an `Authorization: Bearer` header. */
 export function parseSessionTokenFromHeaders(headers: {
   authorization?: string | undefined;
   cookie?: string | undefined;
@@ -53,7 +54,9 @@ export function parseSessionTokenFromHeaders(headers: {
     }
   }
   if (headers.cookie) {
-    const match = headers.cookie.match(/(?:^|;\s*)freshbos_session=([^;]+)/);
+    const match =
+      headers.cookie.match(/(?:^|;\s*)bosbooks_session=([^;]+)/) ??
+      headers.cookie.match(/(?:^|;\s*)freshbos_session=([^;]+)/);
     if (match?.[1]) {
       try {
         return decodeURIComponent(match[1].trim());
@@ -367,7 +370,11 @@ export function getTeamMemberByUserId(
   return buildMemberRecord(user, m, permRows, businessSourceId);
 }
 
-/** Finds a member by user id, membership id, username or email (case-insensitive). */
+/**
+ * Finds a member by user id, membership id, username or email (case-insensitive). An id always wins
+ * over a username or email, whatever order the team sorts in: a username is chosen by its member,
+ * so it must never pick out someone else.
+ */
 export function findTeamMemberByIdentifier(
   db: AppDatabase,
   identifier: string,
@@ -375,13 +382,29 @@ export function findTeamMemberByIdentifier(
   const clean = identifier.trim().toLowerCase();
   if (!clean) return null;
   const members = listTeamMembers(db);
-  const matchedMember = members.find(
-    (m) =>
-      m.userSourceId.toLowerCase() === clean ||
-      m.sourceId.toLowerCase() === clean ||
-      m.username.toLowerCase() === clean ||
-      (m.email && m.email.toLowerCase() === clean),
+  const matchedMember =
+    members.find((m) => m.userSourceId.toLowerCase() === clean) ??
+    members.find((m) => m.sourceId.toLowerCase() === clean) ??
+    members.find((m) => m.username.toLowerCase() === clean) ??
+    members.find((m) => Boolean(m.email) && m.email.toLowerCase() === clean);
+  return withUserRow(db, matchedMember);
+}
+
+/** The member with exactly this user id (no username or email matching): every write uses it. */
+function findTeamMemberByUserId(
+  db: AppDatabase,
+  userSourceId: string,
+): { member: TeamMemberRecord; userRow: typeof users.$inferSelect } | null {
+  return withUserRow(
+    db,
+    listTeamMembers(db).find((m) => m.userSourceId === userSourceId),
   );
+}
+
+function withUserRow(
+  db: AppDatabase,
+  matchedMember: TeamMemberRecord | undefined,
+): { member: TeamMemberRecord; userRow: typeof users.$inferSelect } | null {
   if (!matchedMember) return null;
   const userRow = db
     .select()
@@ -390,6 +413,31 @@ export function findTeamMemberByIdentifier(
     .get();
   if (!userRow) return null;
   return { member: matchedMember, userRow };
+}
+
+/**
+ * A username someone picks (My Account, or a new member's) can't be another member's username, or
+ * anyone's user or membership id: team lookups take ids too (findTeamMemberByIdentifier).
+ */
+function assertUsernameAvailable(
+  db: AppDatabase,
+  username: string,
+  ownUserSourceId: string | null,
+): void {
+  const taken = (value: string | null | undefined) => (value ?? "").toLowerCase() === username;
+  for (const m of listTeamMembers(db)) {
+    if (m.userSourceId !== ownUserSourceId && (taken(m.userSourceId) || taken(m.sourceId)))
+      throw new TeamMemberError("That username is not available");
+    if (m.userSourceId !== ownUserSourceId && taken(m.username))
+      throw new TeamMemberError("Another team member already uses that username");
+  }
+  const user = db
+    .select({ sourceId: users.sourceId })
+    .from(users)
+    .where(sql`lower(${users.sourceId}) = ${username}`)
+    .get();
+  if (user && user.sourceId !== ownUserSourceId)
+    throw new TeamMemberError("That username is not available");
 }
 
 /** Finds the account for a login identifier: email or username only, case-insensitive. */
@@ -494,10 +542,11 @@ export function createTeamMemberRecord(
   const existing = listTeamMembers(db).find((m) => m.email.toLowerCase() === email);
   if (existing) throw new TeamMemberError("A team member with that email already exists");
 
-  const username =
-    cleanString(body.username, 64)
-      .toLowerCase()
-      .replaceAll(/[^a-z0-9._-]/g, "") || slugUsername(email);
+  const chosenUsername = cleanString(body.username, 64)
+    .toLowerCase()
+    .replaceAll(/[^a-z0-9._-]/g, "");
+  if (chosenUsername) assertUsernameAvailable(db, chosenUsername, null);
+  const username = chosenUsername || slugUsername(email);
   let role = normalizeRoleName(body.role ?? body.type ?? "employee");
   if (role === "owner" && !options.allowOwner) role = "admin";
 
@@ -715,6 +764,31 @@ export function resolveNextTeamMemberStatus(
 }
 
 /**
+ * Whether `nextPerms` includes any module or capability that `editor` lacks and that `prevPerms`
+ * did not already hold. Owners may grant anything.
+ */
+export function permissionsExceedEditor(
+  editor: Pick<TeamMemberRecord, "role" | "permissions">,
+  nextPerms: ResolvedPermissions,
+  prevPerms?: ResolvedPermissions | null,
+): boolean {
+  if (editor.role === "owner") return false;
+  for (const k of ALL_MODULE_KEYS) {
+    if (nextPerms.modules[k] && !editor.permissions.modules[k] && !prevPerms?.modules[k])
+      return true;
+  }
+  for (const k of ALL_CAPABILITY_KEYS) {
+    if (
+      nextPerms.capabilities[k] &&
+      !editor.permissions.capabilities[k] &&
+      !prevPerms?.capabilities[k]
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
  * Decides whether `editor` may apply `body` to `target`. Returns an error message, or null when allowed.
  * Rules:
  * - Only owners can change, demote, suspend or delete owners, and only owners can grant the owner role.
@@ -769,6 +843,20 @@ export function authorizeTeamMemberChange(
       return "Only members who see every client can change client access";
   }
   const { status: nextStatus } = resolveNextTeamMemberStatus(target, body);
+  if (!editorIsOwner && !isSelf) {
+    const nextCustom =
+      body.customPermissions !== undefined
+        ? sanitizeCustomPermissions(body.customPermissions)
+        : body.permissions !== undefined
+          ? sanitizeCustomPermissions(body.permissions)
+          : target.customPermissions;
+    const nextPerms = resolveMemberPermissions(nextRole, nextCustom);
+    const prevPerms =
+      target.status === "Deleted" && nextStatus !== "Deleted" ? null : target.permissions;
+    if (permissionsExceedEditor(editor, nextPerms, prevPerms)) {
+      return "You cannot grant access to modules or permissions you do not have yourself";
+    }
+  }
   if (
     isSelf &&
     nextStatus !== target.status &&
@@ -798,7 +886,8 @@ export function authorizeTeamMemberChange(
 
 export function updateTeamMemberRecord(
   db: AppDatabase,
-  identifier: string,
+  /** Exactly the member's user id: a write never goes by username or email. */
+  userSourceId: string,
   body: Record<string, any>,
   options: {
     ceiling?: ResolvedPermissions | null;
@@ -809,7 +898,7 @@ export function updateTeamMemberRecord(
     pendingClientAccess?: { cap: ClientAccess | null };
   } = {},
 ): TeamMemberRecord {
-  const found = findTeamMemberByIdentifier(db, identifier);
+  const found = findTeamMemberByUserId(db, userSourceId);
   if (!found) throw new TeamMemberError("Team member not found", 404);
   const { member, userRow } = found;
 
@@ -839,6 +928,8 @@ export function updateTeamMemberRecord(
           .toLowerCase()
           .replaceAll(/[^a-z0-9._-]/g, "") || member.username
       : member.username;
+  if (username !== member.username.toLowerCase())
+    assertUsernameAvailable(db, username, member.userSourceId);
   const role = body.role !== undefined ? normalizeRoleName(body.role) : member.role;
   const jobTitle =
     body.jobTitle !== undefined || body.job_title !== undefined
@@ -888,13 +979,20 @@ export function updateTeamMemberRecord(
   const assignedProjectIds = Array.isArray(body.assignedProjectIds)
     ? body.assignedProjectIds.map(String).slice(0, 500)
     : member.assignedProjectIds;
+  // An invite that becomes Active by any path gets the Client Access it was waiting for (the team
+  // default, within the inviter's own), never "every client" by default.
+  const joining = member.status === "Invited" && status === "Active";
+  const pendingOnJoin =
+    joining && body.clientAccess === undefined && role !== "owner"
+      ? pendingClientAccessOf(db, member.userSourceId)
+      : null;
   const clientAccess =
     body.clientAccess !== undefined
       ? normalizeClientAccess(body.clientAccess)
-      : member.clientAccess;
+      : (pendingOnJoin ?? member.clientAccess);
   const pendingAccess = options.pendingClientAccess
     ? { clientAccessPending: true, clientAccessCap: options.pendingClientAccess.cap }
-    : body.clientAccess !== undefined
+    : body.clientAccess !== undefined || pendingOnJoin
       ? { clientAccessPending: false }
       : {};
 
@@ -929,6 +1027,8 @@ export function updateTeamMemberRecord(
     ...(joinedAt ? { joinedAt } : {}),
   };
   delete (nextUserRaw as Record<string, unknown>).level;
+  // Joined (or made Active by setup): no longer an imported member waiting for an invite.
+  if (status === "Active") delete (nextUserRaw as Record<string, unknown>)[NOT_INVITED_KEY];
 
   db.update(users)
     .set({
@@ -953,6 +1053,7 @@ export function updateTeamMemberRecord(
     const mRaw = isRecord(memRow?.rawJson) ? { ...memRow!.rawJson } : {};
     delete mRaw.level;
     delete mRaw.permissions;
+    if (status === "Active") delete mRaw[NOT_INVITED_KEY];
     db.update(memberships)
       .set({
         role,
@@ -1022,6 +1123,7 @@ export function updateTeamMemberRecord(
     .where(and(eq(permissions.key, `user:${userRow.sourceId}`)))
     .run();
 
+  if (status === "Active") markInvited(db, userRow.sourceId);
   return getTeamMemberByUserId(db, userRow.sourceId)!;
 }
 
@@ -1032,8 +1134,8 @@ export function updateTeamMemberRecord(
  * undeleted from the deleted view. The caller removes their password, sessions and tokens
  * (deleteUserAuthData).
  */
-export function deleteTeamMemberRecord(db: AppDatabase, identifier: string): TeamMemberRecord {
-  const found = findTeamMemberByIdentifier(db, identifier);
+export function deleteTeamMemberRecord(db: AppDatabase, userSourceId: string): TeamMemberRecord {
+  const found = findTeamMemberByUserId(db, userSourceId);
   if (!found) throw new TeamMemberError("Team member not found", 404);
   const { member, userRow } = found;
   if (isLastActiveOwner(db, member)) {
@@ -1074,6 +1176,43 @@ export function activateInvitedMember(db: AppDatabase, userSourceId: string): vo
       status: "Active",
       ...(pending ? { clientAccess: pending } : {}),
     });
+  }
+}
+
+/**
+ * True for a member the FreshBooks import added who hasn't been sent an invite yet (NOT_INVITED_KEY,
+ * src/importers/journal-and-team.ts): no invite link, password reset or sign-in lets them in until
+ * someone who may invite them sends an invite from Team Members (team.ts `invite`).
+ */
+export function isNotYetInvited(db: AppDatabase, userSourceId: string): boolean {
+  const user = db.select().from(users).where(eq(users.sourceId, userSourceId)).get();
+  if (!user) return false;
+  if (isRecord(user.rawJson) && user.rawJson[NOT_INVITED_KEY] === true) return true;
+  return db
+    .select()
+    .from(memberships)
+    .where(eq(memberships.userSourceId, userSourceId))
+    .all()
+    .some((m) => isRecord(m.rawJson) && m.rawJson[NOT_INVITED_KEY] === true);
+}
+
+/** Sending an invite: the member may now accept it (isNotYetInvited is false from here). */
+export function markInvited(db: AppDatabase, userSourceId: string): void {
+  const user = db.select().from(users).where(eq(users.sourceId, userSourceId)).get();
+  if (user && isRecord(user.rawJson) && NOT_INVITED_KEY in user.rawJson) {
+    const raw = { ...user.rawJson };
+    delete raw[NOT_INVITED_KEY];
+    db.update(users).set({ rawJson: raw }).where(eq(users.sourceId, userSourceId)).run();
+  }
+  for (const m of db
+    .select()
+    .from(memberships)
+    .where(eq(memberships.userSourceId, userSourceId))
+    .all()) {
+    if (!isRecord(m.rawJson) || !(NOT_INVITED_KEY in m.rawJson)) continue;
+    const raw = { ...m.rawJson };
+    delete raw[NOT_INVITED_KEY];
+    db.update(memberships).set({ rawJson: raw }).where(eq(memberships.id, m.id)).run();
   }
 }
 

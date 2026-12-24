@@ -14,6 +14,7 @@ dist/
 .wrangler/
 .tanstack/
 data/
+bosbooks.sqlite*
 freshbos.sqlite*
 *.db
 *.sqlite
@@ -27,3 +28,4 @@ e2e/.auth/
 test-results/
 playwright-report/
 .scale-db/
+backups/

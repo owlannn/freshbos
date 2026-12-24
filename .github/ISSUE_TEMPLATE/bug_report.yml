@@ -1,5 +1,5 @@
 name: Bug report
-description: Something in Freshbos is broken or behaves unexpectedly.
+description: Something in BosBooks is broken or behaves unexpectedly.
 labels: [bug]
 body:
   - type: markdown
@@ -23,7 +23,7 @@ body:
   - type: dropdown
     id: deployment
     attributes:
-      label: How do you run Freshbos?
+      label: How do you run BosBooks?
       options:
         - Cloudflare Workers (pnpm run deploy)
         - Local development (pnpm run dev)
@@ -37,7 +37,7 @@ body:
     id: details
     attributes:
       label: Environment details
-      description: Filled in by Freshbos when you open this form from the app. Delete anything you don't want to share.
+      description: Filled in by BosBooks when you open this form from the app. Delete anything you don't want to share.
   - type: textarea
     id: logs
     attributes:

@@ -19,8 +19,11 @@ export function businessOfToken(token: string): string | null {
   return isBusinessId(prefix) ? prefix : null;
 }
 
-export const BUSINESS_HEADER = "x-freshbos-business";
-export const BUSINESS_COOKIE = "freshbos_business";
+export const BUSINESS_HEADER = "x-bosbooks-business";
+export const BUSINESS_COOKIE = "bosbooks_business";
+/** The names before the rename to BosBooks, still read. */
+export const LEGACY_BUSINESS_HEADER = "x-freshbos-business";
+export const LEGACY_BUSINESS_COOKIE = "freshbos_business";
 export const BUSINESS_QUERY = "business";
 
 /** Path patterns that carry the business themselves. */
@@ -52,7 +55,7 @@ export function requestedBusiness(request: Request): string | null | "invalid" {
 export type BusinessSource = "path" | "header" | "query" | "cookie" | null;
 
 /**
- * requestedBusiness, and where the id came from. Only the `freshbos_business` cookie may be stale
+ * requestedBusiness, and where the id came from. Only the `bosbooks_business` cookie may be stale
  * (the business it remembers was archived, or the person left it): the Worker then ignores it.
  */
 export function requestedBusinessWithSource(request: Request): {
@@ -85,17 +88,22 @@ function requestedBusinessOf(request: Request): {
   if (FIRST_BUSINESS_PATH.test(path)) return { id: null, source: "path" };
   const named = (value: string | null): string | null | "invalid" =>
     value === null || value === "" ? null : isBusinessId(value) ? value : "invalid";
-  const header = named(request.headers.get(BUSINESS_HEADER));
+  const header = named(
+    request.headers.get(BUSINESS_HEADER) ?? request.headers.get(LEGACY_BUSINESS_HEADER),
+  );
   if (header !== null) return { id: header, source: "header" };
   const query = named(url.searchParams.get(BUSINESS_QUERY));
   if (query !== null) return { id: query, source: "query" };
   // A client's page never follows the staff member's last choice of business.
   if (CLIENT_FACING_PATH.test(path)) return { id: null, source: null };
-  const cookie = named(cookieValue(request.headers.get("cookie"), BUSINESS_COOKIE));
+  const cookies = request.headers.get("cookie");
+  const cookie = named(
+    cookieValue(cookies, BUSINESS_COOKIE) ?? cookieValue(cookies, LEGACY_BUSINESS_COOKIE),
+  );
   return { id: cookie, source: cookie === null ? null : "cookie" };
 }
 
-/** Forgets the remembered business (a stale `freshbos_business` cookie). */
+/** Forgets the remembered business (a stale `bosbooks_business` cookie). */
 export const CLEAR_BUSINESS_COOKIE = `${BUSINESS_COOKIE}=; Path=/; SameSite=Lax; Max-Age=0`;
 
 /** How an OAuth `state` starts: with the business the sign-in began in (see oauthCallbackBusiness). */
@@ -120,7 +128,12 @@ export function oauthCallbackBusiness(
     const kept = (headers.get("cookie") ?? "")
       .split(";")
       .map((part) => part.trim())
-      .filter((part) => part && !part.startsWith(`${BUSINESS_COOKIE}=`))
+      .filter(
+        (part) =>
+          part &&
+          !part.startsWith(`${BUSINESS_COOKIE}=`) &&
+          !part.startsWith(`${LEGACY_BUSINESS_COOKIE}=`),
+      )
       .join("; ");
     if (kept) headers.set("cookie", kept);
     else headers.delete("cookie");
@@ -134,4 +147,4 @@ export function oauthCallbackBusiness(
 }
 
 /** Set on an answer to someone signed in who isn't a member of the business (rpc.ts callOp). */
-export const NOT_MEMBER_HEADER = "X-Freshbos-Not-Member";
+export const NOT_MEMBER_HEADER = "X-BosBooks-Not-Member";

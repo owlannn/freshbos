@@ -350,7 +350,7 @@ function importBill(raw: Record<string, unknown>) {
 }
 
 describe("bill category identity", () => {
-  const name = "Supplies";
+  const name = "Raw Materials";
   const line = { category: name, amount: "100.00", description: "Parts" };
   const rename = async () => {
     const cat = await api("POST", "resources/expenseCategories", { category: name, isCogs: true });

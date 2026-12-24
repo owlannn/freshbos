@@ -1,6 +1,6 @@
 # Webhooks
 
-Webhooks tell another app when something changes in Freshbos: an invoice is created, a client is updated, an expense is deleted. Use them with Zapier, Make, n8n or your own code. They work like FreshBooks' webhooks: you pick the events per record type, and each event is a `POST` to your URL.
+Webhooks tell another app when something changes in BosBooks: an invoice is created, a client is updated, an expense is deleted. Use them with Zapier, Make, n8n or your own code. They work like FreshBooks' webhooks: you pick the events per record type, and each event is a `POST` to your URL.
 
 Owners and admins set them up in **Settings → Webhooks**.
 
@@ -60,10 +60,12 @@ A JSON `POST` with these headers:
 | Header               | Value                                                                                     |
 | -------------------- | ----------------------------------------------------------------------------------------- |
 | `Content-Type`       | `application/json`                                                                        |
-| `Freshbos-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256>` (see [Check the signature](#check-the-signature)) |
-| `Freshbos-Event`     | The event name, e.g. `invoice.create`                                                     |
-| `Freshbos-Event-Id`  | The event's id. The same for every delivery of that event, including redeliveries.        |
-| `Freshbos-Delivery`  | This delivery's id                                                                        |
+| `BosBooks-Signature` | `t=<unix seconds>,v1=<hex HMAC-SHA256>` (see [Check the signature](#check-the-signature)) |
+| `BosBooks-Event`     | The event name, e.g. `invoice.create`                                                     |
+| `BosBooks-Event-Id`  | The event's id. The same for every delivery of that event, including redeliveries.        |
+| `BosBooks-Delivery`  | This delivery's id                                                                        |
+
+Each header is also sent with the `Freshbos-` prefix (`Freshbos-Signature`, `Freshbos-Event`, `Freshbos-Event-Id`, `Freshbos-Delivery`), the names from before BosBooks was renamed, with the same values, so receivers written for them keep working. They are deprecated: read the `BosBooks-` names in new code.
 
 And this body:
 
@@ -86,12 +88,12 @@ And this body:
 }
 ```
 
-`name` and `object_id` match FreshBooks' webhook fields. `user_id` is the team member who made the change (empty for changes made by Freshbos itself, such as a recurring invoice). `data` is the record as the [API](mcp.md#personal-access-tokens) returns it at the time of the change, so most steps don't need to fetch it again. For a `delete`, `data` is the deleted record if it's still kept (most records are), or `null`.
+`name` and `object_id` match FreshBooks' webhook fields. `user_id` is the team member who made the change (empty for changes made by BosBooks itself, such as a recurring invoice). `data` is the record as the [API](mcp.md#personal-access-tokens) returns it at the time of the change, so most steps don't need to fetch it again. For a `delete`, `data` is the deleted record if it's still kept (most records are), or `null`.
 
 What `data` leaves out:
 
-- FreshBooks' raw import data, and any field that looks like a credential (tokens, secrets, passwords, keys).
-- Anything the person who set up the webhook couldn't open themselves. A webhook acts for the owner or admin who last saved it, with their role's permissions. If that person is removed or is no longer an owner or admin, the webhook stops sending (the Settings page says so). Saving the webhook again makes it act for you.
+- FreshBooks' raw import data, and any field that looks like a credential (tokens, secrets, passwords, keys), including the FreshBooks download token (`jwt`) of an imported receipt.
+- Anything the person who set up the webhook couldn't open themselves. A webhook acts for the owner or admin who last saved it, with their role's permissions. If that person is removed or is no longer an owner or admin, the webhook stops sending (the Settings page says so). Saving the webhook again makes it act for you, for events still waiting to be sent too.
 
 ## Retries and the delivery log
 
@@ -99,9 +101,9 @@ A delivery succeeds when your URL answers with a `2xx` status within 10 seconds.
 
 Deliveries are sent by the database's background job (the Durable Object alarm), a moment after the change, so a slow or failing URL never slows down or fails the change itself.
 
-Delivery is **at least once**: if a send is cut off, it's sent again. Use `Freshbos-Event-Id` (or `id` in the body) to ignore an event you've already handled.
+Delivery is **at least once**: if a send is cut off, it's sent again. Use `BosBooks-Event-Id` (or `id` in the body) to ignore an event you've already handled.
 
-**Deliveries** on each webhook shows the last 50: the event, the status, what your URL answered and the body that was sent. **Redeliver** sends an event again (with the same event id and body). The log keeps 30 days.
+**Deliveries** on each webhook shows the last 50: the event, the status, what your URL answered and the body that was sent. **Redeliver** sends an event again (with the same event id and body). You see and redeliver only events for records you can open yourself. The log keeps 30 days.
 
 ## Which URLs are allowed
 
@@ -115,7 +117,7 @@ Redirects are never followed: a `3xx` answer fails the delivery. Use the final U
 
 ## Check the signature
 
-Each delivery is signed with the webhook's secret so you know it came from your Freshbos and wasn't changed. The `Freshbos-Signature` header holds the time it was signed (`t`) and the signature (`v1`): the hex HMAC-SHA256, keyed with the secret, of the timestamp, a full stop and the raw request body (`<t>.<body>`).
+Each delivery is signed with the webhook's secret so you know it came from your BosBooks and wasn't changed. The `BosBooks-Signature` header holds the time it was signed (`t`) and the signature (`v1`): the hex HMAC-SHA256, keyed with the secret, of the timestamp, a full stop and the raw request body (`<t>.<body>`).
 
 To check it:
 
@@ -128,7 +130,7 @@ Node.js:
 ```js
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-export function verifyFreshbos(secret, header, rawBody) {
+export function verifyBosBooks(secret, header, rawBody) {
   const parts = Object.fromEntries(header.split(",").map((p) => p.split("=")));
   const t = Number(parts.t);
   if (!t || Math.abs(Date.now() / 1000 - t) > 300) return false;
@@ -143,7 +145,7 @@ Python:
 ```python
 import hashlib, hmac, time
 
-def verify_freshbos(secret: str, header: str, raw_body: bytes) -> bool:
+def verify_bosbooks(secret: str, header: str, raw_body: bytes) -> bool:
     parts = dict(p.split("=", 1) for p in header.split(","))
     t = int(parts.get("t", "0"))
     if abs(time.time() - t) > 300:
@@ -156,8 +158,8 @@ def verify_freshbos(secret: str, header: str, raw_body: bytes) -> bool:
 
 1. In Zapier, create a Zap and choose **Webhooks by Zapier** as the trigger, with the **Catch Hook** event. (Webhooks by Zapier needs a paid Zapier plan.)
 2. Copy the webhook URL Zapier gives you (`https://hooks.zapier.com/hooks/catch/…`).
-3. In Freshbos, add a webhook with that URL and the events you want, for example `invoice.create`.
-4. Click **Send test** in Freshbos (or create a test record), then **Test trigger** in Zapier. The fields from the body, such as `data__invoiceNumber`, are now available to the Zap's next steps.
+3. In BosBooks, add a webhook with that URL and the events you want, for example `invoice.create`.
+4. Click **Send test** in BosBooks (or create a test record), then **Test trigger** in Zapier. The fields from the body, such as `data__invoiceNumber`, are now available to the Zap's next steps.
 
 To check the signature in Zapier, use **Catch Raw Hook** instead, which gives you the raw body and headers, and add a **Code by Zapier** step with the Node.js check above. Most Zaps that only copy data somewhere skip this: keep the Zapier URL private, because anyone who has it can send to it.
 
@@ -166,8 +168,8 @@ To send events to more than one Zap, add a webhook for each.
 ## Make
 
 1. In a Make scenario, add the **Webhooks** app with the **Custom webhook** trigger, click **Add**, name it and save. Copy the address (`https://hook.<region>.make.com/…`).
-2. In Freshbos, add a webhook with that address and your events.
-3. In Make, click **Run once**, then **Send test** in Freshbos. Make learns the data structure from the test event. Send a real event (create a test record) if you want Make to see the fields of `data` for that record type, and click **Redetermine data structure** on the webhook if you add events later.
+2. In BosBooks, add a webhook with that address and your events.
+3. In Make, click **Run once**, then **Send test** in BosBooks. Make learns the data structure from the test event. Send a real event (create a test record) if you want Make to see the fields of `data` for that record type, and click **Redetermine data structure** on the webhook if you add events later.
 4. To route different events, add a **Router** with filters on `name` (for example `name` equal to `invoice.create`).
 
 To check the signature, turn on **Get request headers** in the webhook's advanced settings, and turn on JSON pass-through so the raw body is kept. Then compare in a step that can compute an HMAC (Make's `sha256` function takes a key: `sha256(t + "." + body; "hex"; secret)`).
@@ -176,11 +178,11 @@ To check the signature, turn on **Get request headers** in the webhook's advance
 
 1. Add a **Webhook** node. Set **HTTP Method** to `POST` and **Respond** to **Immediately**.
 2. Copy the **Production URL**. It has to be reachable from the internet over https: n8n Cloud is; a self-hosted n8n needs a public https address (a `localhost` or private address is refused).
-3. In Freshbos, add a webhook with that URL and your events. Activate the workflow.
-4. Use **Test URL** with **Listen for test event** and **Send test** in Freshbos while you build the workflow, then switch the Freshbos webhook to the production URL.
+3. In BosBooks, add a webhook with that URL and your events. Activate the workflow.
+4. Use **Test URL** with **Listen for test event** and **Send test** in BosBooks while you build the workflow, then switch the BosBooks webhook to the production URL.
 5. Add a **Switch** node on `{{ $json.body.name }}` to handle each event.
 
-To check the signature, turn on the Webhook node's **Raw Body** option and add a **Code** node that runs the Node.js check above on the raw body, the `freshbos-signature` header and your secret (n8n lowercases header names).
+To check the signature, turn on the Webhook node's **Raw Body** option and add a **Code** node that runs the Node.js check above on the raw body, the `bosbooks-signature` header and your secret (n8n lowercases header names).
 
 ## The API
 
@@ -199,8 +201,8 @@ Settings → Webhooks uses these endpoints, which you can also call with a perso
 
 ## How it differs from FreshBooks
 
-- FreshBooks sends only the event name and the record's id, and you fetch the record with its API. Freshbos also sends the record, filtered as described above.
-- FreshBooks asks you to verify a new callback by echoing a code back to its API. Freshbos instead shows you the signing secret when you add the webhook, and lets you send a test event.
-- FreshBooks signs with `X-FreshBooks-Hmac-SHA256` (base64 HMAC-SHA256 of the body). Freshbos signs with `Freshbos-Signature`, which adds a timestamp so old requests can't be replayed.
+- FreshBooks sends only the event name and the record's id, and you fetch the record with its API. BosBooks also sends the record, filtered as described above.
+- FreshBooks asks you to verify a new callback by echoing a code back to its API. BosBooks instead shows you the signing secret when you add the webhook, and lets you send a test event.
+- FreshBooks signs with `X-FreshBooks-Hmac-SHA256` (base64 HMAC-SHA256 of the body). BosBooks signs with `BosBooks-Signature`, which adds a timestamp so old requests can't be replayed.
 
 Signing secrets are stored encrypted when `SETTINGS_ENCRYPTION_KEY` is set ([Configuration](configuration.md)).

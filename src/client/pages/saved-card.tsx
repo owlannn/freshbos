@@ -1,21 +1,31 @@
-import { useEffect, useRef, useState } from "react";
-import { formatDate, formatDateTime } from "../lib/format";
+import { useEffect, useId, useRef, useState } from "react";
+import { formatDate, formatDateTime, money } from "../lib/format";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { CreditCard, Landmark, RotateCw, Send } from "lucide-react";
 import { useToast } from "../components/toast";
 import { apiGet, apiSend, errorMessage, invalidateFinancialViews } from "../lib/api";
 import { useCanRequest } from "../lib/can";
 
+/** One saved card or bank account (src/server/payments/saved-cards.ts savedCardDto). */
+export type SavedMethod = {
+  id: string;
+  isDefault: boolean;
+  expired?: boolean;
+  kind?: "card" | "bank";
+  label?: string;
+  brand: string;
+  bankName?: string | null;
+  last4: string;
+  expMonth: number | null;
+  expYear: number | null;
+  savedAt: string;
+};
+
 type SavedCardResponse = {
-  data: {
-    kind?: "card" | "bank";
-    label?: string;
-    brand: string;
-    last4: string;
-    expMonth: number | null;
-    expYear: number | null;
-    savedAt: string;
-  } | null;
+  /** The default saved method. */
+  data: SavedMethod | null;
+  /** Every saved method, the default first (#1252). */
+  methods?: SavedMethod[];
   autoBill: { enabled: boolean; stripeReady: boolean };
   cardRequest?: { requestedAt: string | null; hasEmail: boolean; verifying: boolean };
 };
@@ -30,28 +40,91 @@ function shortDate(iso: string): string {
 }
 
 /**
- * The client's card or bank account on file for AutoPay and Charge Card (brand, last 4, expiry),
- * with Remove, and Request card details: emails the client a link to add one in their client
- * account without paying anything (FreshBooks Advanced Payments). Shown on the client's page
- * whenever Stripe is set up, and on a recurring template with AutoPay (`forAutoPay`).
+ * What the client's saved payment method is: "card", "bank", or null when there's none, it isn't
+ * known yet, or the user can't see it. Shares the saved-card query with SavedCardBar.
+ */
+export function useSavedMethodKind(
+  clientSourceId: string | null | undefined,
+): "card" | "bank" | null {
+  const can = useCanRequest();
+  const path = `/api/clients/${encodeURIComponent(clientSourceId ?? "")}/saved-card`;
+  const canRead = Boolean(clientSourceId) && can("GET", path);
+  const q = useQuery({
+    enabled: canRead,
+    queryKey: ["saved-card", clientSourceId],
+    queryFn: () => apiGet<SavedCardResponse>(path),
+  });
+  const card = canRead ? q.data?.data : null;
+  if (!card) return null;
+  return card.kind === "bank" ? "bank" : "card";
+}
+
+/** "saved card", "saved bank account", or "saved payment method" when the kind isn't known. */
+export function savedMethodWords(kind: "card" | "bank" | null): string {
+  return kind === "bank"
+    ? "saved bank account"
+    : kind === "card"
+      ? "saved card"
+      : "saved payment method";
+}
+
+/** "Visa ending 4242 (expires 04/27)", or "Bank account ending 6789 (Acme Bank)". */
+export function savedMethodText(m: SavedMethod): string {
+  const name = m.label || cardName(m.brand, m.last4);
+  const expires =
+    m.kind !== "bank" && m.expMonth && m.expYear
+      ? ` (expires ${String(m.expMonth).padStart(2, "0")}/${String(m.expYear).slice(-2)})`
+      : "";
+  return `${name}${expires}`;
+}
+
+/**
+ * What a recurring template's AutoPay charges (#1252): the method it names, or the client's default
+ * when it names none, or when the one it named was removed (`removed`).
+ */
+export function templateMethodChoice(
+  methods: SavedMethod[],
+  chosenId: string | null | undefined,
+): { method: SavedMethod | null; removed: boolean } {
+  const chosen = chosenId ? methods.find((m) => m.id === chosenId) : undefined;
+  if (chosen) return { method: chosen, removed: false };
+  const fallback = methods.find((m) => m.isDefault) ?? methods[0] ?? null;
+  return { method: fallback, removed: Boolean(chosenId) };
+}
+
+/**
+ * The client's cards and bank accounts on file for AutoPay and Charge Card (brand, last 4, expiry),
+ * the default first, with Make default and Remove, and Request card details: emails the client a link
+ * to add one in their client account without paying anything (FreshBooks Advanced Payments). Shown
+ * on the client's page whenever Stripe is set up, and on a recurring template with AutoPay
+ * (`forAutoPay`), where it also picks the card the template charges (`chosenMethodId`).
  */
 export function SavedCardBar({
   clientSourceId,
   forAutoPay = false,
+  chosenMethodId,
+  onChooseMethod,
 }: {
   clientSourceId: string;
   /** On a recurring template with AutoPay on: shown even before the template is saved. */
   forAutoPay?: boolean;
+  /** The saved method the template charges ("" or null: the client's default). */
+  chosenMethodId?: string | null;
+  /** With forAutoPay: picks the template's card ("" for the client's default). */
+  onChooseMethod?: (id: string) => void;
 }) {
   const qc = useQueryClient();
   const toast = useToast();
   const can = useCanRequest();
-  const [removing, setRemoving] = useState(false);
+  const [working, setWorking] = useState<string | null>(null);
   const [requesting, setRequesting] = useState(false);
   // Set the moment a click starts: a second click in the same tick, before React re-renders the
   // disabled button, would otherwise send a second request (and a second email).
   const busy = useRef(false);
+  const selectId = useId();
   const path = `/api/clients/${encodeURIComponent(clientSourceId)}/saved-card`;
+  const methodPath = (id: string) =>
+    `/api/clients/${encodeURIComponent(clientSourceId)}/saved-cards/${encodeURIComponent(id)}`;
   const requestPath = `/api/clients/${encodeURIComponent(clientSourceId)}/card-request`;
   const canRead = can("GET", path);
   const q = useQuery({
@@ -61,8 +134,9 @@ export function SavedCardBar({
   });
   if (!canRead || !q.data) return null;
   const { data: card, autoBill, cardRequest } = q.data;
+  const methods = q.data.methods ?? (card ? [card] : []);
   const autoPayOn = autoBill.enabled || forAutoPay;
-  if (!card && !autoPayOn && !autoBill.stripeReady) return null;
+  if (!methods.length && !autoPayOn && !autoBill.stripeReady) return null;
 
   const canRequestCard =
     autoBill.stripeReady && Boolean(cardRequest?.hasEmail) && can("POST", requestPath);
@@ -88,7 +162,8 @@ export function SavedCardBar({
   };
   const requestButton = canRequestCard ? (
     <button type="button" className="btn sm" onClick={requestCard} disabled={requesting}>
-      <Send size={14} aria-hidden /> {requesting ? "Sending…" : "Request card details"}
+      <Send size={14} aria-hidden />{" "}
+      {requesting ? "Sending…" : methods.length ? "Request another card" : "Request card details"}
     </button>
   ) : null;
   const requested = cardRequest?.requestedAt
@@ -98,7 +173,7 @@ export function SavedCardBar({
     ? " A bank account the client added is waiting for their bank to verify it."
     : "";
 
-  if (!card) {
+  if (!methods.length) {
     return (
       <div className="saved-card-bar" role="status">
         <span>
@@ -119,63 +194,158 @@ export function SavedCardBar({
     );
   }
 
-  const bank = card.kind === "bank";
-  const name = card.label || cardName(card.brand, card.last4);
-  const expires =
-    card.expMonth && card.expYear
-      ? `expires ${String(card.expMonth).padStart(2, "0")}/${String(card.expYear).slice(-2)}`
-      : "";
-  const remove = async () => {
+  const act = async (m: SavedMethod, action: "remove" | "default") => {
+    const name = m.label || cardName(m.brand, m.last4);
+    const bank = m.kind === "bank";
     if (
+      action === "remove" &&
       !window.confirm(
-        `Remove the ${name}? Recurring invoices will go out with a pay link until the client pays online again.`,
+        m.isDefault && methods.length === 1
+          ? `Remove the ${name}? Recurring invoices will go out with a pay link until the client pays online again.`
+          : m.isDefault
+            ? `Remove the ${name}? The client's newest other saved method becomes the default, and recurring templates that charge the default charge that one.`
+            : `Remove the ${name}? Recurring templates that charge it will charge the client's default instead.`,
       )
     )
       return;
     if (busy.current) return;
     busy.current = true;
-    setRemoving(true);
+    setWorking(m.id);
     try {
-      await apiSend(path, "DELETE");
+      if (action === "remove") await apiSend(methodPath(m.id), "DELETE");
+      else await apiSend(`${methodPath(m.id)}/default`, "POST", {});
       await qc.invalidateQueries({ queryKey: ["saved-card", clientSourceId] });
-      toast(bank ? "Saved bank account removed" : "Saved card removed", "success");
+      toast(
+        action === "default"
+          ? `${name} is now the default`
+          : bank
+            ? "Saved bank account removed"
+            : "Saved card removed",
+        "success",
+      );
     } catch (err) {
-      toast(errorMessage(err, "Couldn't remove the card"), "error");
+      toast(
+        errorMessage(
+          err,
+          action === "remove" ? "Couldn't remove the card" : "Couldn't change the default",
+        ),
+        "error",
+      );
     } finally {
       busy.current = false;
-      setRemoving(false);
+      setWorking(null);
     }
   };
+  const defaultMethod = methods.find((m) => m.isDefault) ?? methods[0]!;
+  const anyBank = defaultMethod.kind === "bank";
+  const choice = templateMethodChoice(methods, chosenMethodId);
+  const canManage = can("DELETE", methodPath("_"));
 
   return (
-    <div className="saved-card-bar" role="status">
-      <span>
-        {bank ? <Landmark size={15} aria-hidden /> : <CreditCard size={15} aria-hidden />}{" "}
-        {bank ? "Saved bank account" : "Saved card"}: <strong>{name}</strong>
-        {expires ? ` (${expires})` : ""}
-        {autoPayOn
-          ? bank
-            ? ". Recurring invoices set to auto-bill are debited from it (bank debits take a few business days to clear)."
-            : ". Recurring invoices set to auto-bill are charged to it."
-          : ". No recurring template charges it right now."}
+    <div className="saved-card-bar saved-card-list" role="status" data-testid="saved-methods">
+      <div style={{ flex: "1 1 100%" }}>
+        {methods.length === 1 ? (anyBank ? "Saved bank account" : "Saved card") : "Saved cards"}
+        {forAutoPay
+          ? null
+          : autoPayOn
+            ? anyBank
+              ? ". Recurring invoices set to auto-bill are debited from the default unless the template picks another (bank debits take a few business days to clear)."
+              : ". Recurring invoices set to auto-bill are charged to the default unless the template picks another."
+            : ". No recurring template charges them right now."}
         {verifying}
-      </span>
-      {canRequestCard ? (
-        <button type="button" className="btn sm" onClick={requestCard} disabled={requesting}>
-          <Send size={14} aria-hidden /> {requesting ? "Sending…" : "Ask for new card details"}
-        </button>
+      </div>
+      <ul
+        style={{
+          listStyle: "none",
+          margin: 0,
+          padding: 0,
+          flex: "1 1 100%",
+          display: "grid",
+          gap: 6,
+        }}
+      >
+        {methods.map((m) => (
+          <li
+            key={m.id}
+            data-testid="saved-method"
+            style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}
+          >
+            {m.kind === "bank" ? (
+              <Landmark size={15} aria-hidden />
+            ) : (
+              <CreditCard size={15} aria-hidden />
+            )}
+            <strong>{savedMethodText(m)}</strong>
+            {m.isDefault ? <span className="badge">Default</span> : null}
+            {m.expired ? <span style={{ color: "var(--amber)" }}>Expired</span> : null}
+            <span style={{ flex: 1 }} />
+            {canManage && !m.isDefault ? (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => void act(m, "default")}
+                disabled={working !== null}
+              >
+                {working === m.id ? "Saving…" : "Make default"}
+              </button>
+            ) : null}
+            {canManage ? (
+              <button
+                type="button"
+                className="btn sm"
+                aria-label={`Remove ${m.label || cardName(m.brand, m.last4)}`}
+                onClick={() => void act(m, "remove")}
+                disabled={working !== null}
+              >
+                {working === m.id ? "Removing…" : "Remove"}
+              </button>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+      {forAutoPay && onChooseMethod ? (
+        <div className="field" style={{ flex: "1 1 100%", margin: 0 }}>
+          <label htmlFor={selectId}>Charge this template to</label>
+          <select
+            id={selectId}
+            className="input"
+            value={
+              choice.removed
+                ? (chosenMethodId ?? "")
+                : choice.method && chosenMethodId
+                  ? chosenMethodId
+                  : ""
+            }
+            onChange={(e) => onChooseMethod(e.target.value)}
+          >
+            <option value="">The client's default ({savedMethodText(defaultMethod)})</option>
+            {choice.removed && chosenMethodId ? (
+              <option value={chosenMethodId}>A removed card (charges the default)</option>
+            ) : null}
+            {methods.map((m) => (
+              <option key={m.id} value={m.id}>
+                {savedMethodText(m)}
+              </option>
+            ))}
+          </select>
+          {choice.removed ? (
+            <div role="alert" style={{ fontSize: 12, color: "var(--amber)", marginTop: 4 }}>
+              The card chosen for this template was removed, so AutoPay charges the client's default
+              ({savedMethodText(defaultMethod)}). Choose another card to change it.
+            </div>
+          ) : null}
+        </div>
       ) : null}
-      {can("DELETE", path) ? (
-        <button type="button" className="btn sm" onClick={remove} disabled={removing}>
-          {removing ? "Removing…" : bank ? "Remove bank account" : "Remove card"}
-        </button>
-      ) : null}
+      {requestButton ? <div>{requestButton}</div> : null}
     </div>
   );
 }
 
 type AutoPayResponse = {
   data: {
+    /** "charge": a Charge Card charge of the saved method, still with Stripe (#363). */
+    kind?: "autopay" | "charge";
+    amount?: string;
     status: "pending" | "paid" | "failed" | "retrying";
     method: "card" | "bank";
     paymentMethod: string | null;
@@ -185,6 +355,12 @@ type AutoPayResponse = {
     canRetry: boolean;
     /** The client's saved card now: what Retry payment charges. */
     savedMethod?: string | null;
+    /** The template's card was removed, so the client's default was charged (#1252). */
+    usedDefault?: boolean;
+    /** The invoice's client (or currency) changed since the decline: the retry won't charge. */
+    retryWontCharge?: "client" | "currency" | null;
+    /** The most the retry charges (what was declined), when the invoice now asks for more. */
+    retryAmount?: string | null;
   } | null;
 };
 
@@ -208,11 +384,64 @@ export function autoPayDeclinedText(message: string | null | undefined): string 
 }
 
 /**
+ * The banner for a declined AutoPay charge that has a retry scheduled. The retry charges only the
+ * client whose charge was declined, for at most what was declined.
+ */
+export function autoPayRetryingText(
+  state: {
+    message: string | null;
+    retryWontCharge?: "client" | "currency" | null;
+    retryAmount?: string | null;
+  },
+  what: string,
+  when: string | null,
+  currency?: string,
+): string {
+  const failed = `AutoPay failed: ${failureReason(state.message)}.`;
+  if (state.retryWontCharge === "client")
+    return `${failed} The invoice was moved to another client since, so it won't be charged again automatically. Use Retry payment to charge the client it's for now.`;
+  if (state.retryWontCharge === "currency")
+    return `${failed} The invoice's currency changed since, so it won't be charged again automatically. Use Retry payment to charge it.`;
+  const amount = state.retryAmount
+    ? ` for ${money(state.retryAmount, currency)}, the amount that was declined`
+    : "";
+  return `${failed} ${what} will be tried again${when ? ` on ${when}` : " within 24 hours"}${amount}. The client was emailed.`;
+}
+
+/**
+ * The notice for a pending charge of the client's saved method: AutoPay's, or one staff made with
+ * Charge Card (a bank debit takes a few business days to clear).
+ */
+export function pendingChargeText(
+  state: { kind?: "autopay" | "charge"; method: "card" | "bank"; amount?: string },
+  what: string,
+  currency?: string,
+): string {
+  if (state.kind === "charge") {
+    const amount = state.amount ? `${money(state.amount, currency)} from ` : "";
+    return state.method === "bank"
+      ? `Payment processing: ${amount}${what} is being debited. Bank payments take a few business days to clear; the payment is recorded when it does.`
+      : `Payment processing: ${amount}${what} is being charged. The payment is recorded when Stripe confirms it.`;
+  }
+  return state.method === "bank"
+    ? `AutoPay: ${what} is being debited. Bank payments take a few business days to clear; the payment is recorded when it does.`
+    : `AutoPay: ${what} is being charged. The payment is recorded when Stripe confirms it.`;
+}
+
+/**
  * An invoice's automatic payment, as FreshBooks shows it: charging (a bank debit takes days),
  * Retry (failed, tried again within 24 hours) or Declined, with Retry payment for owners and admins.
- * Hidden when the invoice was never auto-billed or is paid.
+ * Also a Charge Card charge of the saved method while it clears. Hidden when the invoice was never
+ * auto-billed or charged, or is paid.
  */
-export function AutoPayBar({ invoiceSourceId }: { invoiceSourceId: string }) {
+export function AutoPayBar({
+  invoiceSourceId,
+  currency,
+}: {
+  invoiceSourceId: string;
+  /** The invoice's currency, for the amount of a pending Charge Card charge. */
+  currency?: string;
+}) {
   const qc = useQueryClient();
   const toast = useToast();
   const can = useCanRequest();
@@ -247,15 +476,15 @@ export function AutoPayBar({ invoiceSourceId }: { invoiceSourceId: string }) {
   const when = state.retryAt ? formatDateTime(state.retryAt) : null;
   let text: string;
   if (state.status === "pending") {
-    text =
-      state.method === "bank"
-        ? `AutoPay: ${what} is being debited. Bank payments take a few business days to clear; the payment is recorded when it does.`
-        : `AutoPay: ${what} is being charged. The payment is recorded when Stripe confirms it.`;
+    text = pendingChargeText(state, what, currency);
   } else if (state.status === "retrying") {
-    text = `AutoPay failed: ${failureReason(state.message)}. ${what} will be tried again${when ? ` on ${when}` : " within 24 hours"}. The client was emailed.`;
+    text = autoPayRetryingText(state, what, when, currency);
   } else {
     text = autoPayDeclinedText(state.message);
   }
+  if (state.usedDefault)
+    text +=
+      " The card chosen for its recurring template was removed, so the client's default was charged.";
   const retry = async () => {
     const charged =
       state.savedMethod || (state.method === "bank" ? "the saved bank account" : "the saved card");
@@ -300,7 +529,7 @@ export function AutoPayBar({ invoiceSourceId }: { invoiceSourceId: string }) {
 
 /**
  * A PayPal payment whose capture answer was lost holds the invoice until PayPal says what happened
- * (#659). Freshbos asks PayPal again itself; if PayPal was removed from Settings it can't, so owners
+ * (#659). BosBooks asks PayPal again itself; if PayPal was removed from Settings it can't, so owners
  * and admins can release the hold after checking the order in PayPal.
  */
 export function PayPalHoldBar({ invoiceSourceId }: { invoiceSourceId: string }) {
@@ -357,7 +586,7 @@ export function PayPalHoldBar({ invoiceSourceId }: { invoiceSourceId: string }) 
       <span>
         {state.paypalConfigured
           ? "A PayPal payment for this invoice is being confirmed with PayPal. It can't be paid or charged another way until then."
-          : "A PayPal payment for this invoice couldn't be confirmed, and PayPal is no longer set up in Settings → Payments, so Freshbos can't ask PayPal about it."}
+          : "A PayPal payment for this invoice couldn't be confirmed, and PayPal is no longer set up in Settings → Payments, so BosBooks can't ask PayPal about it."}
       </span>
       {can("POST", path) ? (
         <button type="button" className="btn sm" onClick={release} disabled={releasing}>

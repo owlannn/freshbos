@@ -31,6 +31,7 @@ import {
   apiGet,
   apiSend,
   clientNameMap,
+  fetchInvoicesByNumbers,
   invalidateFinancialViews,
   newRequestId,
   useCreateResource,
@@ -46,6 +47,7 @@ import type {
   PaymentRow,
   Raw,
 } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import {
   AmountStatusCell,
   DocumentStatusBanner,
@@ -64,7 +66,7 @@ import type {
 } from "../components/kit";
 import type { PaymentListRow } from "../../shared/payment-list";
 import { paymentGatewayInfo, paymentNote } from "../../shared/payment-list";
-import { Dropdown, EmptyState, Loading, PageHeader, StatusBadge } from "../components/ui";
+import { Dropdown, EmptyState, Loading, PageHeader, rowKeys, StatusBadge } from "../components/ui";
 import { DatePicker, FileButton } from "../components/inputs";
 import { creditLabel } from "../lib/credits";
 import { useClientsByIds, usePickedClient } from "../lib/client-picker";
@@ -333,23 +335,6 @@ function useCreditNotesByIds(ids: Array<string | null | undefined>) {
       ).then((r) => r.data.rows),
     placeholderData: (previous) => previous,
   });
-}
-
-/**
- * The active invoices with these numbers (an imported file's), read 200 numbers at a time: never
- * every invoice (#505).
- */
-async function fetchInvoicesByNumbers(numbers: string[]): Promise<InvoiceRow[]> {
-  const wanted = Array.from(new Set(numbers.map((n) => n.trim()).filter(Boolean)));
-  const out: InvoiceRow[] = [];
-  for (let i = 0; i < wanted.length; i += 200) {
-    const part = wanted.slice(i, i + 200);
-    const res = await apiGet<{ data: { rows: InvoiceRow[] } }>(
-      `/api/invoices/list?numbers=${encodeURIComponent(JSON.stringify(part))}`,
-    );
-    out.push(...res.data.rows);
-  }
-  return out;
 }
 
 type PaymentsSubTab = "invoice" | "checkout" | "other" | "credit_notes";
@@ -1295,6 +1280,7 @@ export function PaymentsPage() {
                   </button>
                 </div>
                 <div
+                  className="phone-stack"
                   style={{
                     display: "grid",
                     gridTemplateColumns: "1.6fr 1fr 1fr 1.3fr 1fr auto",
@@ -2197,12 +2183,26 @@ function NewCreditNoteModal({
     return out;
   }, [taxesQuery.data]);
   const isCompound = useMemo(() => compoundTaxLookup(taxOptions), [taxOptions]);
-  const totals = creditDraftTotals(lines, isCompound);
-  const problem = creditDraftProblem(lines);
+  const draft = creditDraftTotals(lines, isCompound, currencyCode);
+  const problem = creditDraftProblem(lines, currencyCode);
   const updateLine = (id: string, patch: Partial<CreditLineDraft>) =>
     setLines((ls) => ls.map((l) => (l.id === id ? { ...l, ...patch } : l)));
   const [notifyClient, setNotifyClient] = useState(false);
   const [fromInvoiceId, setFromInvoiceId] = useState("");
+  const editBody = {
+    // The server refuses a date after the credit was first used, a total below what was used (#232)
+    // and dates in a locked period.
+    date: issueDate,
+    lines: creditDraftToApiLines(lines, currencyCode),
+    description: description || "Credit Note",
+    notes,
+  };
+  const [openedBody] = useState(editBody);
+  const changes = changedFields(openedBody, editBody);
+  const totals =
+    existing && !changes.lines
+      ? creditNotePreviewLines(existing, { name: "Credit", description }).totals
+      : draft;
   const can = useCanRequest();
   const canReadProjects = can("GET", "/api/resources/projects");
   const canReadInvoices = can("GET", "/api/resources/invoices");
@@ -2286,14 +2286,7 @@ function NewCreditNoteModal({
             onClick={() =>
               onSave(
                 editing
-                  ? {
-                      // The server refuses a date after the credit was first used, a total below
-                      // what was used (#232) and dates in a locked period.
-                      date: issueDate,
-                      lines: creditDraftToApiLines(lines, currencyCode),
-                      description: description || "Credit Note",
-                      notes,
-                    }
+                  ? changes
                   : {
                       ...(creditNumber.trim() ? { creditNumber: creditNumber.trim() } : {}),
                       title: clientDisplay,
@@ -2443,7 +2436,7 @@ function NewCreditNoteModal({
       <div style={{ display: "grid", gap: 10, marginTop: 14 }}>
         <span style={{ fontSize: 13, fontWeight: 700 }}>Line Items</span>
         {lines.map((l, idx) => {
-          const lineTotal = totals.lineTotals[idx] ?? 0;
+          const lineTotal = draft.lineTotals[idx] ?? 0;
           const taxSelect = (slot: 1 | 2) => {
             const name = slot === 1 ? l.taxName1 : l.taxName2;
             const pct = slot === 1 ? l.taxPercent1 : l.taxPercent2;
@@ -2475,6 +2468,11 @@ function NewCreditNoteModal({
                 <option value="">
                   {slot === 1 ? (taxOptions.length ? "No Tax" : "No taxes set up") : "No 2nd Tax"}
                 </option>
+                {name && !taxOptions.some((t) => t.name === name && t.percent === pct) ? (
+                  <option value={`${name}:${pct ?? 0}`}>
+                    {name} ({pct ?? 0}%)
+                  </option>
+                ) : null}
                 {taxOptions
                   .filter((t) => !other || t.name.toLowerCase() !== other)
                   .map((t) => (
@@ -3338,7 +3336,7 @@ export function OnlinePaymentsPage() {
                   const cur = tx.currencyCode ?? undefined;
                   const sourceSub = [tx.cardType, tx.gateway].filter(Boolean).join(" · ");
                   return (
-                    <tr key={tx.sourceId} onClick={() => setSelectedTx(tx)}>
+                    <tr key={tx.sourceId} {...rowKeys(() => setSelectedTx(tx))}>
                       <td style={{ fontWeight: 500 }}>{formatDateShort(tx.transactionDate)}</td>
                       <td>
                         <div className="cell-main">{clientName}</div>
@@ -3759,6 +3757,11 @@ export function CheckoutLinksPage() {
     },
   ];
 
+  const editLink = (link: CheckoutLinkRow) => {
+    setEditingLink(link);
+    setShowNewModal(true);
+  };
+
   return (
     <>
       <PageHeader
@@ -3811,14 +3814,8 @@ export function CheckoutLinksPage() {
           setShowNewModal(true);
         }}
         quickAddTitle="New Checkout Link"
-        onRowClick={(r) => {
-          setEditingLink(r);
-          setShowNewModal(true);
-        }}
-        onEditRow={(r) => {
-          setEditingLink(r);
-          setShowNewModal(true);
-        }}
+        onRowClick={editLink}
+        onEditRow={editLink}
         onArchiveRow={canEditLinks ? (r) => void setLinksVisibility([r], 2) : undefined}
         onBulkArchive={canEditLinks ? (list) => void setLinksVisibility(list, 2) : undefined}
         onRestoreRow={canEditLinks ? (r) => void setLinksVisibility([r], 0) : undefined}
@@ -3962,6 +3959,17 @@ function CheckoutLinkModal({
   // and editing the item name before saving would invalidate any pre-copied slug.
   const checkoutUrl = useCheckoutUrl();
   const shareUrl = checkoutModalShareUrl(initial, checkoutUrl);
+  // Payment counts and totals are computed by the server; never send them from here.
+  const body = {
+    title: name.trim(),
+    name: name.trim(),
+    description: description.trim(),
+    amount: fromThousandths(parsedAmount),
+    currencyCode,
+    ...(initial ? {} : { urlSlug: slug }),
+    active,
+  };
+  const [openedBody] = useState(body);
 
   return (
     <Modal
@@ -3976,18 +3984,7 @@ function CheckoutLinkModal({
             type="button"
             className="btn primary"
             disabled={saving || !name.trim() || parsedAmount <= 0}
-            onClick={() =>
-              // Payment counts and totals are computed by the server; never send them from here.
-              onSave({
-                title: name.trim(),
-                name: name.trim(),
-                description: description.trim(),
-                amount: fromThousandths(parsedAmount),
-                currencyCode,
-                ...(initial ? {} : { urlSlug: slug }),
-                active,
-              })
-            }
+            onClick={() => onSave(initial ? changedFields(openedBody, body) : body)}
           >
             {saving ? "Saving…" : initial ? "Save Changes" : "Create Checkout Link"}
           </button>

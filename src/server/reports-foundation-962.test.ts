@@ -14,6 +14,7 @@ import {
   sentEmails,
 } from "../db/schema";
 import { writeSettingsSection } from "./settings-store";
+import { generateReportPdfBuffer, pdfWithFonts } from "./services/pdf-service";
 import { configureEmailBinding } from "./services/email-service";
 import { createTeamMemberRecord } from "./services/auth-service";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "./test-utils";
@@ -283,6 +284,38 @@ describe("emailed report PDFs (#962 review)", () => {
     expect(text).toContain("Active Clients: 1");
     expect(text).not.toContain("Active Clients: 1.00");
     expect(overlappingTextBoxes(pdfTextBoxes(bytes))).toEqual([]);
+  });
+
+  it("keeps every column and the page number inside the margin of a wide landscape report", async () => {
+    const t = await setup();
+    const months = Array.from({ length: 12 }, (_, i) => `2026-${String(i + 1).padStart(2, "0")}`);
+    const report = {
+      title: "Profit and Loss",
+      period: { start: "2026-01-01", end: "2026-12-31" },
+      currency: "JPY",
+      columns: [
+        { key: "label", label: "Account" },
+        ...months.map((m) => ({ key: m, label: m, num: true })),
+        { key: "total", label: "Total", num: true },
+      ],
+      // Seven-figure amounts and long account names in every month, and enough rows for a second page.
+      rows: Array.from({ length: 60 }, (_, i) => ({
+        label: `Professional consulting and advisory services income ${i + 1}`,
+        cells: [...months.map(() => 9_876_543), 118_518_516],
+      })),
+    };
+    const bytes = new Uint8Array(
+      (await pdfWithFonts(() => generateReportPdfBuffer(t.db, report)))!,
+    );
+    expect(Buffer.from(bytes).toString("latin1")).toContain("/MediaBox [0 0 792 612]");
+    const boxes = pdfTextBoxes(bytes);
+    expect(boxes.some((b) => b.text === "118,518,516.00")).toBe(true);
+    const right = 792 - 48;
+    expect(boxes.filter((b) => b.x + b.width > right + 0.5).map((b) => b.text)).toEqual([]);
+    // "Page n of m" ends at the right margin, as on a portrait page.
+    const footer = boxes.find((b) => b.text === "Page 2 of 2")!;
+    expect(footer.x + footer.width).toBeCloseTo(right, 0);
+    expect(overlappingTextBoxes(boxes)).toEqual([]);
   });
 
   it("keeps a narrow report portrait", async () => {

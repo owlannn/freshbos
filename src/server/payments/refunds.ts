@@ -1,7 +1,7 @@
 /**
  * Refunds of online (Stripe and PayPal) payments, as in FreshBooks: a payment made through Stripe
  * Checkout, charged to a saved card, or paid with PayPal can be refunded in full or in part from
- * Freshbos, and refunds made in the Stripe dashboard or in PayPal sync back through the webhooks.
+ * BosBooks, and refunds made in the Stripe dashboard or in PayPal sync back through the webhooks.
  *
  * Like FreshBooks, the payment itself is updated: its amount drops by what was refunded (to 0.00 for
  * a full refund), so the invoice goes back to Partially Paid, Sent or Overdue and every balance and
@@ -25,7 +25,7 @@
  *
  * Shared charges (#698): one Stripe charge that paid several invoices in the client portal has one
  * payment (and order) per invoice. A refund of it is shared out by applySharedChargeRefunds: a refund
- * made from a payment in Freshbos goes to that payment (its metadata names it), and one made in the
+ * made from a payment in BosBooks goes to that payment (its metadata names it), and one made in the
  * Stripe dashboard fills the invoices' payments in the order the client paid them (the order the
  * charge lists them), each up to what is still refundable of it. The part of an invoice that couldn't
  * take it (deleted meanwhile) is the client's credit, and a dashboard refund comes off that credit
@@ -79,12 +79,15 @@ export type PaymentRefund = {
   reason: string | null;
   /** YYYY-MM-DD, in the business's timezone. */
   date: string;
-  /** Where it was started: in Freshbos, or in Stripe or PayPal (seen through the webhook). */
-  source: "freshbos" | "stripe" | "paypal";
+  /**
+   * Where it was started: in BosBooks, or in Stripe or PayPal (seen through the webhook). Refunds
+   * stored before the rename say `freshbos`; `paymentRefunds` reads them as `bosbooks`.
+   */
+  source: "bosbooks" | "stripe" | "paypal";
   /** When it was made (ISO), for ordering an invoice's History. */
   at?: string | null;
   /**
-   * The refund form's request id, for a refund made in Freshbos: a retry of the same request (its
+   * The refund form's request id, for a refund made in BosBooks: a retry of the same request (its
    * response was lost) finds this refund and gets it back instead of refunding again.
    */
   requestId?: string | null;
@@ -97,9 +100,9 @@ const HELD = new Set(["succeeded", "pending", "requires_action"]);
 export function paymentRefunds(rawJson: unknown): PaymentRefund[] {
   const list = isRecord(rawJson) ? rawJson.stripe_refunds : null;
   if (!Array.isArray(list)) return [];
-  return list.filter(
-    (r): r is PaymentRefund => isRecord(r) && typeof r.id === "string" && r.id.length > 0,
-  );
+  return list
+    .filter((r): r is PaymentRefund => isRecord(r) && typeof r.id === "string" && r.id.length > 0)
+    .map((r) => ((r.source as string) === "freshbos" ? { ...r, source: "bosbooks" } : r));
 }
 
 /** The Stripe order a payment came from, when it was paid online through Stripe. */
@@ -326,10 +329,10 @@ export function applyStripeRefunds(
     order: OrderRow;
     incoming: StripeRefund[];
     authoritative: boolean;
-    source: "freshbos" | "stripe" | "paypal";
+    source: "bosbooks" | "stripe" | "paypal";
     actor: string;
     /**
-     * A refund made in Stripe's dashboard of one charge that paid several invoices: Freshbos put it
+     * A refund made in Stripe's dashboard of one charge that paid several invoices: BosBooks put it
      * on this payment, and names every invoice of the charge so the owner can move it (#766).
      */
     sharedChargeInvoices?: string[];
@@ -528,7 +531,7 @@ export function applyStripeRefunds(
       });
     }
     // The audit trail: the payment's lower amount and the invoice's balance, through the gateway.
-    // A refund staff made in Freshbos also names them (the event's userSourceId).
+    // A refund staff made in BosBooks also names them (the event's userSourceId).
     const gatewayName =
       input.source === "paypal" || order.gateway === "PayPal" ? "PayPal" : "Stripe";
     audit.record(recordEvent, gatewayName, input.actor);
@@ -582,7 +585,7 @@ export function applySharedChargeRefunds(
     orders: OrderRow[];
     incoming: StripeRefund[];
     authoritative: boolean;
-    source: "freshbos" | "stripe";
+    source: "bosbooks" | "stripe";
     actor: string;
   },
 ): {
@@ -670,7 +673,7 @@ export function applySharedChargeRefunds(
         leftMinor -= part;
         return part;
       };
-      // The payment Freshbos refunded, then payments lowered by hand for a refund like this one,
+      // The payment BosBooks refunded, then payments lowered by hand for a refund like this one,
       // then the client's credit, then each invoice in turn.
       const own = slots.find((s) => s.payment.sourceId === refund.paymentSourceId);
       if (own) take(own, Infinity);
@@ -747,7 +750,7 @@ export function applySharedChargeRefunds(
             .run();
         }
       }
-      // Made in Stripe's dashboard (no Freshbos payment named): placed invoice by invoice, so the
+      // Made in Stripe's dashboard (no BosBooks payment named): placed invoice by invoice, so the
       // owner and the client are told every invoice the charge paid (#766).
       const fromDashboard = incoming.some((r) => !r.paymentSourceId);
       const applied = applyStripeRefunds(db, recordEvent, {

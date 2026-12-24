@@ -12,12 +12,22 @@ import { normalizeClientAccess, restrictsClients } from "../../shared/client-acc
 import { z } from "zod";
 import { lateFeeProblem, normalizeRemindersSettings } from "../../shared/late-payments";
 import { isValidFiscalYearEnd, parseFiscalYearEndMonth } from "../../shared/fiscal-year";
+import { APP_NAME } from "../../shared/app-info";
+import { runAfterResponse } from "../app-context";
+import { listTeamMembers } from "../services/auth-service";
 import {
+  businessEmailIsInstallOwned,
+  createEmailTransport,
   emailSetupProblem,
+  emailTransportFingerprint,
   emailTransportNeedsOwnerReview,
+  fromAddressIsBusinessEmail,
+  isEmailConfigured,
   parseAddress,
   resolveEmailTransportConfig,
+  sendEmail,
 } from "../services/email-service";
+import type { EmailTransportConfig } from "../services/email-service";
 import {
   EMAIL_TEMPLATE_IDS,
   emailTemplateType,
@@ -47,6 +57,9 @@ import { plaidStatus } from "../services/banking-service";
 import { TIME_ROUNDING_CHOICES } from "../../shared/time-rates";
 import { TIME_ENTRY_FORMATS } from "../../shared/time-entry-times";
 import { nonPrimaryBusinessId } from "../business-context";
+import { requirePermission } from "./domain-shared";
+import { requireAllExpenses } from "./record-scope";
+import { assertFileAllowed } from "./domain-files";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 import { FreshAuthInput, requireFreshOwnerAuth } from "./fresh-auth";
@@ -105,10 +118,25 @@ function stripeCurrenciesStatus(services: Parameters<typeof getStripeConfig>[0])
   };
 }
 
+/**
+ * Whether Owners should see the notice to review and save Settings → Email (#953): the business's
+ * own record says no Owner saved its sending setup, or the directory, which a restore can't rewrite
+ * (account-mail.ts), has no saver recorded for the setup it has now.
+ */
+async function transportNeedsOwnerReview(
+  ctx: Pick<OpContext, "db" | "services">,
+): Promise<boolean> {
+  if (emailTransportNeedsOwnerReview(ctx.db)) return true;
+  if (!isEmailConfigured(ctx.db) || businessEmailIsInstallOwned(ctx.db)) return false;
+  const saver = await ctx.services.identity.mailTransportSaver();
+  return saver === null || saver.fingerprint !== emailTransportFingerprint(ctx.db);
+}
+
 /** GET /api/settings: every section, redacted, plus whether email and Stripe are usable. */
 export const getAll = defineOp({
   access: "session",
-  run: ({ db, env }) => {
+  run: async (ctx) => {
+    const { db, env } = ctx;
     const raw = readSettings(db) as Record<string, any>;
     const all = redactSettings(raw) as Record<string, any>;
     all["time-tracking"] = withDefaultHourlyRate(db, all["time-tracking"]);
@@ -121,7 +149,7 @@ export const getAll = defineOp({
       /** The provider mail goes through: EMAIL_PROVIDER (Worker variable) or the saved setting. */
       activeProvider: resolveEmailTransportConfig(db).provider,
       /** True when a business sending setup wasn't saved/confirmed by an owner yet (#953). */
-      transportNeedsOwnerReview: emailTransportNeedsOwnerReview(db),
+      transportNeedsOwnerReview: await transportNeedsOwnerReview(ctx),
     };
     const stripe = getStripeStatus({ db, env });
     const paypal = getPayPalStatus({ db });
@@ -185,7 +213,8 @@ function withDefaultHourlyRate(db: OpContext["db"], section: unknown): Record<st
 export const getSection = defineOp({
   access: "session",
   input: SectionInput,
-  run: ({ db }, { section }) => {
+  run: async (ctx, { section }) => {
+    const { db } = ctx;
     const all = readSettings(db) as Record<string, unknown>;
     if (section === "reminders") return normalizeRemindersSettings(all.reminders);
     if (section === "time-tracking") return withDefaultHourlyRate(db, all[section]);
@@ -193,7 +222,7 @@ export const getSection = defineOp({
       const redacted = redactSettings(Object.hasOwn(all, section) ? all[section] : {});
       return {
         ...(isRecord(redacted) ? redacted : {}),
-        transportNeedsOwnerReview: emailTransportNeedsOwnerReview(db),
+        transportNeedsOwnerReview: await transportNeedsOwnerReview(ctx),
       };
     }
     return redactSettings(Object.hasOwn(all, section) ? all[section] : {});
@@ -201,9 +230,8 @@ export const getSection = defineOp({
 });
 
 export const UpdateSectionInput = SectionInput.extend({
-  body: z.union([z.record(z.string(), z.unknown()), z.array(z.unknown())], {
-    error: "Body must be an object",
-  }),
+  // Never a list: it would replace the whole section, its keys included, past the checks below.
+  body: z.record(z.string(), z.unknown(), { error: "Body must be an object" }),
 });
 
 /** The `templates` map of the emails section, checked: FreshBooks' length limits and real addresses. */
@@ -254,6 +282,61 @@ const EMAIL_TRANSPORT_FIELDS = [
 ] as const;
 const EMAIL_SECRET_FIELDS = new Set<string>(["smtpPass", "apiKey"]);
 
+/**
+ * The transport fields as the mailer reads them, so the owner-only check below compares the value
+ * that is stored: smtpSecure a boolean, smtpPort a port number (or empty), the rest text. Anything
+ * else is a 400, never a value the check reads one way and the mailer another.
+ */
+export function normalizeEmailTransportFields(
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const out = { ...body };
+  for (const field of EMAIL_TRANSPORT_FIELDS) {
+    if (!(field in out)) continue;
+    const value = out[field];
+    if (field === "smtpSecure") {
+      if (value === null || value === undefined || value === "") out[field] = false;
+      else if (value === true || value === "true") out[field] = true;
+      else if (value === false || value === "false") out[field] = false;
+      else throw new OpError(400, "smtpSecure must be true or false");
+      continue;
+    }
+    if (field === "smtpPort") {
+      if (value === null || value === undefined || value === "") {
+        out[field] = "";
+        continue;
+      }
+      const port = typeof value === "number" ? value : Number(String(value).trim());
+      if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof value === "boolean")
+        throw new OpError(400, "smtpPort must be a port number from 1 to 65535");
+      out[field] = port;
+      continue;
+    }
+    if (value !== null && value !== undefined && typeof value !== "string")
+      throw new OpError(400, `${field} must be text`);
+  }
+  return out;
+}
+
+/**
+ * With no From address of its own (Settings → Email, EMAIL_FROM or SMTP_FROM), mail goes out from
+ * the business email: changing it then changes the From address, which only an owner may do.
+ */
+export function assertBusinessEmailChangeAllowed(ctx: OpContext, nextEmail: unknown): void {
+  if (nextEmail === undefined) return;
+  const role = ctx.session?.member.role;
+  if (!role || role === "owner") return;
+  if (!fromAddressIsBusinessEmail(ctx.db)) return;
+  const norm = (v: unknown) =>
+    v === null || v === undefined ? "" : String(v).trim().toLowerCase();
+  if (norm(nextEmail) === norm(getBusinessProfile(ctx.db).email)) return;
+  throw new OpError(
+    403,
+    "This business sends its email from the business email address, so only an owner can change it. Set a From address in Settings → Email first.",
+    { fields: ["email"] },
+  );
+}
+
 /** The transport fields `body` would change (a secret: any value but empty, which keeps it). */
 function changedEmailTransportFields(db: OpContext["db"], body: Record<string, unknown>): string[] {
   const current = (readSettings(db) as Record<string, any>).emails ?? {};
@@ -266,7 +349,10 @@ function changedEmailTransportFields(db: OpContext["db"], body: Record<string, u
   return EMAIL_TRANSPORT_FIELDS.filter((field) => {
     if (!(field in body)) return false;
     const next = body[field];
-    if (EMAIL_SECRET_FIELDS.has(field)) return next === null || (next !== undefined && next !== "");
+    if (EMAIL_SECRET_FIELDS.has(field)) {
+      if (next === null) return String(current[field] ?? "").trim() !== "";
+      return typeof next === "string" ? next.trim() !== "" : next !== undefined && next !== "";
+    }
     return norm(field, next) !== norm(field, current[field]);
   });
 }
@@ -296,13 +382,22 @@ function changedGatewayFields(
   return PAYMENT_GATEWAY_FIELDS.filter((key) => {
     if (!Object.hasOwn(body, key)) return false;
     const next = body[key];
-    if (key === "paypalSandbox") return Boolean(next) !== (current[key] === true);
+    // Only `true` is the sandbox, as getPayPalConfig reads it.
+    if (key === "paypalSandbox") return (next === true) !== (current[key] === true);
     if (isSecretKey(key)) {
       if (next === null) return text(current[key]) !== "";
       return text(next) !== "" && text(next) !== text(current[key]);
     }
     return text(next) !== text(current[key]);
   });
+}
+
+/** Whether this update changes the AI provider or its key: whose account expenses are sent to. */
+function changesAiAccount(current: unknown, body: Record<string, unknown>): boolean {
+  const ai = isRecord(current) ? current : {};
+  const text = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  if (body.provider !== undefined && text(body.provider) !== text(ai.provider)) return true;
+  return body.apiKey === null ? text(ai.apiKey) !== "" : text(body.apiKey) !== "";
 }
 
 /** PUT /api/settings/:section. An empty or missing secret means "unchanged"; `null` clears it. */
@@ -437,6 +532,7 @@ export const updateSection = defineOp({
         throw new OpError(400, "Unknown number and date format (locale)");
       }
       // Date Format: one of FreshBooks' formats, or "" for Automatic (the locale's numeric date).
+      if (section === "business") assertBusinessEmailChangeAllowed(ctx, body.email);
       if (section === "business" && body.dateFormat !== undefined) {
         const chosen = normalizeDateFormat(body.dateFormat);
         if (!chosen && String(body.dateFormat ?? "").trim())
@@ -470,11 +566,16 @@ export const updateSection = defineOp({
       }
     }
     // Where the business's email goes (provider, server, sign-in, key, From address) is the Owner's
-    // to change: that mail also carries sign-in links for the business's people, so whoever
-    // controls it could read them (src/server/services/account-mail.ts). Admins still edit the
-    // templates, reply-to and signature. The page saves the whole section: unchanged values pass.
+    // to change, with their password again (and two-factor code, when on): that mail also carries
+    // sign-in links for the business's people (src/server/services/account-mail.ts). Admins still
+    // edit the templates, reply-to and signature. Unchanged values pass.
+    let previousEmailTransport: EmailTransportConfig | null = null;
+    let changedEmailFields: string[] = [];
+    // The page sends the setup when it asks an Owner to confirm it; other saves leave it out.
+    const sendsTransport =
+      section === "emails" && EMAIL_TRANSPORT_FIELDS.some((field) => Object.hasOwn(body, field));
     if (section === "emails" && !Array.isArray(body)) {
-      // Server-managed / computed fields: clients can't spoof who last changed the transport.
+      // Server-managed / computed fields and confirmation credentials: never saved with settings.
       const {
         transportChangedByRole: _ignoredRole,
         transportChangedByUserId: _ignoredUserId,
@@ -482,21 +583,40 @@ export const updateSection = defineOp({
         configured: _ignoredConfigured,
         problem: _ignoredProblem,
         activeProvider: _ignoredActiveProvider,
+        password,
+        code,
         ...clean
       } = body;
-      body = clean;
+      body = normalizeEmailTransportFields(clean);
       const changed = changedEmailTransportFields(ctx.db, body);
-      if (auth.member.role !== "owner" && changed.length)
-        throw new OpError(
-          403,
-          "Only an owner can change how this business sends email (provider, server, API key and From address).",
-          { fields: changed },
-        );
+      if (changed.length > 0) {
+        if (auth.member.role !== "owner")
+          throw new OpError(
+            403,
+            "Only an owner can change how this business sends email (provider, server, API key and From address).",
+            { fields: changed },
+          );
+        const reauth = FreshAuthInput.safeParse({
+          password: password ?? "",
+          code: code || undefined,
+        });
+        if (!reauth.success) throw new OpError(400, "Enter your password");
+        await requireFreshOwnerAuth(ctx, reauth.data, {
+          what: "change email settings",
+          feature: "Email settings",
+          failedEvent: "settings.emails.password_check_failed",
+          source: "settings-api",
+        });
+        changedEmailFields = changed;
+        if (isEmailConfigured(ctx.db)) {
+          previousEmailTransport = resolveEmailTransportConfig(ctx.db);
+        }
+      }
       // Record which role and user saved the sending setup whenever sending fields change, or when
       // an Owner saves Settings → Email to confirm a pre-existing / non-owner setup (#953).
       if (
         changed.length > 0 ||
-        (auth.member.role === "owner" && emailTransportNeedsOwnerReview(ctx.db))
+        (sendsTransport && auth.member.role === "owner" && emailTransportNeedsOwnerReview(ctx.db))
       ) {
         body = {
           ...body,
@@ -504,6 +624,20 @@ export const updateSection = defineOp({
           transportChangedByUserId: auth.userSourceId,
         };
       }
+    }
+    // The logo is served to anyone (/api/public/logo): only a file the member may open can be it.
+    if (section === "business" && !Array.isArray(body)) {
+      const logoId = typeof body.logoFileSourceId === "string" ? body.logoFileSourceId.trim() : "";
+      const current = (readSettings(ctx.db) as Record<string, any>).business?.logoFileSourceId;
+      if (logoId && logoId !== (typeof current === "string" ? current.trim() : ""))
+        assertFileAllowed(ctx, logoId, "read");
+    }
+    // The AI provider is sent uncategorized expenses and unmatched bank charges, so changing it
+    // takes full Expenses and Banking access.
+    if (section === "ai" && changesAiAccount(readSettings(ctx.db).ai, body)) {
+      requirePermission(ctx, "POST", "/api/expenses/ai/run");
+      requirePermission(ctx, "GET", "/api/banking/transactions");
+      requireAllExpenses(ctx);
     }
     // Email templates (Settings → Email → Email templates): only known types, checked, trimmed.
     if (section === "emails" && !Array.isArray(body) && body.templates !== undefined) {
@@ -541,6 +675,12 @@ export const updateSection = defineOp({
     }
     // The section before the change, for the audit log's before and after (secrets redacted).
     const beforeAll = readSettings(ctx.db) as Record<string, unknown>;
+    if (section === "business" && !Array.isArray(body) && "timezoneIfUnset" in body) {
+      const { timezoneIfUnset, ...fields } = body;
+      if (timezoneIfUnset && isRecord(beforeAll.business) && beforeAll.business.timezone)
+        delete fields.timezone;
+      body = fields;
+    }
     const before = redactSettings(Object.hasOwn(beforeAll, section) ? beforeAll[section] : {});
     // A default flat late fee with more decimals than the base currency keeps is refused (#804).
     if (section === "reminders" && !Array.isArray(body)) {
@@ -565,6 +705,51 @@ export const updateSection = defineOp({
     );
     // A replaced or removed logo: its downscaled document copy goes too (#587).
     if (section === "business") await dropReplacedLogoCopy(ctx, beforeAll.business, data);
+    // The Owner who changed where the business's email goes: recorded in the directory with the
+    // setup it now has, where a restore can't rewrite it (account-mail.ts).
+    // A save that sends the setup unchanged counts too: that is how an Owner confirms a setup the
+    // directory has no record of (one from before the record was kept).
+    if (sendsTransport && auth.member.role === "owner")
+      await ctx.services.identity.noteMailTransportSaver(
+        auth.userSourceId,
+        emailTransportFingerprint(ctx.db),
+      );
+    // Notify the owner(s) via the previous email setup whenever outgoing email transport changes.
+    if (
+      section === "emails" &&
+      previousEmailTransport &&
+      changedEmailFields.length > 0 &&
+      createEmailTransport(previousEmailTransport)
+    ) {
+      const owners = listTeamMembers(ctx.db).filter(
+        (m) => m.role === "owner" && m.status === "Active",
+      );
+      const targets = owners.length ? owners : [auth.member];
+      const recipients: string[] = [];
+      for (const owner of targets) {
+        const loginEmail = await ctx.services.identity.loginEmailOf(owner.userSourceId);
+        const addr =
+          loginEmail && !loginEmail.endsWith("@users.invalid") ? loginEmail : owner.email;
+        const parsed = addr ? parseAddress(addr) : null;
+        if (parsed && !recipients.includes(parsed)) recipients.push(parsed);
+      }
+      if (recipients.length > 0) {
+        const businessName = getBusinessProfile(ctx.db).name || APP_NAME;
+        const prevTransport = previousEmailTransport;
+        const fieldsText = changedEmailFields.join(", ");
+        runAfterResponse(ctx.services, "Email settings changed notice", () =>
+          sendEmail(ctx.db, {
+            entityType: "settings_email_changed",
+            entitySourceId: auth.userSourceId,
+            toEmail: recipients,
+            subject: `Email settings changed for ${businessName}`,
+            body: `Hi ${auth.member.firstName || "there"},\n\nThe outgoing email settings for ${businessName} were just updated (${fieldsText}).\n\nIf you didn't make this change, review Settings → Email and change your password right away.\n\n${APP_NAME}`,
+            attachPdf: false,
+            transportConfig: prevTransport,
+          }),
+        );
+      }
+    }
     // Switched on from an earlier date, or the books unlocked: the fees already known are recorded
     // now, a long history in the alarm.
     if (section === "payment-options" || section === "accounting") {
@@ -606,7 +791,7 @@ export const updateSection = defineOp({
                 ...(isRecord(redactSettings(data))
                   ? (redactSettings(data) as Record<string, unknown>)
                   : {}),
-                transportNeedsOwnerReview: emailTransportNeedsOwnerReview(ctx.db),
+                transportNeedsOwnerReview: await transportNeedsOwnerReview(ctx),
               }
             : redactSettings(data),
     };

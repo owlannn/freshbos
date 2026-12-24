@@ -20,10 +20,17 @@ import {
   deleteTeamMemberRecord,
   effectiveClientAccess,
   findTeamMemberByIdentifier,
+  getTeamMemberByUserId,
+  isNotYetInvited,
+  isValidEmail,
   listTeamMembers,
+  markInvited,
   normalizeRoleName,
   parseRoleName,
+  permissionsExceedEditor,
+  resolveMemberPermissions,
   resolveNextTeamMemberStatus,
+  sanitizeCustomPermissions,
   updateTeamMemberRecord,
 } from "../services/auth-service";
 import type { ResolvedPermissions, TeamMemberRecord } from "../services/auth-service";
@@ -47,7 +54,10 @@ import { pauseRecurringExpensesOf, stopRecurringExpensesOf } from "../recurring/
 import { deleteUserSubscriptions } from "../notifications/push";
 import { getBusinessProfile, readSettings } from "../settings-store";
 import { businessLinkParam } from "../business-context";
+import { isUnscoped } from "../services/record-scope";
 import { requirePermission } from "./domain-shared";
+import { FreshAuthInput, requireFreshOwnerAuth } from "./fresh-auth";
+import { filterVisible, scopeOf } from "./record-scope";
 import { emailLinkBase, INACTIVE_STATUSES } from "./session";
 import {
   applyProfileRatesToProjects,
@@ -107,7 +117,65 @@ function requireCapability(ctx: OpContext, capability: Capability, message: stri
   return auth;
 }
 
+/** Confirms owner password (and 2FA code, when enabled) before assigning or inviting an owner. */
+async function confirmOwnerRoleAction(
+  ctx: OpContext,
+  body: Record<string, unknown>,
+  opts: { what: string; feature: string },
+): Promise<void> {
+  const reauth = FreshAuthInput.safeParse({
+    password: body.password ?? "",
+    code: body.code || undefined,
+  });
+  if (!reauth.success) throw new OpError(400, "Enter your password");
+  await requireFreshOwnerAuth(ctx, reauth.data, {
+    ...opts,
+    failedEvent: "team_members.owner_password_check_failed",
+    source: "team-api",
+  });
+}
+
 /** 400 for a role that isn't one (instead of quietly making the member an employee). */
+/** Member fields the team routes take as text: anything else (an array, an object) is refused. */
+const TEXT_FIELDS = [
+  "email",
+  "firstName",
+  "first_name",
+  "lastName",
+  "last_name",
+  "username",
+  "role",
+  "type",
+  "jobTitle",
+  "job_title",
+  "phone",
+  "address",
+  "timezone",
+  "language",
+  "status",
+] as const;
+
+/**
+ * Text fields are text: a value the checks would read one way and the write (String()) another,
+ * such as `["ada@example.com"]`, never gets through.
+ */
+function assertTextFields(body: Record<string, unknown>): void {
+  for (const field of TEXT_FIELDS) {
+    const value = body[field];
+    if (value !== undefined && value !== null && typeof value !== "string")
+      throw new OpError(400, `${field} must be text`);
+  }
+}
+
+/** The email a team change would write (updateTeamMemberRecord's cleanString), or null for none. */
+function emailWritten(body: Record<string, unknown>): string | null {
+  if (body.email === undefined) return null;
+  return String(body.email ?? "")
+    .trim()
+    .slice(0, 254)
+    .toLowerCase();
+}
+
 function assertValidRole(value: unknown): void {
   if (value === undefined || value === null || value === "") return;
   if (!parseRoleName(value)) {
@@ -226,6 +294,20 @@ const clientAccessLimitOf = (auth: AuthInfo): ClientAccess | null =>
 const WIDER_CLIENT_ACCESS = "You can't give someone access to clients you can't see yourself";
 
 /**
+ * Being on a project shows it to the member, so nobody puts someone on a project they can't open
+ * themselves. Projects the member is already on (`before`) stay. An unknown id is refused alike.
+ */
+function assertProjectsVisible(ctx: OpContext, before: string[], ids: unknown): void {
+  if (!Array.isArray(ids) || isUnscoped(scopeOf(ctx))) return;
+  const added = ids.map(String).filter((id) => !before.includes(id));
+  if (added.length === 0) return;
+  const rows = ctx.db.select().from(projects).where(inJsonArray(projects.sourceId, added)).all();
+  const visible = new Set(filterVisible(ctx, "projects", rows).map((p) => p.sourceId));
+  if (added.some((id) => !visible.has(id)))
+    throw new OpError(403, "You can't put someone on a project you can't see yourself");
+}
+
+/**
  * Whether the inviter already has everything the member will have: role level, permissions and
  * clients. The invite link signs whoever opens it in as the member, so it's shown to the inviter
  * (the copy-link fallback) only then.
@@ -233,14 +315,7 @@ const WIDER_CLIENT_ACCESS = "You can't give someone access to clients you can't 
 function inviterCovers(ctx: OpContext, inviter: TeamMemberRecord, member: TeamMemberRecord) {
   if (inviter.role === "owner") return true;
   if (member.role === "owner" || member.level > inviter.level) return false;
-  if (ALL_MODULE_KEYS.some((k) => member.permissions.modules[k] && !inviter.permissions.modules[k]))
-    return false;
-  if (
-    ALL_CAPABILITY_KEYS.some(
-      (k) => member.permissions.capabilities[k] && !inviter.permissions.capabilities[k],
-    )
-  )
-    return false;
+  if (permissionsExceedEditor(inviter, member.permissions)) return false;
   return clientAccessWithin(effectiveClientAccess(ctx.db, member), inviter.clientAccess);
 }
 
@@ -261,7 +336,7 @@ function asBadRequest<T>(fn: () => T): T {
 /**
  * Creates a one-time invitation link and emails it when email is configured. Used for both new and
  * existing logins so the API answer, email copy and copy-link fallback never reveal whether the
- * address already has a Freshbos login (#954). The link is returned to the inviter when it couldn't
+ * address already has a BosBooks login (#954). The link is returned to the inviter when it couldn't
  * be emailed (or in dev), only if the inviter already has everything the member will.
  */
 async function deliverInvite(
@@ -387,15 +462,34 @@ export const create = defineOp({
       "canInviteTeamMembers",
       "You do not have permission to invite team members",
     );
+    assertTextFields(body);
     assertValidRole(body.role ?? body.type);
     const role = normalizeRoleName(body.role ?? body.type);
     if (role === "owner" && auth.member.role !== "owner")
       throw new OpError(403, "Only an owner can assign the Owner role");
+    if (role === "owner") {
+      await confirmOwnerRoleAction(ctx, body, {
+        what: "assign the Owner role",
+        feature: "Owner role changes",
+      });
+    }
     if (auth.member.role !== "owner" && ROLE_DEFINITIONS[role].level > auth.member.level) {
       throw new OpError(403, "You cannot assign a role higher than your own");
     }
+    if (auth.member.role !== "owner") {
+      const requestedCustom = sanitizeCustomPermissions(body.customPermissions ?? body.permissions);
+      const effectivePerms = resolveMemberPermissions(role, requestedCustom);
+      if (permissionsExceedEditor(auth.member, effectivePerms)) {
+        throw new OpError(
+          403,
+          "You cannot grant access to modules or permissions you do not have yourself",
+        );
+      }
+    }
     const fields: Record<string, unknown> = { ...body };
     delete fields.message;
+    delete fields.password;
+    delete fields.code;
     if (!seesTeamRates(ctx)) delete fields.costRate;
     // Inviting a deleted member's email again brings that member back (Invited), so their past
     // time, expenses and name stay linked to one person instead of a new user.
@@ -406,6 +500,14 @@ export const create = defineOp({
         )
       : undefined;
     const existingLogin = email ? await ctx.services.identity.findUserByEmail(email) : null;
+    // One id per address in every business that invites it, login or not (the login's when it has
+    // one): the id an invite answers with tells the inviter nothing about the address.
+    // Not for an address already on this team: that invite is refused, and the id kept for the
+    // existing member (createInvitedRecord's clean-up would drop it) stays theirs.
+    const onTeam =
+      Boolean(email) && listTeamMembers(ctx.db).some((m) => m.email.toLowerCase() === email);
+    const inviteeId =
+      email && !deleted && !onTeam ? await ctx.services.identity.inviteeUserId(email) : undefined;
     // Someone with a login keeps the name typed here until they accept (then their own, from My
     // Account): the invite doesn't tell the inviter that the address has an account.
     if (deleted) {
@@ -430,6 +532,7 @@ export const create = defineOp({
       )
         throw new OpError(403, WIDER_CLIENT_ACCESS);
     }
+    assertProjectsVisible(ctx, [], body.assignedProjectIds);
     // Re-inviting a deleted member resets Client Access to the new invite's access (explicit value
     // or the team's current Default Client Access, capped at the inviter's scope) rather than
     // carrying forward the deleted record's previous Client Access. The default is read again when
@@ -443,7 +546,7 @@ export const create = defineOp({
             ? intersectClientAccess(defaultClientAccess(readSettings(ctx.db)), clientLimit)
             : defaultClientAccess(readSettings(ctx.db))
       : undefined;
-    const created = deleted
+    const record = deleted
       ? asBadRequest(() =>
           updateTeamMemberRecord(
             ctx.db,
@@ -468,16 +571,22 @@ export const create = defineOp({
             },
           ),
         )
-      : asBadRequest(() =>
-          createTeamMemberRecord(ctx.db, fields, {
-            status: "Invited",
-            allowOwner: auth.member.role === "owner",
-            ceiling: ceilingFor(auth),
-            // Someone who already signs in (to another business) keeps their one login (#290).
-            userSourceId: existingLogin?.userId,
-            clientAccessCap: clientLimit,
-          }),
+      : await createInvitedRecord(ctx, inviteeId, () =>
+          asBadRequest(() =>
+            createTeamMemberRecord(ctx.db, fields, {
+              status: "Invited",
+              allowOwner: auth.member.role === "owner",
+              ceiling: ceilingFor(auth),
+              // Someone who already signs in (to another business) keeps their one login (#290).
+              userSourceId: inviteeId,
+              clientAccessCap: clientLimit,
+            }),
+          ),
         );
+    // A deleted member brought back keeps their id, unless another login has it now.
+    const created = deleted ? await claimOwnInviteeId(ctx, record) : record;
+    // Invited now (a deleted member the FreshBooks import added included): they may accept.
+    markInvited(ctx.db, created.userSourceId);
     syncProjectRates(ctx, deleted ?? null, created, fields);
     const invite =
       existingLogin && !deleted
@@ -500,8 +609,12 @@ export const create = defineOp({
 /** POST /api/team-members/:sourceId/invite: send a fresh invite link to a member who has no password yet. */
 export const invite = defineOp({
   access: "session",
-  input: MemberIdInput.extend({ message: z.string().max(4000).optional() }),
-  run: async (ctx, { sourceId, message }) => {
+  input: MemberIdInput.extend({
+    message: z.string().max(4000).optional(),
+    password: z.string().max(1024).optional(),
+    code: z.string().trim().max(64).optional(),
+  }),
+  run: async (ctx, { sourceId, message, password, code }) => {
     const auth = requireCapability(
       ctx,
       "canInviteTeamMembers",
@@ -514,6 +627,19 @@ export const invite = defineOp({
     if (auth.member.role !== "owner" && member.level > auth.member.level) {
       throw new OpError(403, "You cannot invite a member with a higher role than yours");
     }
+    if (permissionsExceedEditor(auth.member, member.permissions)) {
+      throw new OpError(
+        403,
+        "You cannot invite a member with modules or permissions you do not have yourself",
+      );
+    }
+    if (member.role === "owner") {
+      await confirmOwnerRoleAction(
+        ctx,
+        { password, code },
+        { what: "resend an Owner invitation", feature: "Owner invitations" },
+      );
+    }
     if (member.hasPassword)
       throw new OpError(
         400,
@@ -524,9 +650,12 @@ export const invite = defineOp({
     const clientLimit = clientAccessLimitOf(auth);
     if (clientLimit && !clientAccessWithin(effectiveClientAccess(ctx.db, member), clientLimit))
       throw new OpError(403, WIDER_CLIENT_ACCESS);
+    const invitee = await claimOwnInviteeId(ctx, member);
+    // A member the FreshBooks import added may accept from here on.
+    markInvited(ctx.db, invitee.userSourceId);
     return {
       ok: true as const,
-      ...(await sendInvite(ctx, auth.member, member, inviteMessage({ message }))),
+      ...(await sendInvite(ctx, auth.member, invitee, inviteMessage({ message }))),
     };
   },
 });
@@ -547,7 +676,23 @@ export const sendPasswordReset = defineOp({
     if (auth.member.role !== "owner" && member.level > auth.member.level) {
       throw new OpError(403, "You cannot modify a member with a higher role than yours");
     }
+    // The link signs whoever opens it in as the member, so (as for an invite) only someone who
+    // already has everything the member has may send it.
+    if (!inviterCovers(ctx, auth.member, member))
+      throw new OpError(
+        403,
+        "You cannot send a reset link to a member with more access than yours",
+      );
+    if (isNotYetInvited(ctx.db, member.userSourceId))
+      throw new OpError(400, "This member hasn't been invited yet. Send them an invite instead.");
     if (!canSendAccountEmail(ctx)) throw new EmailNotConfiguredError(ctx.db);
+    // Someone who hasn't accepted yet gets their invitation again, not a reset: the same answer
+    // whether or not their address already has a login elsewhere.
+    if (member.status === "Invited")
+      throw new OpError(
+        400,
+        "This person hasn't accepted their invitation yet. Resend the invitation instead.",
+      );
     // A login shared with other businesses is the person's own (#831): the link goes only through
     // mail no business reads (src/server/services/account-mail.ts), never through mail the sender
     // here might. Otherwise they reset it themselves, from the sign-in page.
@@ -583,6 +728,121 @@ export const sendPasswordReset = defineOp({
  * A person's name and sign-in email: the same in every business, changed only in My Account (#729,
  * #753). Phone and address stay editable here, like the rest of the team record.
  */
+/** Creates the invited member; the id kept for their address goes again if that fails. */
+async function createInvitedRecord(
+  ctx: OpContext,
+  inviteeId: string | undefined,
+  create: () => TeamMemberRecord,
+): Promise<TeamMemberRecord> {
+  try {
+    return create();
+  } catch (err) {
+    if (inviteeId) await ctx.services.identity.dropInviteeId(inviteeId);
+    throw err;
+  }
+}
+
+/** Business columns that name a member by their user id. */
+const MEMBER_ID_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["users", "source_id"],
+  ["memberships", "user_source_id"],
+  ["project_member_rates", "user_source_id"],
+  ["time_entries", "identity_source_id"],
+  ["expenses", "staff_source_id"],
+  ["expense_drafts", "staff_source_id"],
+  ["mileage_trips", "staff_source_id"],
+  ["recurring_expenses", "staff_source_id"],
+  ["document_comments", "user_source_id"],
+  ["push_subscriptions", "user_source_id"],
+  ["webhook_subscriptions", "created_by_user_source_id"],
+];
+
+/**
+ * Moves an invited member to another user id (their invite now goes to another address): every
+ * business row that names them follows, and this business's copy of the old id's sign-in goes.
+ */
+function moveInvitedMember(ctx: OpContext, fromId: string, toId: string): void {
+  const { sqlite } = ctx;
+  const columnsOf = (table: string) =>
+    new Set(
+      (sqlite.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      ),
+    );
+  for (const [table, column] of MEMBER_ID_COLUMNS) {
+    if (!columnsOf(table).has(column)) continue;
+    sqlite.prepare(`UPDATE "${table}" SET "${column}" = ? WHERE "${column}" = ?`).run(toId, fromId);
+  }
+  sqlite
+    .prepare("UPDATE users SET raw_json = json_set(raw_json, '$.id', ?) WHERE source_id = ?")
+    .run(toId, toId);
+  sqlite
+    .prepare(
+      "UPDATE memberships SET raw_json = json_set(raw_json, '$.user_source_id', ?) WHERE user_source_id = ?",
+    )
+    .run(toId, toId);
+  for (const table of ["auth_session", "auth_account", "auth_two_factor"])
+    if (columnsOf(table).has("user_id"))
+      sqlite.prepare(`DELETE FROM "${table}" WHERE user_id = ?`).run(fromId);
+  if (columnsOf("auth_user").has("id"))
+    sqlite.prepare("DELETE FROM auth_user WHERE id = ?").run(fromId);
+}
+
+/**
+ * A pending invite's address was corrected: the member takes the id of the new address (its
+ * login's, or the one kept for it), so the old address's link and invitation end and the answer is
+ * the same whether either address has a login. Returns the member's id from now on.
+ */
+async function readdressInvite(
+  ctx: OpContext,
+  member: TeamMemberRecord,
+  newEmail: string,
+): Promise<string> {
+  const identity = ctx.services.identity;
+  if (
+    listTeamMembers(ctx.db).some(
+      (m) => m.email.toLowerCase() === newEmail && m.userSourceId !== member.userSourceId,
+    )
+  )
+    throw new OpError(400, "Another team member already uses that email");
+  const toId = await identity.inviteeUserId(newEmail, member.roleLabel);
+  if (toId === member.userSourceId) return toId;
+  if (getTeamMemberByUserId(ctx.db, toId)) {
+    await identity.dropInviteeId(toId);
+    throw new OpError(400, "Another team member already uses that email");
+  }
+  // This business no longer invites the old id: its link, its pending invitation and the id kept
+  // for the old address end (a login of the old address keeps its other businesses).
+  await identity.removeMember(member.userSourceId);
+  moveInvitedMember(ctx, member.userSourceId, toId);
+  return toId;
+}
+
+/**
+ * Before an invite goes out: a member who hasn't joined, whose id already has a login that signs in
+ * with another address, takes the id of their own address instead. A FreshBooks import (or a
+ * business's own restore) can list an id that another business's restore since made a login for;
+ * the invite is for the address on this team, never for that login.
+ */
+async function claimOwnInviteeId(
+  ctx: OpContext,
+  member: TeamMemberRecord,
+): Promise<TeamMemberRecord> {
+  if (member.status !== "Invited") return member;
+  const identity = ctx.services.identity;
+  const loginEmail = await identity.loginEmailOf(member.userSourceId);
+  if (!loginEmail || loginEmail.toLowerCase() === member.email.toLowerCase()) return member;
+  const toId = await identity.inviteeUserId(member.email.toLowerCase(), member.roleLabel);
+  if (toId === member.userSourceId) return member;
+  if (getTeamMemberByUserId(ctx.db, toId)) {
+    await identity.dropInviteeId(toId);
+    throw new OpError(409, "Another team member already uses that email");
+  }
+  await identity.removeMember(member.userSourceId);
+  moveInvitedMember(ctx, member.userSourceId, toId);
+  return getTeamMemberByUserId(ctx.db, toId) ?? member;
+}
+
 const PERSONAL_FIELDS = ["firstName", "lastName", "email"] as const;
 
 /**
@@ -598,6 +858,11 @@ async function refusePersonalChanges(
 ): Promise<void> {
   const changed = PERSONAL_FIELDS.filter((field) => {
     if (body[field] === undefined) return false;
+    // Until they accept, an invited person goes by the name typed in the invite (#753), whether or
+    // not their address has a login elsewhere: the business may correct it, and the answer never
+    // tells it whether the address has one.
+    // A pending invite's address may be corrected too: it moves the invite (readdressInvite).
+    if (member.status === "Invited") return false;
     const next = String(body[field] ?? "").trim();
     const current = String(member[field] ?? "").trim();
     return field === "email" ? next.toLowerCase() !== current.toLowerCase() : next !== current;
@@ -623,6 +888,9 @@ export const update = defineOp({
       "canEditTeamRoles",
       "You do not have permission to edit team members",
     );
+    const { password, code, ...cleanBody } = body;
+    body = cleanBody;
+    assertTextFields(body);
     assertValidRole(body.role);
     const member = findMember(ctx, sourceId);
     // An update that sets the deleted state is a delete: same permission, guards and result as DELETE.
@@ -634,11 +902,42 @@ export const update = defineOp({
     }
     const denied = authorizeTeamMemberChange(ctx.db, auth.member, member, body);
     if (denied) throw new OpError(403, denied);
-    // A login's sign-in email is the person's own: they change it in My Account (#729).
-    const newEmail = typeof body.email === "string" ? body.email.trim().toLowerCase() : null;
+    // A pending invite becomes Active only when its person accepts it (that applies the Client
+    // Access it waits for), as an archived or suspended one comes back Invited.
+    if (member.status === "Invited" && next.status === "Active")
+      body = { ...body, status: "Invited" };
+    const newEmail = emailWritten(body);
+    const emailChange = newEmail !== null && newEmail !== member.email.toLowerCase();
+    // Bringing back a deleted member, or sending a member's links to another address, can hand
+    // their account to the editor: only someone who already has everything the member has may.
+    const restoring = member.status === "Deleted" && next.status !== "Deleted";
+    if ((restoring || emailChange) && !inviterCovers(ctx, auth.member, member))
+      throw new OpError(
+        403,
+        restoring
+          ? "You cannot restore a member with more access than yours"
+          : "You cannot change the email of a member with more access than yours",
+      );
     if (
-      newEmail !== null &&
-      newEmail !== member.email.toLowerCase() &&
+      body.role !== undefined &&
+      body.role !== null &&
+      body.role !== "" &&
+      normalizeRoleName(body.role) === "owner" &&
+      member.role !== "owner"
+    ) {
+      await confirmOwnerRoleAction(
+        ctx,
+        { password, code },
+        { what: "promote a member to Owner", feature: "Owner role changes" },
+      );
+    }
+    assertProjectsVisible(ctx, member.assignedProjectIds, body.assignedProjectIds);
+    // A login's sign-in email is the person's own: they change it in My Account (#729).
+    // A pending invite's address may be corrected: it moves to the new address's id (readdressInvite).
+    const readdressed = emailChange && member.status === "Invited";
+    if (
+      emailChange &&
+      !readdressed &&
       (await ctx.services.identity.hasEstablishedLogin(member.userSourceId))
     )
       throw new OpError(
@@ -646,15 +945,22 @@ export const update = defineOp({
         "This person signs in with their own email. They can change it in My Account.",
       );
     await refusePersonalChanges(ctx, auth, member, body);
+    if (readdressed && !isValidEmail(newEmail!))
+      throw new OpError(400, "A valid email address is required");
+    const memberId = readdressed
+      ? await readdressInvite(ctx, member, newEmail!)
+      : member.userSourceId;
     const updated = asBadRequest(() =>
-      updateTeamMemberRecord(ctx.db, member.userSourceId, body, { ceiling: ceilingFor(auth) }),
+      updateTeamMemberRecord(ctx.db, memberId, body, { ceiling: ceilingFor(auth) }),
     );
     syncProjectRates(ctx, member, updated, body);
     await syncMembershipRole(ctx, updated);
     // A corrected email on someone who hasn't signed up yet: the links already sent to the old
     // address stop working (only a login of their own changes its email, which was refused above).
     const inviteCancelled = updated.email.toLowerCase() !== member.email.toLowerCase();
-    if (inviteCancelled) await ctx.services.identity.revokeUserTokens(updated.userSourceId);
+    // (A readdressed invite already ended the old id's link; the new address gets a fresh one.)
+    if (inviteCancelled && !readdressed)
+      await ctx.services.identity.revokeUserTokens(updated.userSourceId);
     // A suspended, archived or deleted member loses every way into this business: its personal
     // access tokens, connected apps and push subscriptions, and their requests here are refused.
     // Their sign-in stays for their other businesses (#814). (Tokens and apps are not restored on
@@ -709,6 +1015,10 @@ export const updatePermissions = defineOp({
       "canEditTeamRoles",
       "You do not have permission to modify member access",
     );
+    const { password, code, ...cleanBody } = body;
+    body = cleanBody;
+    if (body.role !== undefined && body.role !== null && typeof body.role !== "string")
+      throw new OpError(400, "role must be text");
     assertValidRole(body.role);
     const member = findMember(ctx, sourceId);
     const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -724,6 +1034,19 @@ export const updatePermissions = defineOp({
     };
     const denied = authorizeTeamMemberChange(ctx.db, auth.member, member, change);
     if (denied) throw new OpError(403, denied);
+    if (
+      body.role !== undefined &&
+      body.role !== null &&
+      body.role !== "" &&
+      normalizeRoleName(body.role) === "owner" &&
+      member.role !== "owner"
+    ) {
+      await confirmOwnerRoleAction(
+        ctx,
+        { password, code },
+        { what: "promote a member to Owner", feature: "Owner role changes" },
+      );
+    }
     const updated = asBadRequest(() =>
       updateTeamMemberRecord(ctx.db, member.userSourceId, change, { ceiling: ceilingFor(auth) }),
     );
@@ -794,7 +1117,7 @@ async function deleteMember(ctx: OpContext, sourceId: string): Promise<TeamMembe
   const denied = authorizeTeamMemberChange(ctx.db, auth.member, member, {}, "delete");
   if (denied) throw new OpError(403, denied);
   const deleted = asBadRequest(() => deleteTeamMemberRecord(ctx.db, member.userSourceId));
-  await ctx.services.identity.removeMember(deleted.userSourceId);
+  await ctx.services.identity.removeMember(deleted.userSourceId, { deleted: true });
   deleteUserSubscriptions(ctx.db, deleted.userSourceId);
   stopMemberRecurringExpenses(ctx, deleted);
   ctx.services.recordEvent("team_members.delete", "team-api", {

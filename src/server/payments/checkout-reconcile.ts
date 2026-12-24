@@ -20,7 +20,7 @@ import { eq, sql } from "drizzle-orm";
 import type { DatabaseClient, SqliteDatabase } from "../../db/client";
 import { invoices } from "../../db/schema";
 import { isRecord, stringOrNull } from "../app-helpers";
-import { recordCheckoutSession } from "../ops/stripe";
+import { markCheckoutClearing, recordCheckoutSession } from "../ops/stripe";
 import type { CheckoutRecorder } from "../ops/stripe";
 import { getStripeCheckoutSession } from "../stripe";
 import type { StripeCheckoutSessionState, StripeConfig } from "../stripe";
@@ -82,7 +82,10 @@ export async function settlePriorCheckout(
     session.paymentStatus !== "paid" &&
     (session.paymentIntentStatus === "requires_payment_method" ||
       session.paymentIntentStatus === "canceled");
-  if (session.status === "complete" && !failed) return { state: "clearing", session };
+  if (session.status === "complete") {
+    markCheckoutClearing(ctx.db, session.session, !failed);
+    if (!failed) return { state: "clearing", session };
+  }
   if (session.status === "open") return { state: "open", session };
   return { state: "none", session };
 }
@@ -187,7 +190,7 @@ export async function runCheckoutReconcileStep(
     }
     return checkoutReconcilePendingAt(db, now);
   } catch (err) {
-    console.error("[Freshbos] Reconciling Stripe Checkouts failed", err);
+    console.error("[BosBooks] Reconciling Stripe Checkouts failed", err);
     return null;
   }
 }
@@ -221,6 +224,6 @@ export async function healStripeCheckoutOnView(
     updateRemembered(ctx.db, invoiceSourceId, sessionId, { viewed_check_at: now });
     await settlePriorCheckout(ctx, stripe, sessionId);
   } catch (err) {
-    console.error("[Freshbos] Checking a Stripe Checkout on an invoice view failed", err);
+    console.error("[BosBooks] Checking a Stripe Checkout on an invoice view failed", err);
   }
 }

@@ -150,6 +150,8 @@ describe("estimate Valid Until on the client's page (#523)", () => {
     expect(
       (
         await t!.request("POST", `/api/public/estimates/${token}/accept`, {
+          contentHash: (await t!.request("GET", `/api/public/estimates/${token}`)).json.data
+            .contentHash,
           signerName: "Jane Doe",
         })
       ).status,

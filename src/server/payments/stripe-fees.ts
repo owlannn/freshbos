@@ -7,7 +7,7 @@
  * Checkout reconcile or Charge Card), with its fee empty; then:
  *
  * - The Durable Object alarm reads the PaymentIntent with `latest_charge.balance_transaction`
- *   expanded and fills the fee and net. This is also the backfill: every Stripe payment Freshbos
+ *   expanded and fills the fee and net. This is also the backfill: every Stripe payment BosBooks
  *   recorded in the last 90 days without a fee is looked at, a few per alarm run.
  * - `charge.updated` (sent when Stripe attaches the balance transaction to a charge) fills it too.
  *
@@ -68,7 +68,7 @@ const NEXT_AT = sql<
   number | null
 >`json_extract(${onlinePaymentOrders.rawJson}, '$.stripe_fee.next_at')`;
 
-/** Orders Freshbos recorded for a Stripe PaymentIntent (not imported ones) that have no fee yet. */
+/** Orders BosBooks recorded for a Stripe PaymentIntent (not imported ones) that have no fee yet. */
 function missingFee(cutoffDate: string) {
   return and(
     eq(onlinePaymentOrders.gateway, "Stripe"),
@@ -399,7 +399,7 @@ export async function runStripeFeeStep(
       ? null
       : Math.max(next, intents.length >= BATCH ? now + BATCH_GAP_MS : now);
   } catch (err) {
-    console.error("[Freshbos] Filling Stripe fees failed", err);
+    console.error("[BosBooks] Filling Stripe fees failed", err);
     return null;
   }
 }

@@ -7,7 +7,7 @@
  */
 import { eq } from "drizzle-orm";
 import { JSON_LIST_SQL, inJsonArray, jsonListParam } from "../../db/sql-lists";
-import { projects, users } from "../../db/schema";
+import { estimates, invoices, projects, users } from "../../db/schema";
 import {
   canSeeProject,
   canSeeRow,
@@ -26,8 +26,11 @@ import type { ClientParentTable, RecordScope } from "../services/record-scope";
 import {
   isAccountEmailType,
   redactDocumentLinks,
+  notificationEmailAccess,
   sentEmailModuleAllows,
 } from "../../shared/account-emails";
+import { unwrapBody } from "../repositories/resources";
+import { lineTimeEntryIds } from "../../shared/line-time-entries";
 import { listTeamMembers } from "../services/auth-service";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { sessionOf } from "./domain-shared";
@@ -80,9 +83,12 @@ export function relatedClientIds(ctx: OpContext, scope: RecordScope): Set<string
   const rows = ctx.sqlite
     .prepare(
       `SELECT client_source_id AS id FROM projects WHERE source_id IN ${JSON_LIST_SQL}
-       UNION SELECT client_source_id FROM time_entries WHERE identity_source_id IN ${JSON_LIST_SQL}
+       UNION SELECT client_source_id FROM time_entries
+         WHERE identity_source_id IN ${JSON_LIST_SQL}
+           AND NOT (COALESCE(active_timer, 0) = 1 AND COALESCE(is_logged, 0) = 0)
        UNION SELECT p.client_source_id FROM time_entries t JOIN projects p ON p.source_id = t.project_source_id
          WHERE t.identity_source_id IN ${JSON_LIST_SQL}
+           AND NOT (COALESCE(t.active_timer, 0) = 1 AND COALESCE(t.is_logged, 0) = 0)
        UNION SELECT client_source_id FROM expenses WHERE staff_source_id IN ${JSON_LIST_SQL}`,
     )
     .all(
@@ -97,9 +103,10 @@ export function relatedClientIds(ctx: OpContext, scope: RecordScope): Set<string
 function clientRelatedLookup(ctx: OpContext, scope: RecordScope) {
   let ids: Set<string> | null = null;
   return (clientSourceId: string) => {
-    if (scope.clients === "all") return true;
+    const id = clientSourceId.trim();
+    if (!id || scope.clients === "all") return true;
     ids ??= relatedClientIds(ctx, scope);
-    return ids.has(clientSourceId) || pickedClient(scope, clientSourceId);
+    return ids.has(id) || pickedClient(scope, id);
   };
 }
 
@@ -118,9 +125,19 @@ function parentClientLookup(ctx: OpContext) {
     if (!PARENT_TABLES[table]) return null;
     const key = `${table}:${sourceId}`;
     if (!cache.has(key)) {
-      const row = ctx.sqlite
-        .prepare(`SELECT client_source_id AS id FROM ${table} WHERE source_id = ?`)
-        .get(sourceId) as { id: string | null } | undefined;
+      const row =
+        table === "expenses"
+          ? (ctx.sqlite
+              .prepare(
+                `SELECT COALESCE(NULLIF(e.client_source_id, ''), p.client_source_id) AS id
+                 FROM expenses e
+                 LEFT JOIN projects p ON p.source_id = e.project_source_id
+                 WHERE e.source_id = ?`,
+              )
+              .get(sourceId) as { id: string | null } | undefined)
+          : (ctx.sqlite
+              .prepare(`SELECT client_source_id AS id FROM ${table} WHERE source_id = ?`)
+              .get(sourceId) as { id: string | null } | undefined);
       cache.set(key, row?.id ?? null);
     }
     return cache.get(key) ?? null;
@@ -149,7 +166,8 @@ function clientAccessLookup(ctx: OpContext, scope: RecordScope) {
  */
 export function canSeeClient(ctx: OpContext, clientSourceId: string | null | undefined): boolean {
   if (!ctx.session) return true;
-  return clientAllowed(scopeOf(ctx), clientSourceId ? String(clientSourceId) : null);
+  const id = clientSourceId == null ? null : String(clientSourceId).trim() || null;
+  return clientAllowed(scopeOf(ctx), id);
 }
 
 /**
@@ -188,18 +206,81 @@ export function canSeeSentEmail(ctx: OpContext, row: unknown): boolean {
       ctx.session.member.permissions,
     ).allowed;
   }
+  // Notification emails go by the event they are about, as the bell does: an off-site backup
+  // failure is the owner's, a security notice the owners' and admins', a client's comment needs
+  // the module of the document it was left on.
+  if (type?.toLowerCase() === "notification") return canSeeNotificationEmail(ctx, row);
   // Every other email needs the module of the document it belongs to (sentEmailModuleAllows):
   // invoice emails need Invoices, whichever page lists them (Clients → Sent Emails included).
   return sentEmailModuleAllows(type, ctx.session.member.permissions.modules);
 }
 
+function canSeeNotificationEmail(ctx: OpContext, row: Record<string, unknown>): boolean {
+  const { role, modules } = ctx.session!.member.permissions;
+  const raw = isRecord(row.rawJson) ? row.rawJson : isRecord(row.raw_json) ? row.raw_json : {};
+  const access = notificationEmailAccess(typeof raw.type === "string" ? raw.type : null);
+  if (!access) return false;
+  if ("only" in access) return access.only === "admin" && role === "admin";
+  const allows = (module: string) =>
+    (modules as Record<string, boolean | undefined>)[module] === true;
+  if ("module" in access)
+    return allows(access.module) || (access.orModule ? allows(access.orModule) : false);
+  // A client's comment: on a project, an estimate or an invoice.
+  const docId = String(row.entitySourceId ?? row.entity_source_id ?? "");
+  if (!docId) return false;
+  const on = (table: typeof projects | typeof estimates | typeof invoices) =>
+    Boolean(
+      ctx.db
+        .select({ sourceId: table.sourceId })
+        .from(table)
+        .where(eq(table.sourceId, docId))
+        .get(),
+    );
+  if (on(projects)) return allows("projects");
+  if (on(estimates)) return allows("estimates");
+  if (on(invoices)) return allows("invoices");
+  return false;
+}
+
 /**
- * A sent email as this member may read it: links in its body that open a document they can't see
- * without signing in are removed (redactDocumentLinks). Owners see it as stored.
+ * Whether the caller may be handed a client's link to this document (its public page, where anyone
+ * holding the link acts as the client: accepts, comments, pays). Not a read-only token or app,
+ * which may not change anything, nor a member whose Invoices access is read-only (an Accountant):
+ * only those who may send the document hold the link that goes with it.
  */
+export function mayHoldClientLink(ctx: OpContext, kind: "invoice" | "estimate"): boolean {
+  const session = ctx.session;
+  if (!session || session.readOnly === true) return false;
+  if (session.member.role === "owner") return true;
+  const { modules, capabilities } = session.member.permissions;
+  return kind === "invoice"
+    ? modules.invoices === true && capabilities.canCreateInvoices === true
+    : modules.estimates === true;
+}
+
+/**
+ * A sent email as this member may read it: links in its body that open a document without signing
+ * in are removed (redactDocumentLinks) unless they may hold that link (mayHoldClientLink). Owners
+ * see it as stored, except through a read-only token or app.
+ */
+/**
+ * Whether this caller reads sent emails with links removed (visibleSentEmail). A search by such a
+ * caller matches the email as they read it, so it can't find a link's token by its first letters.
+ */
+export function redactsSentEmails(ctx: OpContext): boolean {
+  return (
+    Boolean(ctx.session) && (ctx.session!.member.role !== "owner" || ctx.session!.readOnly === true)
+  );
+}
+
 export function visibleSentEmail<T>(ctx: OpContext, row: T): T {
-  if (!ctx.session || ctx.session.member.role === "owner" || !isRecord(row)) return row;
-  const modules = ctx.session.member.permissions.modules;
+  if (!ctx.session || !isRecord(row)) return row;
+  if (ctx.session.member.role === "owner" && ctx.session.readOnly !== true) return row;
+  const modules = {
+    ...ctx.session.member.permissions.modules,
+    invoices: mayHoldClientLink(ctx, "invoice"),
+    estimates: mayHoldClientLink(ctx, "estimate"),
+  };
   const out: Record<string, unknown> = { ...row };
   for (const k of ["body", "bodyHtml", "body_html", "message", "previewUrl", "preview_url"])
     if (typeof out[k] === "string") out[k] = redactDocumentLinks(out[k] as string, modules);
@@ -212,10 +293,41 @@ export function visibleSentEmail<T>(ctx: OpContext, row: T): T {
   return out as T;
 }
 
+/**
+ * History notes (auditLogs: the team's internal comments on an invoice or an estimate, and history
+ * imported from FreshBooks) need the module of the document they are on: the route opens with
+ * Invoices or Estimates, so each row is checked. A row that names no document needs both.
+ */
+export function canSeeAuditLog(ctx: OpContext, row: unknown): boolean {
+  if (!ctx.session || ctx.session.member.role === "owner") return true;
+  if (!isRecord(row)) return false;
+  const { modules } = ctx.session.member.permissions;
+  const raw = isRecord(row.rawJson) ? row.rawJson : {};
+  const pick = (...keys: string[]) => {
+    for (const k of keys) {
+      const v = row[k] ?? raw[k];
+      if (v !== undefined && v !== null && String(v) !== "") return String(v);
+    }
+    return "";
+  };
+  const type = pick("entityType", "entity_type").toLowerCase();
+  const onInvoice =
+    type === "invoice" ||
+    (!type && Boolean(pick("invoiceSourceId", "invoice_source_id", "invoiceid")));
+  const onEstimate =
+    type === "estimate" ||
+    (!type && Boolean(pick("estimateSourceId", "estimate_source_id", "estimateid")));
+  if (onInvoice && !onEstimate) return modules.invoices === true;
+  if (onEstimate && !onInvoice) return modules.estimates === true;
+  return modules.invoices === true && modules.estimates === true;
+}
+
 /** Drops the rows of `resource` the member may not see. */
 export function filterVisible<T>(ctx: OpContext, resource: string, rows: T): T {
   if (resource === "sentEmails" && Array.isArray(rows))
     rows = rows.filter((row) => canSeeSentEmail(ctx, row)) as T;
+  if (resource === "auditLogs" && Array.isArray(rows))
+    rows = rows.filter((row) => canSeeAuditLog(ctx, row)) as T;
   if (!SCOPED_RESOURCES.has(resource) || !Array.isArray(rows)) return rows;
   const scope = scopeOf(ctx);
   if (isUnscoped(scope)) return rows;
@@ -262,6 +374,7 @@ export function assertMayDelete(ctx: OpContext, resource: string, row: unknown):
 /** 404 when the record exists but is outside the member's scope. */
 export function assertVisible(ctx: OpContext, resource: string, row: unknown): void {
   if (resource === "sentEmails" && !canSeeSentEmail(ctx, row)) throw new OpError(404, "Not found");
+  if (resource === "auditLogs" && !canSeeAuditLog(ctx, row)) throw new OpError(404, "Not found");
   if (!SCOPED_RESOURCES.has(resource) || !row || typeof row !== "object") return;
   const scope = scopeOf(ctx);
   if (isUnscoped(scope)) return;
@@ -284,11 +397,57 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function bodyValue(body: Record<string, unknown>, ...keys: string[]): string | null | undefined {
+  let sawNull = false;
   for (const k of keys) {
-    // Trimmed, as the writes read ids: an id with spaces around it is checked as the record it names.
-    if (body[k] !== undefined) return body[k] === null ? null : String(body[k]).trim() || null;
+    // Skip undefined, null and blank strings so an empty alias never masks a populated one (matching ?? writes).
+    if (body[k] === undefined) continue;
+    if (body[k] === null) {
+      sawNull = true;
+      continue;
+    }
+    const trimmed = String(body[k]).trim();
+    if (trimmed) return trimmed;
+    sawNull = true;
   }
-  return undefined;
+  return sawNull ? null : undefined;
+}
+
+/** Every distinct non-empty trimmed value present under any of `keys`. */
+function bodyValues(body: Record<string, unknown>, ...keys: string[]): string[] {
+  const out: string[] = [];
+  for (const k of keys) {
+    const value = body[k];
+    if (value === undefined || value === null) continue;
+    const trimmed = String(value).trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Members who see only their assigned projects put expenses and mileage trips only on those, as
+ * they log time only on those: a project they aren't on (even one with no client, or a client they
+ * work with) is a 404, as a project they can't see. An expense already on such a project may keep
+ * it (`current`).
+ */
+export function assertExpenseProjectAssigned(
+  ctx: OpContext,
+  body: Record<string, unknown>,
+  current?: string | null,
+): void {
+  if (!ctx.session) return;
+  const scope = scopeOf(ctx);
+  if (scope.projects !== "assigned") return;
+  for (const projectId of bodyValues(
+    body,
+    "projectSourceId",
+    "project_source_id",
+    "project_id",
+    "projectid",
+  )) {
+    if (projectId !== (current ?? undefined) && !canSeeProject(scope, projectId))
+      throw new OpError(404, "Project not found");
+  }
 }
 
 /**
@@ -334,8 +493,15 @@ export function scopeWriteBody(
     );
   }
   if (resource === "projectServices" && scope.projects === "assigned") {
-    const projectId = bodyValue(out, "projectSourceId", "project_source_id", "project_id");
-    if (projectId && !canSeeProject(scope, projectId)) throw new OpError(404, "Project not found");
+    for (const projectId of bodyValues(
+      out,
+      "projectSourceId",
+      "project_source_id",
+      "project_id",
+      "projectid",
+    )) {
+      if (!canSeeProject(scope, projectId)) throw new OpError(404, "Project not found");
+    }
   }
   // Members who see only their assigned projects (employees, contractors) view them and track time
   // on them; the project's rate, billing method, client, services and archiving are for owners,
@@ -383,19 +549,40 @@ export function scopeWriteBody(
         out.identitySourceId = scope.userSourceId;
       }
     }
-    const projectId = bodyValue(out, "projectSourceId", "project_id");
     const current = isRecord(existing)
       ? bodyValue(existing, "projectSourceId", "project_source_id")
       : undefined;
-    if (projectId && projectId !== current && !canSeeProject(scope, projectId)) {
-      throw new OpError(403, "You can only log time on projects you're assigned to");
+    for (const projectId of bodyValues(
+      out,
+      "projectSourceId",
+      "project_source_id",
+      "project_id",
+      "projectid",
+    )) {
+      if (projectId !== current && !canSeeProject(scope, projectId)) {
+        throw new OpError(403, "You can only log time on projects you're assigned to");
+      }
     }
   }
 
+  if (resource === "expenses")
+    assertExpenseProjectAssigned(
+      ctx,
+      out,
+      isRecord(existing) ? bodyValue(existing, "projectSourceId", "project_source_id") : undefined,
+    );
+
   if (resource === "expenseTaxes" || resource === "expenseAttachments") {
-    const expenseId = bodyValue(out, "expenseSourceId", "expense_source_id");
-    if (expenseId && !expenseOwnedLookup(ctx, scope)(expenseId))
-      throw new OpError(404, "Expense not found");
+    const owned = expenseOwnedLookup(ctx, scope);
+    for (const expenseId of bodyValues(
+      out,
+      "expenseSourceId",
+      "expense_source_id",
+      "expenseid",
+      "expense_id",
+    )) {
+      if (!owned(expenseId)) throw new OpError(404, "Expense not found");
+    }
   }
 
   if (resource === "creditNotes" && scope.projects === "assigned" && Array.isArray(out.lines)) {
@@ -409,8 +596,17 @@ export function scopeWriteBody(
     }
   }
 
+  if (resource === "invoices" || resource === "invoiceLines") {
+    assertLineRefsVisible(
+      ctx,
+      resource === "invoiceLines"
+        ? [out]
+        : parseLines(out.lines ?? out.linesJson ?? out.lines_json),
+    );
+  }
+
   if (CLIENT_LINKED_RESOURCES.has(resource))
-    assertClientRefsVisible(ctx, out, { scope, skipClient: resource === "clients" });
+    assertClientRefsVisible(ctx, out, { scope, resource, skipClient: resource === "clients" });
 
   return out;
 }
@@ -431,10 +627,12 @@ export function assertTimeEntryMember(
   existing?: unknown,
 ): void {
   const fields = isRecord(body.time_entry) ? body.time_entry : body;
-  const asked = bodyValue(fields, "identitySourceId", "identity_id");
-  if (!asked || scope.ownerIds.has(asked)) return;
-  if (isRecord(existing) && bodyValue(existing, "identitySourceId", "identity_source_id") === asked)
-    return;
+  const askedIds = bodyValues(fields, "identitySourceId", "identity_source_id", "identity_id");
+  const existingId = isRecord(existing)
+    ? bodyValue(existing, "identitySourceId", "identity_source_id")
+    : undefined;
+  const unchecked = askedIds.filter((id) => !scope.ownerIds.has(id) && id !== existingId);
+  if (unchecked.length === 0) return;
   if (scope.timeEntries === "own") throw new OpError(403, "You can only log your own time");
   const active = listTeamMembers(ctx.db).filter((m) => m.active);
   const identityUuid = new Map<string, string>();
@@ -447,15 +645,18 @@ export function assertTimeEntryMember(
       .all())
       if (u.identityUuid) identityUuid.set(u.sourceId, u.identityUuid);
   }
-  const member = active.find(
-    (m) =>
-      m.userSourceId === asked ||
-      m.sourceId === asked ||
-      identityUuid.get(m.userSourceId) === asked,
-  );
-  if (!member) throw new OpError(400, "Time can only be logged for an active member of your team");
-  if (member.role === "contractor")
-    throw new OpError(403, "Contractors log their own time, so time can't be logged for them");
+  for (const asked of unchecked) {
+    const member = active.find(
+      (m) =>
+        m.userSourceId === asked ||
+        m.sourceId === asked ||
+        identityUuid.get(m.userSourceId) === asked,
+    );
+    if (!member)
+      throw new OpError(400, "Time can only be logged for an active member of your team");
+    if (member.role === "contractor")
+      throw new OpError(403, "Contractors log their own time, so time can't be logged for them");
+  }
 }
 
 /**
@@ -468,10 +669,11 @@ export function assertTimeEntryMember(
  */
 export function assertClientRefsVisible(
   ctx: OpContext,
-  body: Record<string, unknown>,
-  opts: { scope?: RecordScope; skipClient?: boolean } = {},
+  sentBody: Record<string, unknown>,
+  opts: { scope?: RecordScope; resource?: string; skipClient?: boolean } = {},
 ): void {
   if (!ctx.session) return;
+  const body = unwrapBody(sentBody, opts.resource);
   const scope = opts.scope ?? scopeOf(ctx);
   const related = scope.clients === "related" ? clientRelatedLookup(ctx, scope) : null;
   if (!scope.clientAccess && !related) return;
@@ -492,18 +694,79 @@ export function assertClientRefsVisible(
         throw new OpError(404, `${PARENT_LABELS[table]} not found`);
     }
   }
-  if (Array.isArray(body.lines)) {
-    for (const pid of lineProjectIds(body.lines)) {
-      if (!sees(parentClient("projects", pid))) throw new OpError(404, "Project not found");
+  for (const key of ["projectSourceIds", "project_source_ids"]) {
+    const raw = body[key];
+    if (!Array.isArray(raw)) continue;
+    for (const item of raw) {
+      const pid = item === null || item === undefined ? "" : String(item).trim();
+      if (pid && !sees(parentClient("projects", pid))) throw new OpError(404, "Project not found");
+    }
+  }
+  // A recurring template's lines may come as `linesJson`, a list or its JSON text.
+  const lineSources = [
+    ...parseLines(body.lines ?? body.linesJson ?? body.lines_json),
+    ...parseLines(body.extraLines),
+  ];
+  for (const pid of lineProjectIds(lineSources)) {
+    if (!sees(parentClient("projects", pid))) throw new OpError(404, "Project not found");
+  }
+  for (const expId of lineExpenseIds(lineSources)) {
+    const row = ctx.sqlite.prepare("SELECT * FROM expenses WHERE source_id = ?").get(expId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) throw new OpError(404, "Expense not found");
+    try {
+      assertVisible(ctx, "expenses", row);
+    } catch {
+      throw new OpError(404, "Expense not found");
     }
   }
 }
 
-function lineProjectIds(lines: unknown): string[] {
+/** Checks time entry and expense references inside invoice lines against the caller's scope. */
+function assertLineRefsVisible(ctx: OpContext, lines: Record<string, unknown>[]): void {
+  if (!ctx.session || lines.length === 0) return;
+  for (const teId of lineTimeEntryRefs(lines)) {
+    const row = ctx.sqlite.prepare("SELECT * FROM time_entries WHERE source_id = ?").get(teId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) throw new OpError(404, "Time entry not found");
+    try {
+      assertVisible(ctx, "timeEntries", row);
+    } catch {
+      throw new OpError(404, "Time entry not found");
+    }
+  }
+  for (const expId of lineExpenseIds(lines)) {
+    const row = ctx.sqlite.prepare("SELECT * FROM expenses WHERE source_id = ?").get(expId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) throw new OpError(404, "Expense not found");
+    try {
+      assertVisible(ctx, "expenses", row);
+    } catch {
+      throw new OpError(404, "Expense not found");
+    }
+  }
+}
+
+function parseLines(sent: unknown): Record<string, unknown>[] {
+  let lines = sent;
+  if (typeof sent === "string") {
+    try {
+      lines = JSON.parse(sent);
+    } catch {
+      return []; // The write refuses a list it can't read.
+    }
+  }
   if (!Array.isArray(lines)) return [];
+  return lines.filter(isRecord);
+}
+
+function lineProjectIds(sent: unknown): string[] {
+  const lines = parseLines(sent);
   const out: string[] = [];
   for (const line of lines) {
-    if (!isRecord(line)) continue;
     for (const key of LINE_PROJECT_KEYS) {
       const id = bodyValue(line, key);
       if (id) out.push(id);
@@ -518,7 +781,48 @@ function lineProjectIds(lines: unknown): string[] {
   return out;
 }
 
+function lineExpenseIds(lines: Record<string, unknown>[]): string[] {
+  const out: string[] = [];
+  const collect = (obj: Record<string, unknown>) => {
+    for (const key of LINE_EXPENSE_KEYS) {
+      const id = bodyValue(obj, key);
+      if (!id) continue;
+      // FreshBooks payloads send expenseid: 0 when a line is not linked to an expense.
+      if (key === "expenseid" && Number(id) <= 0) continue;
+      if (!out.includes(id)) out.push(id);
+    }
+  };
+  for (const line of lines) {
+    collect(line);
+    if (isRecord(line.rawJson)) collect(line.rawJson);
+  }
+  return out;
+}
+
+function lineTimeEntryRefs(lines: Record<string, unknown>[]): string[] {
+  const out: string[] = [];
+  const collect = (obj: Record<string, unknown>) => {
+    for (const key of LINE_TIME_ENTRY_KEYS) {
+      for (const id of lineTimeEntryIds(obj[key])) {
+        if (!out.includes(id)) out.push(id);
+      }
+    }
+  };
+  for (const line of lines) {
+    collect(line);
+    if (isRecord(line.rawJson)) collect(line.rawJson);
+  }
+  return out;
+}
+
 const LINE_PROJECT_KEYS = ["projectSourceId", "project_source_id", "projectid", "project_id"];
+const LINE_EXPENSE_KEYS = ["expenseSourceId", "expense_source_id", "expenseid", "expense_id"];
+const LINE_TIME_ENTRY_KEYS = [
+  "modernTimeEntries",
+  "modern_time_entries",
+  "modernTimeEntriesJson",
+  "modern_time_entries_json",
+];
 
 const PARENT_LABELS: Record<ClientParentTable, string> = {
   invoices: "Invoice",
@@ -528,18 +832,40 @@ const PARENT_LABELS: Record<ClientParentTable, string> = {
   expenses: "Expense",
 };
 
-const CLIENT_KEYS = ["clientSourceId", "client_source_id", "customerid", "clientid", "client_id"];
+const CLIENT_KEYS = [
+  "clientSourceId",
+  "client_source_id",
+  "customerid",
+  "clientid",
+  "client_id",
+  // A client contact's client, as the FreshBooks API names it.
+  "userid",
+];
 
 /** The body keys a project create or update takes its client from. */
 export const PROJECT_CLIENT_KEYS = ["clientSourceId", "client_id", "clientid"] as const;
 
 /** Body keys that point at a record carrying a client, and that record's table. */
 const PARENT_KEYS: Array<[ClientParentTable, string[]]> = [
-  ["invoices", ["invoiceSourceId", "invoice_source_id", "invoiceid", "invoice_id"]],
+  [
+    "invoices",
+    // The last one: the invoice a credit note is made from.
+    ["invoiceSourceId", "invoice_source_id", "invoiceid", "invoice_id", "fromInvoiceSourceId"],
+  ],
   ["estimates", ["estimateSourceId", "estimate_source_id", "estimateid", "estimate_id"]],
-  ["credit_notes", ["creditNoteSourceId", "credit_note_source_id", "creditid"]],
+  ["credit_notes", ["creditNoteSourceId", "credit_note_source_id", "creditid", "credit_id"]],
   ["projects", ["projectSourceId", "project_source_id", "projectid", "project_id"]],
-  ["expenses", ["expenseSourceId", "expense_source_id", "expenseid", "expense_id"]],
+  [
+    "expenses",
+    [
+      "expenseSourceId",
+      "expense_source_id",
+      "expenseid",
+      "expense_id",
+      "matchedExpenseSourceId",
+      "matched_expense_source_id",
+    ],
+  ],
 ];
 
 /** For ops that work across every expense (AI categorization): only members who see all expenses. */
@@ -592,15 +918,20 @@ export function clientAccessSql(
   };
 }
 
-/** Expenses the member may see (alias.staff_source_id and alias.client_source_id), or null for all. */
+/**
+ * Expenses (or mileage trips) the member may see, or null for all: their own (alias.staff_source_id)
+ * for members limited to their own, and Client Access on the row's client, or its project's client
+ * when it has none, as a single expense is checked (services/record-scope.ts).
+ */
 export function scopedExpensesSql(
   ctx: OpContext,
   alias: string,
 ): { clause: string; params: string[] } | null {
-  const parts = [
-    ownExpensesSql(ctx, alias),
-    clientAccessSql(ctx, `${alias}.client_source_id`),
-  ].filter((p): p is { clause: string; params: string[] } => p !== null);
+  const clientOf = `COALESCE(NULLIF(${alias}.client_source_id, ''),
+    (SELECT sp.client_source_id FROM projects sp WHERE sp.source_id = ${alias}.project_source_id))`;
+  const parts = [ownExpensesSql(ctx, alias), clientAccessSql(ctx, `(${clientOf})`)].filter(
+    (p): p is { clause: string; params: string[] } => p !== null,
+  );
   if (!parts.length) return null;
   return {
     clause: parts.map((p) => p.clause).join(" AND "),

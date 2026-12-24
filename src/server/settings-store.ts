@@ -60,6 +60,9 @@ export const SETTINGS_SECTIONS = [
   "team",
   // Mileage rates (Expenses → Mileage → Rates): { defaultRateId, rates: [{ id, periods }] }.
   "mileage",
+  // After a FreshBooks import: clients whose retainer isn't needed here ({ dismissedClientIds }),
+  // written by src/server/ops/retainer-setup.ts.
+  "retainerSetup",
 ] as const;
 
 const SECTION_SET = new Set<string>(SETTINGS_SECTIONS);
@@ -168,7 +171,7 @@ const DEFAULT_SETTINGS: Record<string, Section> = {
     clientPaymentReceipt: true,
     /** Email the client when an automatic payment fails, and when it will be tried again. */
     clientPaymentFailed: true,
-    /** Email the client when an online payment is refunded (from Freshbos or in Stripe). */
+    /** Email the client when an online payment is refunded (from BosBooks or in Stripe). */
     clientRefund: true,
     latePayment: true,
     weeklySummary: false,
@@ -354,8 +357,8 @@ function mergeSection(current: unknown, update: unknown): unknown {
     if (/Set$/.test(k) && isSecretKey(k.slice(0, -3))) continue; // derived flag, never stored
     if (isSecretKey(k)) {
       if (v === null) delete base[k];
-      else if (typeof v === "string" && v.length > 0) base[k] = v;
-      // "" or undefined: unchanged
+      else if (typeof v === "string" && v.trim().length > 0) base[k] = v;
+      // Blank or undefined: unchanged
       continue;
     }
     base[k] = isRecord(v) && isRecord(base[k]) ? mergeSection(base[k], v) : v;
@@ -394,6 +397,20 @@ export function writeSettingsSection(db: DatabaseClient, section: string, body: 
     const before = isRecord(current.emails) ? current.emails.provider : undefined;
     const newKey = typeof body.apiKey === "string" && body.apiKey.length > 0;
     if (providerOf(body.provider) !== providerOf(before) && !newKey) delete nextSection.apiKey;
+  }
+  // The SMTP password belongs to the server and user it was entered for: changing the host, port or
+  // user without a new password drops it, so it's never sent to a different server.
+  if (section === "emails" && isRecord(body) && isRecord(nextSection)) {
+    const before = isRecord(current.emails) ? current.emails : {};
+    const norm = (v: unknown) =>
+      String(v ?? "")
+        .trim()
+        .toLowerCase();
+    const changed = (["smtpHost", "smtpPort", "smtpUser"] as const).some(
+      (k) => body[k] !== undefined && norm(body[k]) !== norm(before[k]),
+    );
+    const newPass = typeof body.smtpPass === "string" && body.smtpPass.length > 0;
+    if (changed && !newPass) delete nextSection.smtpPass;
   }
 
   // Background AI categorization sends expenses to the provider: a new provider starts with it off,

@@ -29,6 +29,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { InputHTMLAttributes } from "react";
 import { flushSync } from "react-dom";
 import { defaultLocale } from "../lib/format";
+import { isKnownCurrency } from "../../shared/currencies";
 import { moneyDecimals, shownQty } from "../../shared/money";
 
 // useLayoutEffect warns during SSR; the attributes it sets only matter in the browser.
@@ -181,10 +182,15 @@ function readPasted(
   decimalSeparator: DecimalSeparator,
   whole: boolean,
 ): Reading | null {
-  let text = raw.replaceAll(/[\s\p{Sc}']/gu, "").replaceAll(/^[A-Z]{3}|[A-Z]{3}$/g, "");
+  // Only a currency code comes off ("USD 100", "100 EUR"): "INV100" is refused, not read as 100.
+  const code = (c: string) => (isKnownCurrency(c) ? "" : c);
+  let text = raw
+    .replaceAll(/[\s\p{Sc}']/gu, "")
+    .replace(/^[A-Z]{3}/, code)
+    .replace(/[A-Z]{3}$/, code);
   const parens = /^\((.*)\)$/.exec(text);
   if (parens) text = `-${parens[1]}`;
-  if (text.startsWith("-") && /^-[A-Z]{3}/.test(text)) text = `-${text.slice(4)}`;
+  if (isKnownCurrency(/^-([A-Z]{3})/.exec(text)?.[1])) text = `-${text.slice(4)}`;
   const r = readDecimal(text, decimalSeparator, false, whole);
   return r && r.grouped && (r.int || r.frac) ? r : null;
 }

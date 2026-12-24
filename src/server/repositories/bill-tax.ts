@@ -1,7 +1,7 @@
 /**
  * Tax on vendor bills (#160). A bill keeps its subtotal and tax separately, the way FreshBooks
  * does: each line has up to two taxes (`tax_name1`, `tax_percent1`, `tax_amount1`, ...) and the
- * bill has `tax_amount` and `total_amount`. Bills entered in Freshbos store the same shape in
+ * bill has `tax_amount` and `total_amount`. Bills entered in BosBooks store the same shape in
  * their raw JSON, so bills imported from FreshBooks and bills made here are read the same way.
  *
  * The bill posts like a paid expense: the cost to the expense account, the recoverable tax to
@@ -12,7 +12,13 @@ import { billLineCategory } from "../../shared/bill-category";
 import type { BillLineCategory } from "../../shared/bill-category";
 import type { DatabaseClient } from "../../db/client";
 import { billPayments, bills } from "../../db/schema";
-import { minorStep, moneyScale, parseMinor, percentOfMinor } from "../../shared/money";
+import {
+  minorStep,
+  moneyScale,
+  parseMinor,
+  percentOfMinor,
+  roundMinorToCurrency,
+} from "../../shared/money";
 import type { TaxRules } from "./account-mapping";
 import { allocateCash } from "./cash-allocation";
 import type { CashDocument, CashEntry, CashStep } from "./cash-allocation";
@@ -34,6 +40,23 @@ function moneyMinor(value: unknown, currency?: string | null): number {
   if (v === undefined || v === null || v === "") return 0;
   const minor = parseMinor(typeof v === "number" ? String(v) : (v as string), moneyScale(currency));
   return Number.isFinite(minor) ? minor : 0;
+}
+
+/**
+ * Whether a tax is exactly `rate` of `baseMinor`: rounded to what the currency keeps (whole yen), or
+ * to the cent as JPY bills were stored before. Bills and expenses (tax-lines.ts) use it.
+ */
+export function isTaxAtRate(
+  taxMinor: number,
+  baseMinor: number,
+  rate: string | null,
+  currency: string | null,
+): boolean {
+  if (taxMinor === percentOfMinor(baseMinor, rate, currency)) return true;
+  // Recognize both older storage conventions without changing recorded tax.
+  if (minorStep(currency) === 1) return false;
+  const due = percentOfMinor(baseMinor, rate);
+  return taxMinor === due || taxMinor === roundMinorToCurrency(due, currency);
 }
 
 /** A bill's currency from its stored raw JSON (`currency_code`, else its amount's `code`). */
@@ -128,7 +151,7 @@ export function billTaxBases(
         !rate ||
         !(Number(rate) > 0) ||
         amount == null ||
-        percentOfMinor(base, rate) !== moneyMinorIn(amount)
+        !isTaxAtRate(moneyMinorIn(amount), base, rate, cur)
       ) {
         bases.set(name, null);
       } else {
@@ -252,6 +275,7 @@ export function pickBillTax(
   subtotalMinor: number,
   taxMinor: number,
   requested: { name: string | null; percent: string | null },
+  currency: string | null,
 ): { name: string; percent: string | null } | { choices: string[] } {
   const named = configured.filter((t): t is { name: string; amount: string | null } =>
     Boolean(t.name?.trim()),
@@ -264,7 +288,7 @@ export function pickBillTax(
     };
   }
   if (named.length === 0) return { name: "Tax", percent: requested.percent };
-  const matches = named.filter((t) => percentOfMinor(subtotalMinor, t.amount) === taxMinor);
+  const matches = named.filter((t) => isTaxAtRate(taxMinor, subtotalMinor, t.amount, currency));
   const pick = matches.length === 1 ? matches[0] : named.length === 1 ? named[0] : undefined;
   if (pick) return { name: pick.name.trim(), percent: requested.percent ?? pick.amount };
   return { choices: (matches.length > 1 ? matches : named).map((t) => t.name.trim()) };
@@ -297,7 +321,7 @@ const sameCurrency = (a: string | null | undefined, b: string | null | undefined
  * - `other-vendor`: the payment is to another vendor than the bill's.
  *
  * New payments are checked when they are recorded, so only payments stored by older versions (or
- * imported) can have a problem. Such a payment pays no bill and Freshbos doesn't guess which bill
+ * imported) can have a problem. Such a payment pays no bill and BosBooks doesn't guess which bill
  * it was for: the cash that left is a Supplier Credit (money the supplier owes back, or an advance)
  * until it is linked to the right bill, and it is listed under Bills → Payments to review.
  */
@@ -381,7 +405,7 @@ function billsById(db: DatabaseClient): Map<string, BillRow> {
  * step's `excessMinor`: money the supplier owes back, so it is neither cost nor tax (#233). A
  * payment that doesn't pay its bill (billPaymentProblem: no bill, an unknown, deleted or draft
  * bill, another currency or another vendor) is all excess (#257): a Supplier Credit, not a cost.
- * Freshbos refuses such payments now; this keeps reports right for ones stored earlier. Deleted
+ * BosBooks refuses such payments now; this keeps reports right for ones stored earlier. Deleted
  * payments are left out.
  */
 export function allocateBillCash(

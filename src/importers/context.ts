@@ -1,4 +1,6 @@
 import type { DatabaseClient, SqliteDatabase } from "../db/d1-adapter";
+import type { ClientAccess } from "../shared/client-access";
+import type { CapabilityKey, ModuleKey } from "../shared/roles";
 
 export type JsonRecord = Record<string, unknown>;
 
@@ -33,6 +35,21 @@ export type ImportIdentity = {
 };
 
 /**
+ * What the member running an in-app import may hand out, applied to the team members it adds, as an
+ * invite from them would be (team.ts): no role above their own, no module or permission they lack,
+ * no client they can't see. Not set for an owner, or the command-line importer.
+ */
+export type TeamImportLimits = {
+  /** They may invite team members (Invite Team Members). Without it, the import adds none. */
+  mayAddMembers: boolean;
+  level: number;
+  modules: Record<ModuleKey, boolean>;
+  capabilities: Record<CapabilityKey, boolean>;
+  /** Their own Client Access when it leaves clients out. */
+  clientAccessCap: ClientAccess | null;
+};
+
+/**
  * What the importers need. Runtime-agnostic: the same functions run in the Node CLI
  * (src/scripts/import-snapshot.ts) and inside the database Durable Object (the in-app import).
  */
@@ -49,6 +66,10 @@ export type ImportContext = {
   identity: ImportIdentity;
   /** The import overwrites what was imported before (ImportMode "refresh"). */
   overwrites?: boolean;
+  /** Limits of the non-owner who runs an in-app import (TeamImportLimits). */
+  teamLimits?: TeamImportLimits;
+  /** The import job this run belongs to: tells records imported in this run from older ones. */
+  runId?: string;
   /**
    * The same database through Drizzle. When it is set, every import write is checked against the
    * books on or before the lock date (lockedPostingsFingerprint, compared before and after each

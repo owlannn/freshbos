@@ -57,7 +57,7 @@ export async function setup(opts: { email?: boolean } = { email: true }) {
     resetDurableRateLimit(t.sqlite, `portal-link-email:${email}`);
   resetDurableRateLimit(t.sqlite, `forgot-id:${TEST_OWNER.email}`);
   const staffCookie = t.getCookie();
-  expect(staffCookie).toMatch(/^freshbos_session=/);
+  expect(staffCookie).toMatch(/^bosbooks_session=/);
 
   const sent: Sent[] = [];
   if (opts.email !== false) {
@@ -228,7 +228,7 @@ export async function setup(opts: { email?: boolean } = { email: true }) {
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
       const setCookie = res.headers.get("set-cookie") ?? "";
-      const m = setCookie.match(/freshbos_client_portal=([^;]*)/);
+      const m = setCookie.match(/bosbooks_client_portal=([^;]*)/);
       if (m) cookie = m[1] ? `${CLIENT_PORTAL_COOKIE_NAME}=${m[1]}` : "";
       const json = (await res.json().catch(() => ({}))) as any;
       // A browser only ever sees the response; tests then let the background email go out.

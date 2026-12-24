@@ -1,14 +1,21 @@
-# Freshbos
+# BosBooks
 
-Freshbos is open-source, self-hosted invoicing and accounting for freelancers
+BosBooks is open-source, self-hosted invoicing and accounting for freelancers
 and small businesses. It runs on your own Cloudflare account (Workers, a
 SQLite-backed Durable Object and R2), so your financial data stays in a
 database that you own, and the free tier is enough for most small businesses.
 
-If you are moving off FreshBooks, Freshbos can import your existing data. That
-is optional: Freshbos works on its own from an empty database.
+If you are moving off FreshBooks, BosBooks can import your existing data. That
+is optional: BosBooks works on its own from an empty database.
 
-> **Status: feature complete, beta software.** Freshbos covers nearly everything
+> **BosBooks was called Freshbos until v0.8.26.** Only the name changed: existing
+> installs keep their Worker name `freshbos`, and there is nothing to do when
+> updating. The repository is still at `github.com/wesbos/freshbos`.
+>
+> FreshBooks is a trademark of its owner; BosBooks is not affiliated with or
+> endorsed by FreshBooks.
+
+> **Status: feature complete, beta software.** BosBooks covers nearly everything
 > FreshBooks does ([parity list](docs/freshbooks-parity.md)) and has been through
 > several rounds of end-to-end testing. We're cautiously optimistic about its
 > stability, but it's new: keep backups, and check the numbers before you rely
@@ -20,14 +27,14 @@ is optional: Freshbos works on its own from an empty database.
 **Or have your AI agent install it.** Paste this into Claude Code, Codex, Cursor or any coding agent:
 
 ```text
-Install Freshbos for me: https://github.com/wesbos/freshbos
+Install BosBooks for me: https://github.com/wesbos/freshbos
 Follow its AGENTS.md: deploy it to my Cloudflare account and walk me through setup.
 If anything is unclear, broken or missing, draft an issue for that repo and
 ask me before filing it (search first; never include keys, passwords or my
 financial data).
 ```
 
-![The Freshbos dashboard: outstanding invoices and a profit and loss chart](docs/screenshots/dashboard.png)
+![The BosBooks dashboard: outstanding invoices and a profit and loss chart](docs/screenshots/dashboard.png)
 
 A short tour: create an invoice, share it, see what the client sees, then
 check the profit and loss report ([MP4 version](docs/tour.mp4)).
@@ -38,20 +45,23 @@ All screenshots use fictional demo data from `pnpm run seed:demo`.
 
 ## Features
 
-- **Invoices and estimates:** taxes, discounts, deposits, partial payments, attachments, and a client portal where clients view, accept, comment and pay
+- **Invoices and estimates:** taxes, discounts, deposits, payment schedules, partial payments, credit notes, attachments, and a client portal where clients view, accept, comment and pay
 - **Agreements** your clients e-sign, with templates, several signers, a countersignature and a signed PDF with an audit trail ([docs](docs/agreements.md))
 - **Recurring invoices** issued and emailed on schedule, with automatic card charging ([docs](docs/recurring-invoices.md))
 - **Reminders and late fees**, payment receipts and owner notifications
-- **Payments** recorded by hand or through Stripe or PayPal, with refunds, AutoPay (cards and bank accounts) and Charge card
-- **Expenses:** receipt scanning, emailed-in receipts, AI categorization and recurring expenses ([receipts](docs/receipts.md), [AI](docs/ai-categorization.md), [recurring](docs/recurring-expenses.md))
+- **Payments** recorded by hand or through Stripe or PayPal, with refunds, AutoPay (cards and bank accounts), Charge card and checkout links
+- **Expenses:** receipt scanning, emailed-in receipts, AI categorization, recurring expenses, mileage, bills and vendors ([receipts](docs/receipts.md), [AI](docs/ai-categorization.md), [recurring](docs/recurring-expenses.md))
 - **Time tracking, projects and retainers**
 - **Reports, accounting and bank reconciliation**, with bank feeds through Plaid or SimpleFIN
 - **Documents in 15 languages**, per client (all of FreshBooks' languages)
-- **Team accounts** with roles and two-factor sign-in
+- **Team accounts** with roles, two-factor sign-in and optional [single sign-on (OIDC)](docs/oidc.md)
 - **[Several businesses](docs/multiple-businesses.md)** under one login, with a role in each (FreshBooks: the business menu)
+- **Light and dark mode** on phones and computers. [Install the app and enable push notifications](docs/configuration.md#install-as-an-app-and-push-notifications).
+- **[Off-site backups](docs/offsite-backups.md)** with automatic, encrypted copies in Google Drive, R2 in another account, Backblaze B2 or AWS S3
 - **[Connect your AI assistant](docs/mcp.md)** (Claude, ChatGPT, Codex, Cursor and more) over MCP to ask about your books, run reports and draft invoices
 - **[Webhooks](docs/webhooks.md)** for Zapier, Make, n8n and your own apps
-- **[Import from FreshBooks](docs/importing-from-freshbooks.md)**, including [your clients' saved cards from FreshBooks Payments](docs/moving-saved-cards-from-freshbooks.md), and [how Freshbos compares feature by feature](docs/freshbooks-parity.md)
+- **[Import from FreshBooks](docs/importing-from-freshbooks.md)**. To move saved cards from FreshBooks Payments, [request a separate transfer through Stripe](docs/moving-saved-cards-from-freshbooks.md). See [how BosBooks compares feature by feature](docs/freshbooks-parity.md).
+- **[Import from other invoicing apps](docs/importing-from-other-apps.md)**: clients, invoices with their lines, and payments, from CSV exports
 
 Email, Stripe, PayPal and bank feeds stay off until you configure them.
 
@@ -83,16 +93,19 @@ Click a thumbnail for the full-size image.
 
 ## Install
 
+Before deploying with either method, turn on R2 in the Cloudflare dashboard under **Storage & databases → R2 → Overview**. R2 asks for a payment method and includes 10 GB of free standard storage for receipts, logos and attachments. [Cost examples and how to deploy without R2](docs/deploy-cloudflare.md#new-or-free-cloudflare-account-turn-on-r2-first).
+
 ### One click
 
-1. **New Cloudflare account?** Turn on R2 first (dashboard → **Storage & databases → R2**). It asks for a card, but Freshbos only stores uploaded receipts and attachments there, which fits in R2's free 10 GB for most businesses. [Details and cost examples](docs/deploy-cloudflare.md#new-or-free-cloudflare-account-turn-on-r2-first).
-2. Click **Deploy to Cloudflare** above.
-3. In the Cloudflare dashboard, open your Worker → **Settings → Variables and Secrets** and add two **Secrets**:
+1. Click **Deploy to Cloudflare** above.
+2. In the Cloudflare dashboard, open your Worker → **Settings → Variables and Secrets** and add two **Secrets**:
    - `SETTINGS_ENCRYPTION_KEY`: `openssl rand -base64 32` (keep a copy)
    - `SETUP_TOKEN`: `openssl rand -hex 16`
-4. Open your `*.workers.dev` URL and finish setup with the `SETUP_TOKEN`.
+3. Open your `*.workers.dev` URL and finish setup with the `SETUP_TOKEN`. [Set `APP_URL`](docs/deploy-cloudflare.md#configuration) to your public URL and redeploy.
 
 ### Command line
+
+For deployment and local development, use Node.js 24.22+ (24.x) or 26.12+ (26.x) and [pnpm](https://pnpm.io/installation) 11.28.4 or newer. If an older pnpm fails with `ENOEXEC`, run `pnpm self-update`.
 
 ```sh
 git clone https://github.com/wesbos/freshbos.git && cd freshbos
@@ -101,35 +114,42 @@ pnpm exec cf auth login
 pnpm run deploy
 ```
 
-Then set the secrets and `APP_URL`: see [docs/deploy-cloudflare.md](docs/deploy-cloudflare.md).
+Add the two secrets above, open the printed URL and finish setup. Then set `APP_URL` and redeploy. You can also [set the secrets on the first deploy](docs/deploy-cloudflare.md#first-deploy-cli).
 
 ### Run it locally
 
-No Cloudflare account needed. Needs Node.js 22.23+, 24.22+ or 26.12+ and [pnpm](https://pnpm.io/installation) 11.28.4 or newer (older pnpm, such as 10.x from Homebrew, fails with `ENOEXEC`; run `pnpm self-update`).
+Use the same Node.js and pnpm versions as above. No Cloudflare account is needed.
 
 ```sh
 git clone https://github.com/wesbos/freshbos.git && cd freshbos
 pnpm install
-pnpm run dev        # http://localhost:5173
-pnpm run seed:demo  # optional: fill an empty install with fictional demo data
+pnpm run dev
 ```
+
+Open http://localhost:5173 to set up your business. To try fictional data instead, leave the server running and run `pnpm run seed:demo` in a second terminal in the same folder **before setup**. It prints the demo login.
 
 ## Updating
 
-Owners see a banner when a new release is out, and your copy gets a weekly **Update Freshbos** pull request: merge it to deploy. See [docs/updating.md](docs/updating.md).
+Owners and admins with Settings access see a banner for new releases. With email enabled, they also get security release alerts.
+
+If you used **Deploy to Cloudflare**, the **Update Freshbos** workflow checks weekly for releases. Verify that the update pull request comes from your own `freshbos-update` branch before merging it to deploy. For command-line installs, [update and redeploy from the CLI](docs/updating.md#if-you-deployed-with-the-cli).
 
 ## Docs
 
 - [Deploying to Cloudflare](docs/deploy-cloudflare.md): free accounts, custom domains, backups
 - [Configuration](docs/configuration.md): environment variables, email, Stripe, PayPal
+- [Single sign-on (OIDC)](docs/oidc.md) with providers that support the authorization code flow with PKCE (S256)
 - [Error tracking with Sentry](docs/configuration.md#error-tracking-sentry): optional, off unless you set your own `SENTRY_DSN`
-- [Off-site backups](docs/offsite-backups.md): automatic, encrypted copies in R2 (another account), Backblaze B2 or AWS S3
+- [Off-site backups](docs/offsite-backups.md): automatic, encrypted copies in Google Drive, R2 (another account), Backblaze B2 or AWS S3
+- [Running a public demo](docs/demo.md): a separate Worker where every visitor gets a throwaway business
 - [Updating](docs/updating.md)
-- [Importing from FreshBooks](docs/importing-from-freshbooks.md) and [FreshBooks feature parity](docs/freshbooks-parity.md)
+- [Size limits](docs/limits.md): the longest text and most lines a record can hold
+- [Importing from FreshBooks](docs/importing-from-freshbooks.md), [importing from other invoicing apps](docs/importing-from-other-apps.md) and [FreshBooks feature parity](docs/freshbooks-parity.md)
 - [Multiple businesses](docs/multiple-businesses.md): creating, switching, inviting existing logins
 - [Connecting AI assistants (MCP)](docs/mcp.md)
 - [Agreements](docs/agreements.md) · [Recurring invoices](docs/recurring-invoices.md) · [Recurring expenses](docs/recurring-expenses.md) · [Receipts](docs/receipts.md) · [AI categorization](docs/ai-categorization.md)
 - [API architecture](docs/api-architecture.md) and [Contributing](CONTRIBUTING.md)
+- [The project website](docs/website.md) (`website/`): deploying it and changing the demo link
 
 Built with TanStack Start, Vite, Drizzle and SQLite on Cloudflare Workers.
 

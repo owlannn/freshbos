@@ -5,7 +5,7 @@ const DSN = "https://0123456789abcdef@o123.ingest.example.com/456";
 function fakeDocument(content: string | null) {
   return {
     querySelector: (selector: string) =>
-      content !== null && selector === 'meta[name="freshbos-error-tracking"]'
+      content !== null && selector === 'meta[name="bosbooks-error-tracking"]'
         ? { getAttribute: () => content }
         : null,
   };

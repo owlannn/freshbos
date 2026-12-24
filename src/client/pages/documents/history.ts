@@ -3,7 +3,7 @@
 import { useQuery } from "@tanstack/react-query";
 import type { AuditAction, AuditFieldChange } from "../../../shared/audit-changes";
 import { todayISO } from "../../../shared/business";
-import { apiGet } from "../../lib/api";
+import { apiGet, ensureOk } from "../../lib/api";
 import { formatDate } from "../../lib/format";
 
 type Raw = Record<string, unknown>;
@@ -22,8 +22,7 @@ export function useCurrentUserName(): string {
   const q = useQuery({
     queryKey: ["auth-session-user"],
     queryFn: async () => {
-      const res = await fetch("/api/auth/session", { credentials: "same-origin" });
-      if (!res.ok) return null;
+      const res = await ensureOk(await fetch("/api/auth/session", { credentials: "same-origin" }));
       const body = (await res.json()) as { user?: Raw | null };
       return body.user ?? null;
     },

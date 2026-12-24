@@ -28,6 +28,8 @@ import { executeOp } from "./ops/execute";
 import { invokeDirectory } from "./directory/service";
 import type { DirectoryMethod } from "./directory/service";
 import type { TestDirectory } from "./directory/test-directory";
+import { seedDemo } from "./demo/seed";
+import type { DemoSeedInput } from "./demo/seed";
 import { ingestReceiptEmail } from "./receipts/inbox";
 import type { InboundReceiptEmail } from "./receipts/types";
 import type { RequestMeta } from "./ops/types";
@@ -115,7 +117,8 @@ const databaseNamespace = {
   get: (name: string) => {
     const backend = () => backendNamed(name);
     const run = async (op: string, input: unknown, meta: RequestMeta) => {
-      if (backend().recovery) return recoveryOpResult();
+      const recovery = backend().recovery;
+      if (recovery) return recoveryOpResult(recovery);
       checkRpcSize(input);
       return executeOp(
         {
@@ -151,18 +154,31 @@ const databaseNamespace = {
             setupToken: backend().services.env.setupToken,
             hold: backend().hold ?? null,
             current: { appVersion: APP_VERSION, commit: APP_COMMIT },
+            doName: name,
           }),
         ),
-      restart: async () => {
+      // As FreshbosDatabaseDO: an object refuses a restart or carry meant for another one.
+      restart: async (doName: string) => {
+        if (doName !== name) return;
         backend().restarts = (backend().restarts ?? 0) + 1;
         throw new Error("Durable Object reset because its code was updated");
       },
-      afterRestore: async (carry: RestoreCarry) =>
+      afterRestore: async (carry: RestoreCarry) => {
+        if (carry.doName !== name) return;
         applyRestoreCarry(
           backend().services.sqlite,
           rpcCopy(carry),
           backend().services.recordEvent,
-        ),
+        );
+      },
+      // The public demo (src/server/demo): the object's own lifecycle is in lifecycle.test.ts.
+      startDemo: async ({ doName: _doName, ...input }: DemoSeedInput & { doName: string }) =>
+        seedDemo(backend().services, rpcCopy(input)),
+      endDemo: async () => {
+        const world = currentBackend()!.world!;
+        world.directory.service.endDemo(name.replace(/^business:/, ""));
+        world.backends.delete(name);
+      },
       receiveReceiptEmail: async (email: InboundReceiptEmail) =>
         rpcCopy(await ingestReceiptEmail(backend().services, rpcCopy(email))),
     };

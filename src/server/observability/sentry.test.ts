@@ -58,6 +58,12 @@ describe("without SENTRY_DSN", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it("doesn't build lazy tags (no URL scrubbing) while error tracking is off", () => {
+    const build = vi.fn(() => ({ route: "GET /api/x" }));
+    tagErrors(build);
+    expect(build).not.toHaveBeenCalled();
+  });
+
   it("leaves HTML pages without the browser config", async () => {
     const page = new Response("<html><head></head></html>", {
       headers: { "content-type": "text/html" },
@@ -91,7 +97,7 @@ describe("with SENTRY_DSN", () => {
       {
         dsn: DSN,
         environment: "production",
-        release: "freshbos@1.0.0+abc1234",
+        release: "bosbooks@1.0.0+abc1234",
         sampleRate: 1,
         tracesSampleRate: 0,
       },
@@ -129,10 +135,10 @@ describe("with SENTRY_DSN", () => {
     const tag = errorTrackingMetaTag({
       dsn: DSN,
       environment: "production",
-      release: 'freshbos@1.0.0+"<x>',
+      release: 'bosbooks@1.0.0+"<x>',
       sampleRate: 1,
       tracesSampleRate: 0,
     });
-    expect(tag).toMatch(/^<meta name="freshbos-error-tracking" content="[^"<>]+">$/);
+    expect(tag).toMatch(/^<meta name="bosbooks-error-tracking" content="[^"<>]+">$/);
   });
 });

@@ -24,7 +24,7 @@ import {
   moneyScale,
   parseMinor,
   percentOfMinor,
-  roundMinorToCurrency,
+  roundedCurrencyMinor,
 } from "./money";
 
 export const MIN_INSTALLMENTS = 2;
@@ -155,11 +155,10 @@ export function installmentAmountsMinor(
   const base = Math.max(0, baseMinor);
   const list = schedule.installments;
   if (!list.length) return [];
-  const amounts = (
+  const amounts =
     schedule.mode === "percent"
-      ? list.map((i) => percentOfMinor(base, i.value))
-      : list.map((i) => Math.max(0, parseMinor(i.value, moneyScale(currency))))
-  ).map((m) => roundMinorToCurrency(m, currency));
+      ? list.map((i) => percentOfMinor(base, i.value, currency))
+      : list.map((i) => Math.max(0, roundedCurrencyMinor(i.value, currency)));
   // Fit to the base from the end: the last installment absorbs rounding and changes.
   let diff = base - amounts.reduce((a, b) => a + b, 0);
   for (let i = amounts.length - 1; i >= 0 && diff !== 0; i--) {

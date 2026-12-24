@@ -138,6 +138,24 @@ export async function parsePng(bytes: Uint8Array): Promise<PdfImage | null> {
   };
 }
 
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+/** Reads width and height from a PNG IHDR header without decompressing the image. */
+export function pngDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 24 || PNG_SIGNATURE.some((v, i) => bytes[i] !== v)) return null;
+  if (
+    bytes[12] !== 0x49 || // I
+    bytes[13] !== 0x48 || // H
+    bytes[14] !== 0x44 || // D
+    bytes[15] !== 0x52 // R
+  ) {
+    return null;
+  }
+  const width = u32(bytes, 16);
+  const height = u32(bytes, 20);
+  return width > 0 && height > 0 ? { width, height } : null;
+}
+
 /**
  * Decodes a non-interlaced PNG to raw 8-bit RGB pixels flattened on white (3 bytes a pixel, row by
  * row), or null when unsupported.
@@ -145,8 +163,7 @@ export async function parsePng(bytes: Uint8Array): Promise<PdfImage | null> {
 export async function decodePngRgb(
   bytes: Uint8Array,
 ): Promise<{ width: number; height: number; rgb: Uint8Array } | null> {
-  const SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (bytes.length < 33 || SIG.some((v, i) => bytes[i] !== v)) return null;
+  if (bytes.length < 33 || PNG_SIGNATURE.some((v, i) => bytes[i] !== v)) return null;
   let width = 0;
   let height = 0;
   let depth = 0;
@@ -161,6 +178,9 @@ export async function decodePngRgb(
     const type = String.fromCharCode(bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]);
     const data = bytes.subarray(i + 8, i + 8 + len);
     if (type === "IHDR") {
+      // Only one header, first: a size check reads the first (pngDimensions), so a later one
+      // claiming more pixels must not be the one decoded.
+      if (i !== 8 || width) return null;
       width = u32(data, 0);
       height = u32(data, 4);
       depth = data[8];

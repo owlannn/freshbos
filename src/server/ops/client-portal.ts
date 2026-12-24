@@ -31,11 +31,13 @@ import {
   clients,
   creditNotes,
   estimates,
+  files,
   invoices,
   payments,
   sentEmails,
 } from "../../db/schema";
 import { defaultClientEmail, localeTranslator } from "../../shared/document-i18n";
+import { emailSafeName } from "../services/email-text";
 import {
   appendSignature,
   fillEmailTemplate,
@@ -44,6 +46,7 @@ import {
 } from "../../shared/email-templates";
 import { clientDocumentLocale } from "../document-locale";
 import { APP_NAME } from "../../shared/app-info";
+import { listTeamMembers } from "../services/auth-service";
 import { runAfterResponse } from "../app-context";
 import { formatCurrencyMinor, fromThousandths, toThousandths } from "../../shared/money";
 import {
@@ -143,18 +146,31 @@ export function clientDisplayName(client: ClientRow): string {
   );
 }
 
+/** True when `email` belongs to an active (or invited) team member of this business. */
+export function isActiveTeamEmail(db: OpContext["db"], email: string): boolean {
+  const normalized = lc(email);
+  if (!normalized) return false;
+  return listTeamMembers(db).some((m) => m.active && lc(m.email) === normalized);
+}
+
 /** Client ids (not deleted) whose own email, or one of whose contacts' emails, is `email`. */
 export function clientsForEmail(ctx: Pick<OpContext, "db">, email: string): ClientRow[] {
+  if (isActiveTeamEmail(ctx.db, email)) return [];
   const byClientEmail = ctx.db
     .select()
     .from(clients)
     .where(sql`lower(trim(${clients.email})) = ${email}`)
-    .all();
+    .all()
+    .filter((c) => !(isRecord(c.rawJson) && c.rawJson.portalRestricted === true));
   const contactClientIds = ctx.db
-    .select({ clientSourceId: clientContacts.clientSourceId })
+    .select({
+      clientSourceId: clientContacts.clientSourceId,
+      rawJson: clientContacts.rawJson,
+    })
     .from(clientContacts)
     .where(sql`lower(trim(${clientContacts.email})) = ${email}`)
     .all()
+    .filter((r) => !(isRecord(r.rawJson) && r.rawJson.portalRestricted === true))
     .map((r) => r.clientSourceId);
   const memberClientIds = ctx.db
     .select({ clientSourceId: clientPortalMembers.clientSourceId })
@@ -199,11 +215,16 @@ export function activeClientFor(
   clientSourceId: string,
   email: string,
 ): { client: ClientRow; role: PortalRole; access: PortalAccess } | null {
+  if (isActiveTeamEmail(ctx.db, email)) return null;
   const client = ctx.db.select().from(clients).where(eq(clients.sourceId, clientSourceId)).get();
   if (!client || isDeleted(client)) return null;
-  if (lc(client.email) === email) return { client, role: "holder", access: "full" };
-  const contact = ctx.db
-    .select({ id: clientContacts.id })
+  const matchesClientEmail = lc(client.email) === email;
+  const clientEmailRestricted =
+    isRecord(client.rawJson) && client.rawJson.portalRestricted === true;
+  if (matchesClientEmail && !clientEmailRestricted)
+    return { client, role: "holder", access: "full" };
+  const contacts = ctx.db
+    .select({ id: clientContacts.id, rawJson: clientContacts.rawJson })
     .from(clientContacts)
     .where(
       and(
@@ -211,8 +232,10 @@ export function activeClientFor(
         sql`lower(trim(${clientContacts.email})) = ${email}`,
       ),
     )
-    .get();
-  if (contact) return { client, role: "holder", access: "full" };
+    .all();
+  if (contacts.some((c) => !(isRecord(c.rawJson) && c.rawJson.portalRestricted === true))) {
+    return { client, role: "holder", access: "full" };
+  }
   const member = ctx.db
     .select({ sourceId: clientPortalMembers.sourceId, access: clientPortalMembers.access })
     .from(clientPortalMembers)
@@ -358,7 +381,13 @@ export const requestLink = defineOp({
     const linkText =
       links.length === 1
         ? links[0].url
-        : links.map((l) => `${clientDisplayName(l.client)}:\n${l.url}`).join("\n\n");
+        : // A client's name can be what a buyer typed at a checkout link: one line, no links, or
+          // just the link's number.
+          links
+            .map(
+              (l, i) => `${emailSafeName(clientDisplayName(l.client)) ?? `${i + 1}.`}:\n${l.url}`,
+            )
+            .join("\n\n");
     // In the (first) client's language, like the documents they're sent.
     const t = localeTranslator(clientDocumentLocale(ctx.db, links[0].client.sourceId));
     const body = [
@@ -464,8 +493,22 @@ function sessionPayload(
   ctx: OpContext,
   who: { client: ClientRow; role: PortalRole; access: PortalAccess; email: string } | null,
 ) {
-  if (!who)
-    return { ok: true as const, authenticated: false as const, business: publicBusiness(ctx) };
+  if (!who) {
+    // Anyone can ask, with no token: only what the sign-in page shows, never the business's
+    // address, phone, email or tax numbers.
+    const b = publicBusiness(ctx);
+    return {
+      ok: true as const,
+      authenticated: false as const,
+      business: {
+        name: b.name,
+        logoUrl: b.logoUrl,
+        accentColor: b.accentColor,
+        locale: b.locale,
+        dateFormat: b.dateFormat,
+      },
+    };
+  }
   return {
     ok: true as const,
     authenticated: true as const,
@@ -535,7 +578,12 @@ export const portalDocuments = defineOp({
     const full = access === "full";
     const { db, sqlite } = ctx;
     const clientId = client.sourceId;
-    const fallbackCurrency = client.currencyCode || getBusinessProfile(db).currency || "USD";
+    const fallbackCurrency = (
+      client.currencyCode ||
+      getBusinessProfile(db).currency ||
+      "USD"
+    ).toUpperCase();
+    const codeOf = (code: string | null) => (code || fallbackCurrency).toUpperCase();
 
     const invoiceRows = db
       .select()
@@ -548,13 +596,19 @@ export const portalDocuments = defineOp({
     const stripeConfig = full ? getStripeCheckoutConfig(ctx) : null;
     const onlinePayment = Boolean(stripeConfig);
     const invoiceList = invoiceRows.map((inv) => {
-      const currencyCode = inv.currencyCode || fallbackCurrency;
+      const currencyCode = codeOf(inv.currencyCode);
       // In thousandths, so totals across invoices add up whatever the currency (#460).
       const outstandingMinor = toThousandths(
         formatCurrencyMinor(Math.max(0, invoiceOutstandingMinor(inv)), inv.currencyCode),
       );
       addTo(outstanding, currencyCode, outstandingMinor);
-      const token = getOrCreatePublicToken(sqlite, "invoice", inv.sourceId);
+      // A member limited to invoices and estimates gets the invoice's limited link, whose page
+      // leaves out the payment records.
+      const token = getOrCreatePublicToken(
+        sqlite,
+        full ? "invoice" : "invoice_limited",
+        inv.sourceId,
+      );
       // A currency the Stripe account can't charge isn't payable here (#461); its page says why.
       const currencyUnsupported =
         onlinePayment && isInvoicePayable(inv) && !stripeCanCharge(db, stripeConfig, currencyCode);
@@ -603,16 +657,24 @@ export const portalDocuments = defineOp({
           !isDeleted(est) &&
           !isDraftStatus(est.status, est.uiStatus, est.displayStatus, est.v3Status),
       )
-      .map((est) => ({
-        token: getOrCreatePublicToken(sqlite, "estimate", est.sourceId),
-        estimateNumber: est.estimateNumber ?? "",
-        status: est.uiStatus ?? est.v3Status ?? est.displayStatus ?? est.status ?? "",
-        isProposal: Boolean(est.isProposal),
-        createDate: est.createDate ?? "",
-        amount: fromThousandths(toThousandths(est.amount)),
-        currencyCode: est.currencyCode || fallbackCurrency,
-        url: `/view/estimate/${getOrCreatePublicToken(sqlite, "estimate", est.sourceId)}`,
-      }));
+      .map((est) => {
+        // A limited member's estimate link leads only to limited invoice links (no payment records).
+        const estToken = getOrCreatePublicToken(
+          sqlite,
+          full ? "estimate" : "estimate_limited",
+          est.sourceId,
+        );
+        return {
+          token: estToken,
+          estimateNumber: est.estimateNumber ?? "",
+          status: est.uiStatus ?? est.v3Status ?? est.displayStatus ?? est.status ?? "",
+          isProposal: Boolean(est.isProposal),
+          createDate: est.createDate ?? "",
+          amount: fromThousandths(toThousandths(est.amount)),
+          currencyCode: codeOf(est.currencyCode),
+          url: `/view/estimate/${estToken}`,
+        };
+      });
 
     // Payments on this client's visible invoices, plus payments recorded against the client directly.
     const invoiceNumbers = new Map(invoiceRows.map((inv) => [inv.sourceId, inv.invoiceNumber]));
@@ -639,7 +701,7 @@ export const portalDocuments = defineOp({
     const paymentList = paymentRows.map((p) => ({
       date: p.date ?? "",
       amount: fromThousandths(toThousandths(p.amount)),
-      currencyCode: p.currencyCode || fallbackCurrency,
+      currencyCode: codeOf(p.currencyCode),
       type: p.type ?? "",
       invoiceNumber: p.invoiceSourceId ? (invoiceNumbers.get(p.invoiceSourceId) ?? "") : "",
       // What of an online payment was refunded (#699): a refunded payment isn't just "0.00".
@@ -661,7 +723,7 @@ export const portalDocuments = defineOp({
     const creditList = creditRows
       .filter((c) => !isDeleted(c) && !isDraftStatus(c.status, c.displayStatus, c.v3Status))
       .map((c) => {
-        const currencyCode = c.currencyCode || fallbackCurrency;
+        const currencyCode = codeOf(c.currencyCode);
         const remainingMinor = Math.max(0, toThousandths(c.remainingAmount));
         addTo(creditBalance, currencyCode, remainingMinor);
         return {
@@ -916,10 +978,17 @@ export const portalProjectFileUploadFinish = defineOp({
       uploadedByClient: client.sourceId,
       uploadedByEmail: session.email,
     });
+    // The name as stored (displayFilename: one line, at most 120 characters), as the one-call
+    // upload passes it, not the raw name the browser sent.
+    const stored = ctx.db
+      .select({ originalFilename: files.originalFilename })
+      .from(files)
+      .where(eq(files.sourceId, fileSourceId))
+      .get();
     clientFileAdded(
       ctx,
       { client, session, project },
-      { sourceId: fileSourceId, filename: input.filename },
+      { sourceId: fileSourceId, filename: stored?.originalFilename || "" },
       forPost,
     );
     ctx.setStatus(201);
@@ -1048,12 +1117,48 @@ export async function emailClientSignInLink(
   const email = normalizeEmail(client.email);
   if (!email)
     throw new OpError(400, `Add an email address to this client before sending ${opts.what}.`);
+  if (isActiveTeamEmail(ctx.db, email))
+    throw new OpError(
+      400,
+      "Team member email addresses can't be sent client portal sign-in links.",
+    );
+  // An owner sending an explicit portal invite or card request authorizes the client's
+  // primary email as an account holder if it was previously restricted.
+  if (
+    ctx.session?.member.role === "owner" &&
+    isRecord(client.rawJson) &&
+    client.rawJson.portalRestricted === true
+  ) {
+    const updatedRaw = { ...client.rawJson };
+    delete updatedRaw.portalRestricted;
+    ctx.db
+      .update(clients)
+      .set({ rawJson: updatedRaw })
+      .where(eq(clients.sourceId, client.sourceId))
+      .run();
+    const primary = ctx.db
+      .select()
+      .from(clientContacts)
+      .where(
+        and(eq(clientContacts.clientSourceId, client.sourceId), eq(clientContacts.isPrimary, true)),
+      )
+      .get();
+    if (primary && isRecord(primary.rawJson) && primary.rawJson.portalRestricted === true) {
+      const updatedPrimaryRaw = { ...primary.rawJson };
+      delete updatedPrimaryRaw.portalRestricted;
+      ctx.db
+        .update(clientContacts)
+        .set({ rawJson: updatedPrimaryRaw })
+        .where(eq(clientContacts.id, primary.id))
+        .run();
+    }
+  }
   if (!isEmailConfigured(ctx.db)) throw new EmailNotConfiguredError(ctx.db);
   const base = emailLinkBase(ctx.env, ctx.request, false);
   if (!base)
     throw new OpError(
       503,
-      "Set APP_URL first: the email links to your Freshbos address, and it isn't known yet.",
+      "Set APP_URL first: the email links to your BosBooks address, and it isn't known yet.",
     );
   const config = resolveEmailTransportConfig(ctx.db);
   const transport = createEmailTransport(config);

@@ -1,6 +1,6 @@
 # Importing from FreshBooks
 
-Freshbos can copy your data from a FreshBooks account into your own install.
+BosBooks can copy your data from a FreshBooks account into your own install.
 The import only reads from FreshBooks: nothing there is changed or deleted.
 
 There are two ways to do it:
@@ -14,7 +14,7 @@ There are two ways to do it:
 
 Both use the same importers, so they produce the same records.
 
-To see which FreshBooks features Freshbos has, and which are still missing, see
+To see which FreshBooks features BosBooks has, and which are still missing, see
 [FreshBooks feature parity](freshbooks-parity.md).
 
 ## What gets imported
@@ -30,63 +30,91 @@ To see which FreshBooks features Freshbos has, and which are still missing, see
 - Projects, tasks and time entries
 - Bills, bill payments and vendors
 - Other income
-- Manual journal entries. Each line goes to the Freshbos account with the same
+- Manual journal entries. Each line goes to the BosBooks account with the same
   account number, else the same name, and a sub-account to the sub-account of
-  that name. A FreshBooks account Freshbos doesn't have is added to your chart
+  that name. A FreshBooks account BosBooks doesn't have is added to your chart
   of accounts. FreshBooks' chart of accounts is also kept for reference.
 - Team members, without access: they get no password and no invite email, and
   keep their FreshBooks role (admin, manager, employee, accountant or
-  contractor). Send each one an invite from Team Members when they should sign
-  in. People who are no longer active in FreshBooks come in archived. You (the
-  owner running the import) and anyone already on your team aren't added again.
-  This needs the `user:teams:read` scope, like every Read scope (see below).
+  contractor; a FreshBooks owner comes in as an admin). They can't sign in or
+  reset a password until you send them an invite from Team Members. People who
+  are no longer active in FreshBooks come in archived. You (the owner running
+  the import) and anyone already on your team aren't added again. An admin
+  running the import adds no one with more than they have themselves (role,
+  modules, permissions and clients, as with their invites), and none at all
+  without Invite Team Members. A role or status you change here stays when you
+  import again. People imported before BosBooks marked them this way are
+  marked when you update (an invite already emailed to them still works), and
+  an imported Owner who never signed in becomes an Admin. This needs the
+  `user:teams:read` scope, like every Read scope (see below).
 - FreshBooks reports (invoice details, manual journal entries, payments collected, profit and loss,
   tax summary, trial balance), kept for reference
 - Your business details and logo, used only to fill settings that are still
-  empty in Freshbos
+  empty in BosBooks
+
+**Bank deposits** don't come across. BosBooks builds the account's bank transactions
+from FreshBooks expenses. To add deposits, open Bank Connections and choose
+**Import statement** on the imported account. Adding a new account or connecting
+a bank feed for the same dates can book those expenses twice.
+
+Check the preview before importing. BosBooks skips exact matches and flags up to
+one statement row per imported expense as a possible duplicate if the amount and
+currency match and the dates are within 7 days, even when the names differ.
+These rows are left out by default. The switch includes **all** possible
+duplicates. If only one is a separate charge, import just that row in a
+separate file with the switch on.
 
 Not imported: **retainers**. FreshBooks' API has no endpoint that lists them.
-Clients only say that they have one (`has_retainer`, `retainer_id`). Set them
-up again in Freshbos under Clients → client → Set Up Retainer.
+Clients only say that they have one (`has_retainer`, `retainer_id`), so after an
+import BosBooks lists **These clients have a retainer in FreshBooks**, in the
+import summary and on the Retainers page. Set Up Retainer next to a client opens
+the form on that client's page (Clients → client → Retainer → Set Up Retainer).
+
+- A client leaves the list once it has a retainer in BosBooks.
+- Owners and admins can take one client off with **No longer needed**, or the
+  whole list with **Dismiss all**. It stays off when you import again. A client
+  that gets a retainer in FreshBooks later is added by the next import.
+- Only team members who can create invoices see the list, and only the clients
+  their Client Access lets them see.
 
 Every record keeps its raw FreshBooks JSON in the `source_records` table.
 Passwords, payment gateway credentials and email settings are never imported.
 
 **Saved cards** can't come through the FreshBooks API. If you used FreshBooks
 Payments, Stripe can copy your clients' saved cards into your own Stripe account,
-and Freshbos links them to your clients. Your clients don't have to enter them
+and BosBooks links them to your clients. Your clients don't have to enter them
 again. See [Moving saved cards from FreshBooks Payments](moving-saved-cards-from-freshbooks.md).
 
 ## Before you start
 
-- You must be the **owner or an admin** of your Freshbos install.
+- You must be the **owner or an admin** of your BosBooks install.
 - Set the `SETTINGS_ENCRYPTION_KEY` secret on your Worker (32+ characters):
 
   ```sh
   openssl rand -base64 32 | pnpm exec cf workers secrets update SETTINGS_ENCRYPTION_KEY --type secret_text
   ```
 
-  Freshbos stores your FreshBooks client secret and OAuth tokens encrypted with
+  BosBooks stores your FreshBooks client secret and OAuth tokens encrypted with
   this key. A production install refuses to store them without it. (A local
   install with `ENVIRONMENT=development` stores them unencrypted and says so.)
 
 - If you set `APP_URL`, it decides the redirect URI below. Otherwise the
-  address you opened Freshbos at is used.
+  address you opened BosBooks at is used.
 
 ## 1. Create a FreshBooks app
 
 FreshBooks only lets registered apps read your data, so you create an app in
-your own FreshBooks account. Freshbos never sees your FreshBooks password.
+your own FreshBooks account. BosBooks never sees your FreshBooks password.
 
-1. Open Settings → Import from FreshBooks in Freshbos. Step 1 shows the
+1. Open Settings → Import from FreshBooks in BosBooks. Step 1 shows the
    **redirect URI** to register, for example
    `https://books.example.com/api/import/freshbooks/callback`. Copy it.
 2. Sign in to FreshBooks and open the developer page:
    <https://my.freshbooks.com/#/developer>. Create an app. Any name works, for
-   example "Freshbos import".
+   example "BosBooks import".
 3. Add the redirect URI from step 1, exactly as shown.
 4. Under the app's scopes, tick **every Read scope** and leave the Write scopes
-   off. Freshbos asks for all the Read scopes when you connect, and FreshBooks
+   off. BosBooks asks for all the Read scopes when you connect, and FreshBooks
    turns down the whole request if any of them is missing from the app: you
    see "The requested scope is invalid, unknown, or malformed" after signing
    in. Tick the missing ones and connect again.
@@ -101,7 +129,7 @@ FreshBooks only accepts redirect URIs that start with `https://`. A deployed
 Worker (`https://freshbos.<your-subdomain>.workers.dev` or your own domain) is
 fine.
 
-For a local install (`pnpm run dev`, which is http), open Freshbos through an
+For a local install (`pnpm run dev`, which is http), open BosBooks through an
 https tunnel, for example with
 [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/):
 
@@ -113,18 +141,23 @@ Open the `https://….trycloudflare.com` address it prints, sign in there, and
 register that address's redirect URI in your FreshBooks app (or set `APP_URL`
 to it in `.dev.vars`). The address changes each time the quick tunnel starts.
 
+Anyone with the tunnel's address reaches your dev server. It won't serve the
+checkout's `data/` and `backups/` folders (where `pnpm run freshbooks:import`
+keeps its database and FreshBooks token, and `pnpm run backup` its copies), or
+any `.sqlite`, `*token*.json` or `.env` file. Stop the tunnel when you're done.
+
 ## 2. Connect
 
 In step 2, paste the Client ID and Client Secret and click **Connect
 FreshBooks**. FreshBooks asks you to sign in and approve read-only access, then
-sends you back to Freshbos.
+sends you back to BosBooks.
 
 Behind the scenes:
 
-- Freshbos creates a random `state` for this attempt. It is stored hashed,
+- BosBooks creates a random `state` for this attempt. It is stored hashed,
   belongs to your browser session, expires after 10 minutes and can be used
   only once, so a forged or replayed callback is rejected.
-- On the way back, Freshbos exchanges the code for tokens, stores them
+- On the way back, BosBooks exchanges the code for tokens, stores them
   encrypted, and reads `/auth/api/v1/users/me` to find your FreshBooks account
   ID, business ID and business UUID.
 - The client secret and tokens are never sent back to the browser.
@@ -132,7 +165,7 @@ Behind the scenes:
 ## 3. Choose the business
 
 If your FreshBooks login belongs to several businesses, pick the one to
-import. Freshbos shows each business's name, account ID, business ID and UUID.
+import. BosBooks shows each business's name, account ID, business ID and UUID.
 With only one business, it is selected for you.
 
 ## 4. Import
@@ -166,34 +199,41 @@ created in FreshBooks since the last run. A re-run never creates duplicates:
 every record is matched on its FreshBooks ID.
 
 - By default, records that were already imported are **left as they are**, so
-  edits you made to them in Freshbos are kept. Only new records are added.
+  edits you made to them in BosBooks are kept. Only new records are added.
 - Tick **Overwrite records imported earlier with FreshBooks' current copy** to
   replace previously imported records with what is in FreshBooks now. A recurring
-  template that has already made an invoice in Freshbos is left as it is, also
+  template that has already made an invoice in BosBooks is left as it is, also
   while it's paused, and the import summary says how many were.
 
-In both modes, records you created in Freshbos are never changed or deleted.
+In both modes, records you created in BosBooks are never changed or deleted.
 
 A re-run also picks up what was **deleted in FreshBooks** since an earlier
 import. FreshBooks' lists leave deleted records out, so for invoices, payments,
 expenses, credits, other income, bills and bill payments the import also asks
 for the deleted ones (`search[vis_state]=1`). Each one that an earlier import
-brought in is marked deleted in Freshbos too, so it leaves the books and the
+brought in is marked deleted in BosBooks too, so it leaves the books and the
 lists, and the import summary lists it under **Deleted in FreshBooks**. Balances
 that depended on it (an invoice whose payment was deleted, the client's totals)
 are worked out again. A deleted record is kept, and listed in the summary, when:
 
 - it is dated on or before the lock date, so the closed period stays as it is;
-- something you made in Freshbos uses it: a payment you recorded on the invoice,
+- something you made in BosBooks uses it: a payment you recorded on the invoice,
   a credit you applied, a bill payment you recorded, or a bank transaction you
-  matched to it. Delete it in Freshbos yourself if it should go.
+  matched to it. Delete it in BosBooks yourself if it should go.
 
 This happens in both modes. The check is skipped for a kind of record when the
 run already rewrote every record imported earlier, so a first import makes no
 extra calls.
 If a FreshBooks record happens to have the same ID as a record you created in
-Freshbos, that FreshBooks record is not imported and the import lists it in
-its messages.
+BosBooks, that FreshBooks record is not imported and the import lists it in
+its messages. So are the records that belong to it: when a FreshBooks client is
+skipped this way, its invoices, estimates, payments, credits, projects, time
+and expenses are skipped too, so none of them (or their contacts) land on your
+client with that ID.
+
+In the default mode, the contacts of a client imported earlier stay as you left
+them: a contact you removed or changed doesn't come back with a new invoice. A
+contact you kept out of the client portal stays out in both modes.
 
 Receipts that were already downloaded are not downloaded again.
 
@@ -201,18 +241,18 @@ The import respects the lock date (Settings → Accounting → Lock Date): it ne
 adds or changes what a transaction dated on or before it posts. A FreshBooks
 record that would (a new payment back-dated into a closed period, an invoice
 whose amount changed) is not imported and is listed in the summary. That
-includes corrections made in Freshbos: with "Overwrite records imported earlier"
+includes corrections made in BosBooks: with "Overwrite records imported earlier"
 ticked, a locked record you changed here keeps your version rather than going
 back to FreshBooks' copy, and a record deleted in FreshBooks stays when deleting
 it would change the closed period. A locked record whose posting is unchanged can
 still be refreshed (its status, notes or balance after a later payment).
 
-The starter expense categories a new Freshbos business gets are merged into
+The starter expense categories a new BosBooks business gets are merged into
 FreshBooks' categories of the same name, so they don't appear twice.
 
 ## Disconnecting
 
-Click **Disconnect** in step 2. Freshbos deletes the stored client secret and
+Click **Disconnect** in step 2. BosBooks deletes the stored client secret and
 tokens and cancels a running import. Everything that was imported stays.
 
 You can also remove the app in FreshBooks' developer page, which revokes its
@@ -291,7 +331,7 @@ passes the keys set in `.dev.vars` to it.
    ```
 
    Seed a fresh deployment, before running the setup wizard. Imported users
-   have no Freshbos password, so the wizard then asks for a one-time setup
+   have no BosBooks password, so the wizard then asks for a one-time setup
    code that the Worker prints to its log (`pnpm exec cf observability tail
    --worker freshbos`, then reload the page). Enter the owner's email from the
    import to claim that account. Afterwards remove the seed token so the

@@ -39,7 +39,7 @@ console.log(`Wrote file manifest with ${rows.length} rows to ${outputDir}`);
 
 function renderMarkdown(files: Array<Record<string, unknown>>): string {
   const lines = [
-    "# Freshbos File Manifest",
+    "# BosBooks File Manifest",
     "",
     "| Entity | Source ID | File | Media | Status |",
     "| --- | --- | --- | --- | --- |",

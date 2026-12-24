@@ -4,10 +4,15 @@ import { useState } from "react";
 import { Plus } from "lucide-react";
 import type { GenericRow } from "../lib/api";
 import { useCreateResource } from "../lib/api";
+import { COGS_GROUP, OPERATING_EXPENSES_GROUP } from "../../shared/expense-categories";
 import { canonicalUncategorized, isUncategorizedName } from "../../shared/uncategorized";
 import { useToast } from "./toast";
 
-type CategoryRow = GenericRow & { parentSourceId?: string | null; visibilityState?: number | null };
+type CategoryRow = GenericRow & {
+  parentSourceId?: string | null;
+  visibilityState?: number | null;
+  isCogs?: boolean | null;
+};
 
 function categoryName(c: CategoryRow): string {
   const raw = (c.rawJson ?? {}) as Record<string, unknown>;
@@ -18,6 +23,11 @@ function parentOf(c: CategoryRow): string {
   const raw = (c.rawJson ?? {}) as Record<string, unknown>;
   const v = c.parentSourceId ?? raw.parentid ?? "";
   return v ? String(v) : "";
+}
+
+function isCogsOf(c: CategoryRow): boolean {
+  const raw = (c.rawJson ?? {}) as Record<string, unknown>;
+  return Boolean(c.isCogs ?? raw.is_cogs ?? false);
 }
 
 /** A link that opens a small inline "name + parent" row and creates the category. */
@@ -33,11 +43,13 @@ export function NewExpenseCategory({
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [parent, setParent] = useState("");
-  // Subcategories go one level deep: only top-level categories can be a parent.
-  const parents = categories
-    .filter((c) => !parentOf(c) && c.visibilityState !== 1 && categoryName(c))
-    .map((c) => ({ id: String(c.sourceId), name: categoryName(c) }))
+  // Subcategories go one level deep: only active top-level categories can be a parent.
+  const topLevel = categories
+    .filter((c) => !parentOf(c) && Number(c.visibilityState ?? 0) === 0 && categoryName(c))
+    .map((c) => ({ id: String(c.sourceId), name: categoryName(c), isCogs: isCogsOf(c) }))
     .sort((a, b) => a.name.localeCompare(b.name));
+  const operatingParents = topLevel.filter((p) => !p.isCogs);
+  const cogsParents = topLevel.filter((p) => p.isCogs);
 
   if (!open)
     return (
@@ -68,9 +80,15 @@ export function NewExpenseCategory({
         return;
       }
     }
+    const chosenParent = parent ? topLevel.find((p) => p.id === parent) : undefined;
+    const isCogs = Boolean(chosenParent?.isCogs ?? false);
     if (
       categories.some(
-        (c) => categoryName(c).toLowerCase() === trimmed.toLowerCase() && parentOf(c) === parent,
+        (c) =>
+          Number(c.visibilityState ?? 0) !== 1 &&
+          categoryName(c).toLowerCase() === trimmed.toLowerCase() &&
+          parentOf(c) === parent &&
+          (parent ? true : isCogsOf(c) === isCogs),
       )
     ) {
       toast(`"${trimmed}" already exists`, "error");
@@ -81,7 +99,7 @@ export function NewExpenseCategory({
         title: trimmed,
         category: trimmed,
         status: "active",
-        ...(parent ? { parentSourceId: parent } : {}),
+        ...(parent ? { parentSourceId: parent, isCogs } : {}),
       });
       const id = String(res?.data?.sourceId ?? "");
       if (id) onCreated(id, trimmed);
@@ -118,11 +136,24 @@ export function NewExpenseCategory({
         onChange={(e) => setParent(e.target.value)}
       >
         <option value="">No parent (top-level category)</option>
-        {parents.map((p) => (
-          <option key={p.id} value={p.id}>
-            Subcategory of {p.name}
-          </option>
-        ))}
+        {operatingParents.length > 0 && (
+          <optgroup label={OPERATING_EXPENSES_GROUP}>
+            {operatingParents.map((p) => (
+              <option key={p.id} value={p.id}>
+                Subcategory of {p.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
+        {cogsParents.length > 0 && (
+          <optgroup label={COGS_GROUP}>
+            {cogsParents.map((p) => (
+              <option key={p.id} value={p.id}>
+                Subcategory of {p.name}
+              </option>
+            ))}
+          </optgroup>
+        )}
       </select>
       <div style={{ display: "flex", gap: 6 }}>
         <button

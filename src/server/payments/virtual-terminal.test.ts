@@ -7,7 +7,7 @@ import { createTypedResource } from "../repositories/resources";
 import { configureEmailBinding } from "../services/email-service";
 import { writeSettingsSection } from "../settings-store";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
-import { getSavedCard, storeSavedCard } from "./saved-cards";
+import { getSavedCard, listSavedCards, storeSavedCard } from "./saved-cards";
 
 const WEBHOOK_SECRET = "whsec_test";
 let apps: Array<ReturnType<typeof createTestApp>> = [];
@@ -249,8 +249,8 @@ describe("Charge card (virtual terminal)", () => {
     expect(create.params.get("amount")).toBe("6000");
     expect(create.params.get("payment_method_types[]")).toBe("card");
     expect(create.params.get("setup_future_usage")).toBeNull();
-    expect(create.params.get("metadata[freshbos_kind]")).toBe("virtual_terminal");
-    // No card details ever pass through Freshbos.
+    expect(create.params.get("metadata[bosbooks_kind]")).toBe("virtual_terminal");
+    // No card details ever pass through BosBooks.
     for (const c of stripe.calls) expect([...c.params.keys()].join()).not.toMatch(/card\[|number/);
     expect(create.key).toBe(`freshbos-vt-${s.inv}-req-abcdefgh-6000-0`);
     // The same form submitted again gets the same PaymentIntent (the idempotency key).
@@ -277,6 +277,38 @@ describe("Charge card (virtual terminal)", () => {
     });
     expect(hook.status).toBe(200);
     expect(s.payments()).toHaveLength(1);
+  });
+
+  it("records a charge started before the rename, whose metadata uses freshbos_* keys", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const started = await s.t.request("POST", s.path, {
+      saveCard: true,
+      requestId: "req-legacy01",
+    });
+    expect(started.status, JSON.stringify(started.json)).toBe(200);
+    const [customer] = stripe.posts("/v1/customers");
+    expect(customer.params.get("metadata[bosbooks_client_source_id]")).toBe(s.client.sourceId);
+    expect(customer.params.get("metadata[freshbos_client_source_id]")).toBeNull();
+    // As Stripe holds a PaymentIntent an older version made.
+    const pi = stripe.intents.get("pi_vt1")!;
+    pi.metadata = Object.fromEntries(
+      Object.entries(pi.metadata as Record<string, string>).map(([k, v]) => [
+        k.replace(/^bosbooks_/, "freshbos_"),
+        v,
+      ]),
+    );
+    expect(pi.metadata).toMatchObject({ freshbos_kind: "virtual_terminal" });
+    expect(pi.metadata.bosbooks_kind).toBeUndefined();
+    stripe.confirmInBrowser("pi_vt1");
+    const hook = await s.webhook({
+      id: "evt_vt_legacy",
+      type: "payment_intent.succeeded",
+      data: { object: { ...stripe.intents.get("pi_vt1"), amount_received: 10000 } },
+    });
+    expect(hook.status).toBe(200);
+    expect(s.payments()).toHaveLength(1);
+    expect(getSavedCard(s.t.db, s.client.sourceId)).toMatchObject({ paymentMethodId: "pm_vt" });
   });
 
   it("saves the card for AutoPay when asked, on a new Stripe customer", async () => {
@@ -311,7 +343,7 @@ describe("Charge card (virtual terminal)", () => {
     });
   });
 
-  it("replaces the client's saved card and detaches the old one in Stripe, like the client's own update", async () => {
+  it("adds the card it saves next to the client's saved card, as the default (#1252)", async () => {
     const s = await setup();
     const stripe = fakeStripe();
     storeSavedCard(s.t.db, s.client.sourceId, {
@@ -337,22 +369,20 @@ describe("Charge card (virtual terminal)", () => {
       paymentMethodId: "pm_vt",
       last4: "4444",
     });
-    // The old card no longer sits on the Stripe customer.
-    expect(stripe.posts("/v1/payment_methods/pm_old/detach")).toHaveLength(1);
-    const saved = s.t.db
-      .select()
-      .from(schema.appEvents)
-      .all()
-      .filter((e) => e.type === "clients.card_saved");
-    expect(saved.at(-1)?.payloadJson).toMatchObject({ replaced: "Visa ending 0341" });
+    // The old card stays saved, and on the Stripe customer.
+    expect(listSavedCards(s.t.db, s.client.sourceId).map((m) => m.paymentMethodId)).toEqual([
+      "pm_vt",
+      "pm_old",
+    ]);
+    expect(stripe.posts("/v1/payment_methods/pm_old/detach")).toHaveLength(0);
 
-    // The webhook for the same payment detaches nothing more.
+    // The webhook for the same payment detaches nothing.
     await s.webhook({
       id: "evt_vt_replace",
       type: "payment_intent.succeeded",
       data: { object: { ...stripe.intents.get(started.json.data.paymentIntentId) } },
     });
-    expect(stripe.calls.filter((c) => c.path.endsWith("/detach"))).toHaveLength(1);
+    expect(stripe.calls.filter((c) => c.path.endsWith("/detach"))).toHaveLength(0);
   });
 
   it("refuses more than is due, and needs the publishable key", async () => {
@@ -463,7 +493,7 @@ describe("Charge card with the client's saved method", () => {
     expect(create.params.get("customer")).toBe("cus_saved");
     expect(create.params.get("payment_method")).toBe("pm_saved");
     expect(create.params.get("amount")).toBe("4000");
-    expect(create.params.get("metadata[freshbos_kind]")).toBe("virtual_terminal");
+    expect(create.params.get("metadata[bosbooks_kind]")).toBe("virtual_terminal");
     expect(create.params.get("metadata[saved_method]")).toBe("1");
     expect(create.key).toBe(`freshbos-vt-saved-${s.inv}-req-saved001-4000`);
     expect(s.payments()).toEqual([
@@ -513,6 +543,16 @@ describe("Charge card with the client's saved method", () => {
       card: "Bank account ending 6789 (Acme Bank)",
       method: "bank",
     });
+    // The invoice page shows it while it clears, as it does AutoPay's (#363).
+    const autopayPath = s.path.replace(/\/charge$/, "/autopay");
+    expect((await s.t.request("GET", autopayPath)).json.data).toMatchObject({
+      kind: "charge",
+      status: "pending",
+      method: "bank",
+      paymentMethod: "Bank account ending 6789 (Acme Bank)",
+      amount: "100.00",
+      canRetry: false,
+    });
     const second = await s.t.request("POST", s.path, {
       useSavedMethod: true,
       requestId: "req-bank0002",
@@ -531,6 +571,7 @@ describe("Charge card with the client's saved method", () => {
     expect(hook.status).toBe(200);
     expect(s.payments()).toEqual([expect.objectContaining({ amount: "100.00", type: "ACH" })]);
     expect((await s.t.request("GET", s.path)).json.data.pendingCharge).toBeNull();
+    expect((await s.t.request("GET", autopayPath)).json.data).toBeNull();
   });
 
   it("reports a bank debit that fails later, and lets the invoice be paid again", async () => {
@@ -1062,7 +1103,7 @@ describe("Charge Card in currencies Stripe charges in steps", () => {
           amount_received: 10000,
           currency: "usd",
           metadata: {
-            freshbos_kind: "virtual_terminal",
+            bosbooks_kind: "virtual_terminal",
             invoice_source_id: draftId,
           },
         },

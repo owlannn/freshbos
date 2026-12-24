@@ -44,7 +44,10 @@ function fakeBinding(opts: { fail?: string; reply?: unknown } = {}) {
       const questions = (inputs as any).questions;
       if (questions) {
         const criteria = questions.category.criteria as Record<string, string>;
-        const key = Object.keys(criteria).find((k) => criteria[k] === "Office Supplies") ?? "none";
+        const key =
+          Object.keys(criteria).find(
+            (k) => criteria[k] === "Office Supplies" || criteria[k].endsWith(" › Office Supplies"),
+          ) ?? "none";
         const probabilities: Record<string, number> = {};
         for (const k of Object.keys(criteria)) probabilities[k] = k === key ? 0.95 : 0;
         return {

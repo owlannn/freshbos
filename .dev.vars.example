@@ -80,5 +80,5 @@
 
 # AI categorization with Cloudflare Workers AI needs remote bindings, which
 # `pnpm run dev` leaves off. This is a shell variable, not a .dev.vars entry:
-#   FRESHBOS_REMOTE_BINDINGS=1 pnpm run dev   (after `pnpm exec cf auth login`)
+#   BOSBOOKS_REMOTE_BINDINGS=1 pnpm run dev   (after `pnpm exec cf auth login`)
 # See docs/ai-categorization.md.

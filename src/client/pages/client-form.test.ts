@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
-import { clientFormErrors, newClientValues } from "./forms";
+import {
+  clientFormErrors,
+  clientValuesToPayload,
+  newClientValues,
+  storedSecondaryContacts,
+} from "./forms";
 
 describe("new client form", () => {
   it("starts in the business currency and language (FreshBooks parity)", () => {
@@ -24,5 +29,31 @@ describe("client form validation", () => {
       email: "Enter a valid email address, like jane@example.com.",
     });
     expect(clientFormErrors({ ...base, lastName: "Doe", email: "jane@example.com" })).toEqual({});
+  });
+});
+
+describe("secondary contacts on the client form", () => {
+  const base = { ...newClientValues({ currency: "USD", locale: "en-US" }), organization: "Acme" };
+  const contact = { id: "c1", firstName: "Bob", lastName: "", email: "", phone: "" };
+
+  it("refuses a half-typed email, but leaves a stored odd one alone", () => {
+    const typed = { ...base, contacts: [{ ...contact, email: "bob@exam" }] };
+    expect(clientFormErrors(typed).contactEmails).toEqual({
+      c1: "Enter a valid email address, like jane@example.com.",
+    });
+    expect(clientFormErrors(typed, typed.contacts)).toEqual({});
+    expect(clientFormErrors(typed, [{ ...contact, email: "bob@old" }]).contactEmails).toBeTruthy();
+  });
+
+  it("sends back a mobile number the form doesn't show, in its own field", () => {
+    const contacts = storedSecondaryContacts([
+      { sourceId: "both", firstName: "Ann", phone: "555-0100", mobilePhone: "555-0199" },
+      { sourceId: "mobile", firstName: "Bea", mobilePhone: "555-0198" },
+    ]);
+    expect(contacts.map((c) => c.phone)).toEqual(["555-0100", "555-0198"]);
+    expect(clientValuesToPayload({ ...base, contacts }).contacts).toMatchObject([
+      { id: "both", phone: "555-0100", mobilePhone: "555-0199" },
+      { id: "mobile", phone: "", mobilePhone: "555-0198" },
+    ]);
   });
 });

@@ -643,3 +643,84 @@ describe("Restoring a deleted time invoice (#242)", () => {
     expect(billed()).toBe("1000.00");
   });
 });
+
+describe("Generate Invoice with more notes than one invoice can store", () => {
+  const more = /…and \d+ more entr(y|ies)$/;
+
+  async function bigClient(notes: Record<string, string[]>) {
+    const s = await setup();
+    s.t.db
+      .insert(schema.clients)
+      .values({ sourceId: "c-big", organization: "Big Co.", currencyCode: "USD", rawJson: {} })
+      .run();
+    for (const [title, list] of Object.entries(notes)) {
+      s.project(`p-${title}`, title, {
+        clientSourceId: "c-big",
+        billingMethod: "project_rate",
+        rateAmount: "100",
+      });
+      list.forEach((note, i) =>
+        s.time(`te-${title}-${i}`, { projectSourceId: `p-${title}`, note }),
+      );
+    }
+    return s;
+  }
+
+  it("creates the invoice the preview showed, cutting only the long groups", async () => {
+    const long = Array.from({ length: 6 }, () => "日".repeat(45_000));
+    const { t, generate } = await bigClient({ A: long, B: ["Short note"], C: long });
+    const body = {
+      clientSourceId: "c-big",
+      format: "grouped",
+      // Keeping five entries per long group would leave too little room for this expense.
+      extraLines: [{ name: "Hosting", description: "日".repeat(90_000), qty: 1, unitCost: 5 }],
+    };
+    const preview = await generate({ ...body, preview: true });
+    const [a, b, c] = preview.json.preview.lines;
+    expect(a.description).toMatch(more);
+    expect(b.description).toMatch(/Short note$/);
+    expect(c.description).toMatch(more);
+    expect([a.qty, b.qty, c.qty]).toEqual([6, 1, 6]);
+
+    const made = await generate(body);
+    expect(made.status, JSON.stringify(made.json).slice(0, 300)).toBe(200);
+    const saved = invoiceRow(t, made.json.invoiceSourceId)!;
+    expect(Number(saved.amount)).toBe(1305);
+    const savedLines = t.db
+      .select({ description: schema.invoiceLines.description })
+      .from(schema.invoiceLines)
+      .where(eq(schema.invoiceLines.invoiceSourceId, saved.sourceId))
+      .orderBy(schema.invoiceLines.position)
+      .all();
+    expect(savedLines.map((l) => l.description)).toEqual([
+      a.description,
+      b.description,
+      c.description,
+      body.extraLines[0].description,
+    ]);
+    expect(timeRow(t, "te-A-5")!.billed).toBe(true);
+  });
+
+  it("leaves every entry in when the groups fit together", async () => {
+    // One group is far more than half of what an invoice can store.
+    const { generate } = await bigClient({
+      A: Array.from({ length: 9 }, () => "日".repeat(45_000)),
+      B: ["Short note"],
+    });
+    const body = { clientSourceId: "c-big", format: "grouped" };
+    const preview = await generate({ ...body, preview: true });
+    for (const l of preview.json.preview.lines) expect(l.description).not.toMatch(more);
+    expect((await generate(body)).status).toBe(200);
+  });
+
+  it("says what is wrong when the lines can't be shortened to fit", async () => {
+    // Detailed: a line per entry, each with its whole note.
+    const { t, generate } = await bigClient({
+      A: Array.from({ length: 6 }, () => "日".repeat(90_000)),
+    });
+    const made = await generate({ clientSourceId: "c-big", format: "detailed" });
+    expect(made.status).toBe(400);
+    expect(made.json.error).toMatch(/lines are too large to save.*Shorten a line description/);
+    expect(timeRow(t, "te-A-0")!.billed).not.toBe(true);
+  });
+});

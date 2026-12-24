@@ -44,8 +44,24 @@ function columns(kind: NumberedDocument | "creditNotes") {
 export function splitDocumentNumber(
   value: string,
 ): { prefix: string; digits: string; suffix: string } | null {
-  const m = /^(.*?)(\d+)(\D*)$/.exec(value);
-  return m ? { prefix: m[1], digits: m[2], suffix: m[3] } : null;
+  let end = value.length;
+  while (end > 0) {
+    const ch = value.charCodeAt(end - 1);
+    if (ch >= 48 && ch <= 57) break;
+    end -= 1;
+  }
+  if (end === 0) return null;
+  let start = end;
+  while (start > 0) {
+    const ch = value.charCodeAt(start - 1);
+    if (ch < 48 || ch > 57) break;
+    start -= 1;
+  }
+  return {
+    prefix: value.slice(0, start),
+    digits: value.slice(start, end),
+    suffix: value.slice(end),
+  };
 }
 
 /** The number after `value`: its trailing digits plus one, zero padded to the same width. */
@@ -54,11 +70,6 @@ export function incrementDocumentNumber(value: string): string {
   if (!parts) return `${value.trim()}1`;
   const next = (BigInt(parts.digits) + 1n).toString().padStart(parts.digits.length, "0");
   return `${parts.prefix}${next}${parts.suffix}`;
-}
-
-/** GLOB pattern text matching `text` literally (GLOB has no escape character: use [x] classes). */
-function globLiteral(text: string): string {
-  return text.replaceAll(/[*?[\]]/g, (c) => `[${c}]`);
 }
 
 /** Whether `number` is used by another document of its kind, archived and deleted ones included. */
@@ -115,13 +126,24 @@ export function nextDocumentNumber(
     suffix: "",
   };
   // The highest number of the same shape, so imported or out-of-order numbers aren't reused.
+  // Compare prefix and suffix with substr rather than GLOB so prefixes over 50 bytes stay valid in
+  // Durable Object SQLite.
   const { prefix, suffix, digits } = parts;
-  const pattern = `${globLiteral(prefix)}[0-9]*${globLiteral(suffix)}`;
-  const middle = sql`substr(${c.number}, ${prefix.length + 1}, length(${c.number}) - ${prefix.length + suffix.length})`;
+  const fixedLen = prefix.length + suffix.length;
+  const middle = sql`substr(${c.number}, ${prefix.length + 1}, length(${c.number}) - ${fixedLen})`;
+  const conditions = [sql`length(${c.number}) > ${fixedLen}`, sql`${middle} NOT GLOB '*[^0-9]*'`];
+  if (prefix.length > 0) {
+    conditions.push(sql`substr(${c.number}, 1, ${prefix.length}) = ${prefix}`);
+  }
+  if (suffix.length > 0) {
+    conditions.push(
+      sql`substr(${c.number}, length(${c.number}) - ${suffix.length} + 1, ${suffix.length}) = ${suffix}`,
+    );
+  }
   const row = db
     .select({ max: sql<number | null>`max(cast(${middle} as integer))` })
     .from(c.table)
-    .where(sql`${c.number} GLOB ${pattern} AND ${middle} NOT GLOB '*[^0-9]*'`)
+    .where(and(...conditions))
     .get();
   const max = Number(row?.max ?? 0);
   const highest = Number.isSafeInteger(max) && max > 0 ? BigInt(max) : 0n;

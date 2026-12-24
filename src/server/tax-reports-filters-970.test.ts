@@ -67,6 +67,23 @@ const col = (r: Report, key: string) => r.columns.findIndex((c) => c.key === key
 const rowOf = (r: Report, name: string) =>
   r.rows.find((x) => x.label === name || x.label.startsWith(name + " ("));
 
+it("knows what a JPY expense's tax in whole yen was charged on", async () => {
+  await api("POST", "resources/taxes", { name: "CT", amount: "10" });
+  // ¥1,101 including 10%: ¥1,001 + ¥100 (100.09 rounded to the yen).
+  await api("POST", "resources/expenses", {
+    vendor: "Example Supplier",
+    currencyCode: "JPY",
+    date: "2026-03-10",
+    amount: 1101,
+    taxName1: "CT",
+    taxPercent1: "10",
+    taxInclusive: true,
+  });
+  const r = runReport(app.db, "tax-summary", { ...year, currency: "JPY" });
+  expect(rowOf(r, "CT")!.cells[col(r, "taxesPaid")]).toBe(100);
+  expect(rowOf(r, "CT")!.cells[col(r, "taxableExpenses")]).toBe(1001);
+});
+
 it("shows the taxable amount of expenses next to the tax paid on them", () => {
   const r = runReport(app.db, "tax-summary", year);
   expect(r.columns.map((c) => c.label)).toContain("Taxable Expenses");

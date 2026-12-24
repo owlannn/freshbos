@@ -134,9 +134,15 @@ const pnlRows = () =>
 
 describe("one Uncategorized row (#315)", () => {
   it("joins no category, 'Uncategorized', 'Uncategorized Expenses' and a Reconcile expense refund", async () => {
-    const fbCat = await api("POST", "resources/expenseCategories", {
-      category: "Uncategorized Expenses",
-    });
+    const existingCats = (await api("GET", "resources/expenseCategories")) as Array<{
+      sourceId: string;
+      category: string;
+    }>;
+    const fbCat =
+      existingCats.find((c) => c.category === "Uncategorized Expenses") ??
+      (await api("POST", "resources/expenseCategories", {
+        category: "Uncategorized Expenses",
+      }));
     // A bank import's "Uncategorized" next to FreshBooks' one, as old books have them: the API
     // refuses a second Uncategorized category now (#687), so it's renamed in the database.
     const bankCat = await api("POST", "resources/expenseCategories", { category: "Legacy" });
@@ -145,7 +151,9 @@ describe("one Uncategorized row (#315)", () => {
         "UPDATE expense_categories SET category = 'Uncategorized', raw_json = json_set(raw_json, '$.category', 'Uncategorized') WHERE source_id = ?",
       )
       .run(bankCat.sourceId);
-    const supplies = await api("POST", "resources/expenseCategories", { category: "Supplies" });
+    const supplies =
+      existingCats.find((c) => c.category === "Supplies") ??
+      (await api("POST", "resources/expenseCategories", { category: "Supplies" }));
     const add = (amount: string, categorySourceId?: string) =>
       api("POST", "expenses", {
         vendor: "Paper Co.",

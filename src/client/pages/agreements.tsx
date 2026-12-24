@@ -26,7 +26,9 @@ import { DataTable, EmptyState, Loading, PageHeader, StatusBadge } from "../comp
 import { apiGet, apiSend, errorMessage, useResource, useResourceList } from "../lib/api";
 import { ClientPicker } from "../components/client-picker";
 import type { GenericRow } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { useCanRequest } from "../lib/can";
+import { refetchAfterMutation } from "../lib/query-cache";
 import { formatDate } from "../lib/format";
 import { usePageTitle } from "../lib/page-title";
 import { frequencyLabel } from "./recurring-schedule";
@@ -223,7 +225,7 @@ export function AgreementsPage() {
         "POST",
         {},
       );
-      await qc.invalidateQueries({ queryKey: ["agreement-templates"] });
+      await refetchAfterMutation(qc, ["agreement-templates"]);
       toast(`Restored "${row.name}"`, "success");
     } catch (err) {
       toast(errorMessage(err), "error");
@@ -330,48 +332,50 @@ export function AgreementsPage() {
         ) : (
           <>
             <div className="card">
-              <div style={{ padding: "12px 16px", display: "flex", gap: 8, alignItems: "center" }}>
-                <label htmlFor="agreement-status" className="muted" style={{ fontSize: 13 }}>
-                  Status
-                </label>
-                <select
-                  id="agreement-status"
-                  className="input"
-                  style={{ width: 220 }}
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value)}
-                >
-                  <option value="">All</option>
-                  {Object.entries(AGREEMENT_STATUS_LABELS).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-                <label
-                  htmlFor="agreement-client"
-                  className="muted"
-                  style={{ fontSize: 13, marginLeft: 8 }}
-                >
-                  Client
-                </label>
-                <select
-                  id="agreement-client"
-                  className="input"
-                  style={{ width: 240 }}
-                  value={client}
-                  onChange={(e) => setClient(e.target.value)}
-                >
-                  <option value="">All clients</option>
-                  {client && !clientOptions.some(([id]) => id === client) ? (
-                    <option value={client}>This client</option>
-                  ) : null}
-                  {clientOptions.map(([id, name]) => (
-                    <option key={id} value={id}>
-                      {name}
-                    </option>
-                  ))}
-                </select>
+              <div
+                style={{ padding: "12px 16px", display: "flex", flexWrap: "wrap", gap: "8px 16px" }}
+              >
+                <div style={{ display: "flex", gap: 8, alignItems: "center", minWidth: 0 }}>
+                  <label htmlFor="agreement-status" className="muted" style={{ fontSize: 13 }}>
+                    Status
+                  </label>
+                  <select
+                    id="agreement-status"
+                    className="input"
+                    style={{ width: 220 }}
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value)}
+                  >
+                    <option value="">All</option>
+                    {Object.entries(AGREEMENT_STATUS_LABELS).map(([k, v]) => (
+                      <option key={k} value={k}>
+                        {v}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", minWidth: 0 }}>
+                  <label htmlFor="agreement-client" className="muted" style={{ fontSize: 13 }}>
+                    Client
+                  </label>
+                  <select
+                    id="agreement-client"
+                    className="input"
+                    style={{ width: 240 }}
+                    value={client}
+                    onChange={(e) => setClient(e.target.value)}
+                  >
+                    <option value="">All clients</option>
+                    {client && !clientOptions.some(([id]) => id === client) ? (
+                      <option value={client}>This client</option>
+                    ) : null}
+                    {clientOptions.map(([id, name]) => (
+                      <option key={id} value={id}>
+                        {name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
               {list.isLoading ? (
                 <Loading />
@@ -503,7 +507,7 @@ export function AgreementsPage() {
               <DataTable<Template>
                 rows={templates.data ?? []}
                 rowKey={(r) => r.sourceId}
-                onRowClick={(r) => (canCreate ? setEditing(r) : undefined)}
+                onRowClick={canCreate ? (r) => setEditing(r) : undefined}
                 emptyMessage="No templates yet. A template is agreement text you reuse, with merge fields such as {{client.name}}."
                 columns={[
                   { key: "name", header: "Template", render: (r) => r.name },
@@ -592,7 +596,7 @@ function TemplateModal({ template, onClose }: { template: Template | null; onClo
         ? `/api/agreements/templates/${encodeURIComponent(template.sourceId)}`
         : "/api/agreements/templates";
       await apiSend(path, template ? "PUT" : "POST", { name, title, bodyHtml: body });
-      await qc.invalidateQueries({ queryKey: ["agreement-templates"] });
+      await refetchAfterMutation(qc, ["agreement-templates"]);
       toast(template ? "Template saved" : "Template created", "success");
       onClose();
     } catch (err) {
@@ -610,7 +614,7 @@ function TemplateModal({ template, onClose }: { template: Template | null; onClo
       return;
     try {
       await apiSend(`/api/agreements/templates/${encodeURIComponent(template.sourceId)}`, "DELETE");
-      await qc.invalidateQueries({ queryKey: ["agreement-templates"] });
+      await refetchAfterMutation(qc, ["agreement-templates"]);
       toast("Template deleted", "success");
       onClose();
     } catch (err) {
@@ -806,6 +810,7 @@ function AgreementEditor({ existing }: { existing: AgreementDetail | null }) {
   const toast = useToast();
   usePageTitle(existing ? `Edit ${existing.agreementNumber}` : "New Agreement");
   const [d, setD] = useState<Draft>(() => (existing ? draftFrom(existing) : EMPTY_DRAFT));
+  const [opened] = useState(() => payload(d));
   const [busy, setBusy] = useState(false);
   const [titleError, setTitleError] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -881,11 +886,14 @@ function AgreementEditor({ existing }: { existing: AgreementDetail | null }) {
     setError("");
     try {
       const body = payload(d);
+      const changes = changedFields(opened, body);
+      // An amount is checked against its currency's decimals.
+      if ("amount" in changes) changes.currencyCode = body.currencyCode;
       const saved = existing
         ? await apiSend<{ data: AgreementDetail }>(
             `/api/agreements/${encodeURIComponent(existing.sourceId)}`,
             "PUT",
-            body,
+            changes,
           )
         : await apiSend<{ data: AgreementDetail }>("/api/agreements", "POST", {
             ...body,
@@ -958,7 +966,7 @@ function AgreementEditor({ existing }: { existing: AgreementDetail | null }) {
   );
 
   return (
-    <div style={{ display: "contents" }} {...unsaved.captureProps}>
+    <div className="page-measure" style={{ display: "contents" }} {...unsaved.captureProps}>
       <UnsavedChangesGuard
         isDirty={unsaved.isDirty}
         message="Leave this page? Your changes to this agreement haven't been saved."
@@ -1429,7 +1437,7 @@ export function AgreementDetailPage() {
       />
 
       <div
-        className="form-two-col"
+        className="form-two-col page-measure"
         style={{
           gap: 16,
         }}

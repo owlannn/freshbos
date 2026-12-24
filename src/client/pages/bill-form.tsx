@@ -21,9 +21,15 @@ import {
 } from "../lib/api";
 import type { GenericRow } from "../lib/api";
 import { FileButton } from "../components/inputs";
+import { ExpenseCategoryIcon } from "../components/expense-category-icon";
+import { normalizeExpenseCategoryRows } from "../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../components/expense-category-picker";
+import { groupExpenseCategories } from "../../shared/expense-categories";
 import { useToast } from "../components/toast";
 import { useToday } from "../lib/business";
 import { money } from "../lib/format";
+import { useMediaQuery } from "../lib/use-media-query";
+import { changedFields } from "../lib/changed-fields";
 import { fromMinor, toMinor } from "../../shared/business";
 import { RECEIPT_ACCEPT, currencyOptions, useBaseCurrency } from "./ops/shared";
 import {
@@ -46,9 +52,10 @@ import { documentRef, OriginalDocument } from "./document-inbox";
 import type { InboxItem } from "./document-inbox";
 import { DecimalInput } from "../components/decimal-input";
 import {
-  formatCurrencyMinor,
   moneyScale,
+  moneyText,
   QTY_DECIMALS,
+  settleAmountText,
   storedMoney,
   UNIT_COST_DECIMALS,
 } from "../../shared/money";
@@ -72,6 +79,16 @@ function rawOf(row: unknown): Json {
     }
   }
   return raw && typeof raw === "object" ? (raw as Json) : {};
+}
+
+/** A line field's name on phones, where the column headings are hidden (as on invoice lines, #686).
+ *  Hidden from screen readers: each field already has its own name. */
+function PhoneLabel({ children }: { children: string }) {
+  return (
+    <span className="ui-paper-line-phone-label" aria-hidden="true">
+      {children}
+    </span>
+  );
 }
 
 /** Add days to a YYYY-MM-DD date without timezone drift. */
@@ -209,7 +226,7 @@ export function useBillForm({
   const taxesQuery = useResourceList<GenericRow & { name?: string | null; amount?: string | null }>(
     "taxes",
   );
-  const categoriesQuery = useResourceList<GenericRow>("expenseCategories");
+  const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories");
   // A new bill form makes one bill however often Save is clicked.
   const createBill = useCreateResource("bills", { idempotent: !bill });
   const updateBill = useUpdateResource("bills");
@@ -235,16 +252,8 @@ export function useBillForm({
         .filter((t) => t.name),
     [taxesQuery.data],
   );
-  const categoryNames = useMemo(
-    () =>
-      Array.from(
-        new Set(
-          (categoriesQuery.data ?? [])
-            .filter(visible)
-            .map((c) => String(c.title ?? "").trim())
-            .filter(Boolean),
-        ),
-      ).sort((a, b) => a.localeCompare(b)),
+  const normalizedCategories = useMemo(
+    () => normalizeExpenseCategoryRows(categoriesQuery.data),
     [categoriesQuery.data],
   );
   const vendorOptions: Option[] = useMemo(() => {
@@ -259,9 +268,25 @@ export function useBillForm({
     }
     return out;
   }, [vendorsQuery.data]);
+  const toCategoryComboOptions = (query?: string): Option[] =>
+    groupExpenseCategories(normalizedCategories, {
+      uncategorizedMode: "canonical",
+      query,
+    }).flat.map((o) => ({
+      id: o.sourceId ?? o.key,
+      value: o.label,
+      label: o.label,
+      group: o.group,
+      indent: o.isSubcategory,
+      srParent: o.parentName,
+      icon: !o.isSubcategory ? (
+        <ExpenseCategoryIcon category={o.label} isCogs={o.isCogs} size={15} />
+      ) : undefined,
+    }));
   const categoryOptions: Option[] = useMemo(
-    () => categoryNames.map((c) => ({ value: c, label: c })),
-    [categoryNames],
+    () => toCategoryComboOptions(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [normalizedCategories],
   );
 
   const editing = Boolean(bill);
@@ -284,9 +309,11 @@ export function useBillForm({
   const [dueDateInput, setDueDate] = useState(String(cols.dueDate ?? raw.due_date ?? ""));
   const issueDate = issueDateInput || today;
   const dueDate = dueDateInput || addDays(issueDate, 30);
-  const [currency, setCurrency] = useState(String(cols.currencyCode ?? raw.currency_code ?? ""));
+  const savedCurrency = String(cols.currencyCode ?? raw.currency_code ?? "");
+  const [currency, setCurrency] = useState(savedCurrency);
   const [notes, setNotes] = useState(String(cols.notes ?? raw.notes ?? ""));
   const [linesState, setLines] = useState<BillLineDraft[] | null>(null);
+  const onPhone = useMediaQuery("(max-width: 640px)");
   // An edited bill's lines are read once the taxes are known (a tax at its rate stays automatic).
   const initialLines = useMemo(
     () =>
@@ -296,9 +323,10 @@ export function useBillForm({
             (bill as Json).amount as string | null,
             taxes,
             categoriesQuery.data,
+            savedCurrency || baseCurrency,
           )
         : [blankBillLine()],
-    [bill, taxes, categoriesQuery.data],
+    [bill, taxes, categoriesQuery.data, savedCurrency, baseCurrency],
   );
   const lines = linesState ?? initialLines;
   const updateLine = (key: string, patch: Partial<BillLineDraft>) =>
@@ -313,6 +341,8 @@ export function useBillForm({
   // In the bill currency's minor units: fils for KWD and the other three-decimal currencies (#601).
   const scale = moneyScale(cur);
   const totals = billTotalsMinor(lines, taxes, cur);
+  // Untouched lines aren't sent, so a bill keeps its amounts when only its notes or dates change.
+  const keepsLines = editing && !linesState && cur === (savedCurrency || baseCurrency);
   // Until the taxes load, a named tax has no known rate: its amount is only known if typed.
   const unknownTax = (name: string, typed: string) =>
     !taxesQuery.data && Boolean(name) && !typed.trim();
@@ -320,7 +350,7 @@ export function useBillForm({
     (l) => unknownTax(l.taxName, l.taxAmount) || unknownTax(l.taxName2, l.taxAmount2),
   );
   const major = (minor: number) => fromMinor(minor, scale);
-  const zeroText = formatCurrencyMinor(0, cur);
+  const zeroText = moneyText(0, cur);
 
   const selectedVendor = useMemo(
     () =>
@@ -425,7 +455,7 @@ export function useBillForm({
             rate: storedMoney(fromMinor(totalMills - taxMills, 3), scanCurrency),
             quantity: "1",
             taxName: "",
-            taxAmount: taxMills ? storedMoney(fromMinor(taxMills, 3), scanCurrency) : "",
+            taxAmount: taxMills ? settleAmountText(fromMinor(taxMills, 3), scanCurrency) : "",
             taxName2: "",
             taxAmount2: "",
           },
@@ -475,12 +505,14 @@ export function useBillForm({
     }
     setSaving(true);
     try {
-      let vendorSourceId = (vendorsQuery.data ?? []).find(
-        (v) =>
-          String(v.title ?? "")
-            .trim()
-            .toLowerCase() === name.toLowerCase(),
-      )?.sourceId;
+      let vendorSourceId =
+        (vendorInput === null && initialVendorId) ||
+        (vendorsQuery.data ?? []).find(
+          (v) =>
+            String(v.title ?? "")
+              .trim()
+              .toLowerCase() === name.toLowerCase(),
+        )?.sourceId;
       // A new vendor name becomes a vendor, so the bill shows up under it (and in AP aging).
       if (!vendorSourceId) {
         const created = (await createVendor.mutateAsync({ name })) as {
@@ -495,14 +527,26 @@ export function useBillForm({
         dueDate,
         currencyCode: cur,
         notes: notes.trim() || null,
-        lines: body,
+        ...(keepsLines ? {} : { lines: body }),
         ...(inboxItem ? { inboxDocument: documentRef(inboxItem) } : {}),
       };
       let savedId: string;
       if (bill) {
+        // Only what changed: the form is filled from the list row, which can be older than the
+        // version fetched when it opened, so unchanged fields aren't written back.
         await updateBill.mutateAsync({
           sourceId: bill.sourceId,
-          body: payload,
+          body: changedFields(
+            {
+              vendorSourceId: initialVendorId || null,
+              billNumber: String(cols.billNumber ?? raw.bill_number ?? "").trim() || null,
+              issueDate: cols.issueDate ?? raw.issue_date,
+              dueDate: cols.dueDate ?? raw.due_date,
+              currencyCode: savedCurrency || baseCurrency,
+              notes: String(cols.notes ?? raw.notes ?? "").trim() || null,
+            },
+            payload,
+          ),
           expectedVersion: openedVersion.current,
         });
         savedId = bill.sourceId;
@@ -676,42 +720,74 @@ export function useBillForm({
           const taxChoices2 = choicesWith(l.taxName2).filter((t) => t.name !== l.taxName);
           const showTax2 = Boolean(l.taxName || l.taxName2 || l.taxAmount2);
           return (
-            <div className="bill-line" key={l.key}>
-              <FreeTextCombobox
-                ariaLabel={`Category${n}`}
-                placeholder="Category"
-                value={l.category}
-                options={categoryOptions}
-                onChange={(v) => updateLine(l.key, { category: v })}
-              />
-              <input
-                className="input"
-                aria-label={`Description${n}`}
-                placeholder="Description"
-                value={l.description}
-                onChange={(e) => updateLine(l.key, { description: e.target.value })}
-              />
-              <DecimalInput
-                className="input num"
-                maxDecimals={UNIT_COST_DECIMALS}
-                aria-label={`Rate${n}`}
-                currency={cur}
-                placeholder={zeroText}
-                value={l.rate}
-                onValueChange={(_, text) => updateLine(l.key, { rate: text })}
-              />
-              <DecimalInput
-                className="input num"
-                maxDecimals={QTY_DECIMALS}
-                aria-label={`Qty${n}`}
-                placeholder="1"
-                value={l.quantity}
-                onValueChange={(_, text) => updateLine(l.key, { quantity: text })}
-              />
-              <output className="num bill-line-amount" aria-label={`Amount${n}`}>
-                {money(major(billLineAmountMinor(l, cur)), cur)}
-              </output>
+            <div
+              className="bill-line"
+              key={l.key}
+              style={onPhone ? { alignItems: "start" } : undefined}
+            >
               <div className="bill-line-taxes">
+                <PhoneLabel>Category</PhoneLabel>
+                <FreeTextCombobox
+                  ariaLabel={`Category${n}`}
+                  placeholder="Category"
+                  value={l.category}
+                  selectedId={l.savedCategory?.sourceId}
+                  options={categoryOptions}
+                  filterOptions={(_opts, q, isFiltering) =>
+                    isFiltering && q.trim() ? toCategoryComboOptions(q) : categoryOptions
+                  }
+                  onChange={(v) => updateLine(l.key, { category: v })}
+                  onPick={(opt) =>
+                    updateLine(l.key, {
+                      category: opt.value,
+                      savedCategory: opt.id
+                        ? { sourceId: opt.id, name: opt.value, label: opt.value }
+                        : undefined,
+                    })
+                  }
+                />
+              </div>
+              <div className="bill-line-taxes">
+                <PhoneLabel>Description</PhoneLabel>
+                <input
+                  className="input"
+                  aria-label={`Description${n}`}
+                  placeholder="Description"
+                  value={l.description}
+                  onChange={(e) => updateLine(l.key, { description: e.target.value })}
+                />
+              </div>
+              <div className="bill-line-taxes">
+                <PhoneLabel>Rate</PhoneLabel>
+                <DecimalInput
+                  className="input num"
+                  maxDecimals={UNIT_COST_DECIMALS}
+                  aria-label={`Rate${n}`}
+                  currency={cur}
+                  placeholder={zeroText}
+                  value={l.rate}
+                  onValueChange={(_, text) => updateLine(l.key, { rate: text })}
+                />
+              </div>
+              <div className="bill-line-taxes">
+                <PhoneLabel>Qty</PhoneLabel>
+                <DecimalInput
+                  className="input num"
+                  maxDecimals={QTY_DECIMALS}
+                  aria-label={`Qty${n}`}
+                  placeholder="1"
+                  value={l.quantity}
+                  onValueChange={(_, text) => updateLine(l.key, { quantity: text })}
+                />
+              </div>
+              <div className="bill-line-taxes">
+                <PhoneLabel>Amount</PhoneLabel>
+                <output className="num bill-line-amount" aria-label={`Amount${n}`}>
+                  {money(major(billLineAmountMinor(l, cur)), cur)}
+                </output>
+              </div>
+              <div className="bill-line-taxes">
+                <PhoneLabel>Tax</PhoneLabel>
                 <select
                   className="select"
                   aria-label={`Tax${n}`}
@@ -740,29 +816,33 @@ export function useBillForm({
                   {canCreateTax ? <option value={CREATE_TAX}>+ Create Tax</option> : null}
                 </select>
                 {showTax2 ? (
-                  <select
-                    className="select"
-                    aria-label={`Second tax${n}`}
-                    value={l.taxName2}
-                    onChange={(e) => {
-                      if (e.target.value === CREATE_TAX) {
-                        setCreatingTaxFor({ lineKey: l.key, slot: 2 });
-                        return;
-                      }
-                      updateLine(l.key, { taxName2: e.target.value, taxAmount2: "" });
-                    }}
-                  >
-                    <option value="">No second tax</option>
-                    {taxChoices2.map((t) => (
-                      <option key={t.name} value={t.name}>
-                        {t.percent ? `${t.name} (${t.percent}%)` : t.name}
-                      </option>
-                    ))}
-                    {canCreateTax ? <option value={CREATE_TAX}>+ Create Tax</option> : null}
-                  </select>
+                  <>
+                    <PhoneLabel>Second tax</PhoneLabel>
+                    <select
+                      className="select"
+                      aria-label={`Second tax${n}`}
+                      value={l.taxName2}
+                      onChange={(e) => {
+                        if (e.target.value === CREATE_TAX) {
+                          setCreatingTaxFor({ lineKey: l.key, slot: 2 });
+                          return;
+                        }
+                        updateLine(l.key, { taxName2: e.target.value, taxAmount2: "" });
+                      }}
+                    >
+                      <option value="">No second tax</option>
+                      {taxChoices2.map((t) => (
+                        <option key={t.name} value={t.name}>
+                          {t.percent ? `${t.name} (${t.percent}%)` : t.name}
+                        </option>
+                      ))}
+                      {canCreateTax ? <option value={CREATE_TAX}>+ Create Tax</option> : null}
+                    </select>
+                  </>
                 ) : null}
               </div>
               <div className="bill-line-taxes">
+                <PhoneLabel>Tax amount</PhoneLabel>
                 <DecimalInput
                   className="input num"
                   aria-label={`Tax amount${n}`}
@@ -771,32 +851,36 @@ export function useBillForm({
                     unknownTax(l.taxName, l.taxAmount)
                       ? "—"
                       : autoTax[0]
-                        ? formatCurrencyMinor(autoTax[0], cur)
+                        ? moneyText(major(autoTax[0]), cur)
                         : zeroText
                   }
                   value={l.taxAmount}
                   onValueChange={(_, text) => updateLine(l.key, { taxAmount: text })}
                 />
                 {showTax2 ? (
-                  <DecimalInput
-                    className="input num"
-                    aria-label={`Second tax amount${n}`}
-                    currency={cur}
-                    placeholder={
-                      unknownTax(l.taxName2, l.taxAmount2)
-                        ? "—"
-                        : autoTax[1]
-                          ? formatCurrencyMinor(autoTax[1], cur)
-                          : zeroText
-                    }
-                    value={l.taxAmount2}
-                    onValueChange={(_, text) => updateLine(l.key, { taxAmount2: text })}
-                  />
+                  <>
+                    <PhoneLabel>Second tax amount</PhoneLabel>
+                    <DecimalInput
+                      className="input num"
+                      aria-label={`Second tax amount${n}`}
+                      currency={cur}
+                      placeholder={
+                        unknownTax(l.taxName2, l.taxAmount2)
+                          ? "—"
+                          : autoTax[1]
+                            ? moneyText(major(autoTax[1]), cur)
+                            : zeroText
+                      }
+                      value={l.taxAmount2}
+                      onValueChange={(_, text) => updateLine(l.key, { taxAmount2: text })}
+                    />
+                  </>
                 ) : null}
               </div>
               <button
                 type="button"
                 className="btn ghost sm"
+                style={onPhone ? { alignSelf: "end" } : undefined}
                 aria-label={`Remove line ${i + 1}`}
                 disabled={lines.length === 1}
                 onClick={() => setLines(lines.filter((x) => x.key !== l.key))}
@@ -836,7 +920,7 @@ export function useBillForm({
               : "Couldn't load the tax rates. Enter the tax amount, or save to calculate it."}
           </div>
         ) : null}
-        {paidCents > 0 && totals.total < paidCents ? (
+        {!keepsLines && paidCents > 0 && totals.total < paidCents ? (
           <div className="notice" role="alert">
             The total can't be less than the {money(major(paidCents), cur)} already paid. Delete a
             payment first.

@@ -1,5 +1,5 @@
 /**
- * Email templates for every email Freshbos sends to clients (Settings → Email → Email templates),
+ * Email templates for every email BosBooks sends to clients (Settings → Email → Email templates),
  * as in FreshBooks (Settings → Emails & Templates,
  * https://support.freshbooks.com/hc/en-us/articles/360044800411): each type has its own subject and
  * message with merge fields, and here also its own signature and reply-to address.
@@ -266,7 +266,7 @@ export const EMAIL_TEMPLATE_TYPES: EmailTemplateType[] = [
     id: "card_request",
     label: "Payment details request",
     description:
-      "Sent with Request card details (or Ask for new card details, when a card is on file) on a client's page or a recurring template with AutoPay. The built-in text asks to update the payment details when the client already has some; your own text is sent as written, so use {{saved_method}} for that case.",
+      "Sent with Request card details (or Request another card, when a card is on file) on a client's page or a recurring template with AutoPay. The built-in text asks to update the payment details when the client already has some; your own text is sent as written, so use {{saved_method}} for that case.",
     fields: [
       ...CLIENT_FIELDS,
       {
@@ -430,7 +430,7 @@ export function usesField(template: string, name: string): boolean {
  */
 export function appendSignature(body: string, signature: string): string {
   const sig = signature.trim();
-  const trimmed = body.replace(/\s+$/, "");
+  const trimmed = body.trimEnd();
   if (!sig || trimmed.endsWith(sig)) return trimmed;
   return trimmed ? `${trimmed}\n\n${sig}` : sig;
 }

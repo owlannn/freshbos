@@ -1,12 +1,14 @@
 # Notes for AI agents
 
-You're probably here because someone asked you to install Freshbos for them. Thanks for helping.
+You're probably here because someone asked you to install BosBooks for them. Thanks for helping.
+
+BosBooks was called Freshbos until v0.8.26. Machine ids kept the old name so existing installs keep working: the Worker is `freshbos`, the bucket `freshbos-receipts`, the repository `github.com/wesbos/freshbos`.
 
 ## Install
 
-Freshbos runs on the user's own Cloudflare account (Workers, a SQLite Durable Object, R2). The steps are in the [README](README.md#install):
+BosBooks runs on the user's own Cloudflare account (Workers, a SQLite Durable Object, R2). The steps are in the [README](README.md#install):
 
-1. Ask how they want to deploy. The **Deploy to Cloudflare** button needs no local tools; the CLI path needs Node 22.23+, 24.22+ or 26.12+, and [pnpm](https://pnpm.io/installation) 11.28.4 or newer (`pnpm --version`; update with `pnpm self-update` or `npm install -g pnpm`). Older pnpm, such as 10.x from Homebrew, fails with `ENOEXEC` when it tries to start the pinned pnpm 12. On a new Cloudflare account, R2 must be turned on first (dashboard → Storage & databases → R2; it asks for a card, but Freshbos's uploads stay in the free tier): see [docs/deploy-cloudflare.md](docs/deploy-cloudflare.md#new-or-free-cloudflare-account-turn-on-r2-first). A CLI deploy on an account that has never used Workers may also ask for a `workers.dev` subdomain first: register one at the link in the error, then deploy again.
+1. Ask how they want to deploy. The **Deploy to Cloudflare** button needs no local tools; the CLI path needs Node 24.22+ or 26.12+, and [pnpm](https://pnpm.io/installation) 11.28.4 or newer (`pnpm --version`; update with `pnpm self-update` or `npm install -g pnpm`). Older pnpm, such as 10.x from Homebrew, fails with `ENOEXEC` when it tries to start the pinned pnpm 12. On a new Cloudflare account, R2 must be turned on first (dashboard → Storage & databases → R2; it asks for a card, but BosBooks's uploads stay in the free tier): see [docs/deploy-cloudflare.md](docs/deploy-cloudflare.md#new-or-free-cloudflare-account-turn-on-r2-first). A CLI deploy on an account that has never used Workers may also ask for a `workers.dev` subdomain first: register one at the link in the error, then deploy again.
 2. Deploy button path: when the deploy finishes, add `SETTINGS_ENCRYPTION_KEY` and `SETUP_TOKEN` as secrets in the dashboard (Worker → Settings → Variables and Secrets). The button doesn't ask for them.
 3. CLI path: `git clone`, `pnpm install`, `pnpm exec cf auth login`, then deploy. It creates the R2 bucket.
    - **First deploy (preferred):** set the secrets in the same step, so the setup page is protected from the start. Write `SETTINGS_ENCRYPTION_KEY` and `SETUP_TOKEN` to a JSON file outside the repository, run `pnpm run deploy --secrets-file <file>`, then delete the file. Use JSON, not dotenv: dotenv values expand `$` characters. See [docs/deploy-cloudflare.md](docs/deploy-cloudflare.md#first-deploy-cli).
@@ -21,7 +23,7 @@ To try it locally first: `pnpm install && pnpm run dev`, then open http://localh
 
 ## Feedback: please open issues
 
-Freshbos is new, and reports from agents installing it are the fastest way to find rough edges. If a step fails, the docs are wrong or unclear, or something the user needs is missing, draft an issue for https://github.com/wesbos/freshbos/issues after checking for an existing one.
+BosBooks is new, and reports from agents installing it are the fastest way to find rough edges. If a step fails, the docs are wrong or unclear, or something the user needs is missing, draft an issue for https://github.com/wesbos/freshbos/issues after checking for an existing one.
 
 **Ask the user before you file it.** Show them the title and text and get a yes first: the issue is posted publicly under their GitHub account. File it only when they agree (`gh issue create --repo github.com/wesbos/freshbos`, or give them the text to paste). Include:
 

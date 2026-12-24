@@ -1,5 +1,5 @@
 // Migration 45 (#466): other-income categories imported as FreshBooks keys read as FreshBooks'
-// labels; rows made or renamed in Freshbos keep their names.
+// labels; rows made or renamed in BosBooks keep their names.
 import Database from "better-sqlite3";
 import { afterEach, expect, it } from "vite-plus/test";
 import { migrateDatabase, MIGRATIONS } from "./migrations";
@@ -29,7 +29,7 @@ function imported(db: Database.Database, sourceId: string, category: string | nu
   ).run(`otherIncomes:${sourceId}`, sourceId, JSON.stringify({ category_name: category }));
 }
 
-it("relabels imported keys and leaves rows made or renamed in Freshbos alone", () => {
+it("relabels imported keys and leaves rows made or renamed in BosBooks alone", () => {
   sqlite = new Database(":memory:");
   migrateDatabase(sqlite);
   income(sqlite, "1", "online_sales");
@@ -38,9 +38,9 @@ it("relabels imported keys and leaves rows made or renamed in Freshbos alone", (
   imported(sqlite, "2", "in_person_sales");
   income(sqlite, "3", "rentals");
   imported(sqlite, "3", "rentals");
-  // Made in Freshbos with a key-like name: no source record.
+  // Made in BosBooks with a key-like name: no source record.
   income(sqlite, "4", "online_sales");
-  // Imported, then renamed in Freshbos.
+  // Imported, then renamed in BosBooks.
   income(sqlite, "5", "Shop Sales");
   imported(sqlite, "5", "online_sales");
   // Imported with an unknown key, and with no category.

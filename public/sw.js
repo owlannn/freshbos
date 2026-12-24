@@ -1,5 +1,5 @@
 /*
- * Freshbos service worker: makes the app installable, keeps the app shell (HTML, scripts, styles,
+ * BosBooks service worker: makes the app installable, keeps the app shell (HTML, scripts, styles,
  * icons) for offline starts, and shows push notifications (src/server/notifications/push.ts).
  *
  * It caches the app shell ONLY. API responses (/api/*), public client links (/view/*, /portal/*),
@@ -7,7 +7,7 @@
  * always go to the network. Registered as /sw.js?v=<build>, so each deploy gets a fresh cache.
  */
 const VERSION = new URL(self.location.href).searchParams.get("v") || "dev";
-const CACHE = `freshbos-shell-${VERSION}`;
+const CACHE = `bosbooks-shell-${VERSION}`;
 const SHELL = ["/", "/manifest.webmanifest", "/favicon.svg", "/icons/icon-192.png"];
 
 /** Paths whose responses may hold business data: never cached, never served from cache. */
@@ -30,7 +30,8 @@ self.addEventListener("activate", (event) => {
       .then((keys) =>
         Promise.all(
           keys
-            .filter((k) => k.startsWith("freshbos-shell-") && k !== CACHE)
+            // freshbos-shell-*: caches from before the rename to BosBooks.
+            .filter((k) => /^(bosbooks|freshbos)-shell-/.test(k) && k !== CACHE)
             .map((k) => caches.delete(k)),
         ),
       )
@@ -91,7 +92,7 @@ self.addEventListener("push", (event) => {
   } catch {
     data = { body: event.data ? event.data.text() : "" };
   }
-  const title = typeof data.title === "string" && data.title ? data.title : "Freshbos";
+  const title = typeof data.title === "string" && data.title ? data.title : "BosBooks";
   event.waitUntil(
     self.registration.showNotification(title, {
       body: typeof data.body === "string" ? data.body : "",
@@ -115,14 +116,10 @@ self.addEventListener("notificationclick", (event) => {
   }
   event.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((windows) => {
+      // A window already on that page comes forward. Any other one is left as it is (an unsaved
+      // form, the timer window, another business): the page opens in a new window.
       for (const client of windows) {
-        if (new URL(client.url).origin === self.location.origin && "focus" in client) {
-          return client
-            .focus()
-            .then((focused) =>
-              focused && "navigate" in focused ? focused.navigate(target.href) : focused,
-            );
-        }
+        if (client.url === target.href && "focus" in client) return client.focus();
       }
       return self.clients.openWindow(target.href);
     }),

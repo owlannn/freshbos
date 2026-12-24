@@ -104,7 +104,7 @@ CREATE TABLE IF NOT EXISTS ${OFFSITE_OAUTH_STATES_TABLE} (
   user_source_id TEXT NOT NULL,
   session_hash TEXT NOT NULL,
   business_id TEXT NOT NULL DEFAULT '',
-  folder_name TEXT NOT NULL DEFAULT 'Freshbos Backups',
+  folder_name TEXT NOT NULL DEFAULT 'BosBooks Backups',
   expires_at INTEGER NOT NULL,
   created_at TEXT NOT NULL
 );
@@ -530,7 +530,7 @@ export function consumeOffsiteOAuthState(
     r.user_source_id === session.userSourceId &&
     r.session_hash === sha256Hex(session.token) &&
     r.business_id === (businessId ?? "");
-  return valid ? { folderName: r.folder_name || "Freshbos Backups" } : null;
+  return valid ? { folderName: r.folder_name || "BosBooks Backups" } : null;
 }
 
 export function patchOffsiteState(sqlite: SqliteDatabase, patch: Partial<Record<string, unknown>>) {

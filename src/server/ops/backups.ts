@@ -35,6 +35,7 @@ import { FreshAuthInput, requireFreshOwnerAuth, requireOwnerSession } from "./fr
 import { ExportTableInput, exportTablePage, listExportTables } from "./admin";
 import { forgetRestoredCaches, RestoreInput, runRestore } from "./admin-restore";
 import { perDatabase } from "../runtime/per-database";
+import { PRIMARY_DO_NAME } from "../directory/identity";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 
@@ -206,7 +207,9 @@ export const restore = defineOp({
       APP_VERSION,
     );
     const result = runRestore(ctx.sqlite, step);
-    await forgetRestoredCaches(ctx.services);
+    // Members of other businesses have no password in a backup: restored to a new install, they
+    // need a reset before they can sign in (docs/multiple-businesses.md).
+    const { membersWithoutPassword } = await forgetRestoredCaches(ctx.services);
     grantsOf(ctx.sqlite).delete(token);
     // After the commit: the backup brought its own activity log.
     ctx.services.recordEvent("backup.restored", "backups", {
@@ -215,7 +218,7 @@ export const restore = defineOp({
       rows: result.rows,
       restorePointId: point?.id ?? null,
     });
-    return { ...result, restorePointId: point?.id ?? null };
+    return { ...result, restorePointId: point?.id ?? null, membersWithoutPassword };
   },
 });
 
@@ -246,6 +249,7 @@ export const restorePoint = defineOp({
         appVersion: APP_VERSION,
         by: userSourceId,
         reason: point.kind === "undo" ? "undo" : "settings",
+        doName: restoringObject(ctx),
       });
       return { ok: true as const, carry, restorePointId: point.id };
     } catch (err) {
@@ -255,6 +259,11 @@ export const restorePoint = defineOp({
     }
   },
 });
+
+/** The object this op runs in, as the Worker named it: stamped on a restore's carry. */
+function restoringObject(ctx: OpContext): string {
+  return ctx.request.doName ?? PRIMARY_DO_NAME;
+}
 
 /** A moment can't be closer to the 30-day edge than this: the request takes time to arrive. */
 const MOMENT_EDGE_MS = 5 * 60 * 1000;
@@ -289,6 +298,7 @@ export const restoreMoment = defineOp({
         appVersion: APP_VERSION,
         by: userSourceId,
         reason: "moment",
+        doName: restoringObject(ctx),
       });
       return { ok: true as const, carry, moment: target.createdAt };
     } catch (err) {

@@ -9,12 +9,14 @@ import {
   apiGet,
   apiSend,
   emailGreetingName,
+  ensureOk,
   invalidateFinancialViews,
   useCreateResource,
   useExpenses,
   useResource,
   useResourceList,
   useLoadedVersion,
+  useSaveChanges,
   useOpenedVersion,
   useUpdateResource,
 } from "../lib/api";
@@ -35,6 +37,8 @@ import type {
   PaperLineItem,
   PaperProposalSection,
   PaperTaxBreakdown,
+  SaveOutcome,
+  SendEmailPayload,
   TaxOption,
 } from "../components/kit";
 import {
@@ -160,9 +164,9 @@ import {
   templateFromExpensePayload,
   useCreateRecurringExpense,
   useRecurringExpense,
-  useUpdateRecurringExpense,
+  useSaveRecurringExpense,
 } from "./recurring-schedule";
-import type { ScheduleValues } from "./recurring-schedule";
+import type { RecurringExpense, ScheduleValues } from "./recurring-schedule";
 import { RecurringTemplateSettings } from "./documents/recurring-template-settings";
 import { CLIENT_REQUEST_ID_KEY, EXPECTED_VERSION_KEY } from "../../shared/record-version";
 import {
@@ -176,7 +180,9 @@ import type { TemplateSettingsValues } from "./documents/recurring-template";
 import { useEstimateWording } from "../lib/estimate-wording";
 import { generateNowMessage } from "./documents/generate-now";
 import type { GenerateNowResult } from "./documents/generate-now";
-import { foldUncategorized, UNCATEGORIZED_LABEL } from "../../shared/uncategorized";
+import { ExpenseCategoryPicker } from "../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../components/expense-category-picker";
+import { UNCATEGORIZED_LABEL } from "../../shared/uncategorized";
 import {
   estimateOfferChanged,
   CONVERTED_ESTIMATE_LOCKED,
@@ -563,22 +569,23 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
     "linesNotice" | "onUpdateClient" | "onCreateTax"
   > = {
     linesNotice,
-    onUpdateClient: async (c) => {
+    onUpdateClient: async (c, changed) => {
       if (!c.id) throw new Error("This client hasn't been saved yet.");
       const res = await updateClient.mutateAsync({
         sourceId: c.id,
         body: {
-          organization: c.organization ?? "",
-          firstName: c.firstName ?? "",
-          lastName: c.lastName ?? "",
-          email: c.email ?? "",
-          phone: c.phone ?? "",
-          p_street: c.street ?? "",
-          p_street2: c.street2 ?? "",
-          p_city: c.city ?? "",
-          p_province: c.province ?? "",
-          p_code: c.postalCode ?? "",
-          p_country: c.country ?? "",
+          // Only what was edited: the document's copy of the client can be out of date.
+          organization: changed.organization,
+          firstName: changed.firstName,
+          lastName: changed.lastName,
+          email: changed.email,
+          phone: changed.phone,
+          p_street: changed.street,
+          p_street2: changed.street2,
+          p_city: changed.city,
+          p_province: changed.province,
+          p_code: changed.postalCode,
+          p_country: changed.country,
         },
       });
       return mapClientRowToPaperClient(res.data) ?? c;
@@ -808,6 +815,31 @@ const renderUnbilledImport: PaperDocumentEditorProps["renderUnbilledImport"] = (
   <UnbilledImportButton {...ctx} />
 );
 
+/** Keep the leave question active until delivery finishes, even after the draft has saved. */
+function useDocumentSend(resource: "invoices" | "estimates") {
+  const [pendingSendDoc, setPendingSendDoc] = useState<PaperDocumentData | null>(null);
+  const sending = useRef(false);
+  const sendDialog = pendingSendDoc ? { isSending: () => sending.current } : undefined;
+  async function sendEmail(id: string, payload: SendEmailPayload) {
+    sending.current = true;
+    try {
+      const result = await apiSend(
+        `/api/resources/${resource}/${id}/actions/send_by_email`,
+        "POST",
+        {
+          ...payload,
+          clientSourceId: pendingSendDoc?.client?.id,
+        },
+      );
+      assertEmailDelivered(result);
+      return result;
+    } finally {
+      sending.current = false;
+    }
+  }
+  return { pendingSendDoc, setPendingSendDoc, sendDialog, sendEmail };
+}
+
 export function InvoiceFormPage() {
   const navigate = useNavigate();
   const toast = useToast();
@@ -822,7 +854,7 @@ export function InvoiceFormPage() {
     loading: resourcesLoading,
   } = usePaperEditorResources([preselectedClientId]);
 
-  const [pendingSendDoc, setPendingSendDoc] = useState<PaperDocumentData | null>(null);
+  const { pendingSendDoc, setPendingSendDoc, sendDialog, sendEmail } = useDocumentSend("invoices");
   // Set once the draft is saved during a send attempt, so a retry doesn't create a duplicate.
   const [createdId, setCreatedId] = useState<string | null>(null);
 
@@ -833,15 +865,11 @@ export function InvoiceFormPage() {
   );
 
   const handleCreateInlineClient = useInlineClientCreator();
-  const today = useToday();
   // FreshBooks' "Make Recurring": saving makes a recurring template from this invoice instead.
   const [makeRecurring, setMakeRecurring] = useState(false);
-  const businessTermsDays = useBusinessProfile().paymentTermsDays;
-  const [recurring, setRecurring] = useState<TemplateSettingsValues>(() =>
-    templateSettingsFrom(null, today, businessTermsDays),
-  );
+  const [client, setClient] = useState<PaperClientInfo | undefined>();
+  const [recurring, setRecurring] = useTemplateSettings(null, client ?? preselectedClient);
   const saveRecurring = useSaveRecurringTemplate();
-  const [recurringClientId, setRecurringClientId] = useState<string | undefined>();
   const [recurringOnlinePayments, setRecurringOnlinePayments] = useState(true);
 
   const handleSaveDraft = async (doc: PaperDocumentData) => {
@@ -862,8 +890,10 @@ export function InvoiceFormPage() {
     }
     toast(`Invoice ${res.data?.invoiceNumber ?? doc.documentNumber} saved as draft`, "success");
     const id = res.data?.sourceId;
-    if (id) navigate({ to: "/invoices/$invoiceId", params: (p) => ({ ...p, invoiceId: id }) });
-    else navigate({ to: "/invoices" });
+    return () =>
+      id
+        ? navigate({ to: "/invoices/$invoiceId", params: (p) => ({ ...p, invoiceId: id }) })
+        : navigate({ to: "/invoices" });
   };
 
   // Send from a new invoice: save it as a draft first, so the email's subject and the attachment
@@ -915,6 +945,7 @@ export function InvoiceFormPage() {
         catalogItems={catalogItems}
         availableTaxes={availableTaxes}
         saving={createInvoice.isPending}
+        sendDialog={sendDialog}
         loading={resourcesLoading}
         onCancel={() => navigate({ to: "/invoices" })}
         onSaveDraft={handleSaveDraft}
@@ -929,7 +960,7 @@ export function InvoiceFormPage() {
         // fee of its own (each invoice it makes gets the client's), so they're hidden, as in the
         // template editor, rather than shown and dropped.
         recurringTemplate={makeRecurring}
-        onClientChange={setRecurringClientId}
+        onClientChange={setClient}
         onOnlinePaymentsChange={setRecurringOnlinePayments}
         settingsSlot={
           <RecurringTemplateSettings
@@ -938,9 +969,10 @@ export function InvoiceFormPage() {
             enabled={makeRecurring}
             onToggle={setMakeRecurring}
             onlinePaymentsEnabled={recurringOnlinePayments}
-            clientSourceId={recurringClientId}
+            clientSourceId={client?.id}
           />
         }
+        settingsValue={[makeRecurring, recurring]}
       />
 
       {pendingSendDoc && (
@@ -979,15 +1011,7 @@ export function InvoiceFormPage() {
               if (!id) throw new Error("The invoice could not be saved, so it was not sent.");
               setCreatedId(id);
             }
-            const sendRes = await apiSend(
-              `/api/resources/invoices/${id}/actions/send_by_email`,
-              "POST",
-              {
-                ...emailPayload,
-                clientSourceId: pendingSendDoc.client?.id,
-              },
-            );
-            assertEmailDelivered(sendRes);
+            const sendRes = await sendEmail(id, emailPayload);
             const sentId = id;
             navigate({ to: "/invoices/$invoiceId", params: (p) => ({ ...p, invoiceId: sentId }) });
             return sendRes;
@@ -1020,6 +1044,7 @@ export function InvoiceEditPage() {
   // Marks the editor saved once the Send dialog has saved the document (#599).
   const saveControl = useRef<PaperEditorSaveControl | null>(null);
   const invoiceAttachments = useDocumentAttachments("invoice", invoiceId);
+  const [attaching, setAttaching] = useState(false);
   const {
     editorActions,
     paperClients,
@@ -1031,7 +1056,7 @@ export function InvoiceEditPage() {
   } = usePaperEditorResources([data?.data?.clientSourceId]);
   const createInlineClient = useInlineClientCreator(data?.data?.currencyCode ?? undefined);
   const today = useToday();
-  const [pendingSendDoc, setPendingSendDoc] = useState<PaperDocumentData | null>(null);
+  const { pendingSendDoc, setPendingSendDoc, sendDialog, sendEmail } = useDocumentSend("invoices");
 
   // The invoice, then its client (the editor starts from the client's details).
   if (isLoading || clientLoading) return <Loading />;
@@ -1135,7 +1160,7 @@ export function InvoiceEditPage() {
       return false;
     }
     toast(`Invoice ${doc.documentNumber} updated`, "success");
-    back();
+    return back;
   };
 
   return (
@@ -1150,6 +1175,7 @@ export function InvoiceEditPage() {
         catalogItems={catalogItems}
         availableTaxes={availableTaxes}
         saving={updateInvoice.isPending}
+        sendDialog={sendDialog}
         loading={resourcesLoading}
         onCancel={back}
         onSaveDraft={handleSave}
@@ -1162,7 +1188,15 @@ export function InvoiceEditPage() {
         // The server refuses the change too.
         currencyLockedReason={invoiceCurrencyLockedReason(inv)}
         onCreateInlineClient={createInlineClient}
-        attachmentsSlot={<DocumentAttachments kind="invoice" sourceId={invoiceId} compact />}
+        attaching={attaching}
+        attachmentsSlot={
+          <DocumentAttachments
+            kind="invoice"
+            sourceId={invoiceId}
+            onUploadingChange={setAttaching}
+            compact
+          />
+        }
         renderUnbilledImport={renderUnbilledImport}
       />
 
@@ -1189,21 +1223,14 @@ export function InvoiceEditPage() {
             (pendingSendDoc.depositAmount ?? 0) - (pendingSendDoc.amountPaid ?? 0),
           )}
           onSent={async (emailPayload) => {
-            await updateInvoice.mutateAsync({
+            const result = await updateInvoice.mutateAsync({
               sourceId: invoiceId,
               body: paperDocToUpdateBody(pendingSendDoc, saved),
               expectedVersion: loadedVersion.current,
             });
+            if (result.version) loadedVersion.setSavedVersion(result.version);
             saveControl.current?.markSaved();
-            const sendRes = await apiSend(
-              `/api/resources/invoices/${invoiceId}/actions/send_by_email`,
-              "POST",
-              {
-                ...emailPayload,
-                clientSourceId: pendingSendDoc.client?.id,
-              },
-            );
-            assertEmailDelivered(sendRes);
+            const sendRes = await sendEmail(invoiceId, emailPayload);
             back();
             return sendRes;
           }}
@@ -1241,7 +1268,7 @@ function useSaveRecurringTemplate() {
     } | null,
     /** The version the edit form loaded: the save is refused (409) if it changed since. */
     expectedVersion?: string,
-  ): Promise<boolean> => {
+  ): Promise<SaveOutcome> => {
     if (!doc.client?.id) {
       toast("Please select or add a client before saving", "error");
       return false;
@@ -1293,15 +1320,21 @@ function useSaveRecurringTemplate() {
             {},
           );
         } catch (err) {
-          if ((err as { status?: number })?.status !== 409) throw err;
+          if ((err as { status?: number })?.status !== 409) {
+            // The template is saved: saving again would answer with this one and drop later edits.
+            toast(
+              `Recurring template created, but today's invoice couldn't be issued: ${errorMessage(err)}`,
+              "error",
+            );
+            return () => navigate({ to: "/recurring-templates" });
+          }
           // The scheduler issued today's invoice between the save and this call (#574): the 409
           // names it, so the editor opens it as if it had issued it itself.
           const issued = (err as { body?: { invoiceSourceId?: unknown; sent?: unknown } }).body;
           if (typeof issued?.invoiceSourceId !== "string") {
             qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
             toast("Recurring template created. Today's invoice has been issued.", "success");
-            navigate({ to: "/recurring-templates" });
-            return true;
+            return () => navigate({ to: "/recurring-templates" });
           }
           run = { invoiceSourceId: issued.invoiceSourceId, sent: issued.sent === true };
         }
@@ -1311,14 +1344,13 @@ function useSaveRecurringTemplate() {
         toast(`Recurring template created. ${message}`, tone);
         const invoiceId = run.invoiceSourceId;
         if (invoiceId) {
-          navigate({ to: "/invoices/$invoiceId", params: (p) => ({ ...p, invoiceId }) });
-          return true;
+          return () =>
+            navigate({ to: "/invoices/$invoiceId", params: (p) => ({ ...p, invoiceId }) });
         }
       } else {
         toast(existing ? "Recurring template updated" : "Recurring template created", "success");
       }
-      navigate({ to: "/recurring-templates" });
-      return true;
+      return () => navigate({ to: "/recurring-templates" });
     } catch (err) {
       toast(`Couldn't save the template: ${errorMessage(err)}`, "error");
       // Nothing was saved: the editor keeps asking before leaving (trackSave).
@@ -1385,14 +1417,35 @@ export function templateEditorData(
 }
 
 /**
+ * The settings of a stored template (`tpl`) or a new one. A new template is due on its client's
+ * payment terms, else the business's (#735), whichever client is picked, until the number of days
+ * is typed.
+ */
+function useTemplateSettings(
+  tpl: RecurringTemplateRow | null | undefined,
+  client: PaperClientInfo | undefined,
+): [TemplateSettingsValues, (next: TemplateSettingsValues) => void] {
+  const today = useToday();
+  const businessTermsDays = useBusinessProfile().paymentTermsDays;
+  const termsDays = client?.paymentTermsDays ?? businessTermsDays;
+  const [edited, setEdited] = useState<TemplateSettingsValues | null>(null);
+  const [dueTyped, setDueTyped] = useState(false);
+  const settings = edited ?? templateSettingsFrom(tpl, today, termsDays);
+  const value = tpl || dueTyped ? settings : { ...settings, dueOffsetDays: String(termsDays) };
+  const onChange = (next: TemplateSettingsValues) => {
+    if (next.dueOffsetDays !== value.dueOffsetDays) setDueTyped(true);
+    setEdited(next);
+  };
+  return [value, onChange];
+}
+
+/**
  * New and Edit Recurring Template: the invoice editor, with the template's schedule and delivery in
  * its settings panel. `/recurring-templates/new?fromInvoice=` starts from an invoice ("Make
  * Recurring" on an invoice or its duplicate).
  */
 function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
   const navigate = useNavigate();
-  const today = useToday();
-  const business = useBusinessProfile();
   const search = useSearch({ strict: false }) as Record<string, unknown>;
   const fromInvoiceId =
     !templateId && typeof search.fromInvoice === "string" ? search.fromInvoice : undefined;
@@ -1405,6 +1458,7 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
     catalogItems,
     availableTaxes,
     clientsList,
+    clientLoading,
     loading: resourcesLoading,
   } = usePaperEditorResources([
     template.data?.data?.clientSourceId,
@@ -1416,17 +1470,22 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
   const [saving, setSaving] = useState(false);
   const tpl = template.data?.data;
   const loadedVersion = useLoadedVersion(template.data?.version);
-  const [clientId, setClientId] = useState<string | undefined>();
   const [onlinePayments, setOnlinePayments] = useState(true);
-  const [settings, setSettings] = useState<TemplateSettingsValues | null>(null);
-  // A new template is due on its client's payment terms, else the business's (#735).
-  const businessTermsDays = business.paymentTermsDays;
-  const termsDays =
-    paperClients.find((c) => c.id === (clientId ?? preselectedClientId))?.paymentTermsDays ??
-    businessTermsDays;
-  const effectiveSettings = settings ?? templateSettingsFrom(tpl, today, termsDays);
+  // The client chosen in the editor (its picker searches the server, so the client isn't in
+  // `paperClients`), else the one the template starts with.
+  const [client, setClient] = useState<PaperClientInfo | undefined>();
+  const startClientId = fromInvoice.data?.data?.clientSourceId ?? preselectedClientId;
+  const [effectiveSettings, setSettings] = useTemplateSettings(
+    tpl,
+    client ?? paperClients.find((c) => c.id === startClientId),
+  );
 
-  if ((templateId && template.isLoading) || (fromInvoiceId && fromInvoice.isLoading))
+  // Start with the client's terms so its arrival can't reset edits or the unsaved-changes guard.
+  if (
+    clientLoading ||
+    (templateId && template.isLoading) ||
+    (fromInvoiceId && fromInvoice.isLoading)
+  )
     return <Loading />;
   if (templateId && !tpl)
     return (
@@ -1493,8 +1552,7 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
   return (
     <PaperDocumentEditor
       {...editorActions}
-      // Remount once the template, the invoice or the clients arrive, so the editor starts from them.
-      key={`${tpl?.sourceId ?? fromInvoiceId ?? "new"}-${clientsList.length > 0}`}
+      key={tpl?.sourceId ?? fromInvoiceId ?? preselectedClientId ?? "new"}
       type="invoice"
       mode={tpl ? "edit" : "new"}
       heading={
@@ -1513,7 +1571,7 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
       onSaveDraft={onSave}
       onSend={onSave}
       onCreateInlineClient={createInlineClient}
-      onClientChange={setClientId}
+      onClientChange={setClient}
       onOnlinePaymentsChange={setOnlinePayments}
       settingsSlot={
         <RecurringTemplateSettings
@@ -1521,10 +1579,11 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
           onChange={setSettings}
           onlinePaymentsEnabled={onlinePayments}
           showStatus={Boolean(tpl)}
-          clientSourceId={clientId}
+          clientSourceId={client?.id}
           templateSourceId={tpl?.sourceId}
         />
       }
+      settingsValue={effectiveSettings}
     />
   );
 }
@@ -1625,7 +1684,7 @@ export function EstimateFormPage() {
     loading: resourcesLoading,
   } = usePaperEditorResources([preselectedClientId, source?.clientSourceId]);
   const createInlineClient = useInlineClientCreator();
-  const [pendingSendDoc, setPendingSendDoc] = useState<PaperDocumentData | null>(null);
+  const { pendingSendDoc, setPendingSendDoc, sendDialog, sendEmail } = useDocumentSend("estimates");
   // Set once the draft is saved during a send attempt, so a retry doesn't create a duplicate.
   const [createdId, setCreatedId] = useState<string | null>(null);
 
@@ -1666,8 +1725,10 @@ export function EstimateFormPage() {
       "success",
     );
     const id = res.data?.sourceId;
-    if (id) navigate({ to: "/estimates/$estimateId", params: (p) => ({ ...p, estimateId: id }) });
-    else navigate({ to: "/estimates" });
+    return () =>
+      id
+        ? navigate({ to: "/estimates/$estimateId", params: (p) => ({ ...p, estimateId: id }) })
+        : navigate({ to: "/estimates" });
   };
 
   if (fromId ? fromEstimate.isLoading || clientLoading : lastEstimate.isLoading) return <Loading />;
@@ -1698,6 +1759,7 @@ export function EstimateFormPage() {
         catalogItems={catalogItems}
         availableTaxes={availableTaxes}
         saving={createEstimate.isPending}
+        sendDialog={sendDialog}
         loading={resourcesLoading}
         onCancel={() => navigate({ to: "/estimates" })}
         onSaveDraft={handleSaveDraft}
@@ -1765,15 +1827,7 @@ export function EstimateFormPage() {
               if (!id) throw new Error("The document could not be saved, so it was not sent.");
               setCreatedId(id);
             }
-            const sendRes = await apiSend(
-              `/api/resources/estimates/${id}/actions/send_by_email`,
-              "POST",
-              {
-                ...emailPayload,
-                clientSourceId: pendingSendDoc.client?.id,
-              },
-            );
-            assertEmailDelivered(sendRes);
+            const sendRes = await sendEmail(id, emailPayload);
             const sentId = id;
             navigate({
               to: "/estimates/$estimateId",
@@ -1799,6 +1853,7 @@ export function EstimateEditPage() {
   // Marks the editor saved once the Send dialog has saved the document (#599).
   const saveControl = useRef<PaperEditorSaveControl | null>(null);
   const estimateAttachments = useDocumentAttachments("estimate", estimateId);
+  const [attaching, setAttaching] = useState(false);
   const {
     editorActions,
     paperClients,
@@ -1810,7 +1865,7 @@ export function EstimateEditPage() {
   } = usePaperEditorResources([data?.data?.clientSourceId]);
   const createInlineClient = useInlineClientCreator(data?.data?.currencyCode ?? undefined);
   const today = useToday();
-  const [pendingSendDoc, setPendingSendDoc] = useState<PaperDocumentData | null>(null);
+  const { pendingSendDoc, setPendingSendDoc, sendDialog, sendEmail } = useDocumentSend("estimates");
 
   // The estimate, then its client (the editor starts from the client's details).
   if (isLoading || clientLoading) return <Loading />;
@@ -1907,7 +1962,7 @@ export function EstimateEditPage() {
       `${doc.type === "proposal" ? "Proposal" : w("Estimate")} ${doc.documentNumber} saved`,
       "success",
     );
-    back();
+    return back;
   };
 
   return (
@@ -1924,6 +1979,7 @@ export function EstimateEditPage() {
         catalogItems={catalogItems}
         availableTaxes={availableTaxes}
         saving={updateEstimate.isPending}
+        sendDialog={sendDialog}
         loading={resourcesLoading}
         onCancel={back}
         onSaveDraft={handleSave}
@@ -1935,7 +1991,15 @@ export function EstimateEditPage() {
         }}
         saveControl={saveControl}
         onCreateInlineClient={createInlineClient}
-        attachmentsSlot={<DocumentAttachments kind="estimate" sourceId={estimateId} compact />}
+        attaching={attaching}
+        attachmentsSlot={
+          <DocumentAttachments
+            kind="estimate"
+            sourceId={estimateId}
+            onUploadingChange={setAttaching}
+            compact
+          />
+        }
       />
 
       {pendingSendDoc && (
@@ -1956,21 +2020,14 @@ export function EstimateEditPage() {
           amount={pendingSendDoc.total ?? 0}
           currencyCode={pendingSendDoc.currencyCode ?? defaultCurrency()}
           onSent={async (emailPayload) => {
-            await updateEstimate.mutateAsync({
+            const result = await updateEstimate.mutateAsync({
               sourceId: estimateId,
               body: paperDocToUpdateBody(pendingSendDoc, saved),
               expectedVersion: loadedVersion.current,
             });
+            if (result.version) loadedVersion.setSavedVersion(result.version);
             saveControl.current?.markSaved();
-            const sendRes = await apiSend(
-              `/api/resources/estimates/${estimateId}/actions/send_by_email`,
-              "POST",
-              {
-                ...emailPayload,
-                clientSourceId: pendingSendDoc.client?.id,
-              },
-            );
-            assertEmailDelivered(sendRes);
+            const sendRes = await sendEmail(estimateId, emailPayload);
             back();
             return sendRes;
           }}
@@ -1988,6 +2045,10 @@ export type SecondaryContact = {
   lastName: string;
   email: string;
   phone: string;
+  /** The form has one Phone box: a stored mobile number it doesn't show is sent back as it was. */
+  mobilePhone?: string;
+  /** The Phone box holds the mobile number, the only one this contact has. */
+  phoneIsMobile?: boolean;
 };
 
 export type ClientValues = {
@@ -2069,18 +2130,37 @@ const emptyClient: ClientValues = {
   lateTouched: { reminders: false, fee: false },
 };
 
-export type ClientFormErrors = { name?: string; email?: string; paymentTermsDays?: string };
+export type ClientFormErrors = {
+  name?: string;
+  email?: string;
+  /** Messages for secondary contacts' emails, by contact id. */
+  contactEmails?: Record<string, string>;
+  paymentTermsDays?: string;
+};
+
+const INVALID_EMAIL = "Enter a valid email address, like jane@example.com.";
 
 /**
  * What's wrong with the client form before it's saved: it needs a name (a person or a company, as
  * in FreshBooks) and, when an email is typed, a valid one. Keys are the fields the message is on.
+ * A contact's email that was already stored is left alone (an import can hold an odd one).
  */
-export function clientFormErrors(v: ClientValues): ClientFormErrors {
+export function clientFormErrors(
+  v: ClientValues,
+  storedContacts: SecondaryContact[] = [],
+): ClientFormErrors {
   const errors: ClientFormErrors = {};
   if (!v.firstName.trim() && !v.lastName.trim() && !v.organization.trim())
     errors.name = "Enter the client's name or company name.";
-  if (v.email.trim() && !isValidEmail(v.email))
-    errors.email = "Enter a valid email address, like jane@example.com.";
+  if (v.email.trim() && !isValidEmail(v.email)) errors.email = INVALID_EMAIL;
+  const badContacts = v.contacts.filter(
+    (c) =>
+      c.email.trim() &&
+      !isValidEmail(c.email) &&
+      !storedContacts.some((s) => s.id === c.id && s.email.trim() === c.email.trim()),
+  );
+  if (badContacts.length > 0)
+    errors.contactEmails = Object.fromEntries(badContacts.map((c) => [c.id, INVALID_EMAIL]));
   if (v.paymentTermsDays.trim() && normalizePaymentTermsDays(v.paymentTermsDays) === null)
     errors.paymentTermsDays =
       "Payment terms must be a whole number of days from 0 (due on receipt) to 365.";
@@ -2102,23 +2182,28 @@ function ClientForm({
 }) {
   const toast = useToast();
   const [f, setF] = useState<ClientValues>(initial);
+  const [storedContacts] = useState(initial.contacts);
   const [errors, setErrors] = useState<ClientFormErrors>({});
   useEffect(() => {
     setErrors((prev) => {
-      if (!prev.name && !prev.email && !prev.paymentTermsDays) return prev;
-      const current = clientFormErrors(f);
+      if (!prev.name && !prev.email && !prev.contactEmails && !prev.paymentTermsDays) return prev;
+      const current = clientFormErrors(f, storedContacts);
       const next: ClientFormErrors = {};
       if (prev.name && current.name) next.name = current.name;
       if (prev.email && current.email) next.email = current.email;
       if (prev.paymentTermsDays && current.paymentTermsDays)
         next.paymentTermsDays = current.paymentTermsDays;
+      const shown = Object.entries(prev.contactEmails ?? {});
+      const still = shown.filter(([id]) => current.contactEmails?.[id]);
+      if (still.length > 0) next.contactEmails = Object.fromEntries(still);
       return next.name === prev.name &&
         next.email === prev.email &&
+        still.length === shown.length &&
         next.paymentTermsDays === prev.paymentTermsDays
         ? prev
         : next;
     });
-  }, [f]);
+  }, [f, storedContacts]);
   const businessTermsDays = useBusinessProfile().paymentTermsDays;
   const set =
     <K extends keyof ClientValues>(k: K) =>
@@ -2155,9 +2240,13 @@ function ClientForm({
       title={title}
       onCancel={onCancel}
       onSave={guardSave(toast, () => {
-        const found = clientFormErrors(f);
+        const found = clientFormErrors(f, storedContacts);
         setErrors(found);
-        const first = found.name ?? found.email ?? found.paymentTermsDays;
+        const first =
+          found.name ??
+          found.email ??
+          (found.contactEmails && INVALID_EMAIL) ??
+          found.paymentTermsDays;
         if (first) {
           focusFirstInvalid();
           throw new FieldProblem(first);
@@ -2244,6 +2333,7 @@ function ClientForm({
                 <div style={{ display: "grid", gap: 10 }}>
                   {f.contacts.map((ct, idx) => (
                     <div
+                      className="phone-stack"
                       key={ct.id}
                       style={{
                         display: "grid",
@@ -2274,6 +2364,10 @@ function ClientForm({
                         className="input"
                         type="email"
                         aria-label={`Contact ${idx + 1} email`}
+                        aria-invalid={errors.contactEmails?.[ct.id] ? true : undefined}
+                        aria-describedby={
+                          errors.contactEmails?.[ct.id] ? `${ct.id}-email-error` : undefined
+                        }
                         placeholder="Email address"
                         value={ct.email}
                         onChange={(e) => updateSecondaryContact(idx, { email: e.target.value })}
@@ -2293,6 +2387,16 @@ function ClientForm({
                       >
                         <Trash2 size={14} />
                       </button>
+                      {errors.contactEmails?.[ct.id] ? (
+                        <div
+                          className="field-error"
+                          id={`${ct.id}-email-error`}
+                          role="alert"
+                          style={{ gridColumn: "1 / -1" }}
+                        >
+                          {errors.contactEmails[ct.id]}
+                        </div>
+                      ) : null}
                     </div>
                   ))}
                 </div>
@@ -2456,7 +2560,7 @@ function ClientForm({
   );
 }
 
-function storedSecondaryContacts(rows: unknown): SecondaryContact[] {
+export function storedSecondaryContacts(rows: unknown): SecondaryContact[] {
   if (!Array.isArray(rows)) return [];
   return (rows as Raw[])
     .filter((r) => !r.isPrimary)
@@ -2465,11 +2569,13 @@ function storedSecondaryContacts(rows: unknown): SecondaryContact[] {
       firstName: String(r.firstName ?? ""),
       lastName: String(r.lastName ?? ""),
       email: String(r.email ?? ""),
-      phone: String(r.phone ?? r.mobilePhone ?? ""),
+      phone: String(r.phone || r.mobilePhone || ""),
+      mobilePhone: String(r.mobilePhone ?? ""),
+      phoneIsMobile: !r.phone && Boolean(r.mobilePhone),
     }));
 }
 
-function clientValuesToPayload(v: ClientValues): Record<string, unknown> {
+export function clientValuesToPayload(v: ClientValues): Record<string, unknown> {
   return {
     firstName: v.firstName,
     lastName: v.lastName,
@@ -2497,7 +2603,9 @@ function clientValuesToPayload(v: ClientValues): Record<string, unknown> {
     s_province: v.shippingSameAsBilling ? v.p_province : v.s_province,
     s_code: v.shippingSameAsBilling ? v.p_code : v.s_code,
     s_country: v.shippingSameAsBilling ? v.p_country : v.s_country,
-    contacts: v.contacts,
+    contacts: v.contacts.map(({ phoneIsMobile, ...c }) =>
+      phoneIsMobile ? { ...c, phone: "", mobilePhone: c.phone } : c,
+    ),
     vat_name: v.vatName,
     vat_number: v.vatNumber,
     allow_late_fees: v.allowLateFees,
@@ -2859,6 +2967,7 @@ function ExpenseForm({
   onSubmit,
   onCancel,
   settings,
+  settingsValue,
   recurring,
   saveLabel = "Save Expense",
   allowZero = false,
@@ -2871,6 +2980,8 @@ function ExpenseForm({
   onCancel: () => void;
   /** Extra "Expense Settings" shown under the details (Make Recurring). */
   settings?: ReactNode;
+  /** What `settings` holds: leaving with a change to it asks first too. */
+  settingsValue?: unknown;
   /**
    * A recurring expense: no Expense Date (the schedule's Next Expense Date sets it) and no receipt
    * (each expense it creates gets its own).
@@ -2896,7 +3007,9 @@ function ExpenseForm({
   const [uploading, setUploading] = useState(false);
   const toast = useToast();
 
-  const categories = useResourceList<GenericRow>("expenseCategories");
+  const categories = useResourceList<RawExpenseCategoryRow>("expenseCategories", undefined, {
+    list: { includeArchived: true },
+  });
   const projects = useResourceList<GenericRow>("projects");
   // A new expense started on a project (its Expenses tab) starts with the project's markup (#578).
   const presetMarkupDone = useRef(allowZero || !initial.projectSourceId);
@@ -2918,20 +3031,6 @@ function ExpenseForm({
     );
   }, [projects.data, initial.projectSourceId]);
 
-  // Category is optional, as in FreshBooks: a blank one is reported under Uncategorized Expenses.
-  // Every category named Uncategorized is that one choice (#430); an expense already in one keeps it.
-  const catOptions: Option[] = useMemo(() => {
-    const folded = foldUncategorized(
-      (categories.data ?? []).map((c) => ({
-        value: c.sourceId,
-        label: c.title ?? String((c.rawJson as Raw)?.category ?? c.sourceId),
-      })),
-      (o) => o.label,
-      (o) => o.value,
-      initial.categorySourceId,
-    );
-    return [{ value: folded.uncategorizedValue, label: UNCATEGORIZED_LABEL }, ...folded.items];
-  }, [categories.data, initial.categorySourceId]);
   // Merchants already used, offered as suggestions (FreshBooks' merchant list): from the most
   // recent expenses, not every expense of large books (#492).
   const expenseRows = useExpenses({ limit: 1000 });
@@ -3021,10 +3120,12 @@ function ExpenseForm({
 
   return (
     <FormShell
-      unsavedValues={f}
+      unsavedValues={[f, settingsValue]}
       title={title}
       onCancel={onCancel}
       onSave={guardSave(toast, () => {
+        if (uploading)
+          throw new FormProblem("Wait for the receipt to finish uploading, then save again.");
         const found = expenseFieldProblem(f, allowZero);
         setProblem(found);
         if (found) {
@@ -3053,12 +3154,12 @@ function ExpenseForm({
             </Field>
             <Field label="Category">
               <div style={{ display: "grid", gap: 2 }}>
-                <Select
+                <ExpenseCategoryPicker
+                  categories={categories.data}
                   value={f.categorySourceId}
-                  options={catOptions}
+                  keepHiddenId={initial.categorySourceId}
                   onChange={(v) => set("categorySourceId", v)}
-                  placeholder="Uncategorized Expenses"
-                  searchable
+                  placeholder={UNCATEGORIZED_LABEL}
                 />
                 <NewExpenseCategory
                   categories={categories.data ?? []}
@@ -3269,14 +3370,27 @@ function ExpenseForm({
                       ariaLabel={`Tax ${idx + 1} amount`}
                       value={t.amount}
                       currency={f.currencyCode}
-                      onChange={(val) =>
-                        setF((s) => ({
-                          ...s,
-                          taxes: s.taxes.map((item, i) =>
-                            i === idx ? { ...item, amount: val } : item,
-                          ),
-                        }))
-                      }
+                      onChange={(val) => {
+                        const taxes = f.taxes.map((item, i) =>
+                          i === idx ? { ...item, amount: val } : item,
+                        );
+                        // Refresh a dependent rate, but keep an amount overridden on the receipt.
+                        const other = 1 - idx;
+                        const calculated = (lines: ExpenseTaxEntry[]) =>
+                          withExpenseTaxAmounts(
+                            baseAmount,
+                            lines,
+                            isCompound,
+                            f.amountIncludesTax,
+                            f.currencyCode,
+                          );
+                        const refresh =
+                          !Number(t.percent) &&
+                          Number(taxes[other]?.percent) > 0 &&
+                          typedAmount(taxes[other].amount) ===
+                            typedAmount(calculated(f.taxes)[other].amount);
+                        set("taxes", refresh ? calculated(taxes) : taxes);
+                      }}
                     />
                     <button
                       type="button"
@@ -3817,6 +3931,7 @@ export function ExpenseFormPage() {
             onScheduleChange={setSchedule}
           />
         }
+        settingsValue={[recurring, schedule]}
         onCancel={() => navigate({ to: "/expenses" })}
         onSubmit={async (v) => {
           if (recurring) {
@@ -3922,6 +4037,17 @@ function expenseValuesFromTemplate(t: Record<string, unknown>, today: string): E
   };
 }
 
+/** The schedule's fields and the expense's, as one flat body to compare. */
+function recurringExpenseBody(r: RecurringExpense, today: string): Record<string, unknown> {
+  return {
+    ...schedulePayload(scheduleFromTemplate(r, today), r.occurrences),
+    nextDate: r.nextDate,
+    ...templateFromExpensePayload(
+      expenseValuesToPayload(expenseValuesFromTemplate(r.template ?? {}, today)),
+    ),
+  };
+}
+
 export function RecurringExpenseEditPage() {
   const { recurringExpenseId } = useParams({
     from: "/recurring-expenses/$recurringExpenseId/edit",
@@ -3930,10 +4056,13 @@ export function RecurringExpenseEditPage() {
   const toast = useToast();
   const today = useToday();
   const { data, isLoading, error } = useRecurringExpense(recurringExpenseId);
-  const update = useUpdateRecurringExpense();
+  const update = useSaveRecurringExpense();
   const [schedule, setSchedule] = useState<ScheduleValues | null>(null);
+  // What the form opened with: the schedule can run, and move its next date on, while it's open.
+  const [opened, setOpened] = useState(data);
+  if (data && !opened) setOpened(data);
   if (isLoading) return <Loading />;
-  if (!data)
+  if (!opened)
     return (
       <NotFoundState
         title="Recurring expense not found"
@@ -3942,26 +4071,32 @@ export function RecurringExpenseEditPage() {
         backLabel="Back to recurring expenses"
       />
     );
-  const current = schedule ?? scheduleFromTemplate(data, today);
+  const current = schedule ?? scheduleFromTemplate(opened, today);
   const back = () => navigate({ to: "/recurring-expenses" });
   return (
     <ExpenseForm
-      initial={{ ...expenseValuesFromTemplate(data.template ?? {}, today), date: current.nextDate }}
+      initial={{
+        ...expenseValuesFromTemplate(opened.template ?? {}, today),
+        date: current.nextDate,
+      }}
       title="Edit Recurring Expense"
       saving={update.isPending}
       recurring
       saveLabel="Save Recurring Expense"
       settings={<RecurringSettingsBox enabled schedule={current} onScheduleChange={setSchedule} />}
+      settingsValue={current}
       onCancel={back}
       onSubmit={async (v) => {
-        const problem = scheduleProblem(current, "expense", data.occurrences);
+        const problem = scheduleProblem(current, "expense", opened.occurrences);
         if (problem) throw new FormProblem(problem);
         await update.mutateAsync({
           sourceId: recurringExpenseId,
-          body: {
-            ...schedulePayload(current, data.occurrences),
-            template: templateFromExpensePayload(expenseValuesToPayload(v)),
+          opened: recurringExpenseBody(opened, today),
+          edited: {
+            ...schedulePayload(current, opened.occurrences),
+            ...templateFromExpensePayload(expenseValuesToPayload(v)),
           },
+          bodyOf: (r) => recurringExpenseBody(r, today),
         });
         toast("Recurring expense saved. Expenses already created are unchanged.", "success");
         back();
@@ -4305,8 +4440,7 @@ function useProjectManagerOptions(): Option[] | null {
   const q = useQuery({
     queryKey: ["team-members", "project-managers"],
     queryFn: async (): Promise<TeamMemberOption[]> => {
-      const res = await fetch("/api/team-members", { credentials: "same-origin" });
-      if (!res.ok) return [];
+      const res = await ensureOk(await fetch("/api/team-members", { credentials: "same-origin" }));
       const json = (await res.json()) as { data?: Array<Record<string, unknown>> };
       return (json.data ?? []).map((m) => ({
         userSourceId: String(m.userSourceId ?? ""),
@@ -4860,6 +4994,83 @@ export function needsPositiveFlatPrice(
   );
 }
 
+const EMPTY_PROJECT = {
+  title: "",
+  description: "",
+  client_id: "",
+  project_type: "fixed_price",
+  billing_method: "project_rate",
+  fixed_price: "",
+  rate: "",
+  budget_hours: "",
+  expense_markup: "",
+  due_date: "",
+};
+
+function projectFormValues(record: GenericRow) {
+  const row = record as GenericRow & {
+    projectType?: string | null;
+    billingMethod?: string | null;
+    fixedPriceAmount?: string | null;
+    flatRate?: string | null;
+    rateAmount?: string | null;
+    budget?: string | null;
+    description?: string | null;
+    retainerId?: string | null;
+    projectManagerId?: string | null;
+    clientAccess?: boolean | null;
+  };
+  const r = (row.rawJson ?? {}) as Raw;
+  const budgetSec = amt(row.budget ?? r.budget);
+  const f: typeof EMPTY_PROJECT = {
+    title: row.title ?? String(r.title ?? ""),
+    description: String(row.description ?? r.description ?? ""),
+    client_id: String(row.clientSourceId ?? r.client_id ?? ""),
+    project_type: String(row.projectType ?? r.project_type ?? "hourly_rate"),
+    billing_method: normalizeBillingMethod(
+      row.billingMethod ?? (r.billing_method as string | undefined),
+    ),
+    fixed_price: String(amt(row.fixedPriceAmount ?? row.flatRate ?? r.fixed_price)),
+    rate: row.rateAmount != null || r.rate != null ? String(amt(row.rateAmount ?? r.rate)) : "",
+    budget_hours: budgetSec > 0 ? String(Math.round((budgetSec / 3600) * 100) / 100) : "",
+    expense_markup: projectExpenseMarkup(row) ? String(projectExpenseMarkup(row)) : "",
+    due_date: String(r.due_date ?? row.dueDate ?? ""),
+  };
+  return {
+    f,
+    retainerId: row.retainerId ?? null,
+    managerId: String(row.projectManagerId ?? ""),
+    clientAccess: Boolean(row.clientAccess),
+    serviceIds: projectServiceIds(row),
+  };
+}
+
+/** What Edit Project saves. The hours budget is shown rounded, so only an edited one is sent (#275). */
+function projectBody({
+  f,
+  retainerId,
+  managerId,
+  clientAccess,
+  serviceIds,
+}: ReturnType<typeof projectFormValues>) {
+  return {
+    title: f.title.trim(),
+    description: f.description,
+    clientSourceId: f.client_id || null,
+    dueDate: f.due_date || null,
+    projectType: f.project_type,
+    ...(f.project_type === "fixed_price"
+      ? { fixedPrice: f.fixed_price || "0" }
+      : { rate: f.rate || "0", billingMethod: f.billing_method }),
+    budgetHours: f.budget_hours || null,
+    expenseMarkupPercent: f.expense_markup || 0,
+    retainerId,
+    projectManagerId: managerId || null,
+    clientAccess: Boolean(f.client_id) && clientAccess,
+    serviceIds: [...serviceIds].sort(),
+  };
+}
+
 export function ProjectEditPage() {
   const { projectId } = useParams({ from: "/projects/$projectId/edit" });
   const navigate = useNavigate();
@@ -4870,19 +5081,8 @@ export function ProjectEditPage() {
   const currentUserId = useCurrentUser().id;
   const toast = useToast();
   const { data, isLoading, error } = useResource<GenericRow>("projects", projectId);
-  const update = useUpdateResource("projects");
-  const [f, setF] = useState({
-    title: "",
-    description: "",
-    client_id: "",
-    project_type: "fixed_price",
-    billing_method: "project_rate",
-    fixed_price: "",
-    rate: "",
-    budget_hours: "",
-    expense_markup: "",
-    due_date: "",
-  });
+  const update = useSaveChanges<GenericRow>("projects");
+  const [f, setF] = useState(EMPTY_PROJECT);
   const [applyToRetainer, setApplyToRetainer] = useState(false);
   const [managerId, setManagerId] = useState("");
   const [clientAccess, setClientAccess] = useState(false);
@@ -4890,13 +5090,8 @@ export function ProjectEditPage() {
   const clientRetainer = useClientRetainer(f.client_id);
   const servicesQuery = useResourceList<GenericRow>("services");
   const serviceOptions = servicesQuery.data ?? [];
-  // The project's services as loaded; sent only when changed.
   const [serviceIds, setServiceIds] = useState<string[]>([]);
-  const [loadedServiceIds, setLoadedServiceIds] = useState<string[]>([]);
-  const [ready, setReady] = useState(false);
-  // The hours budget as loaded: the field shows it rounded to 2 decimals, so it's only sent when
-  // edited (saving unchanged would turn 1h20m into 1h19m48s, #275).
-  const [loadedBudget, setLoadedBudget] = useState("");
+  const [opened, setOpened] = useState<ReturnType<typeof projectFormValues>>();
   // The client and project type as loaded: a change moves the project's time (#343).
   const [loaded, setLoaded] = useState({ client: "", type: "", clientAccess: false });
   // The rate or price as loaded, and in which currency: a client in another currency doesn't
@@ -4918,55 +5113,23 @@ export function ProjectEditPage() {
     defaultCurrency();
   const oldCurrency = clientCurrency(oldClientRow, loaded.client);
   const newCurrency = clientCurrency(newClientRow, f.client_id);
-  if (data?.data && !ready) {
-    const row = data.data as GenericRow & {
-      projectType?: string | null;
-      billingMethod?: string | null;
-      fixedPriceAmount?: string | null;
-      flatRate?: string | null;
-      rateAmount?: string | null;
-      budget?: string | null;
-      description?: string | null;
-      retainerId?: string | null;
-      projectManagerId?: string | null;
-      clientAccess?: boolean | null;
-    };
-    const r = (row.rawJson ?? {}) as Raw;
-    const budgetSec = amt(row.budget ?? r.budget);
-    setF({
-      title: row.title ?? String(r.title ?? ""),
-      description: String(row.description ?? r.description ?? ""),
-      client_id: String(row.clientSourceId ?? r.client_id ?? ""),
-      project_type: String(row.projectType ?? r.project_type ?? "hourly_rate"),
-      billing_method: normalizeBillingMethod(
-        row.billingMethod ?? (r.billing_method as string | undefined),
-      ),
-      fixed_price: String(amt(row.fixedPriceAmount ?? row.flatRate ?? r.fixed_price)),
-      rate: row.rateAmount != null || r.rate != null ? String(amt(row.rateAmount ?? r.rate)) : "",
-      budget_hours: budgetSec > 0 ? String(Math.round((budgetSec / 3600) * 100) / 100) : "",
-      expense_markup: projectExpenseMarkup(row) ? String(projectExpenseMarkup(row)) : "",
-      due_date: String(r.due_date ?? data.data.dueDate ?? ""),
-    });
-    setLoadedBudget(budgetSec > 0 ? String(Math.round((budgetSec / 3600) * 100) / 100) : "");
-    setLoadedRates({
-      rate: row.rateAmount != null || r.rate != null ? String(amt(row.rateAmount ?? r.rate)) : "",
-      fixed_price: String(amt(row.fixedPriceAmount ?? row.flatRate ?? r.fixed_price)),
-    });
+  if (data?.data && !opened) {
+    const values = projectFormValues(data.data);
+    setF(values.f);
+    setLoadedRates({ rate: values.f.rate, fixed_price: values.f.fixed_price });
     setLoaded({
-      client: String(row.clientSourceId ?? r.client_id ?? ""),
-      type: String(row.projectType ?? r.project_type ?? "hourly_rate"),
-      clientAccess: Boolean(row.clientAccess),
+      client: values.f.client_id,
+      type: values.f.project_type,
+      clientAccess: values.clientAccess,
     });
-    setApplyToRetainer(Boolean(row.retainerId));
-    setManagerId(String(row.projectManagerId ?? ""));
-    setClientAccess(Boolean(row.clientAccess));
-    const svcIds = projectServiceIds(row);
-    setServiceIds(svcIds);
-    setLoadedServiceIds(svcIds);
-    setReady(true);
+    setApplyToRetainer(Boolean(values.retainerId));
+    setManagerId(values.managerId);
+    setClientAccess(values.clientAccess);
+    setServiceIds(values.serviceIds);
+    setOpened(values);
   }
   if (isLoading) return <Loading />;
-  if (!data?.data)
+  if (!data?.data || !opened)
     return (
       <NotFoundState
         title="Project not found"
@@ -5002,7 +5165,6 @@ export function ProjectEditPage() {
       onCancel={back}
       onSave={guardSave(toast, async () => {
         checkName(Boolean(f.title.trim()), "Enter a project name.");
-        const flat = f.project_type === "fixed_price";
         const checkPrice = needsPositiveFlatPrice(f.project_type, f.fixed_price, {
           type: loaded.type,
           fixedPrice: loadedRates.fixed_price,
@@ -5015,31 +5177,32 @@ export function ProjectEditPage() {
           throw new Error(
             `The new client is billed in ${newCurrency}. Enter the ${f.project_type === "fixed_price" ? "flat rate" : "project rate"} in ${newCurrency}, or tick "Keep ${f[priceField]} as ${newCurrency}".`,
           );
+        const edited = projectBody({
+          f,
+          // Left alone, the project keeps the retainer it has.
+          retainerId:
+            f.client_id === loaded.client && applyToRetainer === Boolean(opened.retainerId)
+              ? opened.retainerId
+              : clientRetainer && applyToRetainer
+                ? clientRetainer.sourceId
+                : null,
+          managerId,
+          clientAccess,
+          // A service deleted since it was picked comes off the project.
+          serviceIds:
+            [...serviceIds].sort().join() === [...opened.serviceIds].sort().join()
+              ? opened.serviceIds
+              : serviceIds.filter((id) => serviceOptions.some((o) => String(o.sourceId) === id)),
+        });
         const res = await update.mutateAsync({
           sourceId: projectId,
-          body: {
-            title: f.title.trim(),
-            description: f.description,
-            clientSourceId: f.client_id || null,
-            dueDate: f.due_date || null,
-            projectType: f.project_type,
-            ...(flat
-              ? { fixedPrice: f.fixed_price || "0" }
-              : { rate: f.rate || "0", billingMethod: f.billing_method }),
-            ...(f.budget_hours !== loadedBudget ? { budgetHours: f.budget_hours || null } : {}),
-            expenseMarkupPercent: f.expense_markup || 0,
-            retainerId: clientRetainer && applyToRetainer ? clientRetainer.sourceId : null,
-            projectManagerId: managerId || null,
-            clientAccess: Boolean(f.client_id) && clientAccess,
+          opened: projectBody(opened),
+          edited,
+          bodyOf: (row) => projectBody(projectFormValues(row)),
+          // A new client turns Client Access off unless the same save turns it on.
+          always: {
+            ...(f.client_id !== loaded.client ? { clientAccess: edited.clientAccess } : {}),
             ...(invitesNow && canInviteClient && sendInvite ? { sendClientInvite: true } : {}),
-            ...([...serviceIds].sort().join() !== [...loadedServiceIds].sort().join()
-              ? {
-                  // A service deleted since it was picked comes off the project.
-                  serviceIds: serviceIds.filter((id) =>
-                    serviceOptions.some((o) => String(o.sourceId) === id),
-                  ),
-                }
-              : {}),
           },
         });
         toast(...projectSavedMessage("Project saved", res));
@@ -5194,25 +5357,64 @@ export function ProjectEditPage() {
   );
 }
 
+const EMPTY_ITEM = {
+  name: "",
+  description: "",
+  sku: "",
+  unit_cost: "",
+  taxSourceId: "",
+  tax2SourceId: "",
+};
+
+function itemFormValues(row: GenericRow): { f: typeof EMPTY_ITEM; stock: StockValues } {
+  const r = (row.rawJson ?? {}) as Raw;
+  const tax1 = String((row as { tax1SourceId?: string | null }).tax1SourceId ?? r.tax1 ?? "");
+  const tax2 = String((row as { tax2SourceId?: string | null }).tax2SourceId ?? r.tax2 ?? "");
+  const inventory = (row as { inventory?: string | null }).inventory;
+  return {
+    f: {
+      name: String(r.name ?? row.title ?? ""),
+      description: String(r.description ?? ""),
+      sku: String(r.sku ?? ""),
+      unit_cost: String(amt(r.unit_cost ?? row.amount)),
+      taxSourceId: tax1 && tax1 !== "0" ? tax1 : "",
+      tax2SourceId: tax2 && tax2 !== "0" ? tax2 : "",
+    },
+    stock: {
+      track: inventory !== null && inventory !== undefined && String(inventory).trim() !== "",
+      inventory: String(inventory ?? ""),
+      threshold: String(
+        (row as { lowStockThreshold?: string }).lowStockThreshold ?? r.low_stock_threshold ?? "0",
+      ),
+    },
+  };
+}
+
+function itemBody({ f, stock }: ReturnType<typeof itemFormValues>) {
+  const { taxSourceId, tax2SourceId, ...rest } = f;
+  return {
+    ...rest,
+    ...stockPayload(stock),
+    title: f.name,
+    amount: f.unit_cost,
+    unit_cost: { amount: f.unit_cost, code: defaultCurrency() },
+    tax1SourceId: taxSourceId || "0",
+    tax2SourceId: tax2SourceId || "0",
+  };
+}
+
 export function ItemEditPage() {
   const { itemId } = useParams({ from: "/items/$itemId/edit" });
   const navigate = useNavigate();
   const toast = useToast();
   const { data, isLoading, error } = useResource<GenericRow>("items", itemId);
-  const update = useUpdateResource("items");
+  const update = useSaveChanges<GenericRow>("items");
   const { canCreateTax, createTax } = useInlineCreateTax();
   const [creatingTaxSlot, setCreatingTaxSlot] = useState<1 | 2 | null>(null);
-  const [f, setF] = useState({
-    name: "",
-    description: "",
-    sku: "",
-    unit_cost: "",
-    taxSourceId: "",
-    tax2SourceId: "",
-  });
+  const [f, setF] = useState(EMPTY_ITEM);
   const [nameError, checkName] = useFieldError(Boolean(f.name.trim()));
   const [stock, setStock] = useState<StockValues>(NO_STOCK);
-  const [ready, setReady] = useState(false);
+  const [opened, setOpened] = useState<ReturnType<typeof itemFormValues>>();
   const taxesQuery = useResourceList<GenericRow>("taxes");
   const baseTaxOptions: Option[] = (taxesQuery.data ?? []).map((t) => {
     const raw = (t.rawJson ?? {}) as Raw;
@@ -5231,36 +5433,14 @@ export function ItemEditPage() {
     ...baseTaxOptions.filter((o) => o.value !== f.taxSourceId),
     ...(canCreateTax ? [CREATE_TAX_OPTION] : []),
   ];
-  if (data?.data && !ready) {
-    const r = (data.data.rawJson ?? {}) as Raw;
-    const tax1 = String(
-      (data.data as { tax1SourceId?: string | null }).tax1SourceId ?? r.tax1 ?? "",
-    );
-    const tax2 = String(
-      (data.data as { tax2SourceId?: string | null }).tax2SourceId ?? r.tax2 ?? "",
-    );
-    setF({
-      name: String(r.name ?? data.data.title ?? ""),
-      description: String(r.description ?? ""),
-      sku: String(r.sku ?? ""),
-      unit_cost: String(amt(r.unit_cost ?? data.data.amount)),
-      taxSourceId: tax1 && tax1 !== "0" ? tax1 : "",
-      tax2SourceId: tax2 && tax2 !== "0" ? tax2 : "",
-    });
-    const inventory = (data.data as { inventory?: string | null }).inventory;
-    setStock({
-      track: inventory !== null && inventory !== undefined && String(inventory).trim() !== "",
-      inventory: String(inventory ?? ""),
-      threshold: String(
-        (data.data as { lowStockThreshold?: string }).lowStockThreshold ??
-          r.low_stock_threshold ??
-          "0",
-      ),
-    });
-    setReady(true);
+  if (data?.data && !opened) {
+    const values = itemFormValues(data.data);
+    setF(values.f);
+    setStock(values.stock);
+    setOpened(values);
   }
   if (isLoading) return <Loading />;
-  if (!data?.data)
+  if (!data?.data || !opened)
     return (
       <NotFoundState
         title="Item not found"
@@ -5293,18 +5473,11 @@ export function ItemEditPage() {
         onCancel={() => navigate({ to: "/items" })}
         onSave={guardSave(toast, async () => {
           checkName(Boolean(f.name.trim()), "Enter an item name.");
-          const { taxSourceId, tax2SourceId, ...rest } = f;
           await update.mutateAsync({
             sourceId: itemId,
-            body: {
-              ...rest,
-              ...stockPayload(stock),
-              title: f.name,
-              amount: f.unit_cost,
-              unit_cost: { amount: f.unit_cost, code: defaultCurrency() },
-              tax1SourceId: taxSourceId || "0",
-              tax2SourceId: tax2SourceId || "0",
-            },
+            opened: itemBody(opened),
+            edited: itemBody({ f, stock }),
+            bodyOf: (row) => itemBody(itemFormValues(row)),
           });
           toast("Item saved", "success");
           navigate({ to: "/items" });

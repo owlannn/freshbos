@@ -1,6 +1,6 @@
 # Receipt scanning and emailed receipts
 
-Freshbos can read receipts for you, like FreshBooks' [receipt scanning](https://support.freshbooks.com/hc/en-us/articles/4411170164109-How-do-I-scan-my-expense-receipts): upload a photo or PDF of a receipt and the merchant, date, total, tax and currency are filled in for you to check. Team members can also email receipts to an address and find them waiting in Expenses.
+BosBooks can read receipts for you, like FreshBooks' [receipt scanning](https://support.freshbooks.com/hc/en-us/articles/4411170164109-How-do-I-scan-my-expense-receipts): upload a photo or PDF of a receipt and the merchant, date, total, tax and currency are filled in for you to check. Team members can also email receipts to an address and find them waiting in Expenses.
 
 ## Document inbox
 
@@ -16,7 +16,7 @@ The last two actions require access to Bills. Saving removes the document from *
 
 1. In **Settings → AI**, choose a provider and save it. Receipt scanning uses the same provider and API key as [AI categorization](ai-categorization.md).
 2. Under **Receipt scanning**, read what is sent and to whom, tick the acknowledgement and click **Turn on receipt scanning**.
-3. In **Expenses**, use **Create Expense from Receipt** (or choose **New expense** in the **Document inbox**). Freshbos reads the receipt as soon as you pick it and fills in the merchant, date, amount, currency, the tax and a category. Check them, then click **Create Expense**.
+3. In **Expenses**, use **Create Expense from Receipt** (or choose **New expense** in the **Document inbox**). BosBooks reads the receipt as soon as you pick it and fills in the merchant, date, amount, currency, the tax and a category. Check them, then click **Create Expense**.
 
 The whole receipt image or PDF is sent to the provider. Changing the provider turns receipt scanning off again, so a new provider never receives receipts you didn't agree to send it.
 
@@ -30,13 +30,13 @@ The whole receipt image or PDF is sent to the provider. Changing the provider tu
 
 To use another model, set `receiptModel` with `PUT /api/settings/ai` (for example `{ "receiptModel": "gpt-5.5" }`); an empty string goes back to the default.
 
-PDF, JPEG, PNG, GIF and WebP receipts up to 8 MB are read. HEIC photos (iPhone) are stored but not read: export them as JPEG first.
+PDF, JPEG, PNG, GIF and WebP receipts up to 8 MB are read. HEIC photos (iPhone) are stored but not read: export them as JPEG first. Each team member can start up to 120 scans an hour, since each one is a paid call to your AI provider ([limits](limits.md)).
 
 The category comes from your own rules first (the merchant you used last time), then from AI categorization when it is set up and at least as sure as your threshold.
 
 ### Scanning bills
 
-Bills are read the same way. In **Bills → New Bill → Upload Bill**, pick the vendor's bill (PDF or photo): Freshbos reads the vendor, bill number, issue and due dates, total, tax and currency into the form, and attaches the document to the bill when you save it. It uses the same provider, model and opt-in as receipt scanning, so a bill is only sent to the provider once receipt scanning is turned on. With scanning off, the document is still attached and you type the details in. FreshBooks does the same with uploaded bills ([bills](https://support.freshbooks.com/hc/en-us/articles/47004841164173)).
+Bills are read the same way. In **Bills → New Bill → Upload Bill**, pick the vendor's bill (PDF or photo): BosBooks reads the vendor, bill number, issue and due dates, total, tax and currency into the form, and attaches the document to the bill when you save it. It uses the same provider, model and opt-in as receipt scanning, so a bill is only sent to the provider once receipt scanning is turned on. With scanning off, the document is still attached and you type the details in. FreshBooks does the same with uploaded bills ([bills](https://support.freshbooks.com/hc/en-us/articles/47004841164173)).
 
 ## Emailing receipts in
 
@@ -46,7 +46,7 @@ A draft is not an expense. It doesn't reach the ledger, reports, the tax summary
 
 FreshBooks puts [emailed receipts in Uploads](https://support.freshbooks.com/hc/en-us/articles/4411170164109-How-do-I-scan-my-expense-receipts) to review in the same way: nothing is in the books until you create the expense.
 
-Only mail from an **active team member** who can add expenses is accepted, matched on the `From:` address (their sign-in email). Everything else is refused with a bounce. Freshbos also refuses:
+Only mail from an **active team member** who can add expenses is accepted, matched on the `From:` address (their sign-in email). Everything else is refused with a bounce. BosBooks also refuses:
 
 - mail that fails DMARC for the domain of its `From:` address (read from the `Authentication-Results` header Cloudflare's mail server adds), or that has more than one `From:` address, so nobody can send receipts as a team member by forging the `From:` address. Send receipts from your own mailbox; most providers (Gmail, Outlook, iCloud and domains with SPF and DKIM set up) pass;
 - messages over 20 MB, attachments over 10 MB, and more than 10 attachments per message (the rest are skipped);
@@ -57,10 +57,10 @@ The same message (by `Message-ID`) is only processed once.
 
 ### Setup
 
-Emailed receipts use [Cloudflare Email Routing](https://developers.cloudflare.com/email-service/api/route-emails/email-handler/), which is free. The domain receiving the receipts must use Cloudflare DNS (it can be the same domain Freshbos runs on).
+Emailed receipts use [Cloudflare Email Routing](https://developers.cloudflare.com/email-service/api/route-emails/email-handler/), which is free. The domain receiving the receipts must use Cloudflare DNS (it can be the same domain BosBooks runs on).
 
 1. In the Cloudflare dashboard, open your domain → **Email** → **Email Routing** and enable it. Cloudflare adds the MX and SPF records it needs.
-2. Under **Routing rules**, create a custom address (for example `receipts@books.example.com`), choose the action **Send to a Worker** and pick your Freshbos Worker (`freshbos`, or the name you deployed under).
+2. Under **Routing rules**, create a custom address (for example `receipts@books.example.com`), choose the action **Send to a Worker** and pick your BosBooks Worker (`freshbos`, or the name you deployed under).
 3. Optional but recommended: set the address as a variable so mail to other addresses routed to the Worker (a catch-all rule, say) is refused. Add `RECEIPTS_EMAIL: bindings.text("receipts@books.example.com")` to `env` in `cloudflare.config.ts`, or set it in the dashboard (Worker → Settings → Variables), then deploy.
 4. Tell your team the address. Each member sends from the email they sign in with.
 

@@ -1,3 +1,5 @@
+import { MAX_LINE_DESCRIPTION_LENGTH, MAX_LINES_ROW_BYTES, utf8ByteLength } from "./text-limits";
+
 /**
  * Lays hourly time out as invoice lines for generate_invoice, in the three formats FreshBooks'
  * Generate Invoice offers (https://support.freshbooks.com/hc/en-us/articles/227602308):
@@ -100,6 +102,8 @@ export function timeInvoiceLines(
   currency?: string | null,
   /** Writes a YYYY-MM-DD date in the line text: the business's date format (#692). */
   formatDay: (iso: string) => string = (iso) => iso,
+  /** UTF-8 bytes the invoice's other lines take: all its lines are saved in one row. */
+  otherLinesBytes = 0,
 ): TimeInvoiceLine[] {
   const d = moneyDecimals(currency);
   const unit = 10 ** d;
@@ -135,7 +139,8 @@ export function timeInvoiceLines(
     g.entries.push(te);
   }
 
-  return Array.from(groups.values(), (g) => {
+  const groupRows: string[][] = [];
+  const lines: TimeInvoiceLine[] = Array.from(groups.values(), (g) => {
     // Hours per rate (6 decimals per entry, as the detailed lines), in first-seen order.
     const byRate = new Map<number, { hours: number; source: string }>();
     let hours = 0;
@@ -174,16 +179,20 @@ export function timeInvoiceLines(
       byRate.size > 1
         ? Array.from(byRate, ([rate, r]) => `${fmtHours(r.hours)} h × ${fmtRate(rate)}`).join(", ")
         : "";
+    const modernTimeEntries = g.entries.map((te) => te.sourceId);
+    if (format === "grouped") {
+      const rows = g.entries.map((te) =>
+        [te.date ? formatDay(te.date) : "", `${fmtHours(te.hours)} h`, te.note]
+          .filter(Boolean)
+          .join(" · "),
+      );
+      // Keep the breakdown with the last entry so it never counts as another omitted entry.
+      if (rateBreakdown) rows[rows.length - 1] += `\nRates: ${rateBreakdown}`;
+      groupRows.push(rows);
+    }
     const description =
       format === "grouped"
-        ? [
-            ...g.entries.map((te) =>
-              [te.date ? formatDay(te.date) : "", `${fmtHours(te.hours)} h`, te.note]
-                .filter(Boolean)
-                .join(" · "),
-            ),
-            ...(rateBreakdown ? [`Rates: ${rateBreakdown}`] : []),
-          ].join("\n")
+        ? "" // Filled in below, once every group's size is known.
         : `${n} time ${n === 1 ? "entry" : "entries"}${
             from
               ? from === to
@@ -198,10 +207,58 @@ export function timeInvoiceLines(
       qty,
       unitCost,
       amount: amountMinor / unit,
-      modernTimeEntries: g.entries.map((te) => te.sourceId),
+      modernTimeEntries,
       projectSourceId: g.projectSourceId,
       rateSource,
       hours,
     };
   });
+  if (format === "grouped") {
+    // The empty descriptions already include their two JSON quotes.
+    let budget = MAX_LINES_ROW_BYTES - otherLinesBytes - utf8ByteLength(JSON.stringify(lines));
+    const descriptionBytes = (text: string) => utf8ByteLength(JSON.stringify(text)) - 2;
+    // Smallest first, so unused space goes to longer groups. Reserve room for a summary
+    // only when a description actually needs shortening.
+    groupRows
+      .map((rows, i) => {
+        const description = groupedDescription(rows, MAX_LINES_ROW_BYTES - 100);
+        return { rows, i, description, bytes: descriptionBytes(description) };
+      })
+      .sort((a, b) => a.bytes - b.bytes)
+      .forEach(({ rows, i, description, bytes }, done) => {
+        const share = Math.floor(budget / (lines.length - done));
+        lines[i].description = bytes <= share ? description : groupedDescription(rows, share - 100);
+        budget -= bytes <= share ? bytes : descriptionBytes(lines[i].description);
+      });
+  }
+  return lines;
+}
+
+/**
+ * A grouped line's description: one row per entry. Past MAX_LINE_DESCRIPTION_LENGTH characters or
+ * the lines row's byte budget (multi-byte notes) the rest are summed up in a last row instead, so
+ * the line can still be saved; the hours and amount still count every entry.
+ */
+function groupedDescription(rows: string[], byteBudget: number): string {
+  const out: string[] = [];
+  let length = 0;
+  let bytes = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    // JSON.stringify(row) counts the row's quotes, standing in for the newline's \n escape.
+    const rowBytes = utf8ByteLength(JSON.stringify(row));
+    // Room for the joining newline and the summary row.
+    if (
+      length + row.length + 1 > MAX_LINE_DESCRIPTION_LENGTH - 100 ||
+      bytes + rowBytes > byteBudget
+    ) {
+      const left = rows.length - i;
+      out.push(`…and ${left} more ${left === 1 ? "entry" : "entries"}`);
+      break;
+    }
+    out.push(row);
+    length += row.length + 1;
+    bytes += rowBytes;
+  }
+  return out.join("\n");
 }

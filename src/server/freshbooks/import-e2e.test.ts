@@ -262,7 +262,7 @@ describe("FreshBooks import end to end", () => {
     expect(count("time_entries")).toBe(5);
     expect(count("recurring_profiles")).toBe(3);
 
-    // Statuses as FreshBooks shows them, in Freshbos' words.
+    // Statuses as FreshBooks shows them, in BosBooks' words.
     const statuses = Object.fromEntries(
       (
         app.sqlite.prepare("SELECT source_id AS id, status FROM invoices").all() as Array<{
@@ -331,13 +331,21 @@ describe("FreshBooks import end to end", () => {
         .prepare("SELECT invoice_source_id FROM time_entries WHERE source_id IN ('7001', '7002')")
         .all(),
     ).toEqual([{ invoice_source_id: "73012" }, { invoice_source_id: "73012" }]);
-    // The starter categories a fresh install seeds are folded into FreshBooks' own: no doubles.
-    const names = (
-      app.sqlite.prepare("SELECT category FROM expense_categories").all() as Array<{
+    // The starter categories a fresh install seeds are folded into FreshBooks' own: no doubles
+    // within the same parent/COGS group (Other Expenses exists once under Operating and once under COGS).
+    const keys = (
+      app.sqlite
+        .prepare("SELECT category, parent_source_id, is_cogs FROM expense_categories")
+        .all() as Array<{
         category: string;
+        parent_source_id: string | null;
+        is_cogs: number | null;
       }>
-    ).map((r) => r.category.toLowerCase().replace("&", "and"));
-    expect(names.length).toBe(new Set(names).size);
+    ).map(
+      (r) =>
+        `${r.parent_source_id ?? (r.is_cogs ? "cogs" : "op")}:${r.category.toLowerCase().replace("&", "and")}`,
+    );
+    expect(keys.length).toBe(new Set(keys).size);
     expect(
       app.sqlite
         .prepare(
@@ -399,7 +407,7 @@ describe("FreshBooks import end to end", () => {
   it("imports amounts and rates with more decimals than a typed one may have, as stored, and runs their templates (#717)", async () => {
     const { app, fb, run } = await setup({ perPage: 50 });
     const data = fb.state.data;
-    // FreshBooks keeps more precision than Freshbos lets anyone type: these must import as they are.
+    // FreshBooks keeps more precision than BosBooks lets anyone type: these must import as they are.
     data.items[0]!.unit_cost = { ...data.items[0]!.unit_cost, amount: "12.34567" };
     data.expenses[0]!.amount = { ...data.expenses[0]!.amount, amount: "77.777" };
     const profileLine = data.invoiceProfiles[0]!.lines[0]!;
@@ -537,7 +545,7 @@ describe("FreshBooks import end to end", () => {
     };
     const expense = (id: string) =>
       app.sqlite.prepare("SELECT amount, date FROM expenses WHERE source_id = ?").get(id);
-    // Corrected in Freshbos before closing the books: one expense in what becomes the closed
+    // Corrected in BosBooks before closing the books: one expense in what becomes the closed
     // period, one after it, and one moved into the closed period that FreshBooks later deletes.
     await edit("91001", { amount: "50.00" });
     await edit("91007", { amount: "30.00" });
@@ -628,7 +636,7 @@ describe("FreshBooks import end to end", () => {
       return rest;
     };
     const closed = asOfLock();
-    // A payment recorded in Freshbos on an imported invoice.
+    // A payment recorded in BosBooks on an imported invoice.
     const local = await app.request("POST", "/api/resources/payments", {
       invoiceSourceId: "73012",
       amount: 50,
@@ -643,7 +651,7 @@ describe("FreshBooks import end to end", () => {
     fb.deleteRecord("otherIncomes", 1502); // open period
     fb.deleteRecord("invoices", 73013); // open period, unpaid
     fb.deleteRecord("payments", 81006); // 2025-03-20: in the closed period
-    fb.deleteRecord("invoices", 73012); // has the payment recorded in Freshbos
+    fb.deleteRecord("invoices", 73012); // has the payment recorded in BosBooks
     fb.deleteRecord("otherIncomes", 1501); // one of several records of a bank transaction
     app.sqlite.exec(
       "INSERT INTO bank_transaction_matches (bank_transaction_source_id, match_type, created_at) VALUES ('tx-1', 'multiple', '2025-06-01')",
@@ -691,11 +699,55 @@ describe("FreshBooks import end to end", () => {
     expect(again.progress.resources.find((r) => r.id === "payments")?.deleted).toBeUndefined();
   });
 
+  it("lists the clients whose FreshBooks retainer still has to be set up, until each is done or dismissed (#435)", async () => {
+    const { app, fb, run } = await setup();
+    const names = async () => {
+      const res = await app.request("GET", "/api/retainers/setup");
+      expect(res.status).toBe(200);
+      return (res.json.data as Array<{ name: string }>).map((c) => c.name);
+    };
+    expect(await names()).toEqual([]);
+    expect((await run()).status).toBe("completed");
+    expect(await names()).toEqual(["Globex Corp", "Umbrella Ltd"]);
+
+    // Set up from the client's page: off the list.
+    const created = await app.request("POST", "/api/resources/retainers", {
+      clientSourceId: "6101",
+      title: "Monthly Retainer",
+      amount: "500.00",
+      startDate: "2099-01-01",
+    });
+    expect(created.status, JSON.stringify(created.json)).toBe(201);
+    expect(await names()).toEqual(["Umbrella Ltd"]);
+
+    // "No longer needed" survives a re-import, also one that overwrites the clients.
+    const dismissed = await app.request("POST", "/api/retainers/setup/dismiss", {
+      clientSourceIds: ["6103"],
+    });
+    expect(dismissed.json).toEqual({ ok: true, data: [] });
+    expect((await run("merge")).status).toBe("completed");
+    expect(await names()).toEqual([]);
+    expect((await run("refresh")).status).toBe("completed");
+    expect(await names()).toEqual([]);
+
+    // A client that got a retainer in FreshBooks since: listed, and the rest of the client is kept.
+    const initech = (fb.state.data.clients as Array<Record<string, unknown>>).find(
+      (c) => c.id === 6102,
+    )!;
+    Object.assign(initech, { has_retainer: true, retainer_id: 8802, organization: "Renamed LLC" });
+    expect((await run("merge")).status).toBe("completed");
+    expect(await names()).toEqual(["Initech LLC"]);
+    // And off again once it has none there.
+    Object.assign(initech, { has_retainer: false, retainer_id: null });
+    await run("merge");
+    expect(await names()).toEqual([]);
+  });
+
   it("imports manual journal entries onto matching accounts, and team members without access", async () => {
     const { app, run, count } = await setup({ perPage: 50 });
     expect((await run()).status).toBe("completed");
 
-    // Lines land on the Freshbos account with the same number (Cash 1000), else the same name
+    // Lines land on the BosBooks account with the same number (Cash 1000), else the same name
     // (Equipment); a missing account (Depreciation Expense) or sub-account is added to the chart.
     const lines = app.sqlite
       .prepare(
@@ -801,10 +853,16 @@ describe("FreshBooks import end to end", () => {
       expect(res.status, JSON.stringify(res.json)).toBeLessThan(300);
       return res.json.data;
     };
-    // Before the import: a bank line was filed under the category bank imports make.
-    const bankCategory = await api("POST", "resources/expenseCategories", {
-      category: "Uncategorized Expenses",
-    });
+    // Before the import: a bank line was filed under the local Uncategorized Expenses category.
+    const existingCats = (await api("GET", "resources/expenseCategories")) as Array<{
+      sourceId: string;
+      category: string;
+    }>;
+    const bankCategory =
+      existingCats.find((c) => c.category === "Uncategorized Expenses") ??
+      (await api("POST", "resources/expenseCategories", {
+        category: "Uncategorized Expenses",
+      }));
     const local = await api("POST", "resources/expenses", {
       vendor: "Example Shop",
       currencyCode: "USD",

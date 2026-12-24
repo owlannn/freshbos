@@ -24,7 +24,7 @@ export function validateNewExpenseSearch(search: Record<string, unknown>): NewEx
   };
 }
 
-const LAST_CURRENCY_KEY = "freshbos:last-expense-currency";
+const LAST_CURRENCY_KEY = "bosbooks:last-expense-currency";
 
 /**
  * The currency of the last expense created here in this business (FreshBooks remembers it), or
@@ -81,7 +81,7 @@ export type QuickExpenseDraft = {
   receipt: { fileSourceId: string; url: string; filename: string; mediaType: string } | null;
 };
 
-const DRAFT_KEY = "freshbos:expense-draft";
+const DRAFT_KEY = "bosbooks:expense-draft";
 
 function session(): Storage | null {
   try {

@@ -22,6 +22,7 @@ import {
   generateWebhookSecret,
   LOG_RETENTION_DAYS,
   MAX_ATTEMPTS,
+  memberCanSeeDelivery,
   newId,
   parseEvents,
   queueRedelivery,
@@ -314,14 +315,14 @@ export const deliveries = defineOp({
   access: "session",
   input: WebhookRefInput,
   run: (ctx, input) => {
-    requireAdmin(ctx);
+    const { member } = requireAdmin(ctx);
     const row = loadWebhook(ctx, input.id);
     const rows = ctx.sqlite
       .prepare(
         "SELECT * FROM webhook_deliveries WHERE webhook_source_id = ? ORDER BY id DESC LIMIT ?",
       )
       .all(row.source_id, DELIVERY_PAGE) as DeliveryRow[];
-    return { data: rows.map(deliveryView) };
+    return { data: rows.filter((d) => memberCanSeeDelivery(ctx, member, d)).map(deliveryView) };
   },
 });
 
@@ -329,11 +330,12 @@ export const redeliver = defineOp({
   access: "session",
   input: WebhookRefInput,
   run: (ctx, input) => {
-    requireAdmin(ctx);
+    const { member } = requireAdmin(ctx);
     const original = ctx.sqlite
       .prepare("SELECT * FROM webhook_deliveries WHERE source_id = ?")
       .get(input.id) as DeliveryRow | undefined;
-    if (!original) throw new OpError(404, "Delivery not found");
+    if (!original || !memberCanSeeDelivery(ctx, member, original))
+      throw new OpError(404, "Delivery not found");
     const hook = loadWebhook(ctx, original.webhook_source_id);
     if (!hook.active) throw new OpError(400, "Turn the webhook on to redeliver events");
     if (original.status === "pending" || original.status === "sending")

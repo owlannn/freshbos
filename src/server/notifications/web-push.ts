@@ -251,7 +251,7 @@ export async function sendWebPush(
   }
 }
 
-/** Push services Freshbos sends to: the endpoint must be https on one of these hosts. */
+/** Push services BosBooks sends to: the endpoint must be https on one of these hosts. */
 const PUSH_SERVICE_HOSTS = [
   /(^|\.)push\.services\.mozilla\.com$/,
   /^fcm\.googleapis\.com$/,

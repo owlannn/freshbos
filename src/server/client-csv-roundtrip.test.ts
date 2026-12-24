@@ -71,7 +71,7 @@ describe("client CSV", () => {
     const body = clientCsvRowToBody(rows[0]);
     expect(body).toEqual(FULL_CLIENT);
 
-    // Imported into a second Freshbos, the client exports the same row.
+    // Imported into a second BosBooks, the client exports the same row.
     await app.request("DELETE", `/api/resources/clients/${created.data.sourceId}`);
     const again = any((await app.request("POST", "/api/resources/clients", body)).json);
     expect(clientCsvRow(await listed(app, again.data.sourceId))).toEqual(clientCsvRow(original));

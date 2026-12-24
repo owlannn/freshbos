@@ -90,7 +90,7 @@ export function FeedbackModal({ onClose, error }: { onClose: () => void; error?:
       }
     >
       <p className="muted feedback-intro">
-        This opens GitHub in a new tab. Nothing is sent from Freshbos.
+        This opens GitHub in a new tab. Nothing is sent from BosBooks.
       </p>
 
       <div className="feedback-choices">
@@ -148,7 +148,7 @@ export function FeedbackModal({ onClose, error }: { onClose: () => void; error?:
         Reports on GitHub are public. You can delete anything before you send it.
       </p>
       <p className="muted feedback-note">
-        No GitHub account? Copy these details and send them to whoever looks after your Freshbos.
+        No GitHub account? Copy these details and send them to whoever looks after your BosBooks.
       </p>
     </Modal>
   );

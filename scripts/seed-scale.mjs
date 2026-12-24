@@ -1,20 +1,20 @@
 #!/usr/bin/env node
 /**
- * Fills a throwaway local Freshbos database with a LARGE amount of fictional data, to measure and
- * keep Freshbos fast at the size of a busy small business after several years, or a big FreshBooks
+ * Fills a throwaway local BosBooks database with a LARGE amount of fictional data, to measure and
+ * keep BosBooks fast at the size of a busy small business after several years, or a big FreshBooks
  * import. See CONTRIBUTING.md, "Performance at scale".
  *
  *   pnpm run seed:scale                          # into .scale-db (git-ignored), default sizes
  *   pnpm run seed:scale -- --dir /tmp/fb-scale --scale 0.1
  *
  * How it works (fast: about a minute for the default sizes):
- *  1. Starts `cf dev` on a spare port with FRESHBOS_PERSIST_DIR=<dir>, runs first-run setup and
+ *  1. Starts `cf dev` on a spare port with BOSBOOKS_PERSIST_DIR=<dir>, runs first-run setup and
  *     creates one of each record through the public API (so every row has the shape the app writes).
  *  2. Stops the server and copies those template rows straight into the Durable Object's SQLite
  *     file, with new ids, clients, dates (spread over the last six years) and amounts.
  *
  * Then measure it with `pnpm run bench:scale` (scripts/bench-scale.mjs), or browse it:
- *   FRESHBOS_PERSIST_DIR=.scale-db pnpm run dev -- --port 5299
+ *   BOSBOOKS_PERSIST_DIR=.scale-db pnpm run dev -- --port 5299
  *
  * It refuses to run on a directory that already holds a database. Everything is made up; emails use
  * the reserved example.com domain.
@@ -70,8 +70,8 @@ export async function startServer(persistDir, serverPort, log = () => {}) {
     {
       env: {
         ...process.env,
-        FRESHBOS_PERSIST_DIR: persistDir,
-        FRESHBOS_INSPECTOR_PORT: "off",
+        BOSBOOKS_PERSIST_DIR: persistDir,
+        BOSBOOKS_INSPECTOR_PORT: "off",
       },
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
@@ -126,7 +126,7 @@ export function apiClient(baseUrl) {
     });
     for (const c of res.headers.getSetCookie?.() ?? []) {
       const pair = c.split(";")[0];
-      if (pair.startsWith("freshbos_session=")) cookie = pair.endsWith("=") ? "" : pair;
+      if (/^(bosbooks|freshbos)_session=/.test(pair)) cookie = pair.endsWith("=") ? "" : pair;
     }
     const text = await res.text();
     let json = null;
@@ -259,11 +259,9 @@ async function createTemplates() {
   const recurring = await create("recurringProfiles", {
     clientSourceId: client.sourceId,
     createDate: "2026-01-01",
+    nextDate: new Date().toISOString().slice(0, 10), // setup can cross midnight in the UTC business
     frequency: "m",
     lines: [{ name: "Retainer", qty: 1, unitCost: 500 }],
-  }).catch((err) => {
-    console.warn(`  (recurring template skipped: ${err.message})`);
-    return null;
   });
   return {
     client,
@@ -727,16 +725,13 @@ function fillDatabase(file, t) {
     step("audit events", events);
 
     // Recurring profiles, all due today (for the alarm's recurring step).
-    if (t.recurring) {
-      const profileRow = one("recurring_profiles", t.recurring.sourceId);
-      for (let i = 1; i < N.recurringProfiles; i += 1)
-        copy("recurring_profiles", profileRow, {
-          source_id: `scale-recurring-${i}`,
-          client_source_id: pick(clientIds),
-          next_date: todayIso,
-        });
-      step("recurring profiles", N.recurringProfiles);
-    }
+    const profileRow = one("recurring_profiles", t.recurring.sourceId);
+    for (let i = 1; i < N.recurringProfiles; i += 1)
+      copy("recurring_profiles", profileRow, {
+        source_id: `scale-recurring-${i}`,
+        client_source_id: pick(clientIds),
+      });
+    step("recurring profiles", N.recurringProfiles);
   })();
   db.pragma("wal_checkpoint(TRUNCATE)");
   db.close();
@@ -769,7 +764,7 @@ async function main() {
     JSON.stringify({ scale, sizes: N, ownerEmail, password }, null, 2),
   );
   console.log(`\nDone. Sign in with ${ownerEmail} / ${password}`);
-  console.log(`  FRESHBOS_PERSIST_DIR=${dir} pnpm run dev -- --port 5299`);
+  console.log(`  BOSBOOKS_PERSIST_DIR=${dir} pnpm run dev -- --port 5299`);
   console.log(`  pnpm run bench:scale -- --dir ${dir}`);
 }
 

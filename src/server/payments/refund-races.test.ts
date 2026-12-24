@@ -1,5 +1,5 @@
 // Refunds of one Stripe charge at the same time. Stripe stops a charge being refunded past its amount,
-// but one charge that paid two invoices has room for the same payment twice, so Freshbos makes one
+// but one charge that paid two invoices has room for the same payment twice, so BosBooks makes one
 // refund at a time per charge, and none while it can't see what was refunded already. A fake Stripe
 // that can hold a call open. Fictional data only.
 import { createHmac } from "node:crypto";
@@ -67,8 +67,8 @@ function fakeStripe(charged: number) {
           reason: null,
           created: Math.floor(Date.now() / 1000) + refunds.length,
           metadata: {
-            freshbos_payment_source_id: params.get("metadata[freshbos_payment_source_id]"),
-            freshbos_request_id: params.get("metadata[freshbos_request_id]"),
+            bosbooks_payment_source_id: params.get("metadata[bosbooks_payment_source_id]"),
+            bosbooks_request_id: params.get("metadata[bosbooks_request_id]"),
           },
         };
         refunds.push(refund);
@@ -119,7 +119,7 @@ async function paidTogether() {
         currency: "usd",
         payment_intent: "pi_1",
         metadata: {
-          freshbos_kind: "portal_invoices",
+          bosbooks_kind: "portal_invoices",
           client_source_id: client,
           invoice_count: "2",
           inv_0: `100.00:${invoices[0]}`,
@@ -244,11 +244,11 @@ describe("two refunds of one charge at the same time", () => {
   });
 });
 
-describe("a refund while Freshbos can't tell what Stripe refunded already", () => {
+describe("a refund while BosBooks can't tell what Stripe refunded already", () => {
   it("isn't made on top of one it never heard back about", async () => {
     const stripe = fakeStripe(20000);
     const s = await paidTogether();
-    // Stripe makes the first refund, but its answer is lost: Freshbos records nothing.
+    // Stripe makes the first refund, but its answer is lost: BosBooks records nothing.
     stripe.loseNextAnswer = true;
     expect((await s.refund(s.invoices[0], "request-one-0001")).status).toBe(502);
     expect(stripe.sentBack()).toBe(100);
@@ -278,7 +278,7 @@ describe("a refund while Freshbos can't tell what Stripe refunded already", () =
   it("isn't made while a refund from Stripe's dashboard can't be recorded", async () => {
     const stripe = fakeStripe(20000);
     const s = await paidTogether();
-    // Dated in locked books, so Freshbos refuses to record it.
+    // Dated in locked books, so BosBooks refuses to record it.
     stripe.refunds.push({
       id: "re_dashboard",
       object: "refund",

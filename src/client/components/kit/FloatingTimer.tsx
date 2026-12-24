@@ -25,8 +25,8 @@ import { useClientNames } from "../../lib/client-picker";
 import { useBusinessProfile } from "../../lib/business";
 import { formatDayLabel } from "../../lib/format";
 import { useSession } from "../../lib/session";
-import { readStorage, writeStorage } from "../../lib/storage";
-import { businessStorageKey } from "../../lib/tab-business";
+import { readStorage, removeStorage, writeStorage } from "../../lib/storage";
+import { businessStorageKey, tabBusiness } from "../../lib/tab-business";
 import { isFlatRateProject } from "../../../shared/time-rates";
 import { timerMinuteSeconds } from "../../../shared/time-entry-times";
 import type { ServerTimerState, TimerPreset, TimerResponse } from "../../../shared/timer";
@@ -34,16 +34,39 @@ import { ClientPicker } from "../client-picker";
 import { noServiceLabel } from "../../pages/ops/project-services";
 import { NoteField } from "../form-bits";
 import { useToast } from "../toast";
+import { acceptsIncoming, newTabId, readTimerStamp, stampTimer } from "./timer-tab-sync";
 
 export type { TimerPreset } from "../../../shared/timer";
 
-const STORAGE_KEY = "freshbos:timer:v2";
+const STORAGE_KEY = "bosbooks:timer:v2";
 const LEGACY_STORAGE_KEY = "fb:floating-timer:v1";
 const SERVER_POLL_MS = 15_000;
 const NOTE_SYNC_DEBOUNCE_MS = 350;
 /** One timer per business: its client, project and entry ids are that business's (#747). */
 const storageKey = () => businessStorageKey(STORAGE_KEY);
-const OPEN_EVENT = "freshbos:open-timer";
+const handoffKey = () => businessStorageKey("bosbooks:timer-handoff");
+const OPEN_EVENT = "bosbooks:open-timer";
+
+/**
+ * One tab at a time saves or clears the timer on the server, in the order they asked: a slow clear
+ * from the tab that logged its time would otherwise delete the timer another tab just started.
+ */
+async function inTabOrder(send: () => Promise<void>): Promise<void> {
+  let acquired = false;
+  try {
+    if (navigator.locks) {
+      await navigator.locks.request(storageKey(), () => {
+        acquired = true;
+        return send();
+      });
+      return;
+    }
+  } catch (error) {
+    if (acquired) throw error;
+  }
+  // With locks unavailable or denied, keep this tab's own queue moving.
+  await send();
+}
 
 type StoredTimerState = {
   open: boolean;
@@ -104,9 +127,14 @@ function loadTimerState(userId?: string): StoredTimerState {
 function parseTimerState(raw: string | null, userId?: string): StoredTimerState {
   if (!raw) return DEFAULT_STATE;
   try {
-    const parsed = JSON.parse(raw) as Partial<StoredTimerState> & { serviceName?: string };
+    const parsed = JSON.parse(raw) as Partial<StoredTimerState> & {
+      serviceName?: string;
+      rev?: unknown;
+      tabId?: unknown;
+    };
     if (parsed.ownerUserId && userId && parsed.ownerUserId !== userId) return DEFAULT_STATE;
-    const { serviceName: _legacyServiceName, ...rest } = parsed;
+    // rev and tabId stamp the stored copy (#1245); they aren't part of the timer.
+    const { serviceName: _legacyServiceName, rev: _rev, tabId: _tabId, ...rest } = parsed;
     return { ...DEFAULT_STATE, ...rest };
   } catch {
     return DEFAULT_STATE;
@@ -253,8 +281,22 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
   const qc = useQueryClient();
   const session = useSession();
   const userId = session.state?.user?.id;
-  const [state, setState] = useState<StoredTimerState>(() => loadTimerState(userId));
+  // Read once: whether this business already has a stored timer, and its stamp (#1245).
+  const [initial] = useState(() => {
+    const raw = readStorage(storageKey());
+    return { raw, state: loadTimerState(userId) };
+  });
+  const [state, setState] = useState<StoredTimerState>(initial.state);
   const stateRef = useRef(state);
+  /** This tab's id and the highest revision it has written or seen (see timer-tab-sync.ts). */
+  const tabIdRef = useRef<string | null>(null);
+  tabIdRef.current ??= newTabId();
+  const revRef = useRef(readTimerStamp(initial.raw)?.rev ?? 0);
+  /**
+   * The state that storage already holds: loaded on open or received from another tab. It is never
+   * written back, so a tab can't put an older copy over another tab's newer edits (#1245).
+   */
+  const inStorageRef = useRef<StoredTimerState | null>(initial.raw !== null ? initial.state : null);
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
@@ -266,7 +308,13 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
 
   // Serialized, coalesced client -> server sync so PUT and DELETE never race out of order (#695).
   const localSeqRef = useRef(0);
-  const pendingSyncRef = useRef<{ state: StoredTimerState; seq: number } | null>(null);
+  const pendingSyncRef = useRef<{
+    state: StoredTimerState;
+    seq: number;
+    handoff?: string;
+    /** A clear sent again: only the timer the server saved at this moment. */
+    clearOnlyMs?: number;
+  } | null>(null);
   const syncLoopActiveRef = useRef(false);
   const syncDebounceRef = useRef<number | null>(null);
 
@@ -279,42 +327,67 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
     syncLoopActiveRef.current = true;
     try {
       while (pendingSyncRef.current) {
-        const job = pendingSyncRef.current;
-        pendingSyncRef.current = null;
-        try {
-          if (isActiveTimer(job.state)) {
-            const res = await apiSend<TimerResponse>(
-              "/api/timer",
-              "PUT",
-              toServerPayload(job.state),
-            );
-            if (localSeqRef.current === job.seq) {
-              setState((prev) => ({
-                ...prev,
-                syncedToServer: true,
-                serverUpdatedAtMs: res.data?.updatedAtMs ?? prev.serverUpdatedAtMs,
-                ownerUserId: userId ?? prev.ownerUserId,
-              }));
-            }
-          } else {
-            await apiSend("/api/timer", "DELETE");
-            if (localSeqRef.current === job.seq) {
-              setState((prev) => ({
-                ...prev,
-                syncedToServer: true,
-                serverUpdatedAtMs: 0,
-                ownerUserId: userId ?? prev.ownerUserId,
-              }));
-            }
+        await inTabOrder(async () => {
+          // Another tab may have changed the timer while this one waited its turn.
+          const job = pendingSyncRef.current;
+          if (!job) return;
+          pendingSyncRef.current = null;
+          if (job.handoff) {
+            // Only one remaining tab takes over, and only while the same edit is still current.
+            if (readStorage(handoffKey()) !== job.handoff) return;
+            removeStorage(handoffKey());
+            if (JSON.stringify(readTimerStamp(readStorage(storageKey()))) !== job.handoff) return;
           }
-        } catch {
-          // Offline or transient error: keep syncedToServer=false so the next focus/poll retries.
-        }
+          try {
+            // A stalled response mustn't hold every tab's writes past the next poll.
+            const signal = AbortSignal.timeout?.(SERVER_POLL_MS);
+            if (isActiveTimer(job.state)) {
+              const res = await apiSend<TimerResponse>(
+                "/api/timer",
+                "PUT",
+                toServerPayload(job.state),
+                signal,
+              );
+              if (localSeqRef.current === job.seq) {
+                setState((prev) => ({
+                  ...prev,
+                  syncedToServer: true,
+                  serverUpdatedAtMs: res.data?.updatedAtMs ?? prev.serverUpdatedAtMs,
+                  ownerUserId: userId ?? prev.ownerUserId,
+                }));
+              }
+            } else {
+              const only = job.clearOnlyMs === undefined ? "" : `?updatedAtMs=${job.clearOnlyMs}`;
+              await apiSend(`/api/timer${only}`, "DELETE", undefined, signal);
+              if (localSeqRef.current === job.seq) {
+                setState((prev) => ({
+                  ...prev,
+                  syncedToServer: true,
+                  serverUpdatedAtMs: 0,
+                  ownerUserId: userId ?? prev.ownerUserId,
+                }));
+              }
+            }
+          } catch {
+            // Offline or transient error: keep syncedToServer=false so the next focus/poll retries.
+          }
+        });
       }
     } finally {
       syncLoopActiveRef.current = false;
     }
   }, [userId]);
+
+  const takeOverSync = useCallback(() => {
+    const handoff = readStorage(handoffKey());
+    if (!handoff || !userId || pendingSyncRef.current) return false;
+    if (JSON.stringify(readTimerStamp(readStorage(storageKey()))) !== handoff) return false;
+    const local = loadTimerState(userId);
+    if (local.ownerUserId !== userId || local.syncedToServer !== false) return false;
+    pendingSyncRef.current = { state: local, seq: ++localSeqRef.current, handoff };
+    void flushServerSync();
+    return true;
+  }, [flushServerSync, userId]);
 
   const enqueueServerSync = useCallback(
     (next: StoredTimerState, debounceMs = 0) => {
@@ -375,10 +448,22 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
       ) {
         return;
       }
+      const localRaw = readStorage(storageKey());
       const local = loadTimerState(userId);
       const localActive = isActiveTimer(local);
+      // If every tab closed, don't replay a queued clear over a newer timer from another device.
+      if (
+        local.syncedToServer === false &&
+        (localActive || (res.data?.updatedAtMs ?? 0) <= (local.serverUpdatedAtMs ?? 0)) &&
+        takeOverSync()
+      )
+        return;
       // Unsynced local timer (offline edit, pre-#695 localStorage, or test seed): push it up.
       if (localActive && local.syncedToServer !== true) {
+        // Another open tab wrote it and is syncing it: pushing its copy from here could land on
+        // the server after that tab's newer one (#1245).
+        const writer = readTimerStamp(localRaw)?.tabId;
+        if (writer && writer !== tabIdRef.current) return;
         const toPush: StoredTimerState = {
           ...local,
           ownerUserId: userId,
@@ -416,7 +501,16 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
       }
 
       const prevUpdatedAt = local.serverUpdatedAtMs ?? 0;
-      if (!localActive || remote.updatedAtMs > prevUpdatedAt) {
+      // The server still holds the very timer this browser ended: that clear didn't get through.
+      if (!localActive && local.syncedToServer === false && remote.updatedAtMs === prevUpdatedAt) {
+        const seq = ++localSeqRef.current;
+        pendingSyncRef.current = { state: local, seq, clearOnlyMs: prevUpdatedAt };
+        void flushServerSync();
+        return;
+      }
+      // A reset in another tab keeps the old timestamp until DELETE finishes. A focus or poll
+      // mustn't reopen that same timer in the meantime.
+      if (remote.updatedAtMs > prevUpdatedAt) {
         const now = Date.now();
         const clockOffsetMs = now - res.serverNowMs;
         const adjustedStart =
@@ -452,7 +546,7 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
     } catch {
       // Offline or session expired: keep local cache as-is.
     }
-  }, [enqueueServerSync, popout, qc, userId]);
+  }, [enqueueServerSync, flushServerSync, popout, qc, takeOverSync, userId]);
 
   const { timezone, timeEntryFormat } = useBusinessProfile();
   // Settings → Time Tracking → Start and end times: the timer has an editable start and no Pause.
@@ -501,9 +595,16 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
     if (movedClient) updateLocal((prev) => ({ ...prev, clientSourceId: movedClient }));
   }, [movedClient, updateLocal]);
 
-  // Persist state changes to localStorage mirror.
+  // Persist this tab's own changes to the localStorage mirror, stamped with the next revision.
+  // A state that came from storage (on open, or from another tab) is not written back (#1245).
   useEffect(() => {
-    writeStorage(storageKey(), JSON.stringify(state));
+    if (state === inStorageRef.current) return;
+    inStorageRef.current = state;
+    revRef.current += 1;
+    writeStorage(
+      storageKey(),
+      stampTimer(state, { rev: revRef.current, tabId: tabIdRef.current! }),
+    );
   }, [state]);
 
   // Pull from server on mount, window focus, tab visibility restore, and periodically while visible.
@@ -515,19 +616,27 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
     };
     const onPageHide = () => {
       const pending = pendingSyncRef.current;
-      if (!pending || syncDebounceRef.current === null) return;
-      window.clearTimeout(syncDebounceRef.current);
+      // A clear sent again isn't handed over: the next refresh finds that timer again by itself.
+      if (!pending || pending.clearOnlyMs !== undefined) return;
+      const debounced = syncDebounceRef.current !== null;
+      if (syncDebounceRef.current !== null) window.clearTimeout(syncDebounceRef.current);
       syncDebounceRef.current = null;
       pendingSyncRef.current = null;
-      if (isActiveTimer(pending.state)) {
-        void fetch("/api/timer", {
-          method: "PUT",
-          credentials: "same-origin",
-          keepalive: true,
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(toServerPayload(pending.state)),
-        });
+      const stamp = readTimerStamp(readStorage(storageKey()));
+      if (!stamp || stamp.tabId !== tabIdRef.current || stamp.rev !== revRef.current) return;
+      if (!debounced || syncLoopActiveRef.current) {
+        // A keepalive here would jump ahead of the tab holding the lock. Leave this edit
+        // for a remaining tab (or the next load) to send in order.
+        writeStorage(handoffKey(), JSON.stringify(stamp));
+        return;
       }
+      void fetch("/api/timer", {
+        method: "PUT",
+        credentials: "same-origin",
+        keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(toServerPayload(pending.state)),
+      });
     };
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === "visible") void pullFromServer();
@@ -547,13 +656,30 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
   // tabs never each keep their own running timer and log the same time twice (#275).
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
+      if (e.key === handoffKey() && e.newValue) takeOverSync();
       if (e.key !== storageKey()) return;
+      const incoming = readTimerStamp(e.newValue);
+      if (!acceptsIncoming(incoming, { rev: revRef.current, tabId: tabIdRef.current! })) {
+        // An older copy landed after this tab's newer change: keep the change and store it again,
+        // with a higher revision, so every tab ends up with it (#1245).
+        revRef.current += 1;
+        inStorageRef.current = stateRef.current;
+        writeStorage(
+          storageKey(),
+          stampTimer(stateRef.current, { rev: revRef.current, tabId: tabIdRef.current! }),
+        );
+        return;
+      }
+      if (incoming) revRef.current = Math.max(revRef.current, incoming.rev);
+      // A server sync this tab started no longer applies: its result mustn't change the new state.
+      localSeqRef.current += 1;
       if (syncDebounceRef.current !== null) {
         window.clearTimeout(syncDebounceRef.current);
         syncDebounceRef.current = null;
       }
       pendingSyncRef.current = null;
       const next = loadTimerState(userId);
+      inStorageRef.current = next;
       stateRef.current = next;
       setState(next);
       // The other tab logged its time (or reset it): show the entry in this tab's lists too.
@@ -561,7 +687,7 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, [qc, userId]);
+  }, [qc, takeOverSync, userId]);
 
   /** ▶ on a logged entry while the timer holds time that isn't logged: waits for Log or Discard. */
   const [pending, setPending] = useState<{ autoStart?: boolean; preset: TimerPreset } | null>(null);
@@ -727,9 +853,11 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
   };
 
   const popOut = () => {
+    const business = tabBusiness();
+    // The window is reused and keeps the tab it was first opened from: name this tab's business.
     const w = window.open(
-      "/timer",
-      "freshbos-timer",
+      business ? `/timer?business=${encodeURIComponent(business)}` : "/timer",
+      "bosbooks-timer",
       "popup=yes,width=380,height=560,resizable=yes,scrollbars=yes",
     );
     if (!w) {
@@ -886,7 +1014,7 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
               border: 0,
               color: "#fff",
               cursor: "pointer",
-              padding: 2,
+              padding: 5,
             }}
             title="Pop out the timer into its own window"
             aria-label="Pop out timer"
@@ -901,7 +1029,7 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
               border: 0,
               color: "#fff",
               cursor: "pointer",
-              padding: 2,
+              padding: 5,
             }}
             title="Minimize"
             onClick={() => setState((prev) => ({ ...prev, minimized: true }))}
@@ -915,7 +1043,7 @@ export function FloatingTimer({ popout = false }: { popout?: boolean } = {}) {
               border: 0,
               color: "#fff",
               cursor: "pointer",
-              padding: 2,
+              padding: 5,
             }}
             title="Close timer (tracked time is kept)"
             onClick={() => {

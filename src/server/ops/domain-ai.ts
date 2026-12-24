@@ -22,6 +22,7 @@ import {
   WORKERS_AI_LOCAL_MESSAGE,
   workersAiProblem,
 } from "../ai/decider";
+import { rateLimit } from "../services/auth-store";
 import { requireAllExpenses } from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
@@ -74,12 +75,21 @@ export const RunInput = z.object({
   retryFailed: z.boolean().optional(),
 });
 
+/**
+ * "Categorize now" runs a member may start in an hour: each is up to 200 paid model calls. The
+ * background categorizer isn't counted. See docs/limits.md.
+ */
+export const AI_RUN_RATE_LIMIT = 60;
+
 /** POST /api/expenses/ai/run: categorize uncategorized expenses now. */
 export const run = defineOp({
   access: "session",
   input: RunInput,
   run: async (ctx, body) => {
     requireAllExpenses(ctx);
+    const who = ctx.session?.userSourceId ?? "anonymous";
+    if (!rateLimit(ctx.sqlite, `ai-run:${who}`, AI_RUN_RATE_LIMIT, 60 * 60 * 1000))
+      throw new OpError(429, "Too many categorization runs. Wait a bit and try again.");
     if (body.retryFailed && !body.dryRun) clearFailedSuggestions(ctx.sqlite);
     try {
       const result = await categorizeExpenses(deps(ctx), {

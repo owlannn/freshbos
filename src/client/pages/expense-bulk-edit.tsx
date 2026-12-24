@@ -4,15 +4,16 @@
  * support.freshbooks.com/hc/en-us/articles/4404624622349). One request, all or nothing
  * (POST /api/expenses/bulk-update): the server checks scope, the lock date and invoiced expenses.
  */
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { apiSend, invalidateFinancialViews } from "../lib/api";
 import type { ExpenseRow, GenericRow } from "../lib/api";
 import { Modal } from "../components/form-bits";
 import { ClientPicker } from "../components/client-picker";
+import { ExpenseCategoryPicker } from "../components/expense-category-picker";
+import type { ExpenseCategoryItem } from "../../shared/expense-categories";
 import { useToast } from "../components/toast";
 import { projectsForClient } from "./ops/projects";
-import { foldUncategorized, UNCATEGORIZED_LABEL } from "../../shared/uncategorized";
 
 /** Most expenses one bulk edit changes (the server's limit too). */
 export const MAX_BULK_EXPENSES = 50;
@@ -53,7 +54,7 @@ export function BulkEditExpensesModal({
 }: {
   mode: BulkEditMode;
   rows: ExpenseRow[];
-  categories: Array<{ id: string; name: string }>;
+  categories: ExpenseCategoryItem[];
   /** Client id → name. */
   projects: GenericRow[];
   taxes: BulkTaxOption[];
@@ -64,16 +65,6 @@ export function BulkEditExpensesModal({
   const qc = useQueryClient();
   const [busy, setBusy] = useState(false);
   const [category, setCategory] = useState("");
-  // Uncategorized Expenses is listed once (#430): the one category every Uncategorized one became.
-  const picker = useMemo(
-    () =>
-      foldUncategorized(
-        categories,
-        (c) => c.name,
-        (c) => c.id,
-      ),
-    [categories],
-  );
   const [merchant, setMerchant] = useState("");
   const [clientId, setClientId] = useState("");
   const [projectId, setProjectId] = useState("");
@@ -145,22 +136,15 @@ export function BulkEditExpensesModal({
         {mode === "category" ? (
           <div className="field">
             <label htmlFor="bulk-category">New category</label>
-            <select
+            <ExpenseCategoryPicker
               id="bulk-category"
-              className="select"
+              categories={categories}
               value={category}
-              onChange={(e) => setCategory(e.target.value)}
-            >
-              <option value="">Choose category...</option>
-              {picker.canonicalId ? (
-                <option value={picker.canonicalId}>{UNCATEGORIZED_LABEL}</option>
-              ) : null}
-              {picker.items.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+              onChange={(v) => setCategory(v)}
+              leadingOption={{ value: "", label: "Choose category…" }}
+              placeholder="Choose category…"
+              uncategorizedMode="canonical"
+            />
           </div>
         ) : null}
         {mode === "merchant" ? (

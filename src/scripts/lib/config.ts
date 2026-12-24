@@ -3,9 +3,10 @@
  * seeding a Worker, set-password, db:migrate): it reads `.env` and the process environment. The
  * Worker never imports this file; its configuration comes from bindings (src/server/runtime/env.ts).
  *
- * Local data layout (FRESHBOS_DATA_DIR, default ./data):
+ * Local data layout (BOSBOOKS_DATA_DIR, default ./data):
  *
- *   <dataDir>/freshbos.sqlite          the local database (unless DATABASE_URL says otherwise)
+ *   <dataDir>/bosbooks.sqlite          the local database (unless DATABASE_URL says otherwise;
+ *                                      freshbos.sqlite, its name before the rename, if only it exists)
  *   <dataDir>/freshbooks-token.json    FreshBooks OAuth token (unless FRESHBOOKS_TOKEN_PATH is set)
  *   <dataDir>/freshbooks/raw/<id>/     FreshBooks export snapshots
  *   <dataDir>/freshbooks/files/        downloaded attachments (files.local_path keys resolve here)
@@ -15,6 +16,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { config as loadDotEnv } from "dotenv";
 import { z } from "zod";
+import { localDatabasePath } from "../../db/node-sqlite";
 
 loadDotEnv();
 
@@ -29,6 +31,8 @@ const optionalString = z
 // live in cloudflare.config.ts / .dev.vars and are validated by src/server/runtime/env.ts.
 const EnvSchema = z.object({
   DATABASE_URL: optionalString,
+  BOSBOOKS_DATA_DIR: optionalString,
+  /** BOSBOOKS_DATA_DIR's name before the rename to BosBooks, still read. */
   FRESHBOS_DATA_DIR: optionalString,
   DATA_DIR: optionalString,
   FRESHBOOKS_CLIENT_ID: optionalString,
@@ -42,9 +46,9 @@ const EnvSchema = z.object({
 });
 
 export type AppConfig = {
-  /** Local SQLite file (DATABASE_URL, default `<dataDir>/freshbos.sqlite`). */
+  /** Local SQLite file (DATABASE_URL, default `<dataDir>/bosbooks.sqlite`, or an existing `freshbos.sqlite`). */
   databaseUrl: string;
-  /** FRESHBOS_DATA_DIR: root of everything the CLI tools keep on disk. */
+  /** BOSBOOKS_DATA_DIR: root of everything the CLI tools keep on disk. */
   dataDir: string;
   /** FreshBooks import cache, `<dataDir>/freshbooks`: snapshots under raw/, attachments under files/. */
   importDir: string;
@@ -69,8 +73,8 @@ async function readAccessTokenFromFile(filePath: string): Promise<string | undef
 }
 
 /**
- * FRESHBOS_DATA_DIR is the data root and the import cache is its `freshbooks/` subdirectory.
- * Older installs pointed FRESHBOS_DATA_DIR at the import cache itself (`./data/freshbooks`) or kept
+ * BOSBOOKS_DATA_DIR is the data root and the import cache is its `freshbooks/` subdirectory.
+ * Older installs pointed BOSBOOKS_DATA_DIR at the import cache itself (`./data/freshbooks`) or kept
  * `raw/` and `files/` directly in the data dir; both keep working.
  */
 function resolveDataDirs(explicit: string | undefined): {
@@ -84,7 +88,7 @@ function resolveDataDirs(explicit: string | undefined): {
     legacyDir = dataDir;
     dataDir = path.dirname(dataDir);
     console.warn(
-      `FRESHBOS_DATA_DIR now names the data root. Using ${dataDir} (import cache: ${path.join(dataDir, "freshbooks")}). Update your .env.`,
+      `BOSBOOKS_DATA_DIR now names the data root. Using ${dataDir} (import cache: ${path.join(dataDir, "freshbooks")}). Update your .env.`,
     );
   }
   const importDir = path.join(dataDir, "freshbooks");
@@ -126,15 +130,14 @@ export async function getConfig(): Promise<AppConfig> {
     throw new Error(`Invalid configuration:\n${problems}`);
   }
   const env = parsed.data;
-  const { dataDir, importDir, legacyDir } = resolveDataDirs(env.FRESHBOS_DATA_DIR ?? env.DATA_DIR);
-  // Older installs with FRESHBOS_DATA_DIR set kept the database inside it, and the token always
+  const { dataDir, importDir, legacyDir } = resolveDataDirs(
+    env.BOSBOOKS_DATA_DIR ?? env.FRESHBOS_DATA_DIR ?? env.DATA_DIR,
+  );
+  // Older installs with BOSBOOKS_DATA_DIR set kept the database inside it, and the token always
   // defaulted to ./data/freshbooks-token.json: keep using those files when only they exist.
   const databaseUrl =
     env.DATABASE_URL ??
-    preferExisting(
-      path.join(dataDir, "freshbos.sqlite"),
-      legacyDir ? path.join(legacyDir, "freshbos.sqlite") : null,
-    );
+    preferExisting(localDatabasePath(dataDir), legacyDir ? localDatabasePath(legacyDir) : null);
   const tokenPath = path.resolve(
     rootDir,
     env.FRESHBOOKS_TOKEN_PATH ??

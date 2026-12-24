@@ -8,17 +8,19 @@
  *   (src/server/ops/card-setup.ts). Either way it's a Stripe Checkout in setup mode
  *   (https://docs.stripe.com/payments/checkout/save-and-reuse): Stripe collects the details and makes
  *   a SetupIntent on the client's Stripe customer; nothing is charged and no card number reaches
- *   Freshbos.
+ *   BosBooks.
  * - Bank accounts (ACH, Canadian PAD, SEPA Direct Debit) are offered by Checkout when the owner
  *   turned them on in Stripe for the client's currency; the client accepts the mandate on Stripe's
  *   page, and its id is kept with the account. Otherwise it's cards only.
- * - The method is recorded once, as the client's saved method for AutoPay (it replaces the one
- *   before, which is detached in Stripe), from whichever comes first: `checkout.session.completed`,
+ * - The method is recorded once, as one of the client's saved methods for AutoPay (#1252): it
+ *   becomes their default unless the client unticked "Make this my default" (the setup's
+ *   make_default), and the same card saved again replaces its old copy, which is detached in
+ *   Stripe. It's recorded from whichever comes first: `checkout.session.completed`,
  *   `setup_intent.succeeded` (a bank account verified by micro-deposits days later), the client's
  *   return to their account page, or the alarm (runCardSetupReconcileStep) when a webhook was missed.
  *   The `setup:<SetupIntent id>` marker makes it once-only.
  */
-import { BUSINESS_METADATA_KEY } from "../stripe";
+import { metadataKind, metadataValue } from "./metadata";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { DatabaseClient, SqliteDatabase } from "../../db/client";
 import { clients, stripeCardSetups } from "../../db/schema";
@@ -56,7 +58,7 @@ const BATCH = 10;
 
 type ClientRow = typeof clients.$inferSelect;
 
-/** The Stripe customer Freshbos already has for the client: its saved method's, or a setup's. */
+/** The Stripe customer BosBooks already has for the client: its saved method's, or a setup's. */
 export function stripeCustomerFor(db: DatabaseClient, clientSourceId: string): string | null {
   const saved = getSavedCard(db, clientSourceId);
   if (saved?.customerId) return saved.customerId;
@@ -102,6 +104,8 @@ type StartCardSetupInput = {
   startedBy: string;
   /** The browser's id for this click: a retry of it gets the same Checkout from Stripe. */
   requestId?: string | null;
+  /** The method saved becomes the client's default (default true). */
+  makeDefault?: boolean;
   now?: number;
 };
 
@@ -177,7 +181,11 @@ async function startCardSetupOnce(
   const { db } = deps;
   const { client } = input;
   const reused = await reusableOpenSetup(deps, stripe, client.sourceId, input.now ?? Date.now());
-  if (reused) return reused;
+  if (reused) {
+    // The latest click says whether the method becomes the default.
+    updateSetup(db, { sessionId: reused.id }, { makeDefault: input.makeDefault !== false });
+    return reused;
+  }
   let customerId = stripeCustomerFor(db, client.sourceId);
   if (!customerId) {
     const name =
@@ -187,7 +195,7 @@ async function startCardSetupOnce(
       email: client.email || null,
       // A retry within Stripe's idempotency window returns the same customer.
       idempotencyKey: `freshbos-customer-${client.sourceId}`,
-      metadata: { freshbos_client_source_id: client.sourceId },
+      metadata: { bosbooks_client_source_id: client.sourceId },
     });
   }
   const session = await createStripeSetupCheckoutSession(stripe, {
@@ -200,7 +208,7 @@ async function startCardSetupOnce(
       ? `Payment details for automatic payments to ${input.businessName}`
       : "Payment details for automatic payments",
     payerType: input.payerType,
-    metadata: { freshbos_kind: CARD_SETUP_KIND, client_source_id: client.sourceId },
+    metadata: { bosbooks_kind: CARD_SETUP_KIND, client_source_id: client.sourceId },
     ...(input.requestId
       ? { idempotencyKey: `freshbos-card-setup-${client.sourceId}-${input.requestId}` }
       : {}),
@@ -215,6 +223,7 @@ async function startCardSetupOnce(
       status: "open",
       setupIntentId: null,
       checkAt: now + CARD_SETUP_FIRST_CHECK_MS,
+      makeDefault: input.makeDefault !== false,
       createdAt: iso,
       updatedAt: iso,
     })
@@ -266,20 +275,23 @@ export async function recordCardSetupIntent(
 ): Promise<SetupRecordResult> {
   const { db, sqlite, recordEvent } = deps;
   const meta = intent.metadata && typeof intent.metadata === "object" ? intent.metadata : {};
-  if (meta.freshbos_kind !== CARD_SETUP_KIND) return "ignored";
+  if (metadataKind(meta) !== CARD_SETUP_KIND) return "ignored";
   const setupIntentId = typeof intent.id === "string" ? intent.id : "";
   if (!setupIntentId) return "ignored";
   const now = opts.now ?? Date.now();
   if (opts.sessionId) updateSetup(db, { sessionId: opts.sessionId }, { setupIntentId });
   // The setup's own row names the client (moved when two clients were merged); else the metadata.
   const row = db
-    .select({ clientSourceId: stripeCardSetups.clientSourceId })
+    .select({
+      clientSourceId: stripeCardSetups.clientSourceId,
+      makeDefault: stripeCardSetups.makeDefault,
+    })
     .from(stripeCardSetups)
     .where(eq(stripeCardSetups.setupIntentId, setupIntentId))
     .get();
   // A setup with no business named (#826): only one this business started (its row, by session or
   // SetupIntent), never another business's client with the same id.
-  if (!row && !meta[BUSINESS_METADATA_KEY]) {
+  if (!row && !metadataValue(meta, "business")) {
     const bySession = opts.sessionId
       ? db
           .select({ id: stripeCardSetups.sessionId })
@@ -345,11 +357,14 @@ export async function recordCardSetupIntent(
     // The client was deleted since: nothing to save it on.
     if (!client || (client.visibilityState ?? 0) === 1)
       return { result: "ignored" as const, replaced: null };
-    const replaced = storeSavedCard(db, clientSourceId, method);
+    const replaced = storeSavedCard(db, clientSourceId, method, {
+      makeDefault: row?.makeDefault !== false,
+    });
     recordEvent("clients.card_saved", opts.actor, {
       clientSourceId,
       card: cardLabel(method),
       withoutPayment: true,
+      ...(row?.makeDefault === false ? { madeDefault: false } : {}),
       ...(replaced ? { replaced: cardLabel(replaced) } : {}),
     });
     return { result: "saved" as const, replaced };
@@ -525,7 +540,7 @@ export async function runCardSetupReconcileStep(
     }
     return cardSetupPendingAt(db, now);
   } catch (err) {
-    console.error("[Freshbos] Reconciling Stripe card setups failed", err);
+    console.error("[BosBooks] Reconciling Stripe card setups failed", err);
     return null;
   }
 }

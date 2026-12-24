@@ -73,11 +73,13 @@ export function DocumentAttachments({
   kind,
   sourceId,
   compact = false,
+  onUploadingChange,
 }: {
   kind: AttachmentKind;
   sourceId: string | undefined;
   /** Inside the editor's paper: no card chrome. */
   compact?: boolean;
+  onUploadingChange?: (uploading: boolean) => void;
 }) {
   const toast = useToast();
   const qc = useQueryClient();
@@ -100,6 +102,7 @@ export function DocumentAttachments({
   async function addFiles(list: FileList | null) {
     if (!list || !sourceId) return;
     setBusy(true);
+    onUploadingChange?.(true);
     try {
       const max = isProject ? MAX_PROJECT_FILE_BYTES : MAX_BYTES;
       for (const file of Array.from(list)) {
@@ -121,9 +124,14 @@ export function DocumentAttachments({
         }
       }
     } finally {
-      setBusy(false);
       if (inputRef.current) inputRef.current.value = "";
-      await refresh();
+      try {
+        // Send needs the updated attachment count before the dialog opens.
+        await refresh();
+      } finally {
+        setBusy(false);
+        onUploadingChange?.(false);
+      }
     }
   }
 

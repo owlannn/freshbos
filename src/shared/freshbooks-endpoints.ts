@@ -25,7 +25,7 @@ export const freshBooksEndpoints: EndpointDefinition[] = [
   },
   {
     // Team members of the business (https://www.freshbooks.com/api/team-members). Imported as
-    // Freshbos team members without access: no password and no invite sent.
+    // BosBooks team members without access: no password and no invite sent.
     id: "teamMembers",
     label: "Team Members",
     base: "authBusiness",
@@ -461,8 +461,8 @@ export const freshBooksEndpoints: EndpointDefinition[] = [
   },
   {
     // The chart of accounts (https://www.freshbooks.com/api/chart-of-accounts). Kept for reference
-    // (source_records) and used to map manual journal entry lines to Freshbos accounts by number
-    // and name; it doesn't replace the Freshbos chart.
+    // (source_records) and used to map manual journal entry lines to BosBooks accounts by number
+    // and name; it doesn't replace the BosBooks chart.
     id: "ledgerAccounts",
     label: "Chart of Accounts",
     base: "accountingBusiness",
@@ -505,7 +505,7 @@ export const freshBooksEndpoints: EndpointDefinition[] = [
   {
     // Recurring invoices. FreshBooks calls them invoice profiles; the importer writes them to
     // `recurring_profiles` (importRecurringProfile). The API returns no next issue date, so it
-    // imports blank: set it per client in Freshbos when you stop the profile in FreshBooks.
+    // imports blank: set it per client in BosBooks when you stop the profile in FreshBooks.
     id: "invoiceProfiles",
     label: "Recurring Invoices",
     base: "accounting",

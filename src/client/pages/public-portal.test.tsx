@@ -12,7 +12,7 @@ describe("PortalShell", () => {
       </PortalShell>,
     );
     expect(html).toContain("Connectez-vous pour voir tous vos documents");
-    expect(html).toContain("Propulsé par Freshbos");
+    expect(html).toContain("Propulsé par BosBooks");
     expect(html).not.toContain("Sign in to see all your documents");
   });
 
@@ -23,7 +23,7 @@ describe("PortalShell", () => {
       </PortalShell>,
     );
     expect(html).toContain("Sign in to see all your documents");
-    expect(html).toContain("Powered by Freshbos");
+    expect(html).toContain("Powered by BosBooks");
   });
 });
 

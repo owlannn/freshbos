@@ -115,7 +115,7 @@ export function deviceLabel(): string {
             : /Linux/.test(ua)
               ? "Linux"
               : "";
-  return `${isStandalone() ? "Freshbos app" : browser}${os ? ` on ${os}` : ""}`;
+  return `${isStandalone() ? "BosBooks app" : browser}${os ? ` on ${os}` : ""}`;
 }
 
 /** A phone or tablet (touch first): offer the camera for receipts. */

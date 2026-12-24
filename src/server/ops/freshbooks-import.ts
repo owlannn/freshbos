@@ -268,8 +268,8 @@ export const start = defineOp({
 export const retry = defineOp({
   access: "session",
   run: async (ctx) => {
-    requireImportAccess(ctx);
-    const job = mapErrors(() => retryImport(jobDeps(ctx)));
+    const session = requireImportAccess(ctx);
+    const job = mapErrors(() => retryImport(jobDeps(ctx), session.userSourceId));
     await scheduleWork(ctx);
     ctx.setStatus(202);
     return { job };

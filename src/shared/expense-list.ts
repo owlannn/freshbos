@@ -15,8 +15,12 @@ export type ExpenseListRow = {
   clientName: string;
   /** The category as the list shows it (every kind of uncategorized one is one name, #430). */
   categoryName: string;
+  /** The category's source id (null when uncategorized). */
+  categorySourceId?: string | null;
   /** The parent category's name when the category is a sub-category ("" otherwise). */
   categoryParent?: string;
+  /** The parent category's source id when the category is a sub-category (null otherwise). */
+  categoryParentSourceId?: string | null;
   billable: boolean;
   isPersonal?: boolean;
   hasReceipt: boolean;
@@ -60,12 +64,16 @@ export function filterExpenseList(rows: ExpenseListRow[], f: ExpenseListFilters)
       !(wanted === "active" && f.archived === "include" && view === "archived")
     )
       return false;
-    if (
-      f.category &&
-      e.categoryName !== f.category &&
-      (f.exact === "1" || e.categoryParent !== f.category)
-    )
-      return false;
+    if (f.category) {
+      const directMatch =
+        e.categoryName === f.category ||
+        (Boolean(e.categorySourceId) && e.categorySourceId === f.category);
+      const parentMatch =
+        f.exact !== "1" &&
+        (e.categoryParent === f.category ||
+          (Boolean(e.categoryParentSourceId) && e.categoryParentSourceId === f.category));
+      if (!directMatch && !parentMatch) return false;
+    }
     if (f.client && (e.clientSourceId ?? "") !== f.client) return false;
     if (f.billable === "billable" && !e.billable) return false;
     if (f.billable === "non-billable" && e.billable) return false;

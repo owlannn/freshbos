@@ -48,9 +48,17 @@ export const PortalDownloadDocumentInput = z.object({
 const isDraft = (...values: Array<string | null | undefined>) =>
   values.some((v) => (v ?? "").trim().toLowerCase() === "draft");
 
+function trimEdgeDotsAndDashes(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && (s.charCodeAt(start) === 45 || s.charCodeAt(start) === 46)) start += 1;
+  while (end > start && (s.charCodeAt(end - 1) === 45 || s.charCodeAt(end - 1) === 46)) end -= 1;
+  return s.slice(start, end);
+}
+
 /** A safe file name part: letters, digits, dot, dash and underscore. */
-const safePart = (value: string | null | undefined) =>
-  (value ?? "").replaceAll(/[^\p{L}\p{N}._-]+/gu, "-").replaceAll(/^[-.]+|[-.]+$/g, "") ||
+export const safePart = (value: string | null | undefined) =>
+  trimEdgeDotsAndDashes((value ?? "").slice(0, 200).replaceAll(/[^\p{L}\p{N}._-]+/gu, "-")) ||
   "document";
 
 /** The signed-in client's invoice for a token; 404 for anything else (another client's, a draft). */

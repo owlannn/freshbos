@@ -54,7 +54,7 @@ export function reroundOpenWholeUnitInvoices(db: DatabaseClient): string[] {
       changed.push(inv.sourceId);
     } catch (err) {
       console.warn(
-        `[Freshbos] Invoice ${inv.invoiceNumber ?? inv.sourceId} kept its ${inv.currencyCode} fraction:`,
+        `[BosBooks] Invoice ${inv.invoiceNumber ?? inv.sourceId} kept its ${inv.currencyCode} fraction:`,
         err instanceof Error ? err.message : err,
       );
     }

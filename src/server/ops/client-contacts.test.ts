@@ -63,6 +63,7 @@ describe("client contacts", () => {
       firstName: "",
       lastName: "",
       email: "",
+      phone: "",
     });
     expect(res.status).toBe(400);
   });
@@ -85,5 +86,43 @@ describe("client contacts", () => {
       Record<string, unknown>
     >;
     expect(list.some((c) => c.sourceId === id)).toBe(false);
+  });
+});
+
+describe("contacts saved with their client", () => {
+  const saveContacts = (contacts: unknown[]) =>
+    t.request("PUT", `/api/resources/clients/${clientId}`, { contacts });
+
+  it("keeps a contact that has only a phone number", async () => {
+    const saved = await saveContacts([{ phone: "555-0123" }, { mobilePhone: "555-0124" }, {}]);
+    expect(saved.status).toBe(200);
+    const kept = await contactsOfClient();
+    expect(kept).toHaveLength(2);
+    expect(kept.some((c) => c.phone === "555-0123" && !c.mobilePhone)).toBe(true);
+    expect(kept.some((c) => c.mobilePhone === "555-0124" && !c.phone)).toBe(true);
+  });
+
+  it("refuses a new or changed email that isn't an address, and keeps a stored odd one", async () => {
+    const refused = await saveContacts([{ firstName: "Bob", email: "bob@exam" }]);
+    expect(refused.status).toBe(400);
+    expect(refused.json.code).toBe("invalid_email");
+
+    const id = await addContact();
+    const direct = await t.request("PUT", `/api/resources/clientContacts/${id}`, {
+      email: "jane@",
+    });
+    expect(direct.status).toBe(400);
+
+    // As an import can leave it.
+    t.sqlite
+      .prepare("UPDATE client_contacts SET email = 'jane at example' WHERE source_id = ?")
+      .run(id);
+    const odd = { id, firstName: "Jane", email: "jane at example" };
+    expect((await saveContacts([{ ...odd, phone: "555-0111" }])).status).toBe(200);
+    expect((await contactsOfClient()).find((c) => c.sourceId === id)).toMatchObject({
+      email: "jane at example",
+      phone: "555-0111",
+    });
+    expect((await saveContacts([{ ...odd, email: "jane at exam" }])).status).toBe(400);
   });
 });

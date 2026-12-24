@@ -1,6 +1,6 @@
 // Client balance helpers computed from the app's own invoices and credit notes
 // (never from imported FreshBooks rawJson balances). All sums are in integer thousandths, exact for
-// every currency Freshbos keeps (KWD's fils as well as cents, #460). Shared by the
+// every currency BosBooks keeps (KWD's fils as well as cents, #460). Shared by the
 // Clients list on the server (src/server/ops/domain-list-pages-clients.ts) and the client pages.
 import { toThousandths } from "./money";
 import { isReceivableInvoice } from "./receivables";

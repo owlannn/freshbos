@@ -5,7 +5,7 @@ import { api, expect } from "./helpers";
  * Helpers for the online payment specs (stripe*.spec.ts), which run against the fake Stripe in
  * scripts/mock-stripe.mjs. The built Worker talks to it through STRIPE_API_BASE_URL, and
  * playwright.config.ts starts it. Its hosted Checkout page pays the session and sends the signed
- * `checkout.session.completed` webhook, the only way Freshbos records a Checkout payment.
+ * `checkout.session.completed` webhook, the only way BosBooks records a Checkout payment.
  */
 export const MOCK_STRIPE = process.env.E2E_MOCK_STRIPE_URL;
 export const NO_MOCK_STRIPE = "needs the mock Stripe (set E2E_MOCK_STRIPE_URL with E2E_BASE_URL)";

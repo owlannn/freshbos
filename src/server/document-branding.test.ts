@@ -152,7 +152,7 @@ describe("Brand Appearance on documents", () => {
   it("uses the template, accent colour and font everywhere; the document's own style wins", async () => {
     await setup();
     const before = await pdfText();
-    expect(before).toMatch(/\/BaseFont \/[A-Z]{6}\+FreshbosPDFSans /); // Helvetica's metrics
+    expect(before).toMatch(/\/BaseFont \/[A-Z]{6}\+BosBooksPDFSans /); // Helvetica's metrics
 
     const put = await t!.request("PUT", "/api/settings/brand", {
       template: "Classic",
@@ -163,8 +163,8 @@ describe("Brand Appearance on documents", () => {
     expect(put.status).toBe(200);
 
     const pdf = await pdfText();
-    expect(pdf).toMatch(/\/BaseFont \/[A-Z]{6}\+FreshbosPDFSerif /); // Times' metrics
-    expect(pdf).toMatch(/\/BaseFont \/[A-Z]{6}\+FreshbosPDFSerif-Bold /);
+    expect(pdf).toMatch(/\/BaseFont \/[A-Z]{6}\+BosBooksPDFSerif /); // Times' metrics
+    expect(pdf).toMatch(/\/BaseFont \/[A-Z]{6}\+BosBooksPDFSerif-Bold /);
     expect(pdf).toContain("0.882 0.114 0.282 rg"); // #e11d48
     const html = await htmlView();
     expect(html).toContain('class="tpl-classic"');
@@ -207,7 +207,7 @@ describe("Brand Appearance on documents", () => {
       templateStyle: "classic",
     });
     const own = await pdfText();
-    expect(own).toMatch(/\/BaseFont \/[A-Z]{6}\+FreshbosPDFMono /); // Courier's metrics
+    expect(own).toMatch(/\/BaseFont \/[A-Z]{6}\+BosBooksPDFMono /); // Courier's metrics
     expect(own).toContain("0.051 0.580 0.533 rg"); // #0d9488
   });
 

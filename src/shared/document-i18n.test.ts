@@ -135,7 +135,7 @@ describe("resolveDocumentLocale", () => {
     });
   });
 
-  it("falls back to the business's language when the client has none Freshbos can write", () => {
+  it("falls back to the business's language when the client has none BosBooks can write", () => {
     expect(resolveDocumentLocale({ clientLanguage: null, businessLocale: "de-DE" })).toEqual({
       language: "de",
       locale: "de-DE",

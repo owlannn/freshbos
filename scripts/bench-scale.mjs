@@ -299,7 +299,7 @@ async function main() {
     });
     for (const c of login.headers.getSetCookie?.() ?? []) {
       const pair = c.split(";")[0];
-      if (pair.startsWith("freshbos_session=")) cookie = pair;
+      if (/^(bosbooks|freshbos)_session=/.test(pair)) cookie = pair;
     }
     if (!cookie) throw new Error(`login failed: ${login.status} ${await login.text()}`);
     const client = { base, cookie: () => cookie };

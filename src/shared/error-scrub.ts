@@ -8,7 +8,12 @@
 /** Request headers that are kept. Every other header (cookies, auth, IP, referer…) is dropped. */
 export const SAFE_HEADERS = ["accept", "content-type", "content-length", "cf-ray"];
 
-const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+/**
+ * Bounded quantifiers: with `+` a long run of letters and no "@" makes the engine scan to the end
+ * from every start position (quadratic). These bounds keep each attempt short; they're the limits
+ * of a real address (64-character local part, 255-character domain).
+ */
+const EMAIL = /[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,24}/g;
 const CURRENCY_CODES =
   "USD|CAD|EUR|GBP|AUD|NZD|JPY|CHF|INR|MXN|BRL|ZAR|SEK|NOK|DKK|SGD|HKD|CNY|PLN|CZK|ILS|AED";
 /** Money: a currency symbol or code with a number ("$1,200", "CAD 45.5"), or any number with cents. */
@@ -40,23 +45,68 @@ export function scrubUrl(url: string): string {
   const cut = url.split(/[?#]/, 1)[0] ?? "";
   const match = /^([a-z][a-z0-9+.-]*:\/\/[^/]+)?(.*)$/i.exec(cut);
   const origin = match?.[1] ?? "";
-  const path = (match?.[2] ?? "")
-    .split("/")
-    .map((seg) => (looksLikeId(seg) ? ":id" : scrubText(seg)))
+  const segments = (match?.[2] ?? "").split("/");
+  const path = segments
+    .map((seg, idx) =>
+      isTokenPathSegment(segments, idx)
+        ? ":id"
+        : STATIC_ASSET_RE.test(seg)
+          ? seg
+          : looksLikeId(seg)
+            ? ":id"
+            : scrubText(seg),
+    )
     .join("/");
   return origin + path;
 }
 
+/**
+ * A built script, style sheet, source map or font ("index-DkJ3kd9s.js"): its hashed name is what
+ * a stack frame needs, and the app never puts a token in one. Uploaded files are served by id
+ * (/api/files/<id>/content), never under such a name.
+ */
+const STATIC_ASSET_RE = /^[\w.-]+\.(?:m?js|cjs|jsx|tsx?|css|map|wasm|woff2?|ttf|otf)$/i;
+
+function isTokenPathSegment(segments: readonly string[], index: number): boolean {
+  const seg = segments[index];
+  if (!seg) return false;
+  const prev = segments[index - 1]?.toLowerCase() ?? "";
+  const prev2 = segments[index - 2]?.toLowerCase() ?? "";
+  const prev3 = segments[index - 3]?.toLowerCase() ?? "";
+  if (prev === "sign" || prev === "c" || prev === "checkout") return true;
+  if (prev2 === "view" && (prev === "invoice" || prev === "estimate")) return true;
+  if (
+    prev3 === "api" &&
+    prev2 === "public" &&
+    (prev === "invoices" ||
+      prev === "estimates" ||
+      prev === "agreements" ||
+      prev === "checkout-links" ||
+      prev === "checkout" ||
+      prev === "sign" ||
+      prev === "c")
+  ) {
+    return true;
+  }
+  return false;
+}
+/** Path segments longer than this are never route words: they're replaced without being scanned. */
+const MAX_ROUTE_SEGMENT = 64;
+
 function looksLikeId(segment: string): boolean {
   if (!segment) return false;
+  if (segment.length > MAX_ROUTE_SEGMENT) return true;
   if (/^\d+$/.test(segment)) return true;
   if (segment.includes("@")) return true;
-  // Long tokens, uuids and hashes: with digits, or long mixed-case runs. Not route words like
-  // "error-tracking-test" or "expenseCategories".
+  // Long tokens, uuids and hashes: with digits, or long mixed-case runs (including base64url hyphens).
+  // Not route words like "error-tracking-test" or "expenseCategories".
   if (segment.length < 16 || !/^[A-Za-z0-9_~.%-]+$/.test(segment)) return false;
   if (/\d/.test(segment)) return true;
   return (
-    segment.length >= 24 && /^\w+$/.test(segment) && /[a-z]/.test(segment) && /[A-Z]/.test(segment)
+    segment.length >= 24 &&
+    /^[\w-]+$/.test(segment) &&
+    /[a-z]/.test(segment) &&
+    /[A-Z]/.test(segment)
   );
 }
 
@@ -103,14 +153,23 @@ function scrubException(value: unknown): unknown {
   if (!isFields(value)) return value;
   const out: Fields = { ...value };
   if (typeof out.value === "string") out.value = scrubText(out.value);
-  // Stack frames keep file, function and line; local variables are dropped.
+  // Stack frames keep file, function and line; local variables are dropped and URL fields scrubbed.
   if (isFields(out.stacktrace) && Array.isArray(out.stacktrace.frames)) {
     out.stacktrace = {
       ...out.stacktrace,
       frames: out.stacktrace.frames.map((frame: unknown) => {
         if (!isFields(frame)) return frame;
         const { vars: _vars, ...rest } = frame;
-        return rest;
+        const next: Fields = { ...rest };
+        if (typeof next.filename === "string") next.filename = scrubUrl(next.filename);
+        if (typeof next.abs_path === "string") next.abs_path = scrubUrl(next.abs_path);
+        if (
+          typeof next.module === "string" &&
+          (next.module.includes("/") || next.module.includes("?") || next.module.includes("#"))
+        ) {
+          next.module = scrubUrl(next.module);
+        }
+        return next;
       }),
     };
   }

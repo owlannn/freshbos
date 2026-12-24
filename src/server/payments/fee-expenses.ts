@@ -91,7 +91,7 @@ function roundsToZero(fee: string | null, currencyCode: string | null): boolean 
 /** Online payments from `from` on whose fee has a known amount and no expense yet. */
 function feeExpenseDue(from: string) {
   return and(
-    // Recorded by Freshbos: an imported payment's fee is in the import's own expenses.
+    // Recorded by BosBooks: an imported payment's fee is in the import's own expenses.
     or(
       like(onlinePaymentOrders.sourceId, "stripe-%"),
       like(onlinePaymentOrders.sourceId, "paypal-%"),
@@ -205,13 +205,13 @@ function recordFeeBatch(
         audit.created("expenses", expenseSourceId);
         added += 1;
       } catch (err) {
-        console.error(`[Freshbos] The fee of payment ${order.sourceId} wasn't recorded`, err);
+        console.error(`[BosBooks] The fee of payment ${order.sourceId} wasn't recorded`, err);
       }
     }
     audit.record(recordEvent, "Processing fees", "payments");
     return { added, seen: orders.length };
   } catch (err) {
-    console.error("[Freshbos] Recording processing fees as expenses failed", err);
+    console.error("[BosBooks] Recording processing fees as expenses failed", err);
     return none;
   }
 }

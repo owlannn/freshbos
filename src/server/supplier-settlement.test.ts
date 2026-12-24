@@ -138,7 +138,7 @@ for (const kind of [
         { posted: true, ap: 10000 - n, aged: 10000 - n, cash: -n, cost: n, difference: 0 },
       );
     } else {
-      // Freshbos refuses what the bill can't take, and nothing changes.
+      // BosBooks refuses what the bill can't take, and nothing changes.
       expect([400, 404, 409, 422]).toContain(res.status);
       check({ posted, ...state() }, { posted: false, ...before });
     }

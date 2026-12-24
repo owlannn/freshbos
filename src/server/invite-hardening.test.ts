@@ -155,11 +155,19 @@ describe("a business can't take over someone's login", { timeout: 60_000 }, () =
 
   it("never lets a business change someone's sign-in email", async () => {
     const { acme, globex, globexId, janeId } = await install();
+    const pendingId = await inviteJane(globex);
+    // Invited (pending): correcting the address moves the invite to it, and leaves her login alone.
+    const moved = await globex.request("PUT", `/api/team-members/${pendingId}`, {
+      email: "sam+jane@example.com",
+    });
+    expect(moved.status, JSON.stringify(moved.json)).toBe(200);
+    expect(moved.json.member.userSourceId).not.toBe(janeId);
+    expect(acme.world.directory.service.loginEmailOf(janeId)).toBe(TEST_OWNER.email);
+    expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(404);
+    // After joining, a business can't change it.
     const memberId = await inviteJane(globex);
-    // Invited (pending), and after joining.
     const edit = () =>
-      globex.request("PUT", `/api/team-members/${memberId}`, { email: "sam+jane@example.com" });
-    expect((await edit()).status).toBe(400);
+      globex.request("PUT", `/api/team-members/${memberId}`, { email: "sam+jane2@example.com" });
     expect((await acme.request("POST", `/api/businesses/${globexId}/accept`, {})).status).toBe(200);
     expect((await edit()).status).toBe(400);
     // Signing in through Globex doesn't copy Globex's record of her over her login.
@@ -280,7 +288,7 @@ describe("a business can't take over someone's login", { timeout: 60_000 }, () =
     await inviteJane(globex);
     const directory = acme.world.directory;
     const exported = directory.service.exportMembers(globexId);
-    expect(exported.auth_user!.map((r) => r.id)).toContain(janeId);
+    expect(exported.auth_user!.map((r) => r.id)).not.toContain(janeId);
     expect(exported.auth_account!.map((r) => r.user_id)).not.toContain(janeId);
     // A backup that lists her as a member (an old or edited file) leaves the invitation pending.
     const members = (

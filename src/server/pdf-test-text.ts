@@ -1,5 +1,5 @@
 /**
- * For tests: the bytes of a PDF Freshbos wrote, as a "latin1" string with each text-showing operator's
+ * For tests: the bytes of a PDF BosBooks wrote, as a "latin1" string with each text-showing operator's
  * glyph ids (`<0012001f…> Tj`) replaced by the text they stand for, through the font's ToUnicode map,
  * as a PDF string literal (`(Invoice \(EUR\)) Tj`). Tests can then look for document text with
  * `toContain`, as they could when the PDF used the standard fonts' WinAnsi strings.
@@ -38,7 +38,7 @@ export function readablePdf(bytes: Uint8Array): string {
   });
 }
 
-/** A text run of a PDF Freshbos wrote, with its box in points (for layout tests). */
+/** A text run of a PDF BosBooks wrote, with its box in points (for layout tests). */
 export type PdfTextBox = {
   page: number;
   text: string;
@@ -52,7 +52,7 @@ export type PdfTextBox = {
 };
 
 /**
- * For tests: every text run (`BT /F1 9.5 Tf … x y Td <…> Tj ET`) of a PDF Freshbos wrote, per page,
+ * For tests: every text run (`BT /F1 9.5 Tf … x y Td <…> Tj ET`) of a PDF BosBooks wrote, per page,
  * with its text and its width from the embedded font's /W widths, so a test can check that no two
  * runs overlap and that each stays on the page.
  */

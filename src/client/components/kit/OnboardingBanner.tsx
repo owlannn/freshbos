@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 import { X } from "lucide-react";
+import { useClosedBanner } from "../../lib/closed-banners";
 import { readStorage, writeStorage } from "../../lib/storage";
 
 export type OnboardingIllustrationType =
@@ -36,7 +37,7 @@ export type OnboardingColumn = {
 export interface OnboardingBannerProps {
   headline: string;
   columns: OnboardingColumn[];
-  storageKey?: string;
+  storageKey: string;
   onDismiss?: () => void;
   className?: string;
 }
@@ -323,7 +324,7 @@ export function OnboardingIllustration({ type }: { type: OnboardingIllustrationT
 
 /**
  * 3-column illustrated onboarding banner card:
- * Centered 22px `var(--accent)` headline, top-right `×` dismiss button (persisted in `localStorage`),
+ * Centered 22px `var(--accent)` headline, top-right `×` dismiss button (kept on the server per member),
  * and 3 columns separated by vertical `1px solid #e2e8f0` dividers.
  */
 export function OnboardingBanner({
@@ -333,20 +334,12 @@ export function OnboardingBanner({
   onDismiss,
   className = "",
 }: OnboardingBannerProps) {
-  const fullKey = storageKey ? `freshbos:onboard:${storageKey}` : undefined;
-  const legacyKey = storageKey ? `fb:onboard:${storageKey}` : undefined;
-  const [dismissed, setDismissed] = useState<boolean>(() => {
-    if (!fullKey) return false;
-    return readStorage(fullKey, legacyKey) === "1";
-  });
+  const { closed, close } = useClosedBanner(storageKey);
 
-  if (dismissed) return null;
+  if (closed) return null;
 
   const handleDismiss = () => {
-    if (fullKey) {
-      writeStorage(fullKey, "1");
-    }
-    setDismissed(true);
+    close();
     onDismiss?.();
   };
 
@@ -407,7 +400,7 @@ export function ProTipBanner({
   storageKey?: string;
   children: ReactNode;
 }) {
-  const fullKey = storageKey ? `freshbos:protip:${storageKey}` : undefined;
+  const fullKey = storageKey ? `bosbooks:protip:${storageKey}` : undefined;
   const legacyKey = storageKey ? `fb:protip:${storageKey}` : undefined;
   const [dismissed, setDismissed] = useState<boolean>(() => {
     if (!fullKey) return false;

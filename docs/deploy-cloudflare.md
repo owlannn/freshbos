@@ -1,6 +1,10 @@
-# Deploying Freshbos to Cloudflare
+# Deploying BosBooks to Cloudflare
 
-Freshbos runs only on Cloudflare Workers. One Worker serves the web app and the
+> BosBooks was called Freshbos until v0.8.26. The Worker is still named `freshbos` (and the bucket `freshbos-receipts`), so existing installs keep working with nothing to do.
+>
+> Those names stay in `cloudflare.config.ts` on purpose: renaming the Worker, the R2 bucket or the Durable Object classes there would make an existing install's next deploy create a new, empty Worker and lose its data. A new install can name its Worker anything: change `name` in `cloudflare.config.ts` (and the bucket name next to it) before the first deploy. Don't rename the Durable Object classes (`FreshbosDatabaseDO`, `FreshbosDirectoryDO`); they hold the data.
+
+BosBooks runs only on Cloudflare Workers. One Worker serves the web app and the
 API (TanStack Start), data lives in a SQLite-backed Durable Object, and
 uploaded files live in R2. The quick version is in the
 [README](../README.md#install); this page has the
@@ -37,15 +41,15 @@ details.
 - A Cloudflare account. Durable Objects with SQLite storage are available on
   the free plan. Turn on R2 once in the dashboard first (see
   [New or free Cloudflare account](#new-or-free-cloudflare-account-turn-on-r2-first)).
-- Node.js 22.23+, 24.22+ or 26.12+ and `pnpm install`. The `cf` CLI is a pinned dev
+- Node.js 24.22+ or 26.12+ and `pnpm install`. The `cf` CLI is a pinned dev
   dependency, so use `pnpm exec cf`.
 
 ## New or free Cloudflare account: turn on R2 first
 
-Freshbos runs on Cloudflare's free Workers plan. The one thing to do first is
-turn on **R2**, Cloudflare's file storage, which Freshbos uses for uploaded files:
+BosBooks runs on Cloudflare's free Workers plan. The one thing to do first is
+turn on **R2**, Cloudflare's file storage, which BosBooks uses for uploaded files:
 receipts, logos and invoice attachments. Cloudflare asks for a payment method
-to turn on R2, even though small use like Freshbos's stays inside its free
+to turn on R2, even though small use like BosBooks's stays inside its free
 allowance. Without this, the first deploy stops with
 `R2 bucket 'freshbos-receipts' not found` (code 10085).
 
@@ -79,7 +83,7 @@ Each upload is one write and each view is one read, so a single business never
 gets near the 1 million / 10 million free operations.
 
 **Don't want to add a card?** Remove the `FILES` binding from
-`cloudflare.config.ts` in your copy and push. Freshbos then keeps uploads in
+`cloudflare.config.ts` in your copy and push. BosBooks then keeps uploads in
 its database instead, which is included in the free plan. You can add R2 later
 and existing files keep working (see [Configuration](#configuration)).
 
@@ -93,6 +97,11 @@ the Durable Object and R2 bucket. The button doesn't ask for secrets in
 repositories that use `cf`: add `SETTINGS_ENCRYPTION_KEY` and `SETUP_TOKEN`
 afterwards in the dashboard (Worker → Settings → Variables and Secrets).
 Everything below about configuration, custom domains and backups still applies.
+
+So that updates reach the database straight away instead of within 5 minutes, change
+the deploy command (Worker → Settings → Build) to
+`npx cf deploy --prebuilt --durable-objects-code-update-mode immediate`. See
+[Right after an update](updating.md#right-after-an-update).
 
 ## First deploy (CLI)
 
@@ -161,7 +170,7 @@ Pages → your Worker → Settings → Domains & Routes), then set `APP_URL` to 
 
 ## Optional: rate-limit `/api/mcp` at Cloudflare
 
-Freshbos already limits `/api/mcp` itself: 120 messages a minute per member,
+BosBooks already limits `/api/mcp` itself: 120 messages a minute per member,
 and 30 requests a minute per IP address with no token or a bad one. Those
 requests still reach the Worker. To turn floods away before they do, and you
 have the Worker on a custom domain (a zone in your account), add a rate-limiting
@@ -213,7 +222,7 @@ webhook doesn't send them twice. Links in them need `APP_URL`.
 
 ## Moving an existing database to the Worker
 
-Import from FreshBooks (or keep any local Freshbos SQLite database) on your
+Import from FreshBooks (or keep any local BosBooks SQLite database) on your
 computer, then copy it into the Durable Object:
 
 ```sh
@@ -230,11 +239,11 @@ done (`pnpm exec cf workers secrets delete ADMIN_SEED_TOKEN`). Treat everything 
 
 ## Backups
 
-**From the app (owners):** **Settings → Backups** has three things, each behind
+**From the app (owners):** **Settings → Backups** has four things, each behind
 your password again (and, if two-factor is on, a code from your authenticator app
 or one of your backup codes, which is then used up):
 
-- **Restore points.** Freshbos saves one before every update that changes the
+- **Restore points.** BosBooks saves one before every update that changes the
   database, and before a backup file is restored. They use Cloudflare's
   [point-in-time recovery](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api)
   for the database Durable Object, so they take no space and no secret, and
@@ -253,7 +262,7 @@ or one of your backup codes, which is then used up):
   - Cloudflare finds the nearest point it has, so the result is _about_ the
     moment you picked. Times within a few minutes of the 30-day edge are
     refused, since the history may expire before the restore runs.
-  - If Freshbos was updated since that moment, the update's database changes
+  - If BosBooks was updated since that moment, the update's database changes
     run again on the restored data when it restarts.
   - Not available in local development.
 - **Download backup.** The same `database.sql` as `pnpm run backup` below,
@@ -288,7 +297,7 @@ BACKUP_TOKEN=... pnpm run backup --url https://books.example.com [--dest ./backu
 When both are in your shell, `pnpm run backup` sends `BACKUP_TOKEN`. Add
 `--business biz_...` to back up a business other than the first.
 
-This writes `backups/freshbos-<time>/` with:
+This writes `backups/bosbooks-<time>/` (`freshbos-<time>/` before the rename) with:
 
 - `database.sql`: every table's rows (GET/POST `/api/admin/export`). Sign-in
   sessions, one-time links and apps connected to the MCP server (with their
@@ -315,7 +324,7 @@ the people who sign in to that business only; anyone who also belongs to another
 business keeps their sign-in as it is):
 
 ```sh
-ADMIN_SEED_TOKEN=... pnpm run restore --url https://books.example.com --file backups/freshbos-<time>/database.sql --yes
+ADMIN_SEED_TOKEN=... pnpm run restore --url https://books.example.com --file backups/bosbooks-<time>/database.sql --yes
 ```
 
 The restore reads the whole file first, and the target checks every table and
@@ -326,7 +335,7 @@ doesn't have, an interrupted upload) leaves the target exactly as it was.
 
 Then upload any R2 files with `pnpm exec cf r2 objects put <key> --bucket-name <bucket>
 --file files/<key>`, keeping the same keys. A new deployment needs the same
-`SETTINGS_ENCRYPTION_KEY` (and `FRESHBOS_ENCRYPTION_KEY`, if you used it) to
+`SETTINGS_ENCRYPTION_KEY` (and `BOSBOOKS_ENCRYPTION_KEY`, if you used it) to
 read encrypted secrets.
 
 R2 objects are durable but not versioned unless you turn that on.
@@ -335,7 +344,7 @@ R2 objects are durable but not versioned unless you turn that on.
 
 The simplest way: **Settings → Backups → Off-site backups** copies the books and the files,
 encrypted, to an S3-compatible bucket outside your Cloudflare account (R2 in another account,
-Backblaze B2, AWS S3) every day or week, from Freshbos itself. See
+Backblaze B2, AWS S3) every day or week, from BosBooks itself. See
 [offsite-backups.md](offsite-backups.md).
 
 Or run `pnpm run backup` on a schedule with `BACKUP_TOKEN`, so the job can't
@@ -344,19 +353,20 @@ your Cloudflare account, and keep them private: `database.sql` holds password
 hashes, bank credentials and Settings secrets.
 
 **Cron on your own computer.** Put the token in a file only you can read
-(`chmod 600 ~/.freshbos-backup-token`), then add a line with `crontab -e`
+(`chmod 600 ~/.bosbooks-backup-token`), then add a line with `crontab -e`
 (this one runs every night at 02:30):
 
 ```sh
-30 2 * * * cd ~/freshbos && BACKUP_TOKEN="$(cat ~/.freshbos-backup-token)" pnpm run backup --url https://books.example.com --dest ~/freshbos-backups >> ~/freshbos-backups/backup.log 2>&1
+30 2 * * * cd ~/freshbos && BACKUP_TOKEN="$(cat ~/.bosbooks-backup-token)" pnpm run backup --url https://books.example.com --dest ~/bosbooks-backups >> ~/bosbooks-backups/backup.log 2>&1
 ```
 
 The copy of the repository needs `pnpm install` once. Delete old backup folders
-yourself, or add `find ~/freshbos-backups -maxdepth 1 -name 'freshbos-*' -mtime +30 -exec rm -rf {} +`.
+yourself, or add `find ~/bosbooks-backups -maxdepth 1 \( -name 'bosbooks-*' -o -name 'freshbos-*' \) -mtime +30 -exec rm -rf {} +`
+(`freshbos-*` folders were written before the rename).
 
 **A GitHub Action.** In a **private** copy of the repository, add the
 repository secrets `BACKUP_TOKEN` and `BACKUP_PASSPHRASE` (Settings → Secrets and
-variables → Actions), and a variable `FRESHBOS_URL` with your app's address.
+variables → Actions), and a variable `BOSBOOKS_URL` with your app's address.
 This workflow encrypts the backup with the passphrase before keeping it as a
 workflow artifact for 30 days:
 
@@ -374,15 +384,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Node and the dependencies, the same way Freshbos's own CI sets them up.
+      # Node and the dependencies, the same way BosBooks's own CI sets them up.
       - uses: voidzero-dev/setup-vp@v1.23.1
         with:
           node-version: 24
           cache: true
-      - run: vp run backup --url "$FRESHBOS_URL" --dest backups
+      - run: vp run backup --url "$BOSBOOKS_URL" --dest backups
         env:
           BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
-          FRESHBOS_URL: ${{ vars.FRESHBOS_URL }}
+          BOSBOOKS_URL: ${{ vars.BOSBOOKS_URL }}
       - run: |
           tar -czf backup.tar.gz -C backups .
           gpg --batch --pinentry-mode loopback --passphrase "$BACKUP_PASSPHRASE" \
@@ -392,7 +402,7 @@ jobs:
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
       - uses: actions/upload-artifact@v4
         with:
-          name: freshbos-backup
+          name: bosbooks-backup
           path: backup.tar.gz.gpg
           retention-days: 30
 ```
@@ -411,7 +421,7 @@ Runs `cf dev`, which starts `vp dev`: the Worker, the Durable Object and R2
 run locally in workerd through the Cloudflare Vite plugin. Local data is in
 `.cloudflare/state/` (Wrangler used `.wrangler/state/`, which is no longer
 read; `mkdir -p .cloudflare && mv .wrangler/state .cloudflare/state` keeps that
-data if `.cloudflare/state/` doesn't exist yet). Set `FRESHBOS_PERSIST_DIR=/some/tmp/dir` to use a throwaway directory
+data if `.cloudflare/state/` doesn't exist yet). Set `BOSBOOKS_PERSIST_DIR=/some/tmp/dir` to use a throwaway directory
 instead.
 
 Only the keys set in `.dev.vars` reach the local Worker: `cloudflare.config.ts`

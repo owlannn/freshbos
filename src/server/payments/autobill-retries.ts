@@ -15,12 +15,18 @@
  * - A Checkout the client opened for the invoice is checked too: one that completed (or a bank debit
  *   from it is clearing) stops the retry, and one still open is expired first.
  * - The invoice must still have something due when the attempt runs.
+ *
+ * Charging only what was declined: a scheduled retry charges the client whose charge was declined,
+ * for at most the amount declined (less when part was paid since). An invoice moved to another
+ * client meanwhile isn't charged; it is declined, and the owner can use Retry payment.
  */
 import { and, asc, eq, lte } from "drizzle-orm";
 import type { DatabaseClient, SqliteDatabase } from "../../db/client";
-import { autobillRetries, clients, invoices } from "../../db/schema";
-import { parseMinor } from "../../shared/money";
+import { autobillRetries, clientPaymentMethods, clients, invoices } from "../../db/schema";
+import { fromStripeAmount } from "../../shared/gateway-amounts";
+import { currencyMinor, parseMinor } from "../../shared/money";
 import { isRecord, stringOrNull } from "../app-helpers";
+import { loadReportBusinessInfo } from "../repositories/business-info";
 import {
   cancelStripePaymentIntent,
   expireStripeCheckoutSession,
@@ -32,10 +38,11 @@ import { settlePriorCheckout } from "./checkout-reconcile";
 import {
   autoBillInvoice,
   autoBillStateOf,
+  isDraftInvoice,
   isSavedChargePending,
   setAutoBillState,
 } from "./saved-cards";
-import type { AutoBillResult } from "./saved-cards";
+import type { AutoBillResult, AutoBillState } from "./saved-cards";
 import { settleTypedCharge } from "./virtual-terminal";
 
 type RecordEvent = (type: string, source: string, payload: Record<string, unknown>) => void;
@@ -163,7 +170,7 @@ export async function runAutoBillRetriesStep(
     }
     return autoBillRetriesPendingAt(deps.db, now.getTime());
   } catch (err) {
-    console.error("[Freshbos] Automatic payment retries failed", err);
+    console.error("[BosBooks] Automatic payment retries failed", err);
     return null;
   }
 }
@@ -312,6 +319,55 @@ async function runHeldAttempt(
     return skip("A payment for the invoice is already going through.");
   if (!stripe) return skip("Stripe isn't set up in Settings → Payments.");
 
+  // A scheduled retry charges only the client whose charge was declined, for at most that amount.
+  // Retry payment (owners and admins, by hand) charges what's due now.
+  let maxMinor: number | undefined;
+  const row = db
+    .select()
+    .from(autobillRetries)
+    .where(
+      and(
+        eq(autobillRetries.invoiceSourceId, invoiceSourceId),
+        eq(autobillRetries.attempt, attempt),
+      ),
+    )
+    .get();
+  if (row?.trigger === "schedule") {
+    const currency = (inv.currencyCode || loadReportBusinessInfo(db).baseCurrency).toUpperCase();
+    const declined = await declinedCharge(deps, row, inv.clientSourceId, state);
+    const stop = (message: string): RetryOutcome => {
+      finish(db, invoiceSourceId, attempt, "skipped", message);
+      setAutoBillState(db, invoiceSourceId, { status: "failed", message });
+      // The owner is told; the client isn't emailed, since nothing was charged.
+      deps.recordEvent?.("invoice.autobill_failed", "autobill", {
+        invoiceSourceId,
+        invoiceNumber: inv.invoiceNumber,
+        organization: inv.organization,
+        card: state?.card ?? null,
+        method: state?.method ?? "card",
+        attempt,
+        attempted: false,
+        message,
+        reason: message,
+        invoiceDraft: isDraftInvoice(inv),
+      });
+      return { status: "skipped", reason: message };
+    };
+    if (!declined)
+      return stop(
+        "BosBooks couldn't confirm which client and amount the declined charge was for, so it wasn't charged again automatically. Check the invoice, then use Retry payment to charge it.",
+      );
+    if (declined.clientSourceId !== inv.clientSourceId)
+      return stop(
+        "The invoice was moved to another client after its automatic charge was declined, so no card was charged again automatically. Check the invoice, then use Retry payment to charge the client's saved card or bank account.",
+      );
+    if (declined.currency !== currency)
+      return stop(
+        "The invoice's currency changed after its automatic charge was declined, so it wasn't charged again automatically. Check the invoice, then use Retry payment to charge it.",
+      );
+    maxMinor = declined.amountMinor;
+  }
+
   // A Checkout the client opened for this invoice.
   const raw = isRecord(inv.rawJson) ? inv.rawJson : {};
   const checkoutId = isRecord(raw.stripe_checkout) ? stringOrNull(raw.stripe_checkout.id) : null;
@@ -373,6 +429,7 @@ async function runHeldAttempt(
   const result = await autoBillInvoice(db, stripe, invoiceSourceId, {
     attempt,
     recordEvent: deps.recordEvent,
+    maxMinor,
   });
   finish(
     db,
@@ -383,4 +440,48 @@ async function runHeldAttempt(
     result.status === "charging" ? result.paymentIntentId : null,
   );
   return { status: "charged", result };
+}
+
+type Declined = { clientSourceId: string | null; amountMinor: number; currency: string };
+
+/**
+ * The client and the amount of the charge a scheduled retry follows, or null when that isn't known.
+ * Kept on the retry since migration 67. A retry scheduled before has none: the declined charge is
+ * read in Stripe instead, and counts as the invoice's client's only when that client has a saved
+ * method under the Stripe customer it charged.
+ */
+async function declinedCharge(
+  deps: RetryDeps,
+  row: typeof autobillRetries.$inferSelect,
+  clientSourceId: string | null,
+  state: AutoBillState | null,
+): Promise<Declined | null> {
+  if (row.clientSourceId && row.amountMinor !== null && row.amountMinor > 0 && row.currency)
+    return {
+      clientSourceId: row.clientSourceId,
+      amountMinor: row.amountMinor,
+      currency: row.currency.toUpperCase(),
+    };
+  if (!deps.stripe || !state?.paymentIntentId) return null;
+  const pi = await getStripePaymentIntent(deps.stripe, state.paymentIntentId);
+  if (!pi?.currency || !pi.customer || typeof pi.amount !== "number" || pi.amount <= 0) return null;
+  const owned =
+    clientSourceId &&
+    deps.db
+      .select({ id: clientPaymentMethods.id })
+      .from(clientPaymentMethods)
+      .where(
+        and(
+          eq(clientPaymentMethods.clientSourceId, clientSourceId),
+          eq(clientPaymentMethods.customerId, pi.customer),
+        ),
+      )
+      .get();
+  const currency = pi.currency.toUpperCase();
+  return {
+    // Another client's charge: never this invoice's client.
+    clientSourceId: owned ? clientSourceId : `stripe:${pi.customer}`,
+    amountMinor: currencyMinor(fromStripeAmount(pi.amount, currency), currency),
+    currency,
+  };
 }

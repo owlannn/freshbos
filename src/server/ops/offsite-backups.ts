@@ -176,7 +176,7 @@ export const GoogleCallbackInput = z.object({
 export const GoogleDisconnectInput = FreshAuthInput;
 
 export const OffsiteRestoreInput = FreshAuthInput.extend({
-  /** Folder name under `<prefix>backups/`, e.g. `freshbos-2026-12-20T02-00-00-000Z`. */
+  /** Folder name under `<prefix>backups/`, e.g. `bosbooks-2026-12-20T02-00-00-000Z`. */
   folder: z.string().trim().min(1, "Choose a backup to restore").max(200),
   passphrase: z.string().min(1, "Enter the backup passphrase").max(500),
 });
@@ -533,7 +533,7 @@ export const googleCallback = defineOp({
       if (!refreshToken) {
         throw new OpError(
           400,
-          "Google didn't return a refresh token. Remove Freshbos from your Google Account third-party access settings and connect again.",
+          "Google didn't return a refresh token. Remove BosBooks from your Google Account third-party access settings and connect again.",
         );
       }
       const [accountEmail, folder] = await Promise.all([
@@ -716,6 +716,7 @@ export const restore = defineOp({
         ok: true as const,
         tables: result.tables,
         rows: result.rows,
+        ...(result.warning ? { warning: result.warning } : {}),
         migrated: result.migrated,
         restorePointId: result.restorePointId,
         queuedFiles: files.length,

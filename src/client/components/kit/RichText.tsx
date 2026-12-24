@@ -23,6 +23,7 @@ const RICH_TEXT_CSS = `
 .ui-rich-text img { display: block; max-width: 100%; height: auto; margin: 8px 0; border-radius: 4px; }
 .ui-rich-text a { color: inherit; text-decoration: underline; }
 .ui-rich-editor { min-height: 90px; padding: 8px 10px; outline: none; }
+.input:has(> .ui-rich-editor:focus) { outline: 1px solid var(--accent); border-color: var(--accent); }
 .ui-rich-editor:empty::before { content: attr(data-placeholder); color: var(--text-faint); }
 .ui-rich-toolbar { display: flex; flex-wrap: wrap; gap: 2px; padding: 4px; border-bottom: 1px solid var(--border); }
 .ui-rich-toolbar button { min-width: 28px; }
@@ -120,6 +121,7 @@ export function RichTextEditor({
   placeholder,
   ariaLabel,
   images = true,
+  onUploadingChange,
 }: {
   value: string;
   onChange: (html: string) => void;
@@ -127,6 +129,7 @@ export function RichTextEditor({
   ariaLabel?: string;
   /** Offer Insert image. */
   images?: boolean;
+  onUploadingChange?: (uploading: boolean) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -174,6 +177,7 @@ export function RichTextEditor({
       return;
     }
     setUploading(true);
+    onUploadingChange?.(true);
     try {
       const id = await uploadImage(file);
       // Alt text, so screen readers (and the PDF's tags) say what the image shows.
@@ -189,6 +193,7 @@ export function RichTextEditor({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setUploading(false);
+      onUploadingChange?.(false);
       if (fileRef.current) fileRef.current.value = "";
     }
   };

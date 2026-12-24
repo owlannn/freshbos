@@ -4,6 +4,7 @@ import {
   createStripeRefund,
   expireStripeCheckoutSession,
   fromStripeAmount,
+  getSavedCardFromPaymentIntent,
   getStripeCheckoutSession,
   STRIPE_API_BASE,
   stripeApiBase,
@@ -128,5 +129,40 @@ describe("Stripe requests go to the configured API base", () => {
     urls.length = 0;
     await getStripeCheckoutSession({ secretKey: "sk_test_x", webhookSecret: null }, "cs_1");
     expect(urls[0]).toMatch(/^https:\/\/api\.stripe\.com\/v1\/checkout\/sessions\/cs_1/);
+  });
+});
+
+describe("customers Checkout makes", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("are tagged with the business when the card they saved is read", async () => {
+    const writes: Array<{ path: string; body: string }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        if ((init?.method ?? "GET") !== "GET") {
+          writes.push({ path, body: String(init?.body ?? "") });
+          return Response.json({ id: "cus_new" });
+        }
+        return Response.json({
+          id: "pi_1",
+          customer: { id: "cus_new", metadata: {} },
+          payment_method: {
+            id: "pm_1",
+            type: "card",
+            card: { brand: "visa", last4: "4242", exp_month: 4, exp_year: 2031 },
+          },
+        });
+      }),
+    );
+    const saved = await getSavedCardFromPaymentIntent(
+      { secretKey: "sk_test_x", webhookSecret: null, business: "b-acme" },
+      "pi_1",
+    );
+    expect(saved?.customerId).toBe("cus_new");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.path).toBe("/v1/customers/cus_new");
+    expect(new URLSearchParams(writes[0]!.body).get("metadata[bosbooks_business]")).toBe("b-acme");
   });
 });

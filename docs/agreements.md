@@ -1,8 +1,8 @@
 # Agreements
 
-Send a client a contract or agreement to sign online. Every signer gets their own private link. When everyone has signed, Freshbos stores a signed PDF with an audit trail page and emails it to all the signers.
+Send a client a contract or agreement to sign online. Every signer gets their own private link. When everyone has signed, BosBooks stores a signed PDF with an audit trail page and emails it to all the signers.
 
-FreshBooks doesn't have this. It can only e-sign proposals. Freshbos signs proposals too (Estimates → a proposal → the client accepts and signs). Agreements are standalone documents for everything else: service agreements, retainers, NDAs, change orders.
+FreshBooks doesn't have this. It can only e-sign proposals. BosBooks signs proposals too (Estimates → a proposal → the client accepts and signs). Agreements are standalone documents for everything else: service agreements, retainers, NDAs, change orders.
 
 Agreements are under **Estimates → Agreements** in the sidebar.
 
@@ -48,7 +48,7 @@ The linked client, estimate, invoice and recurring template pages list their agr
 
 Sending fills in the merge fields and fixes the text. After that it can't be edited. To change a sent agreement, **Void** it, then **Duplicate** it, change the copy and send that.
 
-Freshbos takes a SHA-256 fingerprint of the sent title and text, including the bytes of every image in it, so replacing or deleting an image also counts as a change. The agreement's page shows it. Signing is refused if the stored text no longer matches the fingerprint, or if the signer's page showed a different text. The signed PDF shows the fingerprint, so anyone can check that the text everyone signed is the text in the PDF.
+BosBooks takes a SHA-256 fingerprint of the sent title and text, including the bytes of every image in it, so replacing or deleting an image also counts as a change. The agreement's page shows it. Signing is refused if the stored text no longer matches the fingerprint, or if the signer's page showed a different text. The signed PDF shows the fingerprint, so anyone can check that the text everyone signed is the text in the PDF.
 
 Signers get their link by email. Email has to be set up first (Settings → Email), and `APP_URL` has to be set. The link is private to the signer, so it isn't kept in the client's email history.
 
@@ -59,7 +59,7 @@ The signer opens their link and reads the agreement. Then they sign:
 - **Type**: their full name, the default. Signing works with the keyboard alone.
 - **Draw**: with a mouse, finger or stylus. The drawn signature is kept with the typed name. A blank or tiny drawing (a dot) is refused.
 
-They tick the box agreeing that their electronic signature is the legal equivalent of a handwritten one, then click **Sign**. Freshbos records the signature, the time, their IP address and their browser.
+They tick the box agreeing that their electronic signature is the legal equivalent of a handwritten one, then click **Sign**. BosBooks records the signature, the time, their IP address and their browser.
 
 A signer can **Decline** instead, with an optional reason. The agreement is then declined for everyone. With **Signers sign in order** on, a signer can only decline once it's their turn, the same as signing.
 

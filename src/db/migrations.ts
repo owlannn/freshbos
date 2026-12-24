@@ -2,6 +2,7 @@ import { storedEmailBody } from "../shared/account-emails";
 import { formatMinor, moneyDecimals, parseScaled } from "../shared/money";
 import { proposalSectionFileIds, richTextFileIds } from "../shared/rich-text";
 import { simplefinConnectionId, simplefinTransactionId } from "../shared/simplefin-ids";
+import { markImportedMembers } from "./imported-members";
 import { mergeUncategorizedCategories } from "./merge-uncategorized";
 import { INVOICE_REMINDERS_WHERE_SQL } from "./invoice-reminders-index";
 import { SECURITY_ADVISORY_WHERE_SQL } from "./security-advisory-index";
@@ -1604,7 +1605,7 @@ export const MIGRATIONS: Migration[] = [
     name: "unlock_api_payments_without_gateway_charge",
     // Before #388, a payment created through the API or MCP with a `gateway` (e.g. "Stripe") was
     // treated as an online payment: it couldn't be edited, deleted or refunded, though no charge was
-    // behind it (#421). Freshbos' Stripe and PayPal code (Checkout, the client portal, checkout
+    // behind it (#421). BosBooks' Stripe and PayPal code (Checkout, the client portal, checkout
     // links, AutoPay, Charge Card, PayPal captures) and the FreshBooks import always record an
     // online_payment_orders row for an online payment, and name the charge in its note. A payment
     // with a gateway but no order row, no transaction or order id and no charge in its note or
@@ -1626,7 +1627,7 @@ export const MIGRATIONS: Migration[] = [
         note: string | null;
         raw_json: string | null;
       }>;
-      // A note Freshbos wrote for a charge it took: "(Stripe pi_…)", "(PayPal 1AB…)".
+      // A note BosBooks wrote for a charge it took: "(Stripe pi_…)", "(PayPal 1AB…)".
       const chargeNote = /\((?:Stripe|PayPal) [^)\s]+\)/;
       const chargeKeys = [
         "transactionid",
@@ -1693,7 +1694,7 @@ export const MIGRATIONS: Migration[] = [
     name: "relabel_imported_other_income_categories",
     // FreshBooks' API names other-income categories by key (`online_sales`); its screens show the
     // labels (#466). Imports before #457 stored the keys. Relabels only imported rows whose category
-    // is still the key FreshBooks sent: rows made or renamed in Freshbos are left alone. A label
+    // is still the key FreshBooks sent: rows made or renamed in BosBooks are left alone. A label
     // only: amounts and accounts don't change, so locked periods keep their numbers.
     up(db) {
       const update = db.prepare(
@@ -1726,7 +1727,7 @@ export const MIGRATIONS: Migration[] = [
     name: "clear_oauth_client_dpop_flags",
     // /api/mcp takes Bearer tokens only (#510), so tokens are never DPoP-bound. A client registered
     // before #511 with dpop_bound_access_tokens kept the flag, and Better Auth then demands a DPoP
-    // proof at the token endpoint that Freshbos strips, so its refreshes failed (#522). Clears it;
+    // proof at the token endpoint that BosBooks strips, so its refreshes failed (#522). Clears it;
     // the column now always reads false (src/db/schema.ts).
     up(db) {
       db.exec(`
@@ -2078,6 +2079,149 @@ export const MIGRATIONS: Migration[] = [
       const cols = db.prepare(`PRAGMA table_info("expenses")`).all() as Array<{ name: string }>;
       if (!cols.some((c) => c.name === "is_personal"))
         db.exec(`ALTER TABLE expenses ADD COLUMN is_personal INTEGER`);
+    },
+  },
+  {
+    id: 64,
+    name: "system_income_client",
+    // Tips and Card Rounding income from online payments name the invoice's client and number, but
+    // were stored with no client, so Client Access let every member read them. Fill in the client
+    // of the invoice each came from (raw_json tip / card_rounding .invoice_source_id). Safe to re-run.
+    up(db) {
+      const invoiceOf = `COALESCE(
+        json_extract(other_incomes.raw_json, '$.tip.invoice_source_id'),
+        json_extract(other_incomes.raw_json, '$.card_rounding.invoice_source_id'))`;
+      const clientOf = `(SELECT i.client_source_id FROM invoices i
+        WHERE i.source_id = CAST(${invoiceOf} AS TEXT) LIMIT 1)`;
+      db.exec(`
+        UPDATE other_incomes
+        SET client_source_id = ${clientOf},
+            raw_json = json_set(raw_json, '$.clientid', ${clientOf})
+        WHERE (client_source_id IS NULL OR client_source_id = '')
+          AND json_valid(raw_json)
+          AND ${invoiceOf} IS NOT NULL
+          AND ${clientOf} IS NOT NULL
+      `);
+      // Tips booked before v0.7.3 kept no invoice id, only its number in the note ("Tip with
+      // invoice 0042 (Stripe ch_…)"; Card Rounding: "Card rounding on invoice 0042: …"). Matched
+      // on that number only when exactly one invoice has it.
+      const rows = db
+        .prepare(
+          `SELECT id, category_name, note FROM other_incomes
+           WHERE (client_source_id IS NULL OR client_source_id = '')
+             AND category_name IN ('Tips', 'Card Rounding') AND note IS NOT NULL`,
+        )
+        .all() as Array<{ id: number; category_name: string; note: string }>;
+      const find = db.prepare(
+        `SELECT client_source_id FROM invoices
+         WHERE invoice_number = ? OR ((invoice_number IS NULL OR invoice_number = '') AND source_id = ?)
+         LIMIT 2`,
+      );
+      const set = db.prepare(
+        `UPDATE other_incomes SET client_source_id = ?,
+           raw_json = CASE WHEN json_valid(raw_json) THEN json_set(raw_json, '$.clientid', ?) ELSE raw_json END
+         WHERE id = ?`,
+      );
+      for (const row of rows) {
+        const match =
+          row.category_name === "Tips"
+            ? /^Tip with invoice (.+?) \(/.exec(row.note)
+            : /^Card rounding on invoice (.+?): /.exec(row.note);
+        const number = match?.[1]?.trim();
+        if (!number) continue;
+        const invoices = find.all(number, number) as Array<{ client_source_id: string | null }>;
+        const client = invoices.length === 1 ? invoices[0]!.client_source_id : null;
+        if (client) set.run(client, client, row.id);
+      }
+    },
+  },
+  {
+    id: 65,
+    name: "imported_members_not_invited",
+    // People the FreshBooks import added before imports marked them: not invited yet until someone
+    // sends an invite, and never an Owner (markImportedMembers). Data only. Safe to re-run.
+    up(db) {
+      markImportedMembers(db);
+    },
+  },
+  {
+    id: 66,
+    name: "several_saved_payment_methods",
+    // Several saved cards and bank accounts per client (#1252): client_payment_methods gets its own
+    // id (it was keyed by client) and an is_default flag, at most one per client. Every existing row
+    // stays as its client's default. Recurring templates can name the method AutoPay charges
+    // (saved_payment_method_id; null = the default), and a card setup says whether the method it
+    // saves becomes the default. Safe to re-run.
+    up(db) {
+      const columns = (table: string) =>
+        new Set(
+          (db.prepare(`PRAGMA table_info("${table}")`).all() as Array<{ name: string }>).map(
+            (row) => row.name,
+          ),
+        );
+      if (!columns("client_payment_methods").has("id")) {
+        db.exec(`
+          CREATE TABLE client_payment_methods_new (
+            id TEXT PRIMARY KEY DEFAULT ('cpm_' || lower(hex(randomblob(10)))),
+            client_source_id TEXT NOT NULL,
+            is_default INTEGER NOT NULL DEFAULT 0,
+            provider TEXT NOT NULL,
+            customer_id TEXT NOT NULL,
+            payment_method_id TEXT NOT NULL,
+            brand TEXT,
+            last4 TEXT,
+            exp_month INTEGER,
+            exp_year INTEGER,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            method_type TEXT NOT NULL DEFAULT 'card',
+            bank_name TEXT,
+            mandate_id TEXT
+          );
+          INSERT INTO client_payment_methods_new (
+            id, client_source_id, is_default, provider, customer_id, payment_method_id, brand, last4,
+            exp_month, exp_year, created_at, updated_at, method_type, bank_name, mandate_id
+          )
+          SELECT 'cpm_' || lower(hex(randomblob(10))), client_source_id, 1, provider, customer_id,
+            payment_method_id, brand, last4, exp_month, exp_year, created_at, updated_at,
+            COALESCE(method_type, 'card'), bank_name, mandate_id
+          FROM client_payment_methods;
+          DROP TABLE client_payment_methods;
+          ALTER TABLE client_payment_methods_new RENAME TO client_payment_methods;
+        `);
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS client_payment_methods_pm_idx ON client_payment_methods (payment_method_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS client_payment_methods_client_pm_unique
+          ON client_payment_methods (client_source_id, payment_method_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS client_payment_methods_default_unique
+          ON client_payment_methods (client_source_id) WHERE is_default = 1;
+      `);
+      if (!columns("recurring_profiles").has("saved_payment_method_id"))
+        db.exec(`ALTER TABLE recurring_profiles ADD COLUMN saved_payment_method_id TEXT`);
+      if (!columns("stripe_card_setups").has("make_default"))
+        db.exec(`ALTER TABLE stripe_card_setups ADD COLUMN make_default INTEGER`);
+    },
+  },
+  {
+    id: 67,
+    name: "autobill_retry_charged_client_and_amount",
+    // A scheduled AutoPay retry (src/server/payments/autobill-retries.ts) keeps the client and the
+    // amount (in the currency's minor units, with the currency) of the charge that was declined: the
+    // retry charges only that client, for at most that amount. Rows from before have none (null).
+    // Safe to re-run.
+    up(db) {
+      const existing = new Set(
+        (db.prepare(`PRAGMA table_info("autobill_retries")`).all() as Array<{ name: string }>).map(
+          (row) => row.name,
+        ),
+      );
+      if (!existing.has("client_source_id"))
+        db.exec(`ALTER TABLE autobill_retries ADD COLUMN client_source_id TEXT`);
+      if (!existing.has("amount_minor"))
+        db.exec(`ALTER TABLE autobill_retries ADD COLUMN amount_minor INTEGER`);
+      if (!existing.has("currency"))
+        db.exec(`ALTER TABLE autobill_retries ADD COLUMN currency TEXT`);
     },
   },
 ];

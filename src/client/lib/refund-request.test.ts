@@ -7,6 +7,7 @@ import {
   refundOutcomeUnknown,
   rememberRefundRequest,
 } from "./refund-request";
+import { RefusedAmountError } from "./refused-amount";
 
 function memoryStore() {
   const m = new Map<string, string>();
@@ -28,7 +29,7 @@ describe("refund request ids", () => {
     expect(pendingRefundRequest("pay-1", store)).toBeNull();
   });
 
-  it("treats a lost or proxy-mangled response as unknown, and Freshbos' answers as final", () => {
+  it("treats a lost or proxy-mangled response as unknown, and BosBooks' answers as final", () => {
     expect(refundOutcomeUnknown(new TypeError("Failed to fetch"))).toBe(true);
     expect(refundOutcomeUnknown(new ApiError(502, "Bad gateway", "<html>502</html>"))).toBe(true);
     expect(refundOutcomeUnknown(new ApiError(502, "x", { ok: false, uncertain: true }))).toBe(true);
@@ -40,6 +41,11 @@ describe("refund request ids", () => {
       false,
     );
     expect(refundOutcomeUnknown(new ApiError(409, "x", "Conflict"))).toBe(false);
+  });
+
+  it("knows a refund stopped by a refused amount field was never sent", () => {
+    const field = {} as HTMLInputElement;
+    expect(refundOutcomeUnknown(new RefusedAmountError(field, "Use 2 decimals."))).toBe(false);
   });
 });
 

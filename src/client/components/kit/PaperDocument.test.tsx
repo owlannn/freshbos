@@ -233,27 +233,33 @@ describe("switchDepositMode", () => {
 });
 
 describe("trackSave (unsaved changes, follow-up on #540)", () => {
-  it("counts the document as saved while a save runs and after it succeeds", async () => {
+  it("keeps changes unsaved until success, then lets the save navigate away", async () => {
     const saved = { current: "a" as string | null };
-    let during: string | null = null;
-    await trackSave(saved, "b", () => {
-      during = saved.current;
+    let onLeave: string | null = null;
+    const current = { current: "b" };
+    await trackSave(saved, current, async () => {
+      expect(saved.current).toBe("a");
+      // A tax created just before the save arrives during it.
+      current.current = "c";
+      return () => {
+        onLeave = saved.current;
+      };
     });
-    expect(during).toBe("b");
-    expect(saved.current).toBe("b");
+    expect(onLeave).toBe("c");
+    expect(saved.current).toBe("c");
   });
 
   it("keeps the changes unsaved when the save fails and the handler returns false", async () => {
     const saved = { current: "a" as string | null };
     // The page's handler caught a 500, showed "Couldn't save the invoice" and stayed.
-    await trackSave(saved, "b", async () => false);
+    await trackSave(saved, { current: "b" }, async () => false);
     expect(saved.current).toBe("a");
   });
 
   it("keeps the changes unsaved when the save throws", async () => {
     const saved = { current: null as string | null };
     await expect(
-      trackSave(saved, "b", async () => {
+      trackSave(saved, { current: "b" }, async () => {
         throw new Error("500");
       }),
     ).rejects.toThrow("500");
@@ -462,5 +468,20 @@ describe("editorDepositAmount", () => {
         currencyCode: "JPY",
       }),
     ).toBe(51);
+  });
+
+  it("shows a yen deposit as it was saved until its percent or total changes", () => {
+    const deposit = (percent: number, depositBase: number) =>
+      editorDepositAmount({
+        mode: "percent",
+        percent,
+        flat: 0,
+        depositBase,
+        currencyCode: "JPY",
+        saved: { percent: 1.5, amount: 169 },
+      });
+    expect(deposit(1.5, 11233)).toBe(169);
+    expect(deposit(1.5, 11200)).toBe(168);
+    expect(deposit(1.4, 11233)).toBe(157);
   });
 });

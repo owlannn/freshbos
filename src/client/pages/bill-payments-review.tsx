@@ -18,7 +18,7 @@ type ReviewCols = {
 /**
  * Bills → Payments to review (#257): bill payments saved by older versions that pay no bill (no
  * bill, one that doesn't exist, or another vendor's). They lower no bill and sit in Supplier
- * Credits until someone says which bill each one paid; Freshbos doesn't guess. Each can be linked
+ * Credits until someone says which bill each one paid; BosBooks doesn't guess. Each can be linked
  * to an open bill in its currency, or kept as a Supplier Credit (money the supplier owes back).
  */
 export function BillPaymentsToReview({

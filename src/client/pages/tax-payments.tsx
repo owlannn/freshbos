@@ -14,6 +14,7 @@ import {
   useResourceList,
 } from "../lib/api";
 import type { GenericRow } from "../lib/api";
+import { changedFields } from "../lib/changed-fields";
 import { EmptyState, Loading, PageHeader } from "../components/ui";
 import { Field, Modal } from "../components/form-bits";
 import { DatePicker, MoneyInput, Select } from "../components/inputs";
@@ -236,23 +237,29 @@ function TaxPaymentModal({
     [profile.currency, payment?.currencyCode],
   );
 
+  const clean = amount.replaceAll(",", "").trim().replace(/^-/, "");
+  const body = {
+    taxName,
+    date,
+    amount: clean ? `${refund ? "-" : ""}${clean}` : "",
+    currencyCode: currency,
+    periodStart: periodStart || null,
+    periodEnd: periodEnd || null,
+    dueDate: dueDate || null,
+    reference: reference || null,
+    notes: notes || null,
+  };
+  const [openedBody] = useState(body);
+
   const submit = async () => {
-    const clean = amount.replaceAll(",", "").trim().replace(/^-/, "");
     setBusy(true);
     try {
-      const body = {
-        taxName,
-        date,
-        amount: clean ? `${refund ? "-" : ""}${clean}` : "",
-        currencyCode: currency,
-        periodStart: periodStart || null,
-        periodEnd: periodEnd || null,
-        dueDate: dueDate || null,
-        reference: reference || null,
-        notes: notes || null,
-      };
       if (payment) {
-        await apiSend(`/api/tax-payments/${encodeURIComponent(payment.sourceId)}`, "PATCH", body);
+        await apiSend(
+          `/api/tax-payments/${encodeURIComponent(payment.sourceId)}`,
+          "PATCH",
+          changedFields(openedBody, body),
+        );
         onSaved("Tax payment updated");
       } else {
         await apiSend("/api/tax-payments", "POST", body);

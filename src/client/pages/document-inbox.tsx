@@ -12,7 +12,7 @@ import { useBusinessProfile, useToday } from "../lib/business";
 import { defaultCurrency, formatDate, money } from "../lib/format";
 import { tabUrl } from "../lib/tab-business";
 import { todayISO, toMinor } from "../../shared/business";
-import { storedMoney } from "../../shared/money";
+import { settleAmountText, storedMoney } from "../../shared/money";
 import { billsToPay } from "./expense-bill-payment";
 import { PAYMENT_METHODS } from "./forms";
 import type { ExpenseDraft, FileRow } from "./expenses";
@@ -296,10 +296,15 @@ export function InboxPayment({
   const create = useCreateResource("billPayments", { idempotent: true });
   const today = useToday();
   const [date, setDate] = useState(details?.date || field(item, "date") || today);
-  const [amount, setAmount] = useState(details?.amount || field(item, "amount"));
   const [currency, setCurrency] = useState(
     details?.currency || field(item, "currencyCode") || defaultCurrency(),
   );
+  // What was read has two decimals in JPY too ("1100.00"), which a whole-yen field refuses.
+  const [amount, setAmount] = useState(() => {
+    if (details?.amount) return details.amount;
+    const read = field(item, "amount");
+    return read && settleAmountText(read, currency);
+  });
   const [method, setMethod] = useState("");
   const [billId, setBillId] = useState("");
   const { bills, vendors, options } = useOpenBills(

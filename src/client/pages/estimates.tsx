@@ -1109,148 +1109,276 @@ export function EstimateDetailPage() {
   };
 
   return (
-    <div className="doc-view" style={{ maxWidth: 960, margin: "0 auto" }}>
-      {/* Back Link */}
-      <div style={{ marginBottom: 8 }}>
-        <button
-          type="button"
-          className="back-link"
-          onClick={() => navigate({ to: "/estimates" })}
-          style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)" }}
+    <div className="doc-view">
+      <div className="doc-main">
+        {/* Back Link */}
+        <div style={{ marginBottom: 8 }}>
+          <button
+            type="button"
+            className="back-link"
+            onClick={() => navigate({ to: "/estimates" })}
+            style={{ fontSize: 14, fontWeight: 600, color: "var(--accent)" }}
+          >
+            <ArrowLeft size={15} /> {w("Estimates and Proposals")}
+          </button>
+        </div>
+
+        {/* Top Action Header */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            marginBottom: 18,
+            flexWrap: "wrap",
+            gap: 12,
+          }}
         >
-          <ArrowLeft size={15} /> {w("Estimates and Proposals")}
-        </button>
-      </div>
+          <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700, color: "var(--text)" }}>
+            {isProposal ? "Proposal" : w("Estimate")} {est.estimateNumber ?? est.sourceId}
+          </h1>
 
-      {/* Top Action Header */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          marginBottom: 18,
-          flexWrap: "wrap",
-          gap: 12,
-        }}
-      >
-        <h1 style={{ margin: 0, fontSize: 28, fontWeight: 700, color: "var(--text)" }}>
-          {isProposal ? "Proposal" : w("Estimate")} {est.estimateNumber ?? est.sourceId}
-        </h1>
-
-        {isDeleted ? (
-          <div
-            className="actions"
-            style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
-          >
-            <Dropdown label="More Actions">
-              <button onClick={duplicate}>
-                <Copy size={15} /> Duplicate
-              </button>
-              <button onClick={() => window.print()}>
-                <Printer size={15} /> Print
-              </button>
-              <button onClick={downloadPdf}>
-                <FileDown size={15} /> Download PDF
-              </button>
-            </Dropdown>
-            <button
-              type="button"
-              className="btn primary"
-              style={{ padding: "8px 20px", fontWeight: 600 }}
-              onClick={async () => {
-                if (await lifecycle.restore([est])) refresh();
-              }}
+          {isDeleted ? (
+            <div
+              className="actions"
+              style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
             >
-              <RotateCcw size={15} /> Restore
-            </button>
-          </div>
-        ) : (
-          <div
-            className="actions"
-            style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
-          >
-            <Dropdown label="More Actions">
-              {!isConverted && (
-                <button onClick={convertToInvoice}>
+              <Dropdown label="More Actions">
+                <button onClick={duplicate}>
+                  <Copy size={15} /> Duplicate
+                </button>
+                <button onClick={() => window.print()}>
+                  <Printer size={15} /> Print
+                </button>
+                <button onClick={downloadPdf}>
+                  <FileDown size={15} /> Download PDF
+                </button>
+              </Dropdown>
+              <button
+                type="button"
+                className="btn primary"
+                style={{ padding: "8px 20px", fontWeight: 600 }}
+                onClick={async () => {
+                  if (await lifecycle.restore([est])) refresh();
+                }}
+              >
+                <RotateCcw size={15} /> Restore
+              </button>
+            </div>
+          ) : (
+            <div
+              className="actions"
+              style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}
+            >
+              <Dropdown label="More Actions">
+                {!isConverted && (
+                  <button onClick={convertToInvoice}>
+                    <FilePlus size={15} /> Convert to Invoice
+                  </button>
+                )}
+                {est.projectSourceId ? (
+                  <button
+                    onClick={() =>
+                      navigate({
+                        to: "/projects/$projectId",
+                        params: (p) => ({ ...p, projectId: String(est.projectSourceId) }),
+                      })
+                    }
+                  >
+                    <FolderOpen size={15} /> View Project
+                  </button>
+                ) : (
+                  <button onClick={() => setShowProject(true)}>
+                    <FolderPlus size={15} /> Convert to Project
+                  </button>
+                )}
+                {canMarkEstimateAccepted(est) && statusLabel !== "Invoiced" && (
+                  <button onClick={() => setStatus("accepted", "Marked as accepted")}>
+                    <CheckCircle size={15} /> Mark as Accepted
+                  </button>
+                )}
+                {/* Not once accepted or converted: FreshBooks has no unaccept (#509). */}
+                {canMarkEstimateSent(est) && (
+                  <button onClick={() => setStatus("sent", "Marked as sent")}>
+                    <Send size={15} /> Mark as Sent
+                  </button>
+                )}
+                <button onClick={duplicate}>
+                  <Copy size={15} /> Duplicate
+                </button>
+                <button onClick={shareLink}>
+                  <Link2 size={15} /> Get Share Link
+                </button>
+                <button onClick={openClientPortal}>
+                  <Link2 size={15} /> Open Client Portal View ↗
+                </button>
+                <button onClick={() => window.print()}>
+                  <Printer size={15} /> Print
+                </button>
+                <button onClick={downloadPdf}>
+                  <FileDown size={15} /> Download PDF
+                </button>
+                <div className="sep" />
+                {Number((est as unknown as Raw).visibilityState ?? 0) === 2 ? (
+                  <button
+                    onClick={async () => {
+                      if (await lifecycle.restore([est])) refresh();
+                    }}
+                  >
+                    <RotateCcw size={15} /> Restore
+                  </button>
+                ) : (
+                  <button
+                    onClick={async () => {
+                      if (await lifecycle.archive([est])) navigate({ to: "/estimates" });
+                    }}
+                  >
+                    <Archive size={15} /> Archive
+                  </button>
+                )}
+                <button
+                  style={{ color: "var(--red)" }}
+                  onClick={async () => {
+                    if (await lifecycle.remove([est])) navigate({ to: "/estimates" });
+                  }}
+                >
+                  <Trash2 size={15} /> Delete
+                </button>
+              </Dropdown>
+
+              {isConverted ? (
+                convertedInvoiceId ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    title={w("This estimate has already been converted to an invoice")}
+                    onClick={() =>
+                      navigate({
+                        to: "/invoices/$invoiceId",
+                        params: (p) => ({ ...p, invoiceId: convertedInvoiceId }),
+                      })
+                    }
+                  >
+                    <FilePlus size={15} /> View Invoice
+                  </button>
+                ) : null
+              ) : (
+                <button type="button" className="btn" onClick={convertToInvoice}>
                   <FilePlus size={15} /> Convert to Invoice
                 </button>
               )}
-              {est.projectSourceId ? (
-                <button
-                  onClick={() =>
-                    navigate({
-                      to: "/projects/$projectId",
-                      params: (p) => ({ ...p, projectId: String(est.projectSourceId) }),
-                    })
-                  }
-                >
-                  <FolderOpen size={15} /> View Project
-                </button>
-              ) : (
-                <button onClick={() => setShowProject(true)}>
-                  <FolderPlus size={15} /> Convert to Project
-                </button>
-              )}
-              {canMarkEstimateAccepted(est) && statusLabel !== "Invoiced" && (
-                <button onClick={() => setStatus("accepted", "Marked as accepted")}>
-                  <CheckCircle size={15} /> Mark as Accepted
-                </button>
-              )}
-              {/* Not once accepted or converted: FreshBooks has no unaccept (#509). */}
-              {canMarkEstimateSent(est) && (
-                <button onClick={() => setStatus("sent", "Marked as sent")}>
-                  <Send size={15} /> Mark as Sent
-                </button>
-              )}
-              <button onClick={duplicate}>
-                <Copy size={15} /> Duplicate
-              </button>
-              <button onClick={shareLink}>
-                <Link2 size={15} /> Get Share Link
-              </button>
-              <button onClick={openClientPortal}>
-                <Link2 size={15} /> Open Client Portal View ↗
-              </button>
-              <button onClick={() => window.print()}>
-                <Printer size={15} /> Print
-              </button>
-              <button onClick={downloadPdf}>
-                <FileDown size={15} /> Download PDF
-              </button>
-              <div className="sep" />
-              {Number((est as unknown as Raw).visibilityState ?? 0) === 2 ? (
-                <button
-                  onClick={async () => {
-                    if (await lifecycle.restore([est])) refresh();
-                  }}
-                >
-                  <RotateCcw size={15} /> Restore
-                </button>
-              ) : (
-                <button
-                  onClick={async () => {
-                    if (await lifecycle.archive([est])) navigate({ to: "/estimates" });
-                  }}
-                >
-                  <Archive size={15} /> Archive
-                </button>
-              )}
-              <button
-                style={{ color: "var(--red)" }}
-                onClick={async () => {
-                  if (await lifecycle.remove([est])) navigate({ to: "/estimates" });
-                }}
-              >
-                <Trash2 size={15} /> Delete
-              </button>
-            </Dropdown>
 
-            {isConverted ? (
-              convertedInvoiceId ? (
+              {canMarkEstimateAccepted(est) && !isConverted && (
                 <button
                   type="button"
                   className="btn"
-                  title={w("This estimate has already been converted to an invoice")}
+                  onClick={() => setStatus("accepted", "Marked as accepted")}
+                >
+                  <CheckCircle size={15} /> Mark as Accepted
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="btn primary"
+                style={{ padding: "8px 20px", fontWeight: 600 }}
+                onClick={() =>
+                  navigate({
+                    to: "/estimates/$estimateId/edit",
+                    params: (p) => ({ ...p, estimateId }),
+                  })
+                }
+              >
+                Edit
+              </button>
+
+              <button
+                type="button"
+                className="btn"
+                style={{ padding: "8px 18px", fontWeight: 600 }}
+                onClick={() => setShowEmail(true)}
+              >
+                Send...
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Status Pill + Comment Button Row */}
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            marginBottom: 18,
+          }}
+        >
+          <div className="ui-detail-banner-wrap" style={{ flex: 1, minWidth: 0 }}>
+            {isDeleted ? (
+              <DocumentStatusBanner
+                status="Deleted"
+                message={`This ${isProposal ? "proposal" : w("estimate")} has been deleted. It isn't in your lists until you restore it.`}
+              />
+            ) : (
+              <DocumentStatusBanner status={statusLabel} />
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn"
+            title="Jump to History & Comments"
+            onClick={() => {
+              setHistoryOpen(true);
+              document
+                .getElementById("estimate-history-section")
+                ?.scrollIntoView({ behavior: "smooth" });
+            }}
+            style={{ padding: "7px 11px", flexShrink: 0 }}
+          >
+            <MessageSquare size={16} />
+          </button>
+        </div>
+
+        {/* Acceptance: a client signs on the public portal; staff can only record acceptance on the client's behalf. */}
+        <section className="card pad" style={{ marginBottom: 20 }}>
+          {acceptance ? (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 10,
+                color: "var(--success)",
+                fontWeight: 600,
+              }}
+            >
+              <CheckCircle size={18} />
+              <span>
+                {acceptance.onBehalf
+                  ? `Marked as accepted on behalf of the client${acceptance.name ? ` by ${acceptance.name}` : ""}`
+                  : `Accepted${acceptance.name ? ` and signed by ${acceptance.name}` : ""}`}
+                {acceptance.at ? ` on ${formatDate(acceptance.at)}` : ""}
+              </span>
+            </div>
+          ) : isConverted ? (
+            // Converted: acceptance no longer applies; the status follows the invoice (#759).
+            <div
+              data-testid="estimate-converted-note"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ fontSize: 13.5, color: "var(--text)" }}>
+                {`This ${isProposal ? "proposal" : w("estimate")} was converted to an invoice. Its status now follows the invoice.`}
+              </div>
+              {convertedInvoiceId ? (
+                <button
+                  type="button"
+                  className="btn"
                   onClick={() =>
                     navigate({
                       to: "/invoices/$invoiceId",
@@ -1260,300 +1388,182 @@ export function EstimateDetailPage() {
                 >
                   <FilePlus size={15} /> View Invoice
                 </button>
-              ) : null
-            ) : (
-              <button type="button" className="btn" onClick={convertToInvoice}>
-                <FilePlus size={15} /> Convert to Invoice
-              </button>
-            )}
-
-            {canMarkEstimateAccepted(est) && !isConverted && (
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setStatus("accepted", "Marked as accepted")}
-              >
-                <CheckCircle size={15} /> Mark as Accepted
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="btn primary"
-              style={{ padding: "8px 20px", fontWeight: 600 }}
-              onClick={() =>
-                navigate({
-                  to: "/estimates/$estimateId/edit",
-                  params: (p) => ({ ...p, estimateId }),
-                })
-              }
-            >
-              Edit
-            </button>
-
-            <button
-              type="button"
-              className="btn"
-              style={{ padding: "8px 18px", fontWeight: 600 }}
-              onClick={() => setShowEmail(true)}
-            >
-              Send...
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* Status Pill + Comment Button Row */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          marginBottom: 18,
-        }}
-      >
-        <div className="ui-detail-banner-wrap" style={{ flex: 1, minWidth: 0 }}>
-          {isDeleted ? (
-            <DocumentStatusBanner
-              status="Deleted"
-              message={`This ${isProposal ? "proposal" : w("estimate")} has been deleted. It isn't in your lists until you restore it.`}
-            />
+              ) : null}
+            </div>
           ) : (
-            <DocumentStatusBanner status={statusLabel} />
-          )}
-        </div>
-        <button
-          type="button"
-          className="btn"
-          title="Jump to History & Comments"
-          onClick={() => {
-            setHistoryOpen(true);
-            document
-              .getElementById("estimate-history-section")
-              ?.scrollIntoView({ behavior: "smooth" });
-          }}
-          style={{ padding: "7px 11px", flexShrink: 0 }}
-        >
-          <MessageSquare size={16} />
-        </button>
-      </div>
-
-      {/* Acceptance: a client signs on the public portal; staff can only record acceptance on the client's behalf. */}
-      <section className="card pad" style={{ marginBottom: 20 }}>
-        {acceptance ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 10,
-              color: "var(--success)",
-              fontWeight: 600,
-            }}
-          >
-            <CheckCircle size={18} />
-            <span>
-              {acceptance.onBehalf
-                ? `Marked as accepted on behalf of the client${acceptance.name ? ` by ${acceptance.name}` : ""}`
-                : `Accepted${acceptance.name ? ` and signed by ${acceptance.name}` : ""}`}
-              {acceptance.at ? ` on ${formatDate(acceptance.at)}` : ""}
-            </span>
-          </div>
-        ) : isConverted ? (
-          // Converted: acceptance no longer applies; the status follows the invoice (#759).
-          <div
-            data-testid="estimate-converted-note"
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ fontSize: 13.5, color: "var(--text)" }}>
-              {`This ${isProposal ? "proposal" : w("estimate")} was converted to an invoice. Its status now follows the invoice.`}
-            </div>
-            {convertedInvoiceId ? (
-              <button
-                type="button"
-                className="btn"
-                onClick={() =>
-                  navigate({
-                    to: "/invoices/$invoiceId",
-                    params: (p) => ({ ...p, invoiceId: convertedInvoiceId }),
-                  })
-                }
-              >
-                <FilePlus size={15} /> View Invoice
-              </button>
-            ) : null}
-          </div>
-        ) : (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              flexWrap: "wrap",
-            }}
-          >
-            <div style={{ fontSize: 13.5, color: "var(--text)" }}>
-              {String(statusLabel).toLowerCase() === "draft"
-                ? "This is a draft. Send it, or mark it as sent, before the client can accept it on the client portal."
-                : "Waiting for the client to accept. Share the client portal link so they can review and sign."}
-            </div>
-            <button
-              type="button"
-              className="btn"
-              // Wraps on a 320px phone instead of widening the page (#760).
-              style={{ whiteSpace: "normal", maxWidth: "100%" }}
-              onClick={async () => {
-                if (
-                  !window.confirm(
-                    `Mark this ${isProposal ? "proposal" : w("estimate")} as accepted on behalf of ${clientName}? This is recorded as a staff action, not a client signature.`,
-                  )
-                )
-                  return;
-                try {
-                  await postResourceAction("estimates", est.sourceId, "accept", {
-                    onBehalfOfClient: true,
-                    actorName: currentUserName || undefined,
-                  });
-                  await update.mutateAsync({
-                    sourceId: est.sourceId,
-                    body: {
-                      acceptedOnBehalfOfClient: true,
-                      acceptedBy: currentUserName || null,
-                      acceptedAt: new Date().toISOString(),
-                    },
-                  });
-                  refresh();
-                  toast("Marked as accepted", "success");
-                } catch (err) {
-                  toast(
-                    err instanceof Error ? err.message : w("Couldn't update the estimate"),
-                    "error",
-                  );
-                }
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12,
+                flexWrap: "wrap",
               }}
             >
-              Mark as accepted (on behalf of client)
-            </button>
-          </div>
-        )}
-      </section>
+              <div style={{ fontSize: 13.5, color: "var(--text)" }}>
+                {String(statusLabel).toLowerCase() === "draft"
+                  ? "This is a draft. Send it, or mark it as sent, before the client can accept it on the client portal."
+                  : "Waiting for the client to accept. Share the client portal link so they can review and sign."}
+              </div>
+              <button
+                type="button"
+                className="btn"
+                // Wraps on a 320px phone instead of widening the page (#760).
+                style={{ whiteSpace: "normal", maxWidth: "100%" }}
+                onClick={async () => {
+                  if (
+                    !window.confirm(
+                      `Mark this ${isProposal ? "proposal" : w("estimate")} as accepted on behalf of ${clientName}? This is recorded as a staff action, not a client signature.`,
+                    )
+                  )
+                    return;
+                  try {
+                    await postResourceAction("estimates", est.sourceId, "accept", {
+                      onBehalfOfClient: true,
+                      actorName: currentUserName || undefined,
+                    });
+                    await update.mutateAsync({
+                      sourceId: est.sourceId,
+                      body: {
+                        acceptedOnBehalfOfClient: true,
+                        acceptedBy: currentUserName || null,
+                        acceptedAt: new Date().toISOString(),
+                      },
+                    });
+                    refresh();
+                    toast("Marked as accepted", "success");
+                  } catch (err) {
+                    toast(
+                      err instanceof Error ? err.message : w("Couldn't update the estimate"),
+                      "error",
+                    );
+                  }
+                }}
+              >
+                Mark as accepted (on behalf of client)
+              </button>
+            </div>
+          )}
+        </section>
 
-      {/* Skeuomorphic White Paper Document Sheet */}
-      <div style={{ marginBottom: 28 }}>
-        <PaperDocumentSheet
-          data={{
-            type: isProposal ? "proposal" : "estimate",
-            documentNumber: est.estimateNumber ?? est.sourceId,
-            status: statusLabel,
-            issueDate: est.createDate ?? "",
-            // Valid Until, when one was saved.
-            dueDate: String(raw.dueDate ?? raw.due_date ?? "") || undefined,
-            poNumber: (raw.po_number as string) || (raw.poNumber as string) || undefined,
-            currencyCode: currency,
-            client: paperClient,
-            lines: paperLines,
-            subtotal: stored.subtotal,
-            discountPercent: Number(est.discountValue ?? raw.discount_value ?? 0) || undefined,
-            discountAmount: stored.discountAmount,
-            taxes: stored.taxes,
-            total: totalAmount,
-            ...documentDeposit(raw, totalAmount, currency),
-            ...documentStyle(raw),
-            amountPaid: 0,
-            amountDue: totalAmount,
-            terms: (raw.terms as string) || undefined,
-            notes: (raw.notes as string) || undefined,
-            proposalSections: sections,
-            acceptedAt: acceptance?.at || undefined,
-            acceptedBy: acceptance?.name || undefined,
-          }}
-        />
+        {/* Skeuomorphic White Paper Document Sheet */}
+        <div style={{ marginBottom: 28 }}>
+          <PaperDocumentSheet
+            data={{
+              type: isProposal ? "proposal" : "estimate",
+              documentNumber: est.estimateNumber ?? est.sourceId,
+              status: statusLabel,
+              issueDate: est.createDate ?? "",
+              // Valid Until, when one was saved.
+              dueDate: String(raw.dueDate ?? raw.due_date ?? "") || undefined,
+              poNumber: (raw.po_number as string) || (raw.poNumber as string) || undefined,
+              currencyCode: currency,
+              client: paperClient,
+              lines: paperLines,
+              subtotal: stored.subtotal,
+              discountPercent: Number(est.discountValue ?? raw.discount_value ?? 0) || undefined,
+              discountAmount: stored.discountAmount,
+              taxes: stored.taxes,
+              total: totalAmount,
+              ...documentDeposit(raw, totalAmount, currency),
+              ...documentStyle(raw),
+              amountPaid: 0,
+              amountDue: totalAmount,
+              terms: (raw.terms as string) || undefined,
+              notes: (raw.notes as string) || undefined,
+              proposalSections: sections,
+              acceptedAt: acceptance?.at || undefined,
+              acceptedBy: acceptance?.name || undefined,
+            }}
+          />
+        </div>
       </div>
 
       {showProject ? (
         <ConvertToProjectModal estimate={est} onClose={() => setShowProject(false)} />
       ) : null}
-      <LinkedAgreements filter={{ estimateSourceId: est.sourceId }} />
-      <DocumentAttachments kind="estimate" sourceId={est.sourceId} />
-      <DocumentComments kind="estimate" sourceId={est.sourceId} />
+      {/* Beside the paper on a wide window, below it otherwise (#1203; styles.css). */}
+      <div className="doc-side">
+        <LinkedAgreements
+          filter={{ estimateSourceId: est.sourceId }}
+          style={{ marginBottom: 24 }}
+        />
+        <DocumentAttachments kind="estimate" sourceId={est.sourceId} />
+        <DocumentComments kind="estimate" sourceId={est.sourceId} />
 
-      {/* Collapsible History and Comments Section showing all imported audit_logs */}
-      <section id="estimate-history-section" className="card" style={{ marginBottom: 40 }}>
-        {/* A real button (WCAG 4.1.2): it says whether the section is open. */}
-        <h2 className="card-head" style={{ margin: 0, fontSize: 18 }}>
-          <button
-            type="button"
-            className="section-toggle"
-            aria-expanded={historyOpen}
-            aria-controls="estimate-history-body"
-            onClick={() => setHistoryOpen((v) => !v)}
-          >
-            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              {historyOpen ? (
-                <ChevronDown size={18} aria-hidden="true" />
-              ) : (
-                <ChevronRight size={18} aria-hidden="true" />
-              )}
-              History and Comments ({historyItems.length})
-            </span>
-            <span className="muted" style={{ fontSize: 12, fontWeight: 400 }} aria-hidden="true">
-              {historyOpen ? "Hide" : "Show"}
-            </span>
-          </button>
-        </h2>
-
-        {historyOpen && (
-          <div id="estimate-history-body" style={{ padding: "16px 24px 24px" }}>
-            <form
-              onSubmit={handleAddComment}
-              style={{ display: "flex", gap: 10, marginBottom: 20 }}
+        {/* Collapsible History and Comments Section showing all imported audit_logs */}
+        <section id="estimate-history-section" className="card" style={{ marginBottom: 40 }}>
+          {/* A real button (WCAG 4.1.2): it says whether the section is open. */}
+          <h2 className="card-head" style={{ margin: 0, fontSize: 18 }}>
+            <button
+              type="button"
+              className="section-toggle"
+              aria-expanded={historyOpen}
+              aria-controls="estimate-history-body"
+              onClick={() => setHistoryOpen((v) => !v)}
             >
-              <input
-                className="input"
-                aria-label="Comment"
-                placeholder={w("Write a comment or note on this estimate...")}
-                value={commentText}
-                onChange={(e) => setCommentText(e.target.value)}
-                style={{ flex: 1 }}
-              />
-              <button type="submit" className="btn primary">
-                Add Comment
-              </button>
-            </form>
+              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                {historyOpen ? (
+                  <ChevronDown size={18} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={18} aria-hidden="true" />
+                )}
+                History and Comments ({historyItems.length})
+              </span>
+              <span className="muted" style={{ fontSize: 12, fontWeight: 400 }} aria-hidden="true">
+                {historyOpen ? "Hide" : "Show"}
+              </span>
+            </button>
+          </h2>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {historyItems.map((ev, idx) => (
-                <div
-                  key={idx}
-                  style={{
-                    display: "grid",
-                    // Shrinks on a phone instead of pushing the text past the card.
-                    gridTemplateColumns:
-                      "minmax(min-content, 120px) minmax(0, max-content) minmax(0, 1fr)",
-                    overflowWrap: "anywhere",
-                    gap: 12,
-                    fontSize: 13,
-                    paddingBottom: 10,
-                    borderBottom:
-                      idx < historyItems.length - 1 ? "1px solid var(--border-subtle)" : "none",
-                  }}
+          {historyOpen && (
+            <div id="estimate-history-body" style={{ padding: "16px 24px 24px" }}>
+              <form onSubmit={handleAddComment} style={{ marginBottom: 20 }}>
+                <textarea
+                  className="textarea"
+                  aria-label="Comment"
+                  rows={3}
+                  placeholder="Write a comment..."
+                  value={commentText}
+                  onChange={(e) => setCommentText(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="btn primary sm"
+                  style={{ marginTop: 8 }}
+                  disabled={!commentText.trim() || createAuditLog.isPending}
                 >
-                  <span style={{ color: "var(--text-muted)" }}>{ev.date}</span>
-                  <span style={{ fontWeight: 600, color: "var(--text)" }}>{ev.actor}</span>
-                  <span style={{ color: "var(--text)" }}>{ev.text}</span>
-                </div>
-              ))}
+                  Add Comment
+                </button>
+              </form>
+
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {historyItems.map((ev, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      display: "grid",
+                      // Shrinks on a phone instead of pushing the text past the card.
+                      gridTemplateColumns:
+                        "minmax(min-content, 120px) minmax(0, max-content) minmax(0, 1fr)",
+                      overflowWrap: "anywhere",
+                      gap: 12,
+                      fontSize: 13,
+                      paddingBottom: 10,
+                      borderBottom:
+                        idx < historyItems.length - 1 ? "1px solid var(--border-subtle)" : "none",
+                    }}
+                  >
+                    <span style={{ color: "var(--text-muted)" }}>{ev.date}</span>
+                    <span style={{ fontWeight: 600, color: "var(--text)" }}>{ev.actor}</span>
+                    <span style={{ color: "var(--text)", whiteSpace: "pre-wrap" }}>{ev.text}</span>
+                  </div>
+                ))}
+              </div>
             </div>
-          </div>
-        )}
-      </section>
+          )}
+        </section>
+      </div>
 
       <FbSendEmailModal
         open={showEmail}

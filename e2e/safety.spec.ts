@@ -1,4 +1,13 @@
-import { api, createClient, createInvoice, expect, pickClient, test, uniq } from "./helpers";
+import {
+  api,
+  create,
+  createClient,
+  createInvoice,
+  expect,
+  pickClient,
+  test,
+  uniq,
+} from "./helpers";
 
 test("two tabs editing the same client: the second save is refused (409)", async ({
   page,
@@ -176,4 +185,70 @@ test("a failed recurring template save keeps the unsaved-changes prompt", async 
   await page.getByRole("button", { name: "Cancel" }).click();
   await expect.poll(() => seen.at(-1)).toContain("haven't been saved");
   await expect(page).toHaveURL(/\/recurring-templates\/new$/);
+});
+
+test("a template that's saved but can't issue today's invoice says so and leaves the editor", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  await page.route("**/actions/generate_now", (route) =>
+    route.fulfill({ status: 429, json: { ok: false, error: "Too many emails" } }),
+  );
+  const seen = answerConfirms(page, () => false);
+  await page.goto("/recurring-templates/new");
+  await pickClient(page, client.organization);
+  await page.getByRole("combobox", { name: "Item name" }).first().fill("Hosting");
+  await page.getByRole("button", { name: "Save Recurring Template" }).click();
+  await expect(page.getByText(/template created, but today's invoice couldn't be/)).toBeVisible();
+  await expect(page).toHaveURL(/\/recurring-templates$/);
+  expect(seen).toEqual([]);
+});
+
+test("a change to a recurring template's settings alone asks before leaving, until it's saved", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  const template = await create(page, "recurringProfiles", {
+    clientSourceId: client.sourceId,
+    frequency: "m",
+    nextDate: "2099-01-15",
+    lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+  });
+  const seen = answerConfirms(page, () => false);
+  await page.goto(`/recurring-templates/${template.sourceId}/edit`);
+  const due = page.getByLabel("Payment due (days after issue)");
+  await due.fill("");
+  await due.pressSequentially("45");
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(() => seen.at(-1)).toContain("haven't been saved");
+  await expect(page).toHaveURL(/\/edit$/);
+
+  seen.length = 0;
+  await page.getByRole("button", { name: "Save Recurring Template" }).click();
+  await expect(page).not.toHaveURL(/\/edit$/);
+  await page.waitForLoadState("networkidle");
+  expect(seen).toEqual([]);
+});
+
+test("a change to a recurring expense's schedule alone asks before leaving, until it's saved", async ({
+  page,
+}) => {
+  const expense = await api(page, "POST", "/api/expenses/recurring", {
+    frequency: "m",
+    nextDate: "2099-01-15",
+    template: { vendor: "Example Hosting", amount: "50.00", currencyCode: "USD" },
+  });
+  const seen = answerConfirms(page, () => false);
+  await page.goto(`/recurring-expenses/${expense.data.sourceId}/edit`);
+  await page.getByRole("button", { name: /^How Often/ }).click();
+  await page.getByRole("option", { name: "Yearly" }).click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect.poll(() => seen.at(-1)).toContain("haven't been saved");
+  await expect(page).toHaveURL(/\/edit$/);
+
+  seen.length = 0;
+  await page.getByRole("button", { name: "Save Recurring Expense" }).click();
+  await expect(page).toHaveURL(/\/recurring-expenses$/);
+  await page.waitForLoadState("networkidle");
+  expect(seen).toEqual([]);
 });

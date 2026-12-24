@@ -1,4 +1,6 @@
-const COOKIE = "freshbos_oidc_error";
+const COOKIE = "bosbooks_oidc_error";
+/** The name before the rename to BosBooks, still read. */
+const LEGACY_COOKIE = "freshbos_oidc_error";
 
 /**
  * The single sign-on error the server left for this page (a short-lived cookie, see
@@ -9,7 +11,9 @@ export function takeOidcError(): string {
   let message = "";
   for (const part of document.cookie.split(";")) {
     const eq = part.indexOf("=");
-    if (eq < 1 || part.slice(0, eq).trim() !== COOKIE) continue;
+    const name = part.slice(0, eq).trim();
+    if (eq < 1 || (name !== COOKIE && name !== LEGACY_COOKIE)) continue;
+    if (message && name === LEGACY_COOKIE) continue;
     try {
       message = decodeURIComponent(part.slice(eq + 1).trim());
     } catch {
@@ -17,5 +21,6 @@ export function takeOidcError(): string {
     }
   }
   document.cookie = `${COOKIE}=; Path=/; Max-Age=0; SameSite=Lax`;
+  document.cookie = `${LEGACY_COOKIE}=; Path=/; Max-Age=0; SameSite=Lax`;
   return message || "Single sign-on didn't finish. Please try again.";
 }

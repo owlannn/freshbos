@@ -21,12 +21,21 @@
  * For an Owner, a business's own mail is only used when an Owner last saved/confirmed that sending
  * setup (`transportChangedByRole === "owner"`, #953); otherwise it falls through to the install's
  * mail (or another business they own, or nothing).
+ *
+ * For a shared login, the Owner exception (and the relay to a business they own, which asks that
+ * business the same question) is narrower still: the person must be the business's only active
+ * Owner and must have saved its sending setup themselves. Any owner can make a teammate an Owner,
+ * and the mail account is whoever saved it, so otherwise someone else could read the link. Both are
+ * checked in the directory too (sole active Owner there; the saver and a fingerprint of the setup,
+ * noted when an Owner changed it), since a restored backup rewrites the business's own records.
  */
 import type { OpContext } from "../ops/types";
-import { getTeamMemberByUserId } from "./auth-service";
+import { countActiveOwners, getTeamMemberByUserId } from "./auth-service";
 import {
   businessEmailIsInstallOwned,
   emailTransportChangedByRole,
+  emailTransportChangedByUserId,
+  emailTransportFingerprint,
   installEmailConfig,
   isEmailConfigured,
   sendEmail,
@@ -62,13 +71,26 @@ export async function accountMailRoute(
   if (businessMail && businessEmailIsInstallOwned(ctx.db))
     return { via: "business", sentBy: "install" };
   const facts = await ctx.services.identity.accountMailFacts(userId);
-  const targetIsOwner = facts.ownerHere || getTeamMemberByUserId(ctx.db, userId)?.role === "owner";
+  const member = getTeamMemberByUserId(ctx.db, userId);
+  const targetIsOwner = facts.ownerHere || member?.role === "owner";
   const businessMailAllowed =
     businessMail && (!targetIsOwner || emailTransportChangedByRole(ctx.db) === "owner");
   if (facts.onlyHere && businessMailAllowed) return { via: "business", sentBy: here };
   if (installEmailConfig(ctx.db)) return { via: "install", sentBy: "install" };
   if (!ownerFallback) return { via: "none" };
-  if (facts.ownerHere && businessMailAllowed) return { via: "business", sentBy: here };
+  // The business's own records say so, and so does the directory, which a restore of this business
+  // can't rewrite: they're its only active Owner, and the sending setup is the one they last saved.
+  const ownMailHere =
+    businessMailAllowed &&
+    facts.ownerHere &&
+    facts.soleOwnerHere &&
+    member?.role === "owner" &&
+    member.status === "Active" &&
+    countActiveOwners(ctx.db) === 1 &&
+    emailTransportChangedByUserId(ctx.db) === userId &&
+    facts.transportSaver?.userId === userId &&
+    facts.transportSaver.fingerprint === emailTransportFingerprint(ctx.db);
+  if (ownMailHere) return { via: "business", sentBy: here };
   if (facts.ownerOf) return { via: "relay", businessId: facts.ownerOf };
   return { via: "none" };
 }

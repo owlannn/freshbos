@@ -109,6 +109,19 @@ describe("categorizer", () => {
 });
 
 describe("statement import", () => {
+  it("reads categories and settings once per preview, however many rows it has", () => {
+    seedSettings();
+    const queries = vi.spyOn(sqlite, "prepare");
+    const preview = (count: number) => {
+      queries.mockClear();
+      const content = "Date,Description,Amount\n" + "2026-01-02,Coffee Shop,-4.50\n".repeat(count);
+      expect(parseStatementRaw(db, { content }).transactions).toHaveLength(count);
+      return queries.mock.calls.length;
+    };
+    const one = preview(1);
+    expect(preview(100)).toBeLessThanOrEqual(one);
+  });
+
   it("uses the business currency and a neutral connection", () => {
     seedSettings();
     const result = parseAndImportBankStatement(db, {

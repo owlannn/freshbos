@@ -46,7 +46,7 @@ const ALLOWED: Record<string, string> = {
   "services/pdf-shaper.ts:thaiWords": "a Thai word segmenter",
   "services/auth-store.ts:dummyHashValue": "a password hash of a constant, for timing",
   // Public data from outside, the same for every business.
-  "ops/system.ts:releaseCache": "the latest Freshbos release on GitHub",
+  "ops/system.ts:releaseCache": "the latest BosBooks release on GitHub",
   "services/banking-service.ts:webhookKeyCache": "Plaid's webhook verification keys, by key id",
   "paypal.ts:tokens": "PayPal access tokens, keyed by the credentials they were issued for",
   "business-routing.ts:doNames":
@@ -59,6 +59,9 @@ const ALLOWED: Record<string, string> = {
   "backups/restore-points.ts:ensured": "WeakSet keyed by the database handle",
   "services/banking-service.ts:modelCache": "WeakMap keyed by the database handle",
   "agreements/agreements.ts:finishingByDb": "WeakMap keyed by the database handle",
+  "ops/paypal.ts:webhookVerificationsInFlight": "WeakMap keyed by the database handle",
+  "services/proposal-images.ts:proposalPdfQueue": "WeakMap keyed by the database handle",
+  "rpc.ts:resultBusiness": "WeakMap keyed by one op result, which belongs to one request",
   // Scratch state of synchronous work, reset at its start (nothing else runs in the middle).
   "repositories/request-cache.ts:scope": "one synchronous report run, checked against its db",
   "repositories/reports.ts:reportScale": "set and put back around one synchronous report",

@@ -21,7 +21,7 @@ describe("sign-in limit", () => {
     ).toBe(200);
     t.setCookie("");
     let limited: { status: number; json: any } | null = null;
-    // Right passwords (60 a minute per IP): Freshbos's own limits count only failures.
+    // Right passwords (60 a minute per IP): BosBooks's own limits count only failures.
     for (let i = 0; i < 70 && !limited; i++) {
       const res = await t.request("POST", "/api/auth/login", {
         identifier: TEST_OWNER.email,

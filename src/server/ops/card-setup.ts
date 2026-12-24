@@ -20,7 +20,13 @@ import {
   settleCardSetupSession,
   startCardSetup,
 } from "../payments/card-setup";
-import { cardLabel, getSavedCard, padPayerType, savedCardDto } from "../payments/saved-cards";
+import {
+  cardLabel,
+  getSavedCard,
+  listSavedCards,
+  padPayerType,
+  savedCardDto,
+} from "../payments/saved-cards";
 import { getBusinessProfile } from "../settings-store";
 import { stripeCheckoutLocale } from "../stripe";
 import { emailClientSignInLink, normalizeEmail, requireFullPortalAccess } from "./client-portal";
@@ -136,6 +142,8 @@ export const PortalCardSetupInput = z.object({
     .string()
     .regex(/^[\w-]{8,64}$/)
     .optional(),
+  /** The method saved becomes the client's default (default true; #1252). */
+  makeDefault: z.boolean().optional(),
 });
 
 export const portalStartCardSetup = defineOp({
@@ -167,6 +175,7 @@ export const portalStartCardSetup = defineOp({
           payerType: padPayerType(ctx.db, client.sourceId),
           startedBy: "client",
           requestId: input.requestId ?? null,
+          makeDefault: input.makeDefault !== false,
         },
       );
       // If its webhook never comes, the alarm reads it from Stripe (card-setup.ts).
@@ -213,7 +222,8 @@ export const portalCardSetupStatus = defineOp({
         // Stripe couldn't be reached: the webhook or the alarm records it.
       }
     }
-    const card = getSavedCard(ctx.db, client.sourceId);
+    const methods = listSavedCards(ctx.db, client.sourceId);
+    const card = methods.find((m) => m.isDefault) ?? methods[0] ?? null;
     const status =
       state === "saved" || state === "duplicate"
         ? "saved"
@@ -222,7 +232,12 @@ export const portalCardSetupStatus = defineOp({
           : state === "open"
             ? "open"
             : "none";
-    return { ok: true as const, status, data: card ? savedCardDto(card) : null };
+    return {
+      ok: true as const,
+      status,
+      data: card ? savedCardDto(card) : null,
+      methods: methods.map(savedCardDto),
+    };
   },
 });
 

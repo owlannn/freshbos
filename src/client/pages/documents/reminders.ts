@@ -12,6 +12,7 @@ export function sendInvoiceReminder(invoiceSourceId: string) {
 
 /** Whether an invoice list row can get a reminder: sent, unpaid, not archived or deleted. */
 export function canSendReminder(inv: {
+  paymentPending?: boolean;
   status?: string | null;
   v3Status?: string | null;
   displayStatus?: string | null;
@@ -19,7 +20,7 @@ export function canSendReminder(inv: {
   amount?: unknown;
   visibilityState?: number | null;
 }): boolean {
-  if (Number(inv.visibilityState ?? 0) !== 0) return false;
+  if (inv.paymentPending || Number(inv.visibilityState ?? 0) !== 0) return false;
   if (inv.displayStatus === "draft" || inv.v3Status === "draft" || inv.status === "draft")
     return false;
   return Number(inv.outstanding ?? inv.amount ?? 0) > 0;

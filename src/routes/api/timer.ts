@@ -11,7 +11,14 @@ export const Route = createFileRoute("/api/timer")({
       GET: ({ request }) => callDb(request, "timer.get"),
       PUT: async ({ request }) =>
         callDb(request, "timer.save", await readJson(request, SaveTimerInput)),
-      DELETE: ({ request }) => callDb(request, "timer.clear"),
+      DELETE: ({ request }) => {
+        const updatedAtMs = new URL(request.url).searchParams.get("updatedAtMs");
+        return callDb(
+          request,
+          "timer.clear",
+          updatedAtMs === null ? {} : { updatedAtMs: Number(updatedAtMs) },
+        );
+      },
     }),
   },
 });

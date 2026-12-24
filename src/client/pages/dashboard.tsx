@@ -55,6 +55,8 @@ import {
   moveWidget,
   moveWidgetTo,
   useDashboardLayout,
+  splitIntoColumns,
+  useDashboardColumnCount,
 } from "./reporting/dashboard-layout";
 import {
   connectionLabel,
@@ -327,6 +329,7 @@ export function DashboardPage() {
       : [...layout.hidden, id];
     dashboardLayout.set({ ...layout, hidden });
   };
+  const columnCount = useDashboardColumnCount();
   const reorder = (order: string[]) => dashboardLayout.set({ ...layout, order });
 
   // Each widget's card, shown in the member's order (#567).
@@ -421,9 +424,11 @@ export function DashboardPage() {
       />
     ) : null,
   };
+  const shownWidgets = layout.order.filter((id) => !layout.hidden.includes(id) && widgetCards[id]);
 
   return (
-    <div style={{ maxWidth: 940 }}>
+    // In one column the cards keep a readable width: stretched, the charts only get taller.
+    <div style={{ maxWidth: columnCount === 1 ? 940 : undefined }}>
       {/* Dashboard page header */}
       <div
         className="page-head"
@@ -510,7 +515,7 @@ export function DashboardPage() {
         />
       )}
 
-      {/* Single-column stack of dashboard cards */}
+      {/* The cards: one column, or side by side on a wide window (#1203) */}
       <div style={{ display: "flex", flexDirection: "column", gap: 32 }}>
         {isEmptyBusiness && (
           <GettingStartedCard
@@ -522,11 +527,15 @@ export function DashboardPage() {
             }}
           />
         )}
-        {layout.order.map((id) => {
-          if (layout.hidden.includes(id)) return null;
-          const card = widgetCards[id];
-          return card ? <div key={id}>{card}</div> : null;
-        })}
+        <div className="dash-columns">
+          {splitIntoColumns(shownWidgets, columnCount).map((ids, i) => (
+            <div key={i} className="dash-column">
+              {ids.map((id) => (
+                <div key={id}>{widgetCards[id]}</div>
+              ))}
+            </div>
+          ))}
+        </div>
       </div>
     </div>
   );
@@ -556,7 +565,7 @@ function EditDashboardPanel({
   return (
     <div
       className="card pad mb"
-      style={{ background: "var(--info-bg)", borderColor: "var(--accent-border)" }}
+      style={{ background: "var(--info-bg)", borderColor: "var(--accent-border)", maxWidth: 940 }}
       aria-label="Customize Dashboard Widgets"
     >
       <div
@@ -2170,7 +2179,7 @@ function SpendingCard({
                 </strong>
               </div>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                 {breakdown.categories.map((cat) => (
                   <div
                     key={cat.name}
@@ -2208,7 +2217,13 @@ function SpendingCard({
                               ? { from: periodDates.start, to: periodDates.end }
                               : {}),
                           }}
-                          style={{ color: "var(--accent)" }}
+                          style={{
+                            color: "var(--accent)",
+                            display: "inline-flex",
+                            alignItems: "center",
+                            minWidth: 24,
+                            minHeight: 24,
+                          }}
                         >
                           {cat.name}
                         </Link>

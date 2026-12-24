@@ -32,6 +32,8 @@ export function useBusinessActions() {
       // Joining another business needs a confirmed sign-in email. The server emails the link (or
       // says this install can't send email yet) and its message says what to do next.
       await apiSend(`/api/businesses/${encodeURIComponent(b.businessId)}/accept`, "POST", {});
+      // For someone who stays on the page: the menu lists it as a business to open.
+      void refresh();
       switchBusiness(b.businessId);
     },
     decline: async (b: Pick<MyBusiness, "businessId">) => {
@@ -49,6 +51,7 @@ export function useBusinessActions() {
       timezone: string;
     }) => {
       const created = await apiSend<{ businessId: string }>("/api/businesses", "POST", input);
+      void refresh();
       switchBusiness(created.businessId);
     },
   };

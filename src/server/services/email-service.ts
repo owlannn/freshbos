@@ -1,3 +1,4 @@
+import { sha256Hex } from "../security/passwords";
 import { EMAIL_PROVIDER_NAMES } from "../../shared/email-providers";
 import { formatBusinessDate } from "../../shared/field-date-format";
 import type { EmailProvider } from "../../shared/email-providers";
@@ -16,6 +17,8 @@ import {
 import { resolveEmailTemplate } from "../../shared/email-templates";
 import type { EmailTemplateId } from "../../shared/email-templates";
 import { clientDocumentLocale } from "../document-locale";
+import { demoCapture } from "../demo/outbox";
+import type { CapturedEmail } from "../demo/outbox";
 import { formatMoney, getBusinessProfile, readSettings } from "../settings-store";
 import {
   clientAccountUrl,
@@ -73,6 +76,11 @@ export type SendEmailInput = {
    * (src/server/services/account-mail.ts).
    */
   via?: "install";
+  /**
+   * Explicit transport config to deliver with instead of reading current settings (for notifying
+   * the owner via the previous setup when email settings change).
+   */
+  transportConfig?: EmailTransportConfig;
 };
 
 export type ListSentEmailsFilter = {
@@ -106,6 +114,8 @@ export type EmailTransportConfig = SmtpConfig & {
   provider: EmailProvider;
   /** API key / server token for HTTP providers (Resend, Postmark). */
   apiKey: string | null;
+  /** The public demo: messages are kept in the app instead of sent (src/server/demo/outbox.ts). */
+  capture?: (email: CapturedEmail) => void;
 };
 
 export type OutgoingEmail = {
@@ -329,6 +339,13 @@ function normalizeProvider(value: string | null): EmailProvider | null {
   return v === "smtp" || v === "cloudflare" || v === "resend" || v === "postmark" ? v : null;
 }
 
+/** Whether mail goes out from the business email: no EMAIL_FROM, SMTP_FROM or Settings → Email From address. */
+export function fromAddressIsBusinessEmail(db: DatabaseClient): boolean {
+  const settings = readSettings(db) as Record<string, any>;
+  const emails = isRecord(settings.emails) ? settings.emails : {};
+  return !(str(readEnv("EMAIL_FROM")) ?? str(readEnv("SMTP_FROM")) ?? str(emails.smtpFrom));
+}
+
 /** SMTP config from env (SMTP_*) first, then Settings → Email. Sender defaults to the business email. */
 export function resolveSmtpConfig(db: DatabaseClient): SmtpConfig {
   const settings = readSettings(db) as Record<string, any>;
@@ -365,6 +382,15 @@ export function resolveSmtpConfig(db: DatabaseClient): SmtpConfig {
  */
 export function resolveEmailTransportConfig(db: DatabaseClient): EmailTransportConfig {
   const smtp = resolveSmtpConfig(db);
+  const capture = demoCapture(db);
+  if (capture)
+    return {
+      ...smtp,
+      from: smtp.from ?? "demo@example.com",
+      provider: "smtp",
+      apiKey: null,
+      capture,
+    };
   const settings = readSettings(db) as Record<string, any>;
   const emails = isRecord(settings.emails) ? settings.emails : {};
   const provider =
@@ -379,11 +405,26 @@ export function resolveEmailTransportConfig(db: DatabaseClient): EmailTransportC
 }
 
 /**
+ * A fingerprint of where this business's email goes and the account it signs in with (provider,
+ * server, port, user, password, key). Recorded in the directory with whoever saved it, so a later
+ * restore that points the same record at another server no longer matches (account-mail.ts).
+ */
+export function emailTransportFingerprint(db: DatabaseClient): string {
+  const cfg = resolveEmailTransportConfig(db) as Record<string, unknown>;
+  const pick = ["provider", "host", "port", "secure", "user", "pass", "apiKey"].map((k) => [
+    k,
+    cfg[k] ?? null,
+  ]);
+  return sha256Hex(JSON.stringify(pick));
+}
+
+/**
  * What stops email from being sent with the provider in use, or null when it's ready. Said in the
  * "not configured" errors and on Settings → Email, so a missing piece is named instead of guessed.
  */
 export function emailSetupProblem(db: DatabaseClient): string | null {
   const cfg = resolveEmailTransportConfig(db);
+  if (cfg.capture) return null;
   const name = EMAIL_PROVIDER_NAMES[cfg.provider];
   if (!cfg.from) return `no From address for ${name}`;
   if (cfg.provider === "smtp") return cfg.host ? null : "no SMTP server";
@@ -408,6 +449,7 @@ export function isEmailConfigured(db: DatabaseClient): boolean {
  */
 export function installEmailConfig(db: DatabaseClient): EmailTransportConfig | null {
   const business = resolveEmailTransportConfig(db);
+  if (business.capture) return business;
   const provider =
     normalizeProvider(str(readEnv("EMAIL_PROVIDER"))) ??
     (readEnv("SMTP_HOST")
@@ -449,7 +491,17 @@ export function businessEmailIsInstallOwned(db: DatabaseClient): boolean {
   if (!isEmailConfigured(db)) return false;
   const cfg = resolveEmailTransportConfig(db);
   if (cfg.provider === "cloudflare") return true;
-  if (cfg.provider === "smtp") return str(readEnv("SMTP_HOST")) !== null;
+  if (cfg.provider === "smtp") {
+    // The Worker's server with a user and password from Settings → Email is the business's own
+    // account on that server (its Sent folder or log may be readable): install-owned only when
+    // the credentials in use come from the Worker too, or there are none.
+    if (str(readEnv("SMTP_HOST")) === null) return false;
+    const envUser = str(readEnv("SMTP_USER"));
+    const envPass = str(readEnv("SMTP_PASS"));
+    return (
+      (cfg.user === null || cfg.user === envUser) && (cfg.pass === null || cfg.pass === envPass)
+    );
+  }
   const envKey =
     str(readEnv("EMAIL_API_KEY")) ??
     (cfg.provider === "resend"
@@ -469,6 +521,14 @@ export function emailTransportChangedByRole(db: DatabaseClient): string | null {
   return typeof role === "string" && role.trim() ? role.trim().toLowerCase() : null;
 }
 
+/** User id of whoever last saved this business's sending setup, or null when unknown. */
+export function emailTransportChangedByUserId(db: DatabaseClient): string | null {
+  const settings = readSettings(db) as Record<string, unknown>;
+  const emails = isRecord(settings.emails) ? settings.emails : null;
+  const id = emails?.transportChangedByUserId;
+  return typeof id === "string" && id.trim() ? id.trim() : null;
+}
+
 /**
  * True when the business sends through its own email settings (not the install's transport) and
  * we don't have a record of an Owner saving them (saved before #953, or last changed by another
@@ -485,6 +545,16 @@ export function emailTransportNeedsOwnerReview(db: DatabaseClient): boolean {
 /** Builds the transport for a config. Returns null when the config is incomplete. */
 export function createEmailTransport(cfg: EmailTransportConfig): EmailTransport | null {
   if (!cfg.from) return null;
+  const capture = cfg.capture;
+  if (capture)
+    return {
+      provider: "smtp",
+      label: "the Demo outbox (nothing was emailed)",
+      send: async (message) => {
+        capture({ ...message, attachments: attachmentsOf(message).map((a) => a.filename) });
+        return { response: "Kept in the Demo outbox" };
+      },
+    };
   if (cfg.provider === "cloudflare")
     return emailBinding ? createCloudflareTransport(emailBinding) : null;
   if (cfg.provider === "resend") return cfg.apiKey ? createResendTransport(cfg.apiKey) : null;
@@ -733,7 +803,7 @@ const SEARCHED_COLUMNS = [
 ];
 
 /** The search of GET /api/emails: any of the email's addresses, subject, body, document or status. */
-function matchesSentEmailQuery(
+export function matchesSentEmailQuery(
   row: typeof sentEmails.$inferSelect,
   q: string | undefined,
 ): boolean {
@@ -897,9 +967,9 @@ function withPortalLink(
   if (!url || body.includes(url)) return body;
   const block = `${linkLine}\n${url}`;
   const sig = signature?.trim();
-  const trimmed = body.replace(/\s+$/, "");
+  const trimmed = body.trimEnd();
   if (sig && trimmed.endsWith(sig)) {
-    const before = trimmed.slice(0, trimmed.length - sig.length).replace(/\s+$/, "");
+    const before = trimmed.slice(0, trimmed.length - sig.length).trimEnd();
     return `${before ? `${before}\n\n` : ""}${block}\n\n${sig}`;
   }
   return trimmed ? `${trimmed}\n\n${block}` : block;
@@ -1026,7 +1096,7 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
       if (accountUrl && resolvedBody !== null && !resolvedBody.includes(accountUrl)) {
         const t = documentTranslator(docLocale.language, docLocale);
         const footer = `${t("portalEmailFooter", { business: businessName || APP_NAME })}\n${accountUrl}`;
-        resolvedBody = `${resolvedBody.replace(/\s+$/, "")}\n\n--\n${footer}`;
+        resolvedBody = `${resolvedBody.trimEnd()}\n\n--\n${footer}`;
       }
     }
   } else if (entityType === "credit_note" && entitySourceId && !finished) {
@@ -1118,7 +1188,8 @@ export async function sendEmail(db: DatabaseClient, input: SendEmailInput) {
   const body = resolvedBody ?? "";
 
   const transportConfig =
-    input.via === "install" ? installEmailConfig(db) : resolveEmailTransportConfig(db);
+    (demoCapture(db) ? resolveEmailTransportConfig(db) : input.transportConfig) ??
+    (input.via === "install" ? installEmailConfig(db) : resolveEmailTransportConfig(db));
   const transport = transportConfig ? createEmailTransport(transportConfig) : null;
   if (!transport || !transportConfig?.from) throw new EmailNotConfiguredError(db);
   const templateId = templateIdFor(entityType, str(input.kind));

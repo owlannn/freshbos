@@ -8,7 +8,16 @@
  */
 import { billLineCategory } from "../../shared/bill-category";
 import { lineCompounding } from "../../shared/document-math";
-import { lineAmountMinor, moneyScale, parseMinor, percentOfMinor } from "../../shared/money";
+import {
+  lineAmountMinor,
+  minorStep,
+  moneyDecimals,
+  moneyScale,
+  parseMinor,
+  percentOfMinor,
+  roundMinorToCurrency,
+  settleAmountText,
+} from "../../shared/money";
 
 export type BillLineDraft = {
   key: string;
@@ -111,12 +120,12 @@ const qtyOf = (line: BillLineDraft) => line.quantity.trim() || "1";
 
 /**
  * A line's amount in the bill currency's minor units (cents, or fils for KWD and the other
- * three-decimal currencies, #460): rate × qty, rounded once.
+ * three-decimal currencies, #460): rate × qty, rounded once to what the currency keeps (whole yen).
  */
 export function billLineAmountMinor(line: BillLineDraft, currency?: string | null): number {
   const rate = line.rate.trim();
   if (!rate || !Number.isFinite(Number(rate)) || !Number.isFinite(Number(qtyOf(line)))) return 0;
-  return lineAmountMinor(qtyOf(line), rate, moneyScale(currency));
+  return lineAmountMinor(qtyOf(line), rate, moneyDecimals(currency)) * minorStep(currency);
 }
 
 function taxOption(name: string, taxes: BillTaxOption[]): BillTaxOption | undefined {
@@ -153,7 +162,7 @@ export function billLineTaxesMinor(
     }
     const rate = taxOption(name, taxes)?.percent;
     const base = step === 1 && compounded ? amount + out[order[0]] : amount;
-    out[i] = rate ? percentOfMinor(base, rate) : 0;
+    out[i] = percentOfMinor(base, rate, currency);
   }
   return out;
 }
@@ -220,14 +229,17 @@ const text = (v: unknown): string => (v === undefined || v === null ? "" : Strin
  * A saved bill's lines for the edit form, with each line's quantity and rate (bills imported from
  * FreshBooks keep theirs). A line with no rate, or whose rate × qty isn't its amount, is shown as
  * 1 × its amount. A tax that is exactly its rate of the amount is left blank, so changing the
- * amount changes the tax too; any other tax amount is kept as typed.
+ * amount changes the tax too; any other tax amount is kept as typed. `currency` is the bill's; a JPY
+ * bill saved with fractions of a yen is compared in whole yen, as it is saved now.
  */
 export function billLinesFromRaw(
   raw: Json,
   billAmount: string | number | null | undefined,
   taxes: BillTaxOption[],
   categories: { sourceId: string; title: string | null }[] = [],
+  currency?: string | null,
 ): BillLineDraft[] {
+  const saved = (v: string) => roundMinorToCurrency(minor(v, currency), currency);
   const names = new Map(categories.map((c) => [c.sourceId, c.title?.trim()]));
   const draft = (row: Json) => {
     const { sourceId, name } = billLineCategory(row);
@@ -251,7 +263,7 @@ export function billLinesFromRaw(
     const rate = moneyText(l.unit_cost);
     line.quantity = qty || "1";
     line.rate = rate;
-    if (!rate || billLineAmountMinor(line) !== minor(amount)) {
+    if (!rate || billLineAmountMinor(line, currency) !== saved(amount)) {
       line.quantity = "1";
       line.rate = amount;
     }
@@ -262,15 +274,17 @@ export function billLinesFromRaw(
       name: text(l[`tax_name${i}`]),
       amount: moneyText(l[`tax_amount${i}`]),
     }));
-    const kept = slots.filter((t) => t.name && t.amount && minor(t.amount) !== 0);
+    const kept = slots.filter((t) => t.name && t.amount && minor(t.amount, currency) !== 0);
     // An unnamed tax amount (an old import) is kept as typed on the first tax.
-    if (kept.length === 0 && slots[0].amount && minor(slots[0].amount) !== 0)
+    if (kept.length === 0 && slots[0].amount && minor(slots[0].amount, currency) !== 0)
       kept.push({ name: "", amount: slots[0].amount });
     line.taxName = kept[0]?.name ?? "";
     line.taxName2 = kept[1]?.name ?? "";
-    const auto = billLineTaxesMinor(line, taxes);
-    if (kept[0] && auto[0] !== minor(kept[0].amount)) line.taxAmount = kept[0].amount;
-    if (kept[1] && auto[1] !== minor(kept[1].amount)) line.taxAmount2 = kept[1].amount;
+    const auto = billLineTaxesMinor(line, taxes, currency);
+    if (kept[0] && auto[0] !== saved(kept[0].amount))
+      line.taxAmount = settleAmountText(kept[0].amount, currency);
+    if (kept[1] && auto[1] !== saved(kept[1].amount))
+      line.taxAmount2 = settleAmountText(kept[1].amount, currency);
     return line;
   });
 }

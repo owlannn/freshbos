@@ -29,7 +29,7 @@ if (!external) process.env.E2E_BACKUP_TOKEN = "e2e-backup-token-0123456789abcdef
 // Each run starts from an empty database, in a throwaway directory (global.teardown.ts removes it).
 // Made once, in the main process, which starts the server (worker processes load this file too).
 if (!process.env.E2E_PERSIST_DIR && !process.env.TEST_WORKER_INDEX) {
-  process.env.E2E_PERSIST_DIR = mkdtempSync(join(tmpdir(), "freshbos-e2e-"));
+  process.env.E2E_PERSIST_DIR = mkdtempSync(join(tmpdir(), "bosbooks-e2e-"));
   process.env.E2E_REMOVE_PERSIST_DIR = "1";
 }
 
@@ -66,8 +66,8 @@ export default defineConfig({
   ],
   globalTeardown: "./global.teardown.ts",
   // The production build, served by `vp preview` (workerd). APP_URL is built in so links in emails
-  // (client sign-in) point at this server (cloudflare.config.ts, FRESHBOS_E2E_APP_URL).
-  // The fake Stripe's address and webhook secret are built in too (FRESHBOS_E2E_STRIPE_*), which makes
+  // (client sign-in) point at this server (cloudflare.config.ts, BOSBOOKS_E2E_APP_URL).
+  // The fake Stripe's address and webhook secret are built in too (BOSBOOKS_E2E_STRIPE_*), which makes
   // the build a development one: STRIPE_API_BASE_URL is refused in production (runtime/env.ts).
   webServer: external
     ? undefined
@@ -90,12 +90,12 @@ export default defineConfig({
           stdout: "ignore",
           stderr: "pipe",
           env: {
-            FRESHBOS_PERSIST_DIR: process.env.E2E_PERSIST_DIR ?? "",
-            FRESHBOS_E2E_APP_URL: baseURL,
-            FRESHBOS_E2E_STRIPE_API_BASE_URL: `http://localhost:${stripePort}`,
-            FRESHBOS_E2E_STRIPE_WEBHOOK_SECRET: MOCK_STRIPE_WEBHOOK_SECRET,
-            FRESHBOS_E2E_BACKUP_TOKEN: process.env.E2E_BACKUP_TOKEN ?? "",
-            FRESHBOS_INSPECTOR_PORT: "off",
+            BOSBOOKS_PERSIST_DIR: process.env.E2E_PERSIST_DIR ?? "",
+            BOSBOOKS_E2E_APP_URL: baseURL,
+            BOSBOOKS_E2E_STRIPE_API_BASE_URL: `http://localhost:${stripePort}`,
+            BOSBOOKS_E2E_STRIPE_WEBHOOK_SECRET: MOCK_STRIPE_WEBHOOK_SECRET,
+            BOSBOOKS_E2E_BACKUP_TOKEN: process.env.E2E_BACKUP_TOKEN ?? "",
+            BOSBOOKS_INSPECTOR_PORT: "off",
           },
         },
       ],

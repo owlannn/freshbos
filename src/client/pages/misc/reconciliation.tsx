@@ -14,7 +14,10 @@ import {
   useResourceList,
 } from "../../lib/api";
 import type { GenericRow } from "../../lib/api";
-import { isUncategorizedName, UNCATEGORIZED_LABEL } from "../../../shared/uncategorized";
+import { writeQueryData } from "../../lib/query-cache";
+import { UNCATEGORIZED_LABEL } from "../../../shared/uncategorized";
+import { ExpenseCategoryPicker } from "../../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../../components/expense-category-picker";
 import { PageHeader, StatusBadge } from "../../components/ui";
 import { Field, Modal } from "../../components/form-bits";
 import { DatePicker, MoneyInput } from "../../components/inputs";
@@ -430,7 +433,7 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
   const run = async (fn: () => Promise<Detail>, success?: string) => {
     setBusy(true);
     try {
-      qc.setQueryData(key, await fn());
+      await writeQueryData(qc, key, await fn());
       await qc.invalidateQueries({ queryKey: ["reconciliations"] });
       await invalidateFinancialViews(qc);
       if (success) toast(success, "success");
@@ -635,6 +638,20 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
         ) : null}
       </section>
 
+      {editable &&
+      rec.bankConnectionSourceId.startsWith("freshbooks-import:") &&
+      !transactions.some((t) => Number(t.amount) < 0) ? (
+        <div className="notice" role="status" style={{ marginBottom: 16 }}>
+          Your FreshBooks import brings expenses but no deposits. To add deposits, choose{" "}
+          <strong>Import statement</strong> for this account on{" "}
+          <Link className="text-link" to="/banking">
+            Bank Connections
+          </Link>
+          . Check the preview for possible duplicates. A charge for the same amount and currency
+          within 7 days of an imported expense may be left out, even if the names differ.
+        </div>
+      ) : null}
+
       <section className="card">
         {transactions.length === 0 ? (
           <div className="muted" style={{ padding: "20px 24px" }}>
@@ -832,13 +849,9 @@ function MatchModal({
   });
   const [busy, setBusy] = useState(false);
   // An expense refund lowers an expense category (FreshBooks asks which); blank: Uncategorized.
-  const categoriesQuery = useResourceList<GenericRow & { category?: string | null }>(
-    "expenseCategories",
-  );
-  const refundCategories = (categoriesQuery.data ?? [])
-    .map((c) => ({ id: String(c.sourceId), name: String(c.category ?? c.title ?? "").trim() }))
-    .filter((c) => c.name && !isUncategorizedName(c.name))
-    .sort((a, b) => a.name.localeCompare(b.name));
+  const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories", undefined, {
+    list: { includeArchived: true },
+  });
   const currentRefundCategory =
     tx.match?.type === "expense_refund" ? (tx.match.sourceId ?? "") : "";
   const [refundCategory, setRefundCategory] = useState(currentRefundCategory);
@@ -1073,19 +1086,14 @@ function MatchModal({
       {amount < 0 ? (
         <div className="field" style={{ marginBottom: 8, maxWidth: 320 }}>
           <label htmlFor="expense-refund-category">Expense refund category</label>
-          <select
+          <ExpenseCategoryPicker
             id="expense-refund-category"
-            className="select"
+            categories={categoriesQuery.data}
             value={refundCategory}
-            onChange={(e) => setRefundCategory(e.target.value)}
-          >
-            <option value="">{UNCATEGORIZED_LABEL}</option>
-            {refundCategories.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
-          </select>
+            keepHiddenId={currentRefundCategory}
+            onChange={(val) => setRefundCategory(val)}
+            placeholder={UNCATEGORIZED_LABEL}
+          />
         </div>
       ) : null}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>

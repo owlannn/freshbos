@@ -6,7 +6,7 @@
  *
  * It calls POST /api/admin/set-password on the running Worker (or `vp dev`), which needs the
  * ADMIN_SEED_TOKEN secret to be configured there. The URL defaults to APP_URL, then
- * http://localhost:5173. The new password is read from FRESHBOS_NEW_PASSWORD or prompted for.
+ * http://localhost:5173. The new password is read from BOSBOOKS_NEW_PASSWORD (or FRESHBOS_NEW_PASSWORD) or prompted for.
  * This script never touches a database file itself and is not part of the Worker bundle.
  */
 import { createInterface } from "node:readline/promises";
@@ -39,7 +39,7 @@ async function main() {
     "",
   );
 
-  let password = process.env.FRESHBOS_NEW_PASSWORD;
+  let password = process.env.BOSBOOKS_NEW_PASSWORD ?? process.env.FRESHBOS_NEW_PASSWORD;
   if (!password) {
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     password = await rl.question(`New password for ${identifier}: `);

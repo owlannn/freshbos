@@ -54,12 +54,24 @@ function isLoopback(uri: string): boolean {
 /**
  * The business an app asks to connect to (#755): its MCP endpoint is the request's `resource`
  * (RFC 8707), `/api/mcp` for the first business or `/api/mcp/<id>`. No resource: the first one.
+ * Requests naming more than one resource are rejected.
  */
-export function consentBusiness(resource: string | null, list: MyBusiness[]): MyBusiness | null {
+export function consentBusiness(
+  resource: string | string[] | null,
+  list: MyBusiness[],
+): MyBusiness | null {
+  let single: string | null;
+  if (Array.isArray(resource)) {
+    const nonEmpty = resource.filter((r) => r.length > 0);
+    if (nonEmpty.length > 1) return null;
+    single = nonEmpty[0] ?? null;
+  } else {
+    single = resource;
+  }
   let id: string | null = null;
-  if (resource) {
+  if (single) {
     try {
-      id = /^\/api\/mcp\/(biz_[a-f0-9]{10})\/?$/.exec(new URL(resource).pathname)?.[1] ?? null;
+      id = /^\/api\/mcp\/(biz_[a-f0-9]{10})\/?$/.exec(new URL(single).pathname)?.[1] ?? null;
     } catch {
       return null;
     }
@@ -82,7 +94,9 @@ export function OAuthConsentPage() {
   const identityRequested = requested.some((s) => IDENTITY_SCOPES.includes(s));
   const { state: session } = useSession();
   const businesses = useMyBusinesses(Boolean(session?.user));
-  const business = consentBusiness(query.get("resource"), businesses.data?.data ?? []);
+  const resources = query.getAll("resource").filter((r) => r.length > 0);
+  const multipleResources = resources.length > 1;
+  const business = consentBusiness(resources, businesses.data?.data ?? []);
 
   const client = useQuery({
     queryKey: ["oauth-public-client", clientId],
@@ -154,6 +168,18 @@ export function OAuthConsentPage() {
         <p className="muted" style={{ fontSize: 13.5 }}>
           Start the connection again from the app. If it keeps failing, use a personal access token
           from Settings → AI Assistants &amp; MCP instead.
+        </p>
+      </AuthLayout>
+    );
+  }
+
+  if (multipleResources) {
+    return (
+      <AuthLayout>
+        <h1 className="auth-title">Can't connect this app</h1>
+        <FormError message="An app can connect to only one business at a time." />
+        <p className="muted" style={{ fontSize: 13.5 }}>
+          Start connecting again from the app with a single business MCP endpoint.
         </p>
       </AuthLayout>
     );

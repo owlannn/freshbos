@@ -11,10 +11,10 @@ import type { SerializedRequest } from "./handler";
 const MAX_BODY = 64 * 1024;
 
 /**
- * The Better Auth endpoints Freshbos exposes. Password sign-in goes through /api/auth/login, which
+ * The Better Auth endpoints BosBooks exposes. Password sign-in goes through /api/auth/login, which
  * checks the member's status and runs Better Auth's sign-in in-process. Everything else stays
  * closed: self sign-up, account
- * management (Freshbos has its own), and the OAuth provider's client and consent administration
+ * management (BosBooks has its own), and the OAuth provider's client and consent administration
  * (connected apps are managed through /api/auth/connected-apps).
  */
 const BETTER_AUTH_PATHS = new Set([

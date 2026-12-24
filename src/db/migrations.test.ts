@@ -72,6 +72,59 @@ describe("migrateDatabase", () => {
     ]);
   });
 
+  it("gives each saved card its own id and keeps it as its client's default (migration 66, #1252)", () => {
+    sqlite = new Database(":memory:");
+    migrateDatabase(sqlite);
+    // A database from before 66: one saved method per client, keyed by the client.
+    sqlite.exec(`
+      DROP TABLE client_payment_methods;
+      CREATE TABLE client_payment_methods (
+        client_source_id TEXT PRIMARY KEY, provider TEXT NOT NULL, customer_id TEXT NOT NULL,
+        payment_method_id TEXT NOT NULL, brand TEXT, last4 TEXT, exp_month INTEGER, exp_year INTEGER,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        method_type TEXT NOT NULL DEFAULT 'card', bank_name TEXT, mandate_id TEXT
+      );
+      INSERT INTO client_payment_methods VALUES
+        ('c-acme', 'stripe', 'cus_a', 'pm_a', 'visa', '4242', 4, 2031, 't', 't', 'card', NULL, NULL),
+        ('c-globex', 'stripe', 'cus_g', 'pm_g', NULL, '6789', NULL, NULL, 't', 't', 'us_bank_account', 'Example Bank', 'mandate_1');
+      DELETE FROM schema_migrations WHERE id = 66;
+    `);
+    expect(migrateDatabase(sqlite)).toEqual(["66_several_saved_payment_methods"]);
+    const rows = sqlite
+      .prepare(
+        "SELECT id, client_source_id, is_default, payment_method_id, bank_name, mandate_id FROM client_payment_methods ORDER BY client_source_id",
+      )
+      .all() as Array<Record<string, unknown>>;
+    expect(rows).toEqual([
+      expect.objectContaining({
+        client_source_id: "c-acme",
+        is_default: 1,
+        payment_method_id: "pm_a",
+      }),
+      expect.objectContaining({
+        client_source_id: "c-globex",
+        is_default: 1,
+        bank_name: "Example Bank",
+        mandate_id: "mandate_1",
+      }),
+    ]);
+    expect(rows[0]!.id).toMatch(/^cpm_[0-9a-f]{20}$/);
+    expect(rows[0]!.id).not.toBe(rows[1]!.id);
+    // A second card for the client is fine; a second default isn't.
+    const add = sqlite.prepare(
+      "INSERT INTO client_payment_methods (client_source_id, is_default, provider, customer_id, payment_method_id, created_at, updated_at) VALUES ('c-acme', ?, 'stripe', 'cus_a', ?, 't', 't')",
+    );
+    add.run(0, "pm_b");
+    expect(() => add.run(1, "pm_c")).toThrow(/UNIQUE/);
+    expect(() => add.run(0, "pm_b")).toThrow(/UNIQUE/);
+    // Running it again changes nothing.
+    sqlite.exec("DELETE FROM schema_migrations WHERE id = 66");
+    migrateDatabase(sqlite);
+    expect(
+      (sqlite.prepare("SELECT count(*) AS n FROM client_payment_methods").get() as { n: number }).n,
+    ).toBe(3);
+  });
+
   it("seeds no data on a fresh install", () => {
     sqlite = new Database(":memory:");
     migrateDatabase(sqlite);

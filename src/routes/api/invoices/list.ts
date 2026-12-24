@@ -6,7 +6,8 @@ import { apiHandlers, callDbPage } from "../../../server/rpc";
  * GET /api/invoices/list?view=&q=&status=&client=&template=&currency=&from=&to=&bucket=&aging=
  * &kpiCurrency=&sort=&dir=&offset=&limit=&all=1: the Invoices page, filtered, sorted and paged on
  * the server (src/server/ops/domain-list-pages.ts). ?owed=1&q= is the owed-invoice picker's search;
- * ?numbers=["INV-1"] sends just the active invoices with these numbers (a payments CSV import).
+ * ?numbers=["INV-1"] sends just the active invoices with these numbers (a payments CSV import);
+ * &anyStatus=1 archived and deleted ones too (an invoices CSV import).
  */
 export const Route = createFileRoute("/api/invoices/list")({
   server: {
@@ -31,6 +32,7 @@ export const Route = createFileRoute("/api/invoices/list")({
           all: queryFlag(request, "all") || undefined,
           owed: queryFlag(request, "owed") || undefined,
           numbers: query(request, "numbers"),
+          anyStatus: queryFlag(request, "anyStatus") || undefined,
         }),
     }),
   },

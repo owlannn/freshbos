@@ -6,17 +6,22 @@ Cloudflare account is ever unavailable, you still have your data.
 
 It works with **Google Drive** or any S3-compatible storage: Cloudflare R2 in **another** account,
 Backblaze B2, AWS S3, Wasabi, or a NAS running MinIO. Everything is encrypted with your backup
-passphrase before it leaves Freshbos, so the storage provider can't read it.
+passphrase before it leaves BosBooks, so the storage provider can't read it.
 
 ## What gets copied
 
 Each backup is a folder in the bucket:
 
 ```
-<folder>/backups/freshbos-2026-12-20T02-00-00-000Z/database.sql.enc
-<folder>/backups/freshbos-2026-12-20T02-00-00-000Z/manifest.json.enc
+<folder>/backups/bosbooks-2026-12-20T02-00-00-000Z/database.sql.enc
+<folder>/backups/bosbooks-2026-12-20T02-00-00-000Z/manifest.json.enc
 <folder>/files/receipts/....pdf.enc
 ```
+
+Backups made before the rename to BosBooks are in `freshbos-<time>` folders. They're listed,
+kept and restored alongside the new ones, newest first by time, and count towards the copies to
+keep. A destination saved before the rename keeps its folder (`freshbos` by default then); a new
+one defaults to `bosbooks`.
 
 - `database.sql.enc`: the same `database.sql` as **Download backup** and `pnpm run backup`
   (every record, password hashes, bank credentials and Settings secrets), encrypted.
@@ -25,28 +30,28 @@ Each backup is a folder in the bucket:
 - `files/`: every file kept in your R2 bucket (receipts, attachments, logos, project files,
   signed agreements).
   A file is copied once and copied again only if it changes, so later backups are quick. Files
-  deleted in Freshbos stay in `files/` while an older kept backup still needs them, and are pruned
+  deleted in BosBooks stay in `files/` while an older kept backup still needs them, and are pruned
   automatically once the last backup that referenced them ages out.
 
-Freshbos keeps the number of backup folders you choose (14 by default) and deletes older ones.
+BosBooks keeps the number of backup folders you choose (14 by default) and deletes older ones.
 
 The backup runs in the background (the Durable Object's alarm). The first one copies every file
 and may take a few runs for a large business; Settings → Backups shows its progress, the last
 good backup and the last failure.
 
-**When a backup fails**, the owner gets an email (and a notification) once, and Freshbos tries
+**When a backup fails**, the owner gets an email (and a notification) once, and BosBooks tries
 again after 1, 3, 6, 12 and then every 24 hours. If the last good backup is older than the
 schedule plus a margin (a day for daily backups, two for weekly), the owner sees a warning when
 they next sign in, and the backup is tried again then.
 
 ## Your backup passphrase
 
-You choose the passphrase (12 characters or more) when you set it up. Freshbos derives the
-encryption key from it (PBKDF2-SHA256, AES-256-GCM). It's stored in Freshbos encrypted with
+You choose the passphrase (12 characters or more) when you set it up. BosBooks derives the
+encryption key from it (PBKDF2-SHA256, AES-256-GCM). It's stored in BosBooks encrypted with
 `SETTINGS_ENCRYPTION_KEY`, so backups can run unattended, but **only the passphrase can decrypt
 the copies**: not your Cloudflare account, not `SETTINGS_ENCRYPTION_KEY`.
 
-Write it down somewhere outside Freshbos (a password manager). Without it, nobody can restore
+Write it down somewhere outside BosBooks (a password manager). Without it, nobody can restore
 the off-site copies. A new passphrase applies to new copies (and every file is copied again with
 it); older copies still need the old one.
 
@@ -54,8 +59,8 @@ it); older copies still need the old one.
 
 ### Google Drive
 
-Freshbos uses the non-sensitive `drive.file` scope, so it can only see the backup folder and
-encrypted backup files it creates — never the rest of your Google Drive. Each Freshbos install uses
+BosBooks uses the non-sensitive `drive.file` scope, so it can only see the backup folder and
+encrypted backup files it creates — never the rest of your Google Drive. Each BosBooks install uses
 its own Google Cloud OAuth 2.0 client.
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), create or select a project and
@@ -82,12 +87,13 @@ its own Google Cloud OAuth 2.0 client.
    ```
    For local development (`pnpm run dev`), add `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` to
    `.dev.vars`.
-5. In Freshbos, open **Settings → Backups → Off-site backups**, select **Google Drive**, choose a
-   folder name (default `Freshbos Backups`), and click **Connect Google Drive** (it asks for your
-   Freshbos password). After signing in with Google, choose a backup passphrase, schedule and
+5. In BosBooks, open **Settings → Backups → Off-site backups**, select **Google Drive**, choose a
+   folder name (default `BosBooks Backups`), and click **Connect Google Drive** (it asks for your
+   BosBooks password). With the default name, BosBooks keeps using a `Freshbos Backups` folder it
+   made before the rename, so earlier backups stay together. After signing in with Google, choose a backup passphrase, schedule and
    copies to keep, and click **Save off-site backups**.
 
-If your Google token ever expires or is revoked (`invalid_grant`), Freshbos marks the backup
+If your Google token ever expires or is revoked (`invalid_grant`), BosBooks marks the backup
 failed, emails the owner once, and shows a **Reconnect Google Drive** banner in Settings → Backups.
 
 ### S3-compatible bucket
@@ -98,7 +104,7 @@ a folder (optional) and the key, press **Test connection**, choose the passphras
 how many copies to keep, and **Save** (it asks for your password).
 
 The key needs to put, get, list and delete objects in the bucket (and multipart uploads, for big
-files). Getting manifests lets Freshbos prune copied files that no kept backup needs any more (if
+files). Getting manifests lets BosBooks prune copied files that no kept backup needs any more (if
 read access isn't granted, backups still run and pruning is skipped).
 
 The endpoint must be a public address (not a private network or `localhost`, except an
@@ -110,25 +116,25 @@ Off-site backup settings are never in a backup file, and restoring a backup neve
 
 ### Cloudflare R2 (another account)
 
-Use a different Cloudflare account from the one Freshbos runs on, so one account problem can't
+Use a different Cloudflare account from the one BosBooks runs on, so one account problem can't
 take both.
 
 1. In the other account: **Storage & databases → R2 → Create bucket** (for example
-   `freshbos-backup`).
+   `bosbooks-backup`).
 2. **R2 → Manage API tokens → Create API token**: permission **Object Read & Write**, applied to
    that bucket only. Copy the **Access Key ID** and **Secret Access Key**.
-3. In Freshbos:
+3. In BosBooks:
    - Endpoint: `https://<account id>.r2.cloudflarestorage.com` (shown on the token page as the
      S3 endpoint, without the bucket)
    - Region: `auto`
-   - Bucket: `freshbos-backup`
+   - Bucket: `bosbooks-backup`
 
 ### Backblaze B2
 
 1. **Buckets → Create a Bucket**: files **Private**.
 2. **Application Keys → Add a New Application Key**: allow access to that bucket only, type
    **Read and Write**. Copy the **keyID** and the **applicationKey** (shown once).
-3. In Freshbos:
+3. In BosBooks:
    - Endpoint: the bucket's **Endpoint** with `https://` in front, for example
      `https://s3.us-west-004.backblazeb2.com`
    - Region: the middle of the endpoint, for example `us-west-004`
@@ -146,19 +152,19 @@ take both.
        {
          "Effect": "Allow",
          "Action": ["s3:ListBucket"],
-         "Resource": "arn:aws:s3:::freshbos-backup"
+         "Resource": "arn:aws:s3:::bosbooks-backup"
        },
        {
          "Effect": "Allow",
          "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
-         "Resource": "arn:aws:s3:::freshbos-backup/*"
+         "Resource": "arn:aws:s3:::bosbooks-backup/*"
        }
      ]
    }
    ```
 
 3. The user → **Security credentials → Create access key**. Copy both parts.
-4. In Freshbos:
+4. In BosBooks:
    - Endpoint: `https://s3.<region>.amazonaws.com`, for example `https://s3.us-east-1.amazonaws.com`
    - Region: the bucket's region, for example `us-east-1`
 
@@ -174,17 +180,17 @@ take both.
 
 ### Restore from Settings (recommended)
 
-If your Freshbos install is running and has an off-site destination saved:
+If your BosBooks install is running and has an off-site destination saved:
 
 1. Open **Settings → Backups → Off-site backups** (owner only).
 2. Under **Copies in Google Drive** or **Copies in this bucket**, find the backup you want (newest first) and click **Restore**.
-3. Confirm with your Freshbos password (plus two-factor code if enabled) and the **backup passphrase** for that copy.
+3. Confirm with your BosBooks password (plus two-factor code if enabled) and the **backup passphrase** for that copy.
 
-Freshbos decrypts `database.sql.enc` inside the Durable Object, saves a restore point first, replaces this business's database in one transaction (keeping your off-site backup settings unchanged), and copies the backup's uploaded files back into your R2 bucket in batches in the background. You can watch file-restore progress in **Settings → Backups → Off-site backups**.
+BosBooks decrypts `database.sql.enc` inside the Durable Object, saves a restore point first, replaces this business's database in one transaction (keeping your off-site backup settings unchanged), and copies the backup's uploaded files back into your R2 bucket in batches in the background. You can watch file-restore progress in **Settings → Backups → Off-site backups**.
 
 ### Restore on a new deployment (first-run setup)
 
-If your Cloudflare account was lost and you deployed a fresh Freshbos instance:
+If your Cloudflare account was lost and you deployed a fresh BosBooks instance:
 
 1. Open the new deployment's first-run setup wizard and click **Restore from an off-site backup**.
 2. Enter your S3-compatible bucket details (and `SETUP_TOKEN` or the one-time setup code from the Worker log), then click **Find backups**.
@@ -194,23 +200,23 @@ Once the database is restored, sign in with your restored owner account while up
 
 ### Restore from the command line
 
-You can also decrypt and restore a copy manually using the CLI. You need the passphrase, a copy of the Freshbos repository with `pnpm install` done, and a
-running Freshbos to restore into (the same one, or a new deployment: see
+You can also decrypt and restore a copy manually using the CLI. You need the passphrase, a copy of the BosBooks repository with `pnpm install` done, and a
+running BosBooks to restore into (the same one, or a new deployment: see
 [deploy-cloudflare.md](deploy-cloudflare.md)).
 
 1. **Download the folder** from your storage:
-   - From **Google Drive**: open the `Freshbos Backups` folder in Google Drive (or use
-     [rclone](https://rclone.org/)), download the `backups/freshbos-<time>/` folder you want and
+   - From **Google Drive**: open the `BosBooks Backups` folder (`Freshbos Backups` if it was connected before the rename) in Google Drive (or use
+     [rclone](https://rclone.org/)), download the `backups/bosbooks-<time>/` (or older `freshbos-<time>/`) folder you want and
      the `files/` folder, and unzip them into `./offsite` so `./offsite/backups/...` and
      `./offsite/files/...` sit side by side.
    - From an **S3-compatible bucket**, for example with the
      [AWS CLI](https://aws.amazon.com/cli/) or [rclone](https://rclone.org/):
 
      ```sh
-     aws s3 sync s3://freshbos-backup/freshbos ./offsite --endpoint-url https://<account id>.r2.cloudflarestorage.com
+     aws s3 sync s3://bosbooks-backup/bosbooks ./offsite --endpoint-url https://<account id>.r2.cloudflarestorage.com
      ```
 
-   You only need one `backups/freshbos-<time>/` folder (the newest is usually right) and `files/`.
+   You only need one `backups/bosbooks-<time>/` (or `freshbos-<time>/`) folder (the newest is usually right) and `files/`.
 
 2. **Decrypt it.** Every `.enc` file under the folder is decrypted into `./restored`, keeping the
    folders:
@@ -222,10 +228,16 @@ running Freshbos to restore into (the same one, or a new deployment: see
    Leave out `BACKUP_PASSPHRASE` to be asked for it. A wrong passphrase, or a damaged or cut-off
    file, is reported and nothing half-decrypted is kept.
 
+   Each file also records where it belongs (its backup folder, or its file's key), and a file
+   found in another file's place, such as one backup's database copied into another's folder, is
+   refused. Keep the folder layout so this can be checked. Files written by earlier versions don't
+   record it: they still decrypt and restore, with a warning, and a restored file is then
+   checked against the SHA-256 its record has, where there is one.
+
 3. **Restore the database**, from the command line:
 
    ```sh
-   ADMIN_SEED_TOKEN=... pnpm run restore --url https://books.example.com --file restored/backups/freshbos-<time>/database.sql --yes
+   ADMIN_SEED_TOKEN=... pnpm run restore --url https://books.example.com --file restored/backups/bosbooks-<time>/database.sql --yes
    ```
 
    or in **Settings → Backups → Restore from backup** with that `database.sql`.

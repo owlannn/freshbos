@@ -6,11 +6,12 @@
  * the balance is due as usual. All amounts are integer minor units (see money.ts).
  */
 import {
+  currencyMinor,
   formatMinor,
   moneyDecimals,
   moneyScale,
-  parseMinor,
   percentOfMinor,
+  roundedCurrencyMinor,
   roundMinorToCurrency,
 } from "./money";
 
@@ -30,8 +31,8 @@ function depositNumber(value: unknown): number {
 }
 
 /**
- * The deposit a document requests, in minor units: a percent of `totalMinor`, else the flat amount, never more
- * than the total. Reads the editor's fields (`depositPercent`, `depositAmount`), then a FreshBooks import's,
+ * Keep the saved deposit (a late fee must not raise it), else calculate the percent of `totalMinor`.
+ * Cap it at the total. Reads the editor's fields (`depositPercent`, `depositAmount`), then a FreshBooks import's,
  * then the invoice columns.
  */
 export function requestedDepositMinor(
@@ -58,13 +59,28 @@ export function requestedDepositMinor(
     ),
   );
   const flat = depositNumber(raw.depositAmount ?? raw.deposit_amount ?? columns.depositAmount);
-  const amountMinor = roundMinorToCurrency(
-    percent > 0
-      ? percentOfMinor(totalMinor, percent)
-      : parseMinor(flat, moneyScale(columns.currencyCode)),
-    columns.currencyCode,
-  );
+  const amountMinor =
+    flat > 0
+      ? roundedCurrencyMinor(flat, columns.currencyCode)
+      : percentOfMinor(totalMinor, percent, columns.currencyCode);
   return { percent, amountMinor: Math.max(0, Math.min(amountMinor, Math.max(0, totalMinor))) };
+}
+
+/**
+ * `percent` of `totalMinor`. A yen deposit `saved` when percentages were rounded to cents and then to
+ * yen (1.5% of 11,233 was 169, now 168) stays as saved while its percent and the total are the same.
+ */
+export function percentDepositMinor(
+  totalMinor: number,
+  percent: number,
+  currencyCode?: string | null,
+  saved?: { percent?: number; amount?: number },
+): number {
+  const before = roundMinorToCurrency(percentOfMinor(totalMinor, percent), currencyCode);
+  if (saved?.percent === percent && currencyMinor(saved.amount, currencyCode) === before)
+    return before;
+  return requestedDepositMinor({ depositPercent: percent }, totalMinor, { currencyCode })
+    .amountMinor;
 }
 
 /** How much of the deposit is still due, and its status, given what has been paid on the document. */

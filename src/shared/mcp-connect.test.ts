@@ -26,9 +26,9 @@ describe("mcpClientGuides", () => {
   it("builds valid JSON configs", () => {
     const guides = mcpClientGuides(URL);
     const cursor = JSON.parse(guides.find((g) => g.id === "cursor")!.snippet!.value);
-    expect(cursor).toEqual({ mcpServers: { freshbos: { url: URL } } });
+    expect(cursor).toEqual({ mcpServers: { bosbooks: { url: URL } } });
     const vscode = JSON.parse(guides.find((g) => g.id === "vscode")!.snippet!.value);
-    expect(vscode).toEqual({ servers: { freshbos: { type: "http", url: URL } } });
+    expect(vscode).toEqual({ servers: { bosbooks: { type: "http", url: URL } } });
   });
 
   it("puts a placeholder or the new token in the generic header config", () => {
@@ -40,7 +40,7 @@ describe("mcpClientGuides", () => {
 
   it("gives the Claude Code command", () => {
     const guide = mcpClientGuides(URL).find((g) => g.id === "claude-code")!;
-    expect(guide.snippet!.value).toBe(`claude mcp add --transport http freshbos ${URL}`);
+    expect(guide.snippet!.value).toBe(`claude mcp add --transport http bosbooks ${URL}`);
   });
 });
 

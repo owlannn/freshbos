@@ -9,10 +9,11 @@
 import { z } from "zod";
 import { SENTRY_DSN_PATTERN } from "../../shared/error-tracking";
 import { STRIPE_API_BASE } from "../stripe";
+import { demoConfig, demoVars } from "../demo/config";
 import type { RuntimeEnv } from "../app-context";
 
 /** Optional vars and secrets. Bindings (FILES, EMAIL, AI) come from .cloudflare/types (`cf workers types`). */
-export type FreshbosVars = {
+export type BosBooksVars = {
   APP_URL?: string;
   ALLOWED_ORIGINS?: string;
   /** "development" for local dev. Anything else (or unset) is treated as production. */
@@ -40,6 +41,8 @@ export type FreshbosVars = {
   SMTP_FROM?: string;
   SMTP_ALLOW_INSECURE?: string;
   /** Older, separate key for bank credentials. Defaults to SETTINGS_ENCRYPTION_KEY. */
+  BOSBOOKS_ENCRYPTION_KEY?: string;
+  /** BOSBOOKS_ENCRYPTION_KEY's name before the rename to BosBooks, still read. */
   FRESHBOS_ENCRYPTION_KEY?: string;
   PLAID_CLIENT_ID?: string;
   PLAID_SECRET?: string;
@@ -82,6 +85,8 @@ export type FreshbosVars = {
    */
   OIDC_ALLOW_LOCALHOST?: string;
   /** This copy's GitHub repository ("owner/name") for the update banner's links (docs/updating.md). */
+  BOSBOOKS_REPOSITORY?: string;
+  /** BOSBOOKS_REPOSITORY's name before the rename to BosBooks, still read. */
   FRESHBOS_REPOSITORY?: string;
   /** "off" stops the check for newer releases (docs/updating.md). */
   UPDATE_CHECK?: string;
@@ -91,12 +96,23 @@ export type FreshbosVars = {
   SENTRY_SAMPLE_RATE?: string;
   /** Share of requests traced, 0 to 1 (default 0: tracing off). */
   SENTRY_TRACES_SAMPLE_RATE?: string;
+  /** "1" makes this Worker the public demo (docs/demo.md). Never set it on an install with real books. */
+  DEMO_MODE?: string;
+  /** Demo mode: hours until a visitor's demo deletes itself (default 4). */
+  DEMO_TTL_HOURS?: string;
+  /** Demo mode: most demos at once (default 200). */
+  DEMO_MAX_ACTIVE?: string;
+  /** Demo mode: most demos one IP address may start in a day (default 5). */
+  DEMO_MAX_PER_IP_PER_DAY?: string;
+  /** Demo mode: Cloudflare Turnstile's keys. Without both, no demo can be started. */
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
 };
 
 declare global {
   namespace Cloudflare {
     // Vars and secrets are optional and not listed in cloudflare.config.ts, so `cf workers types` can't see them.
-    interface Env extends Omit<FreshbosVars, keyof __Env> {}
+    interface Env extends Omit<BosBooksVars, keyof __Env> {}
   }
 }
 
@@ -156,6 +172,10 @@ const VarsSchema = z
       "EMAIL_PROVIDER must be smtp, cloudflare, resend or postmark",
     ),
     SMTP_PORT: numeric("SMTP_PORT"),
+    BOSBOOKS_ENCRYPTION_KEY: optionalString.refine(
+      (v) => v === undefined || v.length >= 32,
+      "BOSBOOKS_ENCRYPTION_KEY must be at least 32 characters. Leave it unset to use SETTINGS_ENCRYPTION_KEY",
+    ),
     FRESHBOS_ENCRYPTION_KEY: optionalString.refine(
       (v) => v === undefined || v.length >= 32,
       "FRESHBOS_ENCRYPTION_KEY must be at least 32 characters. Leave it unset to use SETTINGS_ENCRYPTION_KEY",
@@ -196,6 +216,15 @@ const VarsSchema = z
       "GOOGLE_DRIVE_API_BASE_URL must be an absolute http(s) URL, e.g. http://localhost:4394",
     ),
     OIDC_ALLOW_LOCALHOST: optionalString,
+    DEMO_MODE: optionalString,
+    DEMO_TTL_HOURS: optionalString.refine(
+      (v) => v === undefined || (/^\d{1,3}(\.\d+)?$/.test(v) && Number(v) > 0 && Number(v) <= 168),
+      "DEMO_TTL_HOURS must be a number of hours above 0, up to 168",
+    ),
+    DEMO_MAX_ACTIVE: numeric("DEMO_MAX_ACTIVE"),
+    DEMO_MAX_PER_IP_PER_DAY: numeric("DEMO_MAX_PER_IP_PER_DAY"),
+    TURNSTILE_SITE_KEY: optionalString,
+    TURNSTILE_SECRET_KEY: optionalString,
   })
   .superRefine((v, ctx) => {
     // A fake Stripe is for development and tests only: a production Worker must talk to Stripe.
@@ -274,14 +303,15 @@ export function loadRuntimeConfig(env: WorkerEnv): RuntimeConfig {
       .map((i) => `  - ${i.path.join(".")}: ${i.message}`)
       .join("\n");
     throw new Error(
-      `Invalid Freshbos configuration (check cloudflare.config.ts env, secrets and .dev.vars):\n${problems}`,
+      `Invalid BosBooks configuration (check cloudflare.config.ts env, secrets and .dev.vars):\n${problems}`,
     );
   }
   const v = parsed.data;
+  const demo = demoConfig(v, v.ENVIRONMENT !== "development");
   const config: RuntimeConfig = {
     runtimeEnv: {
       runtime: "worker",
-      // Freshbos is served at the root of its address: a pasted page address would break every link.
+      // BosBooks is served at the root of its address: a pasted page address would break every link.
       appUrl: v.APP_URL ? httpOrigin(v.APP_URL) : null,
       production: v.ENVIRONMENT !== "development",
       allowedOrigins: (v.ALLOWED_ORIGINS ?? "")
@@ -303,6 +333,21 @@ export function loadRuntimeConfig(env: WorkerEnv): RuntimeConfig {
     settingsEncryptionKey: v.SETTINGS_ENCRYPTION_KEY ?? null,
     vars,
   };
+  if (demo) {
+    // The public demo: no install-wide keys, tokens or setup, whatever the Worker was given.
+    config.vars = demoVars(vars);
+    config.adminSeedToken = null;
+    config.backupToken = null;
+    config.runtimeEnv = {
+      ...config.runtimeEnv,
+      stripeSecretKey: null,
+      stripeWebhookSecret: null,
+      stripePublishableKey: null,
+      vars: config.vars,
+      setupToken: null,
+      demo,
+    };
+  }
   cache.set(env, config);
   return config;
 }

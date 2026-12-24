@@ -95,8 +95,8 @@ async function setup(opts: { email?: boolean; failSends?: number } = {}) {
         currency: "usd",
         payment_intent: `pi_${id}`,
         metadata: {
-          freshbos_kind: "invoice",
-          freshbos_business: "primary",
+          bosbooks_kind: "invoice",
+          bosbooks_business: "primary",
           invoice_source_id: invoiceId,
         },
       },
@@ -321,6 +321,8 @@ describe("estimates", () => {
       .run();
     const token = getOrCreatePublicToken(s.t.sqlite, "estimate", est.sourceId);
     const res = await s.t.request("POST", `/api/public/estimates/${token}/accept`, {
+      contentHash: (await s.t.request("GET", `/api/public/estimates/${token}`)).json.data
+        .contentHash,
       signerName: "Pat Client",
     });
     expect(res.status, JSON.stringify(res.json)).toBe(200);
@@ -348,7 +350,12 @@ describe("estimates", () => {
       .where(eq(schema.estimates.sourceId, est.sourceId))
       .run();
     const token = getOrCreatePublicToken(s.t.sqlite, "estimate", est.sourceId);
-    await s.t.request("POST", `/api/public/estimates/${token}/accept`, { signerName: "Pat" });
+    const res = await s.t.request("POST", `/api/public/estimates/${token}/accept`, {
+      signerName: "Pat",
+      contentHash: (await s.t.request("GET", `/api/public/estimates/${token}`)).json.data
+        .contentHash,
+    });
+    expect(res.status).toBe(200);
     await s.deliver();
     expect(s.sends).toHaveLength(0);
   });
@@ -519,7 +526,7 @@ describe("failed automatic payments", () => {
           id: pi,
           last_payment_error: { message: "Your card was declined." },
           metadata: {
-            freshbos_kind: "autobill",
+            bosbooks_kind: "autobill",
             invoice_source_id: inv,
             autobill_attempt: String(attempt),
           },
@@ -576,7 +583,7 @@ describe("failed automatic payments", () => {
         object: {
           id: "pi_z",
           last_payment_error: { message: "Your card was declined." },
-          metadata: { freshbos_kind: "autobill", invoice_source_id: inv },
+          metadata: { bosbooks_kind: "autobill", invoice_source_id: inv },
         },
       },
     });
@@ -597,7 +604,7 @@ describe("failed automatic charges, worded for who reads them", () => {
       object: {
         id: `pi_${code}_${inv}`,
         last_payment_error: { code, message },
-        metadata: { freshbos_kind: "autobill", invoice_source_id: inv },
+        metadata: { bosbooks_kind: "autobill", invoice_source_id: inv },
       },
     },
   });

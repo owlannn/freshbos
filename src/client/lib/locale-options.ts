@@ -100,7 +100,7 @@ export function countryOptions(displayLocale?: string): Option[] {
     .sort((a, b) => a.label.localeCompare(b.label));
 }
 
-/** Every currency Freshbos offers: the one currency table (src/shared/currencies.ts), not the browser's list. */
+/** Every currency BosBooks offers: the one currency table (src/shared/currencies.ts), not the browser's list. */
 export function currencyOptions(displayLocale?: string): Option[] {
   let names: Intl.DisplayNames | null = null;
   try {

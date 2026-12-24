@@ -5,7 +5,7 @@
  */
 import AxeBuilder from "@axe-core/playwright";
 import type { APIRequestContext, Browser, BrowserContext, Page, TestInfo } from "@playwright/test";
-import { api, expect, simulatedEmailsSince, uniq } from "./helpers";
+import { OWNER, api, expect, simulatedEmailsSince, uniq } from "./helpers";
 
 type Requester = Page | APIRequestContext;
 const requestOf = (r: Requester): APIRequestContext => ("request" in r ? r.request : r);
@@ -19,7 +19,7 @@ function originOf(r: Requester): string {
 }
 
 /**
- * Calls the API in one business (`X-Freshbos-Business`, as each tab sends), whatever business the
+ * Calls the API in one business (`X-BosBooks-Business`, as each tab sends), whatever business the
  * context's cookie remembers. Like helpers.ts api(), writes send a matching Origin.
  */
 export async function apiIn<T = any>(
@@ -34,7 +34,7 @@ export async function apiIn<T = any>(
     method,
     data: body,
     headers: {
-      "X-Freshbos-Business": businessId,
+      "X-BosBooks-Business": businessId,
       ...(method === "GET" ? {} : { Origin: originOf(r) }),
       ...headers,
     },
@@ -69,7 +69,7 @@ export type MyBusiness = {
 /** The signed-in person's businesses and invitations (GET /api/businesses). */
 export async function myBusinesses(r: Requester, businessId?: string) {
   const res = await requestOf(r).get("/api/businesses", {
-    headers: businessId ? { "X-Freshbos-Business": businessId } : {},
+    headers: businessId ? { "X-BosBooks-Business": businessId } : {},
   });
   expect(res.status()).toBe(200);
   return (await res.json()) as { data: MyBusiness[]; canCreate: boolean };
@@ -90,7 +90,7 @@ export async function primaryBusinessId(r: Requester): Promise<string> {
 export async function createBusiness(r: Requester, name: string, from?: string): Promise<string> {
   const res = await requestOf(r).post("/api/businesses", {
     data: { name, country: "US", currency: "USD", timezone: "UTC" },
-    headers: { Origin: originOf(r), ...(from ? { "X-Freshbos-Business": from } : {}) },
+    headers: { Origin: originOf(r), ...(from ? { "X-BosBooks-Business": from } : {}) },
     failOnStatusCode: false,
   });
   const text = await res.text();
@@ -137,15 +137,23 @@ export async function newLogin(
     role,
     name = firstName("Morgan"),
     businessId,
+    inviterPassword = OWNER.password,
   }: {
     role: "owner" | "admin" | "manager" | "employee" | "contractor" | "accountant";
     name?: string;
     businessId?: string | "primary";
+    inviterPassword?: string;
   },
 ): Promise<Login & { invite: { inviteUrl?: string; emailSent?: boolean } }> {
   const address = email(role);
   const password = `e2e-${role}-password-1`;
-  const body = { firstName: name, lastName: "Tester", email: address, role };
+  const body = {
+    firstName: name,
+    lastName: "Tester",
+    email: address,
+    role,
+    ...(role === "owner" ? { password: inviterPassword } : {}),
+  };
   let home: { id: string; name: string };
   if (businessId === "primary") {
     const primary = (await myBusinesses(inviter)).data.find((b) => b.primary)!;

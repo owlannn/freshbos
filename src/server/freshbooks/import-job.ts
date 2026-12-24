@@ -16,7 +16,7 @@
  *   stops as "failed" and "Retry" resumes it from the same place.
  * - A resource FreshBooks refuses (e.g. 403 for a missing scope) is marked skipped, like the CLI does.
  * - Records are written with the same importers as the CLI (src/importers), so re-runs are
- *   idempotent and never touch records created in Freshbos.
+ *   idempotent and never touch records created in BosBooks.
  * - Receipts and the logo are downloaded into the FILES bucket through FileStorage.
  */
 import type { DatabaseClient, SqliteDatabase } from "../../db/d1-adapter";
@@ -26,7 +26,15 @@ import {
   mergeUncategorizedCategories,
 } from "../../db/merge-uncategorized";
 import { isRecord, resolveImportIdentity, sourceId, stringOrNull } from "../../importers/context";
-import type { ImportContext, ImportIdentity, JsonRecord } from "../../importers/context";
+import type {
+  ImportContext,
+  ImportIdentity,
+  JsonRecord,
+  TeamImportLimits,
+} from "../../importers/context";
+import { restrictsClients } from "../../shared/client-access";
+import { ALL_CAPABILITY_KEYS, ALL_MODULE_KEYS } from "../../shared/roles";
+import { getTeamMemberByUserId } from "../services/auth-service";
 import {
   cleanupStaleRows,
   DELETION_ENDPOINTS,
@@ -122,7 +130,7 @@ export type ResourceProgress = {
   fetched: number;
   imported: number;
   skipped: number;
-  /** Not imported: a record created in Freshbos already has the same id. */
+  /** Not imported: a record created in BosBooks already has the same id. */
   conflicts: number;
   /** Not imported: it would change a posting on or before the lock date. */
   locked?: number;
@@ -130,7 +138,7 @@ export type ResourceProgress = {
   failed?: number;
   /** Deleted in FreshBooks since an earlier import, and marked deleted here (#389). */
   deleted?: { count: number; ids: string[] };
-  /** Kept here as it is: deleted in FreshBooks but used in Freshbos, or a template that issued here. */
+  /** Kept here as it is: deleted in FreshBooks but used in BosBooks, or a template that issued here. */
   inUse?: number;
   /** Why records were not imported, with a few of their FreshBooks ids (for the summary). */
   notImported?: NotImported[];
@@ -373,7 +381,7 @@ export function startImport(
 }
 
 /** Resumes the latest job from where it stopped (after a failure or a cancel). */
-export function retryImport(deps: ImportJobDeps): ImportJobView {
+export function retryImport(deps: ImportJobDeps, startedBy?: string): ImportJobView {
   const { sqlite } = deps;
   const row = latestRow(sqlite);
   if (!row) throw new ImportJobError(404, "There is no import to retry.");
@@ -384,9 +392,10 @@ export function retryImport(deps: ImportJobDeps): ImportJobView {
   const now = nowOf(deps);
   sqlite
     .prepare(
-      "UPDATE freshbooks_import_jobs SET status = 'queued', attempts = 0, next_run_at = ?, last_error = NULL, finished_at = NULL, updated_at = ? WHERE id = ?",
+      // Whoever resumes it runs it from here on, with their own limits (teamLimitsOf).
+      "UPDATE freshbooks_import_jobs SET status = 'queued', attempts = 0, next_run_at = ?, last_error = NULL, finished_at = NULL, started_by = COALESCE(?, started_by), updated_at = ? WHERE id = ?",
     )
-    .run(now, new Date(now).toISOString(), row.id);
+    .run(now, startedBy ?? null, new Date(now).toISOString(), row.id);
   return toView(latestRow(sqlite)!);
 }
 
@@ -546,11 +555,44 @@ async function clientFor(
   });
 }
 
+/** Nothing: what the import applies when it can't tell who runs it. */
+const NO_TEAM_LIMITS: TeamImportLimits = {
+  mayAddMembers: false,
+  level: 0,
+  modules: Object.fromEntries(
+    ALL_MODULE_KEYS.map((k) => [k, false]),
+  ) as TeamImportLimits["modules"],
+  capabilities: Object.fromEntries(
+    ALL_CAPABILITY_KEYS.map((k) => [k, false]),
+  ) as TeamImportLimits["capabilities"],
+  clientAccessCap: { mode: "specific", clientIds: [] },
+};
+
+/**
+ * What the member running the import may give the team members it adds, read at every step (a
+ * change to their access applies at once): nothing more than an invite from them could (team.ts).
+ * None for an owner.
+ */
+function teamLimitsOf(deps: ImportJobDeps, startedBy: string | null): TeamImportLimits | undefined {
+  const member = startedBy && deps.db ? getTeamMemberByUserId(deps.db, startedBy) : null;
+  if (!member || ["Suspended", "Archived", "Deleted"].includes(member.status))
+    return NO_TEAM_LIMITS;
+  if (member.role === "owner") return undefined;
+  return {
+    mayAddMembers: member.permissions.capabilities.canInviteTeamMembers === true,
+    level: member.level,
+    modules: member.permissions.modules,
+    capabilities: member.permissions.capabilities,
+    clientAccessCap: restrictsClients(member.clientAccess) ? member.clientAccess : null,
+  };
+}
+
 function importContext(deps: ImportJobDeps, row: JobRow, identity: ImportIdentity): ImportContext {
   return {
     sqlite: deps.sqlite,
     importedAt: row.created_at,
     identity,
+    teamLimits: teamLimitsOf(deps, row.started_by),
     db: deps.db,
   };
 }
@@ -631,7 +673,7 @@ async function prepareIdentity(
       {
         id: row.id,
         createdAt: row.created_at,
-        source: "freshbos-in-app-import",
+        source: "bosbooks-in-app-import",
         mode: row.mode,
         accountId: row.account_id,
         businessId: row.business_id,
@@ -798,7 +840,7 @@ function addDeleted(
       at,
       "in_use",
       ids,
-      `Deleted in FreshBooks, but kept here because ${why} uses it. Delete it in Freshbos if it should go.`,
+      `Deleted in FreshBooks, but kept here because ${why} uses it. Delete it in BosBooks if it should go.`,
     );
   }
 }
@@ -996,8 +1038,8 @@ function addBatch(state: StepState, resource: ResourceProgress, result: BatchRes
     note(
       "conflict",
       result.conflicts,
-      "A record created in Freshbos already uses the same id, so it was kept.",
-      "Not imported, because records created in Freshbos already use these ids",
+      "A record created in BosBooks already uses the same id, so it was kept.",
+      "Not imported, because records created in BosBooks already use these ids",
     );
   }
   if (result.locked?.length) {
@@ -1014,7 +1056,7 @@ function addBatch(state: StepState, resource: ResourceProgress, result: BatchRes
     note(
       "in_use",
       result.issuedHere,
-      "Already made invoices in Freshbos, so the template, its schedule and its count were left as they are here.",
+      "Already made invoices in BosBooks, so the template, its schedule and its count were left as they are here.",
     );
   }
   for (const failure of result.failed ?? []) {

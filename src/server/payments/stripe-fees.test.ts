@@ -488,7 +488,7 @@ describe("Stripe processing fees (#447)", () => {
     // Again: nothing to fill, Stripe isn't asked.
     expect((await s.webhook({ ...event, id: "evt_2" })).status).toBe(200);
     expect(calls).toHaveLength(1);
-    // A charge Freshbos didn't record is ignored.
+    // A charge BosBooks didn't record is ignored.
     await s.webhook({
       ...event,
       id: "evt_3",

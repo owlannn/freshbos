@@ -1,5 +1,5 @@
 /**
- * Saved-method charges whose outcome Freshbos never heard (#659): Stripe didn't answer the charge
+ * Saved-method charges whose outcome BosBooks never heard (#659): Stripe didn't answer the charge
  * (staff, the portal or AutoPay were told it's "not known yet" whether it went through), and its
  * webhook never came, so the invoice would stay pending forever: no pay link, no Charge Card, no
  * Retry payment.
@@ -19,6 +19,7 @@
  * Owners and admins can also do it now from Charge Card ("Check with Stripe"), after checking the
  * payment in Stripe: the same look; one not found after the first ten minutes is cleared.
  */
+import { metadataKind } from "./metadata";
 import { eq, sql } from "drizzle-orm";
 import { invoices } from "../../db/schema";
 import { isRecord } from "../app-helpers";
@@ -144,7 +145,7 @@ export async function runSavedChargeReconcileStep(
     }
     return savedChargesPendingAt(db, now);
   } catch (err) {
-    console.error("[Freshbos] Checking saved-method charges failed", err);
+    console.error("[BosBooks] Checking saved-method charges failed", err);
     return null;
   }
 }
@@ -280,7 +281,7 @@ export async function reconcileSavedCharge(
   if (
     pending.kind === "autobill" &&
     isRecord(intent.metadata) &&
-    intent.metadata.freshbos_kind === "autobill"
+    metadataKind(intent.metadata) === "autobill"
   ) {
     await paymentIntentEvent(deps, stripe, "payment_intent.payment_failed", "", {
       ...intent,
@@ -312,7 +313,7 @@ function isThisCharge(
   }
   const attempt = Math.max(1, autoBillStateOf(inv)?.attempt ?? 1);
   return (
-    meta.freshbos_kind === "autobill" &&
+    metadataKind(meta) === "autobill" &&
     meta.invoice_source_id === inv.sourceId &&
     String(meta.autobill_attempt ?? "1") === String(attempt)
   );

@@ -31,7 +31,7 @@ export const Route = createFileRoute("/api/backups/offsite/google/callback")({
           target.searchParams.set(
             "google_error",
             result.status === 401
-              ? "Sign in to Freshbos, then connect Google Drive again."
+              ? "Sign in to BosBooks, then connect Google Drive again."
               : result.error,
           );
         }

@@ -8,6 +8,7 @@
  * both take the `pi:<id>` once-only marker inside the same transaction. A bank debit that fails later
  * (payment_intent.payment_failed) reopens every invoice in it.
  */
+import { metadataKind } from "./metadata";
 import { eq } from "drizzle-orm";
 import type { DatabaseClient, SqliteDatabase } from "../../db/client";
 import { invoices } from "../../db/schema";
@@ -43,7 +44,7 @@ export function recordPortalSavedPayment(
   actor: string,
 ): boolean {
   const meta = isRecord(intent.metadata) ? intent.metadata : {};
-  if (meta.freshbos_kind !== PORTAL_SAVED_KIND || intent.status !== "succeeded") return false;
+  if (metadataKind(meta) !== PORTAL_SAVED_KIND || intent.status !== "succeeded") return false;
   const paymentIntentId = String(intent.id ?? "");
   if (!paymentIntentId) return false;
   const currency = String(intent.currency ?? "").toUpperCase();
@@ -97,7 +98,7 @@ export function recordPortalSavedFailure(
   actor: string,
 ): boolean {
   const meta = isRecord(intent.metadata) ? intent.metadata : {};
-  if (meta.freshbos_kind !== PORTAL_SAVED_KIND) return false;
+  if (metadataKind(meta) !== PORTAL_SAVED_KIND) return false;
   const paymentIntentId = String(intent.id ?? "");
   const allocations = portalAllocations(meta, String(intent.currency ?? "").toUpperCase());
   if (!paymentIntentId || !allocations) return false;

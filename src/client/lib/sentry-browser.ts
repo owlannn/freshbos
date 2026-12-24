@@ -68,7 +68,7 @@ export function captureClientError(error: unknown, tags: Record<string, string>)
 export async function sendClientTestError(): Promise<string> {
   const eventId = Sentry.captureException(
     // A new message each time, so the SDK never drops a repeat as a duplicate.
-    new Error(`Freshbos test error (browser, ${new Date().toISOString()}). Error tracking works.`),
+    new Error(`BosBooks test error (browser, ${new Date().toISOString()}). Error tracking works.`),
     { tags: { test: "true" } },
   );
   await Sentry.flush(5000);

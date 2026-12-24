@@ -1,5 +1,5 @@
 /**
- * Freshbos ids for SimpleFIN accounts and transactions (#309). SimpleFIN bridges may use any text
+ * BosBooks ids for SimpleFIN accounts and transactions (#309). SimpleFIN bridges may use any text
  * as an id ("Demo Checking" on the demo bridge), and ids with spaces or punctuation are fragile in
  * URLs, logs, CSV exports and API scripts. An id part that is already URL-safe is kept as is (real
  * bridges send ids like `ACT-1234abcd`); anything else becomes `b64.` + its base64url form. The
@@ -18,7 +18,7 @@ function base64Url(text: string): string {
   return btoa(binary).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-/** A SimpleFIN id as it appears inside a Freshbos id: URL-safe, and different for different ids. */
+/** A SimpleFIN id as it appears inside a BosBooks id: URL-safe, and different for different ids. */
 export function simplefinIdPart(id: string): string {
   if (id && SAFE_ID.test(id) && !id.startsWith(ENCODED_PREFIX)) return id;
   return `${ENCODED_PREFIX}${base64Url(id)}`;

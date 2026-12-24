@@ -32,7 +32,8 @@ export interface SqlLike {
   exec(sql: string): unknown;
 }
 
-export const SESSION_COOKIE_NAME = "freshbos_session";
+/** Was `freshbos_session` before the rename to BosBooks, still read (src/server/legacy-names.ts). */
+export const SESSION_COOKIE_NAME = "bosbooks_session";
 export const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const SESSION_REFRESH_THRESHOLD_MS = 7 * 24 * 60 * 60 * 1000;
 export const RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
@@ -896,7 +897,26 @@ export function revokeUserApiTokens(sqlite: SqlLike, userSourceId: string): void
 // Public share tokens (invoice / estimate / checkout-link portal URLs)
 // ---------------------------------------------------------------------------
 
-export type PublicEntityType = "invoice" | "estimate" | "checkout_link" | "agreement_signer";
+export type PublicEntityType =
+  | "invoice"
+  /**
+   * A second link to an invoice, for a client-portal team member limited to invoices and estimates
+   * (#555): it opens the same page, without the payment records. The server knows the scope from
+   * the token itself, since the portal cookie doesn't reach the share page's routes.
+   */
+  | "invoice_limited"
+  | "estimate"
+  /** The same for an estimate: the invoice links its page gives out are limited ones too. */
+  | "estimate_limited"
+  | "checkout_link"
+  | "agreement_signer";
+
+/** The token types an entity type's lookups and revocations also cover. */
+function tokenTypesOf(entityType: PublicEntityType): PublicEntityType[] {
+  if (entityType === "invoice") return ["invoice", "invoice_limited"];
+  if (entityType === "estimate") return ["estimate", "estimate_limited"];
+  return [entityType];
+}
 
 export function getOrCreatePublicToken(
   sqlite: SqlLike,
@@ -923,10 +943,34 @@ export function resolvePublicToken(
   token: string,
 ): string | null {
   if (!token || token.length < 16 || token.length > 200) return null;
+  // An invoice's limited link opens the invoice too: isLimitedInvoiceToken says what it leaves out.
+  const types = tokenTypesOf(entityType);
   const row = sqlite
-    .prepare("SELECT entity_source_id FROM public_tokens WHERE token = ? AND entity_type = ?")
-    .get(token, entityType) as { entity_source_id?: string } | undefined;
+    .prepare(
+      `SELECT entity_source_id FROM public_tokens WHERE token = ? AND entity_type IN (${types.map(() => "?").join(", ")})`,
+    )
+    .get(token, ...types) as { entity_source_id?: string } | undefined;
   return row?.entity_source_id ?? null;
+}
+
+/** Whether this is an invoice's limited link (see PublicEntityType): its page has no payment records. */
+export function isLimitedInvoiceToken(sqlite: SqlLike, token: string): boolean {
+  if (!token || token.length < 16 || token.length > 200) return false;
+  return Boolean(
+    sqlite
+      .prepare("SELECT 1 AS hit FROM public_tokens WHERE token = ? AND entity_type = ?")
+      .get(token, "invoice_limited"),
+  );
+}
+
+/** Whether this is an estimate's limited link: the invoice links it leads to are limited too. */
+export function isLimitedEstimateToken(sqlite: SqlLike, token: string): boolean {
+  if (!token || token.length < 16 || token.length > 200) return false;
+  return Boolean(
+    sqlite
+      .prepare("SELECT 1 AS hit FROM public_tokens WHERE token = ? AND entity_type = ?")
+      .get(token, "estimate_limited"),
+  );
 }
 
 export function revokePublicToken(
@@ -934,9 +978,11 @@ export function revokePublicToken(
   entityType: PublicEntityType,
   entitySourceId: string,
 ): void {
-  sqlite
-    .prepare("DELETE FROM public_tokens WHERE entity_type = ? AND entity_source_id = ?")
-    .run(entityType, entitySourceId);
+  // Revoking an invoice's link revokes its limited link with it.
+  for (const type of tokenTypesOf(entityType))
+    sqlite
+      .prepare("DELETE FROM public_tokens WHERE entity_type = ? AND entity_source_id = ?")
+      .run(type, entitySourceId);
 }
 
 // ---------------------------------------------------------------------------
@@ -1062,8 +1108,11 @@ export function resetRateLimit(scope: object, key: string): void {
 // Durable rate limiting (SQLite): sign-in, two-factor, password reset and setup counters
 // ---------------------------------------------------------------------------
 
-/** What a durable limit check found: allowed or not, and when the window ends. */
-export type RateLimitResult = { allowed: boolean; retryAfterMs: number };
+/**
+ * What a durable limit check found: allowed or not, and when the window ends. `count` is the uses
+ * in the window, this one included (durableRateLimit only).
+ */
+export type RateLimitResult = { allowed: boolean; retryAfterMs: number; count?: number };
 
 const rateKeyHash = (key: string) => sha256Hex(`rate:${key}`);
 
@@ -1093,11 +1142,25 @@ export function durableRateLimit(
         "INSERT INTO auth_rate_limits (key_hash, count, reset_at) VALUES (?, ?, ?) ON CONFLICT(key_hash) DO UPDATE SET count = excluded.count, reset_at = excluded.reset_at",
       )
       .run(hash, weight, now + windowMs);
-    return { allowed: weight <= limit, retryAfterMs: weight <= limit ? 0 : windowMs };
+    return {
+      allowed: weight <= limit,
+      retryAfterMs: weight <= limit ? 0 : windowMs,
+      count: weight,
+    };
   }
   const count = Number(row.count) + weight;
   sqlite.prepare("UPDATE auth_rate_limits SET count = ? WHERE key_hash = ?").run(count, hash);
-  return { allowed: count <= limit, retryAfterMs: Number(row.reset_at) - now };
+  return { allowed: count <= limit, retryAfterMs: Number(row.reset_at) - now, count };
+}
+
+/**
+ * Gives back one use counted by durableRateLimit (taken before the work it guards, which then
+ * turned out not to count: a sign-in whose password was right).
+ */
+export function releaseDurableRateLimit(sqlite: SqlLike, key: string, weight = 1): void {
+  sqlite
+    .prepare("UPDATE auth_rate_limits SET count = MAX(0, count - ?) WHERE key_hash = ?")
+    .run(weight, rateKeyHash(key));
 }
 
 /** True when `key` has used up its `limit` in the current window (counts nothing). */

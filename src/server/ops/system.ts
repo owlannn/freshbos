@@ -28,7 +28,7 @@ type LatestRelease = {
 let releaseCache: { at: number; release: LatestRelease | null } | null = null;
 const RELEASE_TTL_MS = 12 * 60 * 60 * 1000;
 
-/** The newest published Freshbos release on GitHub (cached 12h; null when unreachable). */
+/** The newest published BosBooks release on GitHub (cached 12h; null when unreachable). */
 async function latestRelease(
   fetchImpl: (input: string, init?: RequestInit) => Promise<Response>,
 ): Promise<LatestRelease | null> {
@@ -73,21 +73,23 @@ const REPOSITORY_NAME = /^[\w.-]+\/[\w.-]+$/;
 
 /**
  * Links straight to this copy's Update Freshbos pull request and workflow, when the repository is
- * known: the FRESHBOS_REPOSITORY variable ("owner/name"), else the repository the build came from.
- * No GitHub token: the pull request link is the list of open pull requests from the update branch
- * (the one the Action opens), and the workflow page has the "Run workflow" button.
+ * known: the BOSBOOKS_REPOSITORY variable ("owner/name"; FRESHBOS_REPOSITORY before the rename), else the repository the build came from.
+ * No GitHub token: the pull request link filters open pull requests on the update branch to the
+ * repository's workflow bot, `compare` opens a same-repository pull request when Actions cannot,
+ * and the workflow page has the "Run workflow" button.
  */
 export function updateLinks(
   vars: Record<string, unknown> | undefined,
-): { pullRequest: string; runWorkflow: string } | null {
-  const configured = String(vars?.FRESHBOS_REPOSITORY ?? "").trim();
+): { pullRequest: string; runWorkflow: string; compare: string } | null {
+  const configured = String(vars?.BOSBOOKS_REPOSITORY ?? vars?.FRESHBOS_REPOSITORY ?? "").trim();
   const repo = REPOSITORY_NAME.test(configured) ? configured : APP_REPOSITORY;
   const upstream = new URL(REPO_URL).pathname.replaceAll(/^\/|\/$/g, "");
   if (!REPOSITORY_NAME.test(repo) || repo.toLowerCase() === upstream.toLowerCase()) return null;
   const base = `https://github.com/${repo}`;
   return {
-    pullRequest: `${base}/pulls?q=${encodeURIComponent("is:pr is:open head:freshbos-update")}`,
+    pullRequest: `${base}/pulls?q=${encodeURIComponent("is:pr is:open head:freshbos-update author:app/github-actions")}`,
     runWorkflow: `${base}/actions/workflows/update-freshbos.yml`,
+    compare: `${base}/compare/freshbos-update`,
   };
 }
 

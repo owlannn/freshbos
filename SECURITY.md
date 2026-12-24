@@ -1,6 +1,6 @@
 # Security policy
 
-Freshbos holds invoices, payments, bank credentials and client data, so we take
+BosBooks holds invoices, payments, bank credentials and client data, so we take
 security reports seriously.
 
 ## Reporting a vulnerability
@@ -24,7 +24,7 @@ in-app update banner and the weekly **Update Freshbos** pull request (see
 
 ## Security releases
 
-Freshbos is self-hosted, so each install emails its owners and admins about
+BosBooks is self-hosted, so each install emails its owners and admins about
 security releases. Once a day it checks [`security-releases.json`](security-releases.json)
 on `main` (falling back to GitHub's advisories API only if that file can't be
 read or has no `advisories` list), sending only the app name (`UPDATE_CHECK=off`

@@ -6,6 +6,7 @@
  * - verify webhook signatures (`Stripe-Signature`, HMAC-SHA256, 5 minute tolerance).
  * Payments are only recorded from verified webhooks; nothing here pretends a charge happened.
  */
+import { metadataKey, metadataValue } from "./payments/metadata";
 import { gatewayFetch } from "./gateway-fetch";
 import { fromStripeAmount, toStripeAmount, toStripeAmountExact } from "../shared/gateway-amounts";
 
@@ -19,14 +20,17 @@ export type StripeConfig = {
   apiBase?: string | null;
   /**
    * The business that makes Stripe objects with this config (its Durable Object name). Put in the
-   * metadata of every object Freshbos creates, so a business sharing the Stripe account with another
+   * metadata of every object BosBooks creates, so a business sharing the Stripe account with another
    * never records the other's payments (#826).
    */
   business?: string | null;
 };
 
-/** Metadata key naming the business a Stripe object belongs to (#826). */
-export const BUSINESS_METADATA_KEY = "freshbos_business";
+/**
+ * Metadata key naming the business a Stripe object belongs to (#826). Objects made before the
+ * rename carry `freshbos_business`; read it with `businessTagOfStripeObject`.
+ */
+export const BUSINESS_METADATA_KEY = metadataKey("business");
 
 /** `metadata` with the config's business added, when it has one. */
 function tagMetadata(
@@ -68,7 +72,7 @@ export { fromStripeAmount, toStripeAmount } from "../shared/gateway-amounts";
 /**
  * The Checkout page language for a client's document locale (shared/document-i18n.ts): Stripe's
  * `locale` (https://docs.stripe.com/api/checkout/sessions/create#create_checkout_session-locale), with
- * the regional variants Stripe has (en-GB, es-419, fr-CA, pt-BR). Every Freshbos document language is
+ * the regional variants Stripe has (en-GB, es-419, fr-CA, pt-BR). Every BosBooks document language is
  * a Stripe Checkout language; anything else is left to Stripe ("auto", the browser's language).
  */
 export function stripeCheckoutLocale(
@@ -319,10 +323,51 @@ export async function getSavedCardFromPaymentIntent(
   const { ok, status, json } = await stripeCall(
     config,
     "GET",
-    `/v1/payment_intents/${encodeURIComponent(paymentIntentId)}?expand[]=payment_method&expand[]=latest_charge`,
+    `/v1/payment_intents/${encodeURIComponent(paymentIntentId)}?expand[]=payment_method&expand[]=latest_charge&expand[]=customer`,
   );
   if (!ok) throw stripeError(status, json);
-  return savedMethodFromPaymentIntent(json);
+  const saved = savedMethodFromPaymentIntent(json);
+  // Checkout made this customer (customer_creation), and Stripe can't tag it then: it's tagged now,
+  // so another business sharing the Stripe account never lists or links it (stripe-card-link.ts).
+  if (saved && config.business && json.customer && typeof json.customer === "object")
+    if (businessTagOfStripeObject(json.customer) === null)
+      await tagStripeCustomer(config, saved.customerId).catch((err) =>
+        console.warn("Couldn't tag the Stripe customer with its business:", err),
+      );
+  return saved;
+}
+
+/** Names this business on a Stripe customer it made (`bosbooks_business`). */
+export async function tagStripeCustomer(config: StripeConfig, customerId: string): Promise<void> {
+  if (!config.business) return;
+  const params = new URLSearchParams();
+  params.set(`metadata[${BUSINESS_METADATA_KEY}]`, config.business);
+  const { ok, status, json } = await stripeCall(
+    config,
+    "POST",
+    `/v1/customers/${encodeURIComponent(customerId)}`,
+    params,
+  );
+  if (!ok) throw stripeError(status, json);
+}
+
+/**
+ * Whether any of a customer's recent payments names another business sharing the Stripe account:
+ * the customer is then that business's, though it carries no tag of its own (an older one).
+ */
+export async function customerPaidAnotherBusiness(
+  config: StripeConfig,
+  customerId: string,
+  business: string,
+): Promise<boolean> {
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/payment_intents?customer=${encodeURIComponent(customerId)}&limit=100`,
+  );
+  if (!ok) throw stripeError(status, json);
+  const data = Array.isArray(json.data) ? (json.data as Array<Record<string, any>>) : [];
+  return data.some((pi) => stripeObjectOfOtherBusiness(pi, business));
 }
 
 /** The savable payment method of a PaymentIntent with `payment_method` (and `latest_charge`) expanded. */
@@ -747,6 +792,40 @@ export async function getStripeCustomerPaymentMethod(
   return json;
 }
 
+/** A Stripe customer, or null when Stripe has no such customer (or it was deleted). */
+export async function getStripeCustomer(
+  config: StripeConfig,
+  customerId: string,
+): Promise<Record<string, any> | null> {
+  const { ok, status, json } = await stripeCall(
+    config,
+    "GET",
+    `/v1/customers/${encodeURIComponent(customerId)}`,
+  );
+  if (status === 404) return null;
+  if (!ok) throw stripeError(status, json);
+  return json.deleted ? null : json;
+}
+
+/**
+ * The business named in a Stripe object's `bosbooks_business` (or, before the rename,
+ * `freshbos_business`) metadata, or null when it has none
+ * (older objects, and customers copied from another account, carry no tag).
+ */
+export function businessTagOfStripeObject(object: unknown): string | null {
+  if (!object || typeof object !== "object") return null;
+  return metadataValue((object as { metadata?: unknown }).metadata, "business") ?? null;
+}
+
+/**
+ * Whether a Stripe object was made by another business on this install that shares the Stripe
+ * account: it names a business, and not this one (#826). Untagged objects aren't anyone else's.
+ */
+export function stripeObjectOfOtherBusiness(object: unknown, business: string): boolean {
+  const tag = businessTagOfStripeObject(object);
+  return tag !== null && tag !== business;
+}
+
 /** Removes a saved card from its Stripe customer. A card that's already gone counts as removed. */
 export async function detachStripePaymentMethod(
   config: StripeConfig,
@@ -791,7 +870,7 @@ export async function createStripeCustomer(
 
 /**
  * A card PaymentIntent that staff confirm in the browser with Stripe Elements (the virtual terminal):
- * the card goes from Stripe's field to Stripe, never through Freshbos. Returns its client secret.
+ * the card goes from Stripe's field to Stripe, never through BosBooks. Returns its client secret.
  */
 export async function createCardPaymentIntent(
   config: StripeConfig,
@@ -874,6 +953,30 @@ export async function getStripePaymentIntentFull(
   if (status === 404) return null;
   if (!ok) throw stripeError(status, json);
   return json;
+}
+
+/**
+ * The payment method type a PaymentIntent was paid with: `card`, `acss_debit`, `us_bank_account`,
+ * `sepa_debit`, ... The charge says what was used; the PaymentIntent's own method is the fallback.
+ */
+export function paymentMethodTypeFromIntent(json: Record<string, any>): string | null {
+  const charge = json.latest_charge;
+  const chargeType =
+    charge && typeof charge === "object" ? str(charge.payment_method_details?.type) : null;
+  if (chargeType) return chargeType;
+  const pm = json.payment_method;
+  if (pm && typeof pm === "object") {
+    const pmType = str(pm.type);
+    if (pmType) return pmType;
+  }
+  const types = Array.isArray(json.payment_method_types) ? json.payment_method_types : [];
+  return str(types[0]);
+}
+
+/** Whether Checkout offered the client a method other than a card (a bank debit, say). */
+export function checkoutOffersOtherMethods(session: Record<string, any>): boolean {
+  const types = Array.isArray(session.payment_method_types) ? session.payment_method_types : [];
+  return types.some((type) => type !== "card");
 }
 
 /** A charge's balance transaction: what Stripe took as its fee, in Stripe's integer minor units. */
@@ -960,6 +1063,12 @@ export type StripePaymentIntentState = {
   id: string;
   /** `requires_payment_method`, `processing`, `succeeded`, `canceled`, ... */
   status: string;
+  /** In Stripe's integer minor units, when Stripe gave it. */
+  amount?: number | null;
+  /** Upper case, when Stripe gave it. */
+  currency?: string | null;
+  /** The Stripe customer charged, when there is one. */
+  customer?: string | null;
 };
 
 export type ReplayAnswer =
@@ -1048,8 +1157,18 @@ export async function getStripePaymentIntent(
   );
   if (status === 404) return null;
   if (!ok) throw stripeError(status, json);
-  return { id: String(json.id ?? paymentIntentId), status: String(json.status ?? "") };
+  const customer = isRecordLike(json.customer) ? json.customer.id : json.customer;
+  return {
+    id: String(json.id ?? paymentIntentId),
+    status: String(json.status ?? ""),
+    amount: typeof json.amount === "number" ? json.amount : null,
+    currency:
+      typeof json.currency === "string" && json.currency ? json.currency.toUpperCase() : null,
+    customer: typeof customer === "string" && customer ? customer : null,
+  };
 }
+
+const isRecordLike = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null;
 
 /**
  * Cancels a PaymentIntent that hasn't been paid, so it can never be paid later. Returns its status
@@ -1086,17 +1205,25 @@ export type StripeRefund = {
   reason: string | null;
   /** Unix seconds. */
   created: number | null;
-  /** The refund form's request id, when Freshbos made the refund (kept in the refund's metadata). */
+  /** The refund form's request id, when BosBooks made the refund (kept in the refund's metadata). */
   requestId?: string | null;
-  /** The payment Freshbos made the refund for (metadata), which a shared charge's refund goes to. */
+  /** The payment BosBooks made the refund for (metadata), which a shared charge's refund goes to. */
   paymentSourceId?: string | null;
 };
 
-/** A Stripe Refund object (from the API or a webhook) in Freshbos' terms; null when it isn't one. */
+/**
+ * Whether an id is a Stripe Refund's. Card refunds start `re_`; refunds of bank debits (Canadian
+ * pre-authorized debits, ACH, SEPA) start `pyr_` (#363).
+ */
+export function isStripeRefundId(id: unknown): id is string {
+  return typeof id === "string" && (id.startsWith("re_") || id.startsWith("pyr_"));
+}
+
+/** A Stripe Refund object (from the API or a webhook) in BosBooks' terms; null when it isn't one. */
 export function parseStripeRefund(obj: unknown): StripeRefund | null {
   if (!obj || typeof obj !== "object") return null;
   const r = obj as Record<string, any>;
-  if (typeof r.id !== "string" || !r.id.startsWith("re_")) return null;
+  if (!isStripeRefundId(r.id)) return null;
   const currency = String(r.currency ?? "").toUpperCase();
   const pi = typeof r.payment_intent === "string" ? r.payment_intent : r.payment_intent?.id;
   return {
@@ -1107,12 +1234,8 @@ export function parseStripeRefund(obj: unknown): StripeRefund | null {
     status: String(r.status ?? "pending"),
     reason: typeof r.reason === "string" ? r.reason : null,
     created: Number.isFinite(Number(r.created)) ? Number(r.created) : null,
-    requestId:
-      typeof r.metadata?.freshbos_request_id === "string" ? r.metadata.freshbos_request_id : null,
-    paymentSourceId:
-      typeof r.metadata?.freshbos_payment_source_id === "string"
-        ? r.metadata.freshbos_payment_source_id
-        : null,
+    requestId: metadataValue(r.metadata, "request_id") ?? null,
+    paymentSourceId: metadataValue(r.metadata, "payment_source_id") ?? null,
   };
 }
 

@@ -284,7 +284,7 @@ describe("people already inactive when the business starts on this version", () 
     const { token } = createSession(next.sqlite, casey, "older version");
     const secret = next.directory.service.meta("better_auth_secret")!;
     const signature = createHmac("sha256", secret).update(token).digest("base64");
-    next.setCookie(`freshbos_session=${encodeURIComponent(`${token}.${signature}`)}`);
+    next.setCookie(`bosbooks_session=${encodeURIComponent(`${token}.${signature}`)}`);
     expect((await next.request("GET", "/api/resources/clients")).status).toBe(401);
     expect(membership(next, casey, businessId)).toBe("inactive");
     expect(sessions(next, casey)).toBe(0);

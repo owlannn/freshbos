@@ -1,8 +1,8 @@
 /**
  * Scheduled off-site backups (#911), run by the business Durable Object's alarm.
  *
- * Each backup is a folder `<prefix>backups/freshbos-<time>/` with `database.sql.enc` (the same
- * database.sql as Settings → Backups → Download and `pnpm run backup`) and `manifest.json.enc`.
+ * Each backup is a folder `<prefix>backups/bosbooks-<time>/` (`freshbos-<time>/` before the
+ * rename) with `database.sql.enc` (the same database.sql as Settings → Backups → Download and `pnpm run backup`) and `manifest.json.enc`.
  * Files stored in R2 are copied once to `<prefix>files/<key>.enc` and copied again only when their
  * size or fingerprint changes. Everything is encrypted with the owner's backup passphrase
  * (./encryption.ts) before it leaves the Worker.
@@ -14,6 +14,7 @@
  * batches within the same budget. A failure is retried with backoff and emails the owner once per
  * run of failures (`backups.offsite_failed`).
  */
+import { BACKUP_FOLDER_PREFIXES, backupFolderFor, compareBackupFolders } from "./folders";
 import type { SqliteDatabase } from "../../db/d1-adapter";
 import { backupSqlLines } from "../../scripts/lib/backup-file";
 import type { BackupStats, ExportApi } from "../../scripts/lib/backup-file";
@@ -23,7 +24,14 @@ import type { FileStorage } from "../file-storage";
 import { STORED_FILES_SQL } from "../storage/stored-files";
 import { isNotFoundError, OffsiteStorageError } from "./destination";
 import type { OffsiteDestination } from "./destination";
-import { BackupEncryptor, decryptBytes, encryptBytes, newBackupKey } from "./encryption";
+import {
+  BackupEncryptor,
+  backupFileLabel,
+  backupFolderName,
+  decryptBytes,
+  encryptBytes,
+  newBackupKey,
+} from "./encryption";
 import type { BackupKey } from "./encryption";
 import { createGoogleDriveClient, googleHosts, googleOAuthApp } from "./google-drive";
 import { createS3Client, PART_BYTES } from "./s3-client";
@@ -212,9 +220,10 @@ async function uploadEncrypted(
   backupKey: BackupKey,
   chunks: AsyncIterable<Uint8Array>,
   partBytes: number,
+  label: string,
 ): Promise<number> {
   const writer = client.putStream(key, partBytes);
-  const encryptor = new BackupEncryptor(backupKey);
+  const encryptor = new BackupEncryptor(backupKey, undefined, label);
   try {
     for await (const chunk of chunks) {
       const sealed = await encryptor.write(chunk);
@@ -250,7 +259,9 @@ function liveFileKeys(sqlite: SqliteDatabase): Set<string> {
 
 async function listBackupFolders(client: OffsiteDestination, prefix: string): Promise<string[]> {
   const root = `${prefix}${BACKUPS_FOLDER}`;
-  return (await client.list(root, "/")).filter((f) => f.startsWith(`${root}freshbos-`)).sort();
+  return (await client.list(root, "/"))
+    .filter((f) => BACKUP_FOLDER_PREFIXES.some((p) => f.startsWith(`${root}${p}`)))
+    .sort(compareBackupFolders);
 }
 
 async function retainBackupFolders(
@@ -344,7 +355,9 @@ export async function pruneUnusedFiles(options: PruneUnusedFilesOptions): Promis
     let plain: Uint8Array;
     try {
       const encrypted = await options.client.getObject(`${folder}manifest.json.enc`);
-      plain = await decryptBytes(options.passphrase, encrypted);
+      plain = await decryptBytes(options.passphrase, encrypted, {
+        expect: backupFileLabel({ kind: "manifest", folder: backupFolderName(folder) }),
+      });
     } catch {
       return { deleted: 0, done: true, skipped: "manifest-unreadable" };
     }
@@ -400,8 +413,8 @@ export async function runOffsiteBackupStep(deps: OffsiteRunDeps): Promise<number
     if (!state.runFolder) {
       const salt = crypto.getRandomValues(new Uint8Array(16));
       const backupKey = await newBackupKey(config.passphrase, salt);
-      const stamp = new Date(started).toISOString().replaceAll(/[:.]/g, "-");
-      const folder = `${config.pathPrefix}${BACKUPS_FOLDER}freshbos-${stamp}/`;
+      const folderName = backupFolderFor(started);
+      const folder = `${config.pathPrefix}${BACKUPS_FOLDER}${folderName}/`;
       patchOffsiteState(deps.sqlite, { retry_at: null });
       await deps.mirrorForBackup();
       const stats: Partial<BackupStats> = {};
@@ -426,6 +439,7 @@ export async function runOffsiteBackupStep(deps: OffsiteRunDeps): Promise<number
         backupKey,
         sqlBytes(),
         partBytes,
+        backupFileLabel({ kind: "database", folder: folderName }),
       );
       const fileKeys = [
         ...new Set((stats.fileKeys ?? []).filter((key) => !stats.databaseFileKeys?.has(key))),
@@ -439,11 +453,15 @@ export async function runOffsiteBackupStep(deps: OffsiteRunDeps): Promise<number
         databaseFiles: stats.databaseFileKeys?.size ?? 0,
         filesFolder: `${config.pathPrefix}${FILES_FOLDER}`,
         fileKeys,
-        encryption: "FBOSENC1 (decrypt with pnpm run decrypt-backup)",
+        encryption: "FBOSENC2 (decrypt with pnpm run decrypt-backup)",
       };
       await client.putBytes(
         `${folder}manifest.json.enc`,
-        await encryptBytes(backupKey, encoder.encode(`${JSON.stringify(manifest, null, 2)}\n`)),
+        await encryptBytes(
+          backupKey,
+          encoder.encode(`${JSON.stringify(manifest, null, 2)}\n`),
+          backupFileLabel({ kind: "manifest", folder: folderName }),
+        ),
       );
       patchOffsiteState(deps.sqlite, {
         run_folder: folder,
@@ -489,6 +507,7 @@ export async function runOffsiteBackupStep(deps: OffsiteRunDeps): Promise<number
         backupKey,
         streamOf(object.body),
         partBytes,
+        backupFileLabel({ kind: "file", key: file.key }),
       );
       markCopied(deps.sqlite, file.key, size, etag, new Date(now()).toISOString());
       copied++;

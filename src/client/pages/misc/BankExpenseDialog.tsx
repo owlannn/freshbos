@@ -19,7 +19,8 @@ import {
 } from "./bank-expense";
 import type { BankAiCategory, BankExpenseSuggestion, BankExpenseValues } from "./bank-expense";
 import { DecimalInput } from "../../components/decimal-input";
-import { foldUncategorized, UNCATEGORIZED_LABEL } from "../../../shared/uncategorized";
+import { ExpenseCategoryPicker } from "../../components/expense-category-picker";
+import type { RawExpenseCategoryRow } from "../../components/expense-category-picker";
 
 export type CreatedBankExpense = {
   expenseSourceId: string;
@@ -108,29 +109,12 @@ function BankExpenseForm({
       setV((s) => ({ ...s, categorySourceId: ai.data!.categorySourceId! }));
   }, [ai.data, suggestion, v.categorySourceId]);
 
-  const categories = useResourceList<GenericRow>("expenseCategories");
+  const categories = useResourceList<RawExpenseCategoryRow>("expenseCategories", undefined, {
+    list: { includeArchived: true },
+  });
   const taxes = useResourceList<GenericRow>("taxes");
   const projects = useResourceList<GenericRow>("projects");
 
-  const categoryOptions = useMemo(
-    () =>
-      (categories.data ?? [])
-        .filter((c) => Number((c as { visibilityState?: number }).visibilityState ?? 0) === 0)
-        .map((c) => ({
-          value: String(c.sourceId),
-          label: String(c.title ?? (c.rawJson as Raw)?.category ?? c.sourceId),
-        }))
-        .sort((a, b) => a.label.localeCompare(b.label)),
-    [categories.data],
-  );
-  // Uncategorized Expenses is listed once (#430), whichever Uncategorized category it is.
-  const picker = foldUncategorized(
-    categoryOptions,
-    (o) => o.label,
-    (o) => o.value,
-    v.categorySourceId,
-  );
-  const uncategorizedValue = picker.uncategorizedValue || picker.canonicalId;
   const taxOptions = useMemo(() => {
     const seen = new Set<string>();
     const out: Array<{ value: string; label: string }> = [];
@@ -194,21 +178,15 @@ function BankExpenseForm({
                 : undefined
           }
         >
-          <select
-            className="select"
+          <ExpenseCategoryPicker
+            categories={categories.data}
             value={v.categorySourceId}
-            onChange={(e) => set("categorySourceId", e.target.value)}
-          >
-            <option value="">Choose a category…</option>
-            {uncategorizedValue ? (
-              <option value={uncategorizedValue}>{UNCATEGORIZED_LABEL}</option>
-            ) : null}
-            {picker.items.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </select>
+            keepHiddenId={v.categorySourceId}
+            onChange={(val) => set("categorySourceId", val)}
+            leadingOption={{ value: "", label: "Choose a category…" }}
+            placeholder="Choose a category…"
+            uncategorizedMode="canonicalOrBlank"
+          />
         </Field>
         {ai.isLoading ? (
           <div className="muted" style={{ gridColumn: "1 / -1", fontSize: 12.5 }}>

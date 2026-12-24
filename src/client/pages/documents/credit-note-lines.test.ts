@@ -67,6 +67,24 @@ describe("New Credit Note lines", () => {
 describe("credit note preview lines", () => {
   const fallback = { name: "Prepayment / Credit Note", description: "Credit" };
 
+  it("keeps imported lines and rates when tax was rounded once on the credit", () => {
+    const raw = { unit_cost: { amount: "10.10" }, taxName1: "GST", taxAmount1: "5" };
+    const note = {
+      amount: "21.21",
+      linesJson: [raw, raw],
+      lines: ["0.50", "0.51"].map((taxAmount1) => ({
+        amount: "10.10",
+        taxName1: "GST",
+        taxAmount1,
+        rawJson: raw,
+      })),
+    };
+    const { totals } = creditNotePreviewLines(note, fallback);
+    expect(totals.taxes).toMatchObject([{ name: "GST", percent: 5, amount: 1.01 }]);
+    expect(totals.total).toBe(21.21);
+    expect(creditNoteToDrafts(note).map((l) => l.taxPercent1)).toEqual([5, 5]);
+  });
+
   it("shows the stored lines and taxes when they make the credit's amount", () => {
     const { lines, totals } = creditNotePreviewLines(
       {

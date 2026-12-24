@@ -25,6 +25,6 @@ describe("titleForPath", () => {
     expect(titleForPath("/payments/online")).toBe("Online Payments");
     expect(titleForPath("/payments/checkout-links")).toBe("Checkout Links");
     expect(titleForPath("/view/estimate/123")).toBe("Estimate");
-    expect(formatPageTitle("New Recurring Template")).toBe("New Recurring Template · Freshbos");
+    expect(formatPageTitle("New Recurring Template")).toBe("New Recurring Template · BosBooks");
   });
 });

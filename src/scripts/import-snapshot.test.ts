@@ -97,7 +97,7 @@ describe("pnpm run freshbooks:import", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await runCli(`--snapshot=${writeSnapshot("export-1")}`);
 
-    // Corrected in Freshbos, then the books are closed.
+    // Corrected in BosBooks, then the books are closed.
     let { sqlite, db } = createDatabase(process.env.DATABASE_URL);
     const correct = sqlite.prepare("UPDATE expenses SET amount = ? WHERE source_id = ?");
     correct.run("50.00", "501");

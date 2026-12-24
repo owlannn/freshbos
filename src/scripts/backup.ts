@@ -1,5 +1,5 @@
 /**
- * Back up a running Freshbos Worker (or `vp dev`): every database table and every uploaded file.
+ * Back up a running BosBooks Worker (or `vp dev`): every database table and every uploaded file.
  *
  *   BACKUP_TOKEN=... pnpm run backup [--url https://books.example.com] [--dest ./backups]
  *
@@ -7,7 +7,7 @@
  * environment. BACKUP_TOKEN only reads the database and the stored files (/api/admin/export and
  * /api/admin/export-file), so it is the one to give a scheduled job; when both are set, BACKUP_TOKEN
  * is used. The URL defaults to APP_URL, then http://localhost:5173. Writes
- * `<dest>/freshbos-<timestamp>/`:
+ * `<dest>/bosbooks-<timestamp>/`:
  *   - database.sql       every table's rows (sign-in sessions and one-time tokens are left out)
  *   - manifest.json      table row counts and the time of the export
  *   - files/             every file stored in R2 (receipts, logos, attachments), by key, downloaded
@@ -44,7 +44,12 @@ function backupTokenFromEnv(env: Record<string, string | undefined>): string {
 async function main() {
   const token = backupTokenFromEnv(process.env);
   const base = (arg("url") ?? process.env.APP_URL ?? "http://localhost:5173").replace(/\/+$/, "");
-  const destRoot = path.resolve(arg("dest") ?? process.env.FRESHBOS_BACKUP_DIR ?? "./backups");
+  const destRoot = path.resolve(
+    arg("dest") ??
+      process.env.BOSBOOKS_BACKUP_DIR ??
+      process.env.FRESHBOS_BACKUP_DIR ??
+      "./backups",
+  );
   const headers = {
     Authorization: `Bearer ${token}`,
     "Content-Type": "application/json",
@@ -74,7 +79,7 @@ async function main() {
   const fileKeys = backup.r2FileKeys;
   const listing = { exportedAt: backup.exportedAt, tables: backup.tables };
 
-  const dir = path.join(destRoot, `freshbos-${listing.exportedAt.replaceAll(/[:.]/g, "-")}`);
+  const dir = path.join(destRoot, `bosbooks-${listing.exportedAt.replaceAll(/[:.]/g, "-")}`);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   await writeFile(path.join(dir, "database.sql"), backup.sql, { mode: 0o600 });
   await writeFile(

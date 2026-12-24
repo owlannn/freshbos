@@ -27,7 +27,7 @@ export const Route = createFileRoute("/api/auth/oidc/start")({
               "Set-Cookie": oidcErrorCookie(message, Boolean(secure)),
             },
           });
-        // Linking adds a way into the signed-in account: only from Freshbos's own My Account page,
+        // Linking adds a way into the signed-in account: only from BosBooks's own My Account page,
         // never from a link or form on another site.
         const fetchSite = request.headers.get("sec-fetch-site");
         if (mode === "link" && fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") {

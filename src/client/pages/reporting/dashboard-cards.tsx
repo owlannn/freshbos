@@ -1,5 +1,5 @@
 /**
- * Dashboard widgets FreshBooks has that Freshbos added in #568: Revenue and Expenses (six months of
+ * Dashboard widgets FreshBooks has that BosBooks added in #568: Revenue and Expenses (six months of
  * invoices received and outstanding, and bills paid and outstanding) and Monthly Recurring Revenue
  * (the Recurring Revenue report's monthly figure). Each reads its figures from the server.
  */

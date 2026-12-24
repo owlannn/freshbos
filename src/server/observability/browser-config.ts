@@ -1,5 +1,5 @@
 /**
- * Hands the browser its Sentry settings: a `<meta name="freshbos-error-tracking">` tag added to HTML
+ * Hands the browser its Sentry settings: a `<meta name="bosbooks-error-tracking">` tag added to HTML
  * pages when SENTRY_DSN is set (a DSN is public by design: it only lets someone send events to the
  * project). Without SENTRY_DSN pages are left as they are, and the browser never loads the SDK
  * (src/client/lib/error-tracking.ts).

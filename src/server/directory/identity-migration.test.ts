@@ -338,7 +338,7 @@ describe("copying sign-in data to the directory", { timeout: 30_000 }, () => {
     const cookieFor = (token: string) => {
       const secret = directory.service.meta("better_auth_secret")!;
       const signed = `${token}.${createHmac("sha256", secret).update(token).digest("base64")}`;
-      return `freshbos_session=${encodeURIComponent(signed)}`;
+      return `bosbooks_session=${encodeURIComponent(signed)}`;
     };
     app.setCookie(cookieFor(late));
     expect((await app.request("GET", "/api/resources/clients")).status).toBe(200);
@@ -354,6 +354,21 @@ describe("copying sign-in data to the directory", { timeout: 30_000 }, () => {
     const tooLate = createSession(sqlite, before.employeeId, "old version").token;
     later.setCookie(cookieFor(tooLate));
     expect((await later.request("GET", "/api/resources/clients")).status).toBe(401);
+  });
+
+  it("doesn't bring back a session from before the copy once it was ended", async () => {
+    const before = await previousVersionInstall();
+    const { app } = upgrade(before.database);
+    await app.services.identity.registration();
+    app.setCookie(before.employeeCookie);
+    expect((await app.request("GET", "/api/resources/clients")).status).toBe(200);
+    // Signing out ends the session in the directory; the old table still has its row.
+    expect((await app.request("POST", "/api/auth/logout", {}, { Origin: ORIGIN })).status).toBe(
+      200,
+    );
+    app.setCookie(before.employeeCookie);
+    expect((await app.request("GET", "/api/resources/clients")).status).toBe(401);
+    app.close();
   });
 
   it("leaves the old tables as they were, so rolling back signs the same people in", async () => {
@@ -382,7 +397,7 @@ describe("copying sign-in data to the directory", { timeout: 30_000 }, () => {
     expect(dump(sqlite)).toEqual(before.legacy);
     // The previous version reads them: the same sessions, tokens and passwords work there.
     const sessionToken = (cookie: string) =>
-      decodeURIComponent(/freshbos_session=([^;]+)/.exec(cookie)![1]!).split(".")[0]!;
+      decodeURIComponent(/bosbooks_session=([^;]+)/.exec(cookie)![1]!).split(".")[0]!;
     expect(getSession(sqlite, sessionToken(before.ownerCookie))?.userSourceId).toBeTruthy();
     expect(getApiToken(sqlite, before.pat)).toBeTruthy();
     expect(verifyPassword(sqlite, before.employeeId, EMPLOYEE.password)).toBe(true);

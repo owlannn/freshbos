@@ -15,14 +15,7 @@
  * amount that can be charged exactly (1,234 UGX + 18% is 1,456, never 1,456.12). Amounts stay in
  * cents (multiples of 100), so storage and the rest of the books don't change.
  */
-import {
-  lineAmountMinor,
-  minorStep,
-  moneyDecimals,
-  parseMinor,
-  percentOfMinor,
-  roundMinorToCurrency,
-} from "./money";
+import { lineAmountMinor, minorStep, moneyDecimals, parseMinor, percentOfMinor } from "./money";
 import type { MoneyInput } from "./money";
 
 export type DocumentMathLine = {
@@ -113,13 +106,22 @@ export function discountedLineBasesMinor(
 export function documentLineBasesMinor(
   lines: ReadonlyArray<{ amountMinor: number; discountable?: boolean | null }>,
   preTaxMinor: number,
+  currency?: string | null,
 ): number[] {
   const lineMinor = lines.map((l) => l.amountMinor);
   const canDiscount = lines.map((l) => l.discountable !== false);
   const discountMinor = lineMinor.reduce((a, b) => a + b, 0) - preTaxMinor;
   const discountableMinor = lineMinor.reduce((a, m, i) => (canDiscount[i] ? a + m : a), 0);
   if (discountMinor <= 0 || discountMinor > discountableMinor) return lineMinor;
-  return discountedLineBasesMinor(lineMinor, discountMinor, canDiscount);
+  const step = minorStep(currency);
+  // Keep any sub-unit residue on older records. New documents allocate in whole units.
+  if (step === 1 || discountMinor % step || lineMinor.some((m) => m % step))
+    return discountedLineBasesMinor(lineMinor, discountMinor, canDiscount);
+  return discountedLineBasesMinor(
+    lineMinor.map((m) => m / step),
+    discountMinor / step,
+    canDiscount,
+  ).map((m) => m * step);
 }
 
 export function computeDocumentMath(
@@ -232,7 +234,7 @@ export function taxesOnAmountMinor(
     isCompound,
   );
   const taxOn = (minor: number, percent: unknown) =>
-    roundMinorToCurrency(lineTaxMinor(minor, finite(percent)), currency);
+    percentOfMinor(minor, finite(percent), currency);
   const out = taxes.map((t) => taxOn(subtotalMinor, t.percent));
   if (compounded && taxes.length === 2) {
     const [primary, compound] = swap ? [1, 0] : [0, 1];

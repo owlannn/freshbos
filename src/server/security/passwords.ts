@@ -1,7 +1,7 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
 /**
- * Password hashing for Freshbos.
+ * Password hashing for BosBooks.
  *
  * Format: `scrypt$<N>$<r>$<p>$<saltB64url>$<hashB64url>`.
  * scrypt is available from `node:crypto` in Node and in Cloudflare Workers (nodejs_compat).
@@ -20,7 +20,13 @@ import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "../../shared/password-
 export { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH };
 
 /** The password that the original seeding code used for every account. Never accepted. */
-const KNOWN_DEFAULT_PASSWORDS = new Set(["password123", "password", "1234567890", "freshbos123"]);
+const KNOWN_DEFAULT_PASSWORDS = new Set([
+  "password123",
+  "password",
+  "1234567890",
+  "freshbos123",
+  "bosbooks123",
+]);
 
 export function validatePasswordPolicy(
   password: unknown,

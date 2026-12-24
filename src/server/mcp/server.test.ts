@@ -146,7 +146,7 @@ describe("MCP server (/api/mcp)", () => {
       result: {
         protocolVersion: "2025-03-26",
         capabilities: { tools: {}, resources: {} },
-        serverInfo: { name: "freshbos", version: APP_VERSION },
+        serverInfo: { name: "bosbooks", version: APP_VERSION },
       },
     });
 
@@ -607,9 +607,9 @@ describe("MCP server (/api/mcp)", () => {
     expect(listed.status).toBe(200);
     const uris = listed.json.result.resources.map((r: { uri: string }) => r.uri);
     expect(uris).toEqual([
-      "freshbos://business",
-      "freshbos://dashboard",
-      "freshbos://schema/resources",
+      "bosbooks://business",
+      "bosbooks://dashboard",
+      "bosbooks://schema/resources",
     ]);
 
     const schemaRead = await mcpPost(
@@ -618,7 +618,7 @@ describe("MCP server (/api/mcp)", () => {
         jsonrpc: "2.0",
         id: 2,
         method: "resources/read",
-        params: { uri: "freshbos://schema/resources" },
+        params: { uri: "bosbooks://schema/resources" },
       },
       token,
     );
@@ -626,5 +626,20 @@ describe("MCP server (/api/mcp)", () => {
     const parsed = JSON.parse(schemaRead.json.result.contents[0].text);
     expect(parsed.resources).toContain("invoices");
     expect(parsed.reports).toContain("profit-loss");
+
+    // The URI from before the rename to BosBooks still reads the same resource.
+    const legacyRead = await mcpPost(
+      app,
+      {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "resources/read",
+        params: { uri: "freshbos://schema/resources" },
+      },
+      token,
+    );
+    expect(legacyRead.status).toBe(200);
+    expect(legacyRead.json.result.contents[0].uri).toBe("freshbos://schema/resources");
+    expect(JSON.parse(legacyRead.json.result.contents[0].text)).toEqual(parsed);
   });
 });

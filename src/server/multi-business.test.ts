@@ -84,26 +84,39 @@ describe("which business a request is for", () => {
 
   it("takes the header, then ?business=, then the cookie; none is business #1", () => {
     expect(requestedBusiness(req("/api/clients"))).toBeNull();
+    expect(requestedBusiness(req("/api/clients", { cookie: `bosbooks_business=${A}` }))).toBe(A);
+    // The names before the rename to BosBooks still count; the new name wins when both are sent.
     expect(requestedBusiness(req("/api/clients", { cookie: `freshbos_business=${A}` }))).toBe(A);
+    expect(
+      requestedBusiness(
+        req("/api/clients", { cookie: `freshbos_business=${B}; bosbooks_business=${A}` }),
+      ),
+    ).toBe(A);
+    expect(requestedBusiness(req("/api/clients", { "x-freshbos-business": A }))).toBe(A);
+    expect(
+      requestedBusiness(
+        req("/api/clients", { "x-bosbooks-business": A, "x-freshbos-business": B }),
+      ),
+    ).toBe(A);
     expect(
       requestedBusiness(req(`/api/clients?business=${B}`, { cookie: `freshbos_business=${A}` })),
     ).toBe(B);
     expect(
       requestedBusiness(
-        req(`/api/clients?business=${B}`, { "x-freshbos-business": A, cookie: "x=1" }),
+        req(`/api/clients?business=${B}`, { "x-bosbooks-business": A, cookie: "x=1" }),
       ),
     ).toBe(A);
-    expect(requestedBusiness(req("/api/clients", { "x-freshbos-business": "primary" }))).toBe(
+    expect(requestedBusiness(req("/api/clients", { "x-bosbooks-business": "primary" }))).toBe(
       "invalid",
     );
   });
 
   it("lets a public link's token decide, and never the staff cookie on client pages", () => {
     expect(
-      requestedBusiness(req(`/api/public/invoices/${B}.tok123`, { "x-freshbos-business": A })),
+      requestedBusiness(req(`/api/public/invoices/${B}.tok123`, { "x-bosbooks-business": A })),
     ).toBe(B);
     expect(
-      requestedBusiness(req("/api/public/invoices/tok123", { "x-freshbos-business": A })),
+      requestedBusiness(req("/api/public/invoices/tok123", { "x-bosbooks-business": A })),
     ).toBeNull();
     expect(
       requestedBusiness(req("/api/portal/session", { cookie: `freshbos_business=${A}` })),
@@ -153,7 +166,7 @@ describe("two businesses on one install", { timeout: 60_000 }, () => {
       // The business list answers from a business the person belongs to (#748).
       if (path === "/api/businesses" && method === "GET") continue;
       const res = await acme.request(method, path, method === "GET" ? undefined : {}, {
-        "x-freshbos-business": globexId,
+        "x-bosbooks-business": globexId,
         ...ip(),
       });
       statuses.set(res.status, (statuses.get(res.status) ?? 0) + 1);
@@ -185,7 +198,7 @@ describe("two businesses on one install", { timeout: 60_000 }, () => {
       (
         await acme.request("GET", "/api/resources/clients", undefined, {
           ...bearer,
-          "x-freshbos-business": globexId,
+          "x-bosbooks-business": globexId,
         })
       ).status,
     ).toBe(403);
@@ -207,7 +220,7 @@ describe("two businesses on one install", { timeout: 60_000 }, () => {
       email: TEST_OWNER.email,
     });
     const res = await acme.request("GET", "/api/resources/clients", undefined, {
-      "x-freshbos-business": globexId,
+      "x-bosbooks-business": globexId,
     });
     expect(res.status).toBe(403);
     // And a request the Worker meant for another business is refused by the object.
@@ -218,7 +231,7 @@ describe("two businesses on one install", { timeout: 60_000 }, () => {
   it("names an unknown business 404, and never falls back to business #1", async () => {
     const { acme } = await twoBusinesses();
     const res = await acme.request("GET", "/api/resources/clients", undefined, {
-      "x-freshbos-business": "biz_ffffffffff",
+      "x-bosbooks-business": "biz_ffffffffff",
     });
     expect(res.status).toBe(404);
     expect(res.json.error).toBe("Unknown business");
@@ -320,8 +333,8 @@ describe("two businesses on one install", { timeout: 60_000 }, () => {
   });
 
   it("names each business's client portal cookie apart", () => {
-    expect(clientPortalCookieName(null)).toBe("freshbos_client_portal");
-    expect(clientPortalCookieName("biz_abcdef0123")).toBe("freshbos_client_portal_biz_abcdef0123");
+    expect(clientPortalCookieName(null)).toBe("bosbooks_client_portal");
+    expect(clientPortalCookieName("biz_abcdef0123")).toBe("bosbooks_client_portal_biz_abcdef0123");
   });
 
   it("keeps each business's files in its own part of R2", async () => {
@@ -441,7 +454,7 @@ describe("a remembered business that is gone (#693)", { timeout: 30_000 }, () =>
       ).status,
     ).toBe(200);
     // A header naming a business that's gone still lets the tab check the session and sign out.
-    const header = { "x-freshbos-business": "biz_0000000000" };
+    const header = { "x-bosbooks-business": "biz_0000000000" };
     expect((await acme.request("GET", "/api/resources/clients", undefined, header)).status).toBe(
       404,
     );
@@ -471,7 +484,7 @@ describe("a remembered business that is gone (#693)", { timeout: 30_000 }, () =>
     expect(
       (
         await acme.request("GET", "/api/resources/clients", undefined, {
-          "x-freshbos-business": id,
+          "x-bosbooks-business": id,
         })
       ).status,
     ).toBe(200);

@@ -87,7 +87,7 @@ function main() {
     process.exit(1);
   }
   // A copy, so the running dev server's file is never touched.
-  const tmp = mkdtempSync(join(tmpdir(), "freshbos-memory-"));
+  const tmp = mkdtempSync(join(tmpdir(), "bosbooks-memory-"));
   const file = join(tmp, "db.sqlite");
   copyFileSync(join(doDir, source), file);
   console.log(`Heap capped at ${heapMb} MB per report; live budget ${LIVE_BUDGET_MB} MB\n`);

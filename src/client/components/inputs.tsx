@@ -24,6 +24,9 @@ export type Option = {
   group?: string;
   sublabel?: string;
   id?: string;
+  icon?: ReactNode;
+  indent?: boolean;
+  srParent?: string;
 };
 
 /**
@@ -456,6 +459,7 @@ export function FreeTextCombobox(props: {
   options: Option[];
   onChange: (v: string) => void;
   onPick?: (option: Option) => void;
+  filterOptions?: (options: Option[], query: string, filtering: boolean) => Option[];
   selectedId?: string;
   placeholder?: string;
   id?: string;
@@ -464,7 +468,7 @@ export function FreeTextCombobox(props: {
   inputStyle?: CSSProperties;
   autoFocus?: boolean;
 }) {
-  const { value, options, onChange, onPick, selectedId, ariaLabel } = props;
+  const { value, options, onChange, onPick, filterOptions, selectedId, ariaLabel } = props;
   const [open, setOpen] = useState(false);
   const [filtering, setFiltering] = useState(false);
   const [active, setActive] = useState(-1);
@@ -478,9 +482,23 @@ export function FreeTextCombobox(props: {
   const ref = useOutside(open, close);
 
   const filtered = useMemo(
-    () => filterFreeTextOptions(options, value, filtering),
-    [options, value, filtering],
+    () =>
+      filterOptions
+        ? filterOptions(options, value, filtering)
+        : filterFreeTextOptions(options, value, filtering),
+    [filterOptions, options, value, filtering],
   );
+  const hasGroups = useMemo(() => filtered.some((o) => Boolean(o.group)), [filtered]);
+  const grouped = useMemo(() => {
+    if (!hasGroups) return null;
+    const m = new Map<string, Array<{ o: Option; idx: number }>>();
+    filtered.forEach((o, idx) => {
+      const g = o.group ?? "";
+      if (!m.has(g)) m.set(g, []);
+      m.get(g)!.push({ o, idx });
+    });
+    return m;
+  }, [filtered, hasGroups]);
   const showList = open && filtered.length > 0;
   const trimmed = value.trim().toLowerCase();
   const selectedIndex =
@@ -584,28 +602,76 @@ export function FreeTextCombobox(props: {
           id={listId}
           role="listbox"
           aria-label={ariaLabel ? `${ariaLabel} suggestions` : "Suggestions"}
-          className="ctl-pop"
+          className={`ctl-pop ${hasGroups ? "cat-picker-pop" : ""}`}
           ref={listRef}
         >
-          {filtered.map((o, idx) => (
-            <div
-              key={o.id ?? `${o.value}\0${idx}`}
-              id={`${listId}-${idx}`}
-              data-idx={idx}
-              role="option"
-              aria-selected={idx === selectedIndex}
-              className={`ctl-opt ${idx === selectedIndex ? "selected" : ""} ${idx === active ? "active" : ""}`}
-              onMouseDown={(e) => e.preventDefault()}
-              onMouseEnter={() => setActive(idx)}
-              onClick={() => pick(o)}
-            >
-              <span className="ctl-opt-text">
-                <span>{o.label}</span>
-                {o.sublabel && <span className="ctl-opt-sub">{o.sublabel}</span>}
-              </span>
-              {idx === selectedIndex && <Check size={15} className="check" aria-hidden="true" />}
-            </div>
-          ))}
+          {grouped
+            ? Array.from(grouped.entries()).map(([g, opts]) => (
+                <div
+                  key={g}
+                  className={g ? "cat-group-block" : undefined}
+                  role={g ? "group" : undefined}
+                  aria-label={g || undefined}
+                >
+                  {g && (
+                    <div className="ctl-group cat-group-heading" aria-hidden="true">
+                      {g}
+                    </div>
+                  )}
+                  {opts.map(({ o, idx }) => (
+                    <div
+                      key={o.id ?? `${o.value}\0${idx}`}
+                      id={`${listId}-${idx}`}
+                      data-idx={idx}
+                      role="option"
+                      aria-selected={idx === selectedIndex}
+                      className={`ctl-opt ${o.indent ? "cat-opt cat-opt--sub" : o.icon ? "cat-opt cat-opt--main" : ""} ${idx === selectedIndex ? "selected" : ""} ${idx === active ? "active" : ""}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setActive(idx)}
+                      onClick={() => pick(o)}
+                    >
+                      {!o.indent && o.icon}
+                      <span className="ctl-opt-text">
+                        <span>
+                          {o.label}
+                          {o.srParent ? (
+                            <span className="sr-only"> (under {o.srParent})</span>
+                          ) : null}
+                        </span>
+                        {o.sublabel && <span className="ctl-opt-sub">{o.sublabel}</span>}
+                      </span>
+                      {idx === selectedIndex && (
+                        <Check size={15} className="check" aria-hidden="true" />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ))
+            : filtered.map((o, idx) => (
+                <div
+                  key={o.id ?? `${o.value}\0${idx}`}
+                  id={`${listId}-${idx}`}
+                  data-idx={idx}
+                  role="option"
+                  aria-selected={idx === selectedIndex}
+                  className={`ctl-opt ${o.indent ? "cat-opt cat-opt--sub" : o.icon ? "cat-opt cat-opt--main" : ""} ${idx === selectedIndex ? "selected" : ""} ${idx === active ? "active" : ""}`}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => setActive(idx)}
+                  onClick={() => pick(o)}
+                >
+                  {!o.indent && o.icon}
+                  <span className="ctl-opt-text">
+                    <span>
+                      {o.label}
+                      {o.srParent ? <span className="sr-only"> (under {o.srParent})</span> : null}
+                    </span>
+                    {o.sublabel && <span className="ctl-opt-sub">{o.sublabel}</span>}
+                  </span>
+                  {idx === selectedIndex && (
+                    <Check size={15} className="check" aria-hidden="true" />
+                  )}
+                </div>
+              ))}
         </div>
       )}
     </div>

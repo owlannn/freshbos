@@ -10,8 +10,11 @@
 import { randomToken, sha256Hex } from "../security/passwords";
 import type { SqlLike } from "./auth-store";
 
-/** Cookie for client portal sessions. Never the staff `freshbos_session` cookie. */
-export const CLIENT_PORTAL_COOKIE_NAME = "freshbos_client_portal";
+/**
+ * Cookie for client portal sessions. Never the staff `bosbooks_session` cookie. Was
+ * `freshbos_client_portal` before the rename to BosBooks, still read (src/server/legacy-names.ts).
+ */
+export const CLIENT_PORTAL_COOKIE_NAME = "bosbooks_client_portal";
 /** The cookie is only sent to the portal API, so it never reaches the staff API. */
 export const CLIENT_PORTAL_COOKIE_PATH = "/api/portal";
 export const CLIENT_PORTAL_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -191,7 +194,7 @@ export function revokeClientPortalSession(sqlite: SqlLike, token: string | null 
 }
 
 /**
- * The client portal cookie's name for a business: business #1 keeps `freshbos_client_portal`;
+ * The client portal cookie's name for a business: business #1 keeps `bosbooks_client_portal`;
  * another business adds its id, since one person can be a client of two businesses.
  */
 export function clientPortalCookieName(businessId: string | null): string {

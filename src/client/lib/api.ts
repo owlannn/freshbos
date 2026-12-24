@@ -1,9 +1,10 @@
-// Typed API client + React Query hooks for the Freshbos UI.
+// Typed API client + React Query hooks for the BosBooks UI.
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CLIENT_REQUEST_ID_KEY, EXPECTED_VERSION_KEY } from "../../shared/record-version";
 import { useCanRead } from "./can";
 import { assertNoRefusedAmount } from "./refused-amount";
+import { changesToSave } from "./changed-fields";
 
 export type Raw = Record<string, unknown>;
 
@@ -47,7 +48,7 @@ export async function ensureOk(res: Response): Promise<Response> {
     // non-JSON body; keep the raw text
   }
   if (res.status === 401 && typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("freshbos:unauthorized"));
+    window.dispatchEvent(new CustomEvent("bosbooks:unauthorized"));
   }
   throw new ApiError(res.status, message, body, pathOf(res.url));
 }
@@ -57,12 +58,18 @@ export async function apiGet<T>(path: string): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function apiSend<T>(path: string, method: string, body?: unknown): Promise<T> {
+export async function apiSend<T>(
+  path: string,
+  method: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   // Nothing is saved while a number field in the same form refuses its text (#717).
   if (method.toUpperCase() !== "GET") assertNoRefusedAmount();
   const res = await ensureOk(
     await fetch(path, {
       method,
+      signal,
       credentials: "same-origin",
       headers: body === undefined ? undefined : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -112,6 +119,7 @@ export type ClientRow = {
 };
 
 export type InvoiceRow = {
+  paymentPending?: boolean;
   id: number;
   sourceId: string;
   clientSourceId: string | null;
@@ -461,6 +469,26 @@ export function invalidateResource(qc: QueryInvalidator, resource: string) {
   void invalidateFinancialViews(qc);
 }
 
+/**
+ * The active invoices with these numbers (an imported file's), read 200 numbers at a time: never
+ * every invoice (#505). `anyStatus`: archived and deleted ones too, whose numbers are taken as well.
+ */
+export async function fetchInvoicesByNumbers(
+  numbers: string[],
+  opts?: { anyStatus?: boolean },
+): Promise<InvoiceRow[]> {
+  const wanted = Array.from(new Set(numbers.map((n) => n.trim()).filter(Boolean)));
+  const out: InvoiceRow[] = [];
+  for (let i = 0; i < wanted.length; i += 200) {
+    const part = wanted.slice(i, i + 200);
+    const res = await apiGet<{ data: { rows: InvoiceRow[] } }>(
+      `/api/invoices/list?numbers=${encodeURIComponent(JSON.stringify(part))}${opts?.anyStatus ? "&anyStatus=1" : ""}`,
+    );
+    out.push(...res.data.rows);
+  }
+  return out;
+}
+
 export function useDeleteResource(resource: string) {
   const qc = useQueryClient();
   return useMutation({
@@ -523,13 +551,49 @@ export function useUpdateResource<T = unknown>(resource: string) {
 }
 
 /**
+ * Saves an edit form over the record as it is now (changesToSave), for records that change on their
+ * own while a form is open: a whole-record version would refuse a rename for every sale or timer.
+ * `bodyOf` gives the form's body for a stored record.
+ */
+export function useSaveChanges<T = unknown>(resource: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      sourceId,
+      opened,
+      edited,
+      bodyOf,
+      always,
+    }: {
+      sourceId: string;
+      opened: Record<string, unknown>;
+      edited: Record<string, unknown>;
+      bodyOf: (record: T) => Record<string, unknown>;
+      /** Sent whether or not it changed. */
+      always?: Record<string, unknown>;
+    }) => {
+      const url = `/api/resources/${resource}/${sourceId}`;
+      const now = await apiGet<DetailResponse<T>>(url);
+      const changes = changesToSave(resource, opened, edited, bodyOf(now.data));
+      return apiSend<{ ok: boolean; data: T; version?: string }>(url, "PUT", {
+        ...changes,
+        ...always,
+        [EXPECTED_VERSION_KEY]: now.version,
+      });
+    },
+    onSuccess: () => invalidateResource(qc, resource),
+  });
+}
+
+/**
  * The version of a record as an edit form first loaded it, kept while the form is open (a later
  * refetch must not make a stale form look current).
  */
 export function useLoadedVersion(version: string | undefined) {
   const [loaded, setLoaded] = useState<string | undefined>(version || undefined);
   if (loaded === undefined && version) setLoaded(version);
-  return { current: loaded };
+  // A save can succeed but leave the editor open (for example, when email delivery fails).
+  return { current: loaded, setSavedVersion: setLoaded };
 }
 
 /**

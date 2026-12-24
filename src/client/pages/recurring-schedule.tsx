@@ -7,6 +7,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Field } from "../components/form-bits";
 import { DatePicker, Select } from "../components/inputs";
 import { apiGet, apiSend, invalidateFinancialViews } from "../lib/api";
+import { changesToSave } from "../lib/changed-fields";
 import { DecimalInput } from "../components/decimal-input";
 
 export type RecurringExpense = {
@@ -188,7 +189,15 @@ export function RecurringScheduleFields({
   const set = <K extends keyof ScheduleValues>(k: K, v: ScheduleValues[K]) =>
     onChange({ ...value, [k]: v });
   return (
-    <div className="form-grid">
+    // Expenses can have a date in either column. Stack when two 140px dates won't fit.
+    <div
+      className="form-grid phone-stack"
+      style={{
+        gridTemplateColumns: allowUntil
+          ? "repeat(auto-fit, minmax(max(140px, 40%), 1fr))"
+          : "minmax(140px, 1fr) minmax(0, 1fr)",
+      }}
+    >
       <Field label={noun === "invoice" ? "Next Issue Date" : "Next Expense Date"} required>
         <DatePicker value={value.nextDate} onChange={(v) => set("nextDate", v)} />
       </Field>
@@ -241,7 +250,8 @@ export function RecurringScheduleFields({
         />
       </Field>
       {value.howMany === "count" && (
-        <Field label={`${Noun}s Remaining`}>
+        // No line break in the label: it would push this field below How Many? in a narrow panel.
+        <Field label={`${Noun}s\u00a0Remaining`}>
           <DecimalInput
             className="input"
             maxDecimals={0}
@@ -265,6 +275,7 @@ export function RecurringScheduleFields({
 // ---------------------------------------------------------------------------
 
 const KEY = ["recurring-expenses"];
+const SCHEDULE_KEYS = ["frequency", "nextDate", "totalOccurrences", "endDate"];
 
 export function useRecurringExpenses() {
   return useQuery({
@@ -336,6 +347,41 @@ export function useUpdateRecurringExpense() {
         "PUT",
         body,
       ),
+    onSuccess: invalidate,
+  });
+}
+
+/**
+ * Saves the edit form over the recurring expense as it is now (changesToSave). `bodyOf` gives the
+ * form's body for a stored one: the schedule's fields and the expense's, side by side.
+ */
+export function useSaveRecurringExpense() {
+  const invalidate = useInvalidate();
+  return useMutation({
+    mutationFn: async ({
+      sourceId,
+      opened,
+      edited,
+      bodyOf,
+    }: {
+      sourceId: string;
+      opened: Record<string, unknown>;
+      edited: Record<string, unknown>;
+      bodyOf: (r: RecurringExpense) => Record<string, unknown>;
+    }) => {
+      const url = `/api/expenses/recurring/${encodeURIComponent(sourceId)}`;
+      const stored = bodyOf((await apiGet<{ data: RecurringExpense }>(url)).data);
+      const changes = changesToSave("recurringExpenses", opened, edited, stored);
+      // The server replaces the whole template, so it gets the stored one with the changes in it.
+      const split = (body: Record<string, unknown>, schedule: boolean) =>
+        Object.fromEntries(
+          Object.entries(body).filter(([k]) => SCHEDULE_KEYS.includes(k) === schedule),
+        );
+      return apiSend<{ data: RecurringExpense }>(url, "PUT", {
+        ...split(changes, true),
+        template: { ...split(stored, false), ...split(changes, false) },
+      });
+    },
     onSuccess: invalidate,
   });
 }

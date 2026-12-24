@@ -199,7 +199,7 @@ function insertEvent(
 
 /**
  * Records the templates' current state when it changed since their last event (dated `today`, the
- * business's date). A template with no history yet gets it: from a Freshbos create that is its
+ * business's date). A template with no history yet gets it: from a BosBooks create that is its
  * state from its create date; with `backfill` (a FreshBooks import) it's the backfill above, with
  * `inactiveSince` as the date an inactive one stopped (else its last update).
  */

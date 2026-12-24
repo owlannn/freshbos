@@ -4,6 +4,7 @@ import * as schema from "../../db/schema";
 import { getOrCreatePublicToken } from "../services/auth-store";
 import { CLIENT_PORTAL_COOKIE_NAME } from "../services/client-portal-store";
 import { configureEmailBinding } from "../services/email-service";
+import { writeSettingsSection } from "../settings-store";
 import { TEST_OWNER } from "../test-utils";
 import { GENERIC_LINK_MESSAGE } from "./client-portal";
 import { nextIp, setup } from "./client-portal-test-setup";
@@ -57,15 +58,26 @@ describe("client portal sign-in", () => {
       authenticated: true,
       client: { name: "Acme Inc.", email: "ap@acme.example.com" },
     });
-    expect(res.setCookie).toMatch(/^freshbos_client_portal=[^;]+;/);
+    expect(res.setCookie).toMatch(/^bosbooks_client_portal=[^;]+;/);
     expect(res.setCookie).toContain("Path=/api/portal;");
     expect(res.setCookie).toContain("HttpOnly");
     expect(res.setCookie).toContain("SameSite=Lax");
     expect(res.setCookie).toContain("Secure");
-    expect(res.setCookie).not.toMatch(/freshbos_session=/);
+    expect(res.setCookie).not.toMatch(/bosbooks_session=/);
 
     const session = await b.call("GET", "/api/portal/session");
     expect(session.json).toMatchObject({ authenticated: true, client: { name: "Acme Inc." } });
+
+    // A portal cookie set before the rename to BosBooks (freshbos_client_portal) still signs in,
+    // and signing out expires it along with the new one.
+    const legacy = browser();
+    legacy.cookie = b.cookie.replace(/^bosbooks_client_portal=/, "freshbos_client_portal=");
+    expect(legacy.cookie).toMatch(/^freshbos_client_portal=/);
+    const old = await legacy.call("GET", "/api/portal/session");
+    expect(old.json).toMatchObject({ authenticated: true, client: { name: "Acme Inc." } });
+    const out = await legacy.call("POST", "/api/portal/logout");
+    expect(out.setCookie).toMatch(/bosbooks_client_portal=;[^,]*Max-Age=0/);
+    expect(out.setCookie).toMatch(/freshbos_client_portal=; Path=\/api\/portal;[^,]*Max-Age=0/);
   });
 
   it("links are single-use", async () => {
@@ -208,6 +220,33 @@ describe("client portal sign-in", () => {
   });
 });
 
+describe("the signed-out portal page", () => {
+  it("gets the business's name and look, not its address, phone, email or tax numbers", async () => {
+    const { t, browser, signIn } = await setup();
+    writeSettingsSection(t.db, "business", {
+      name: "Acme Books",
+      email: "owner@acme.example.com",
+      businessPhone: "555-0100",
+      address1: "1 Main St",
+      city: "Springfield",
+      postalCode: "12345",
+    });
+    writeSettingsSection(t.db, "finance", { taxNumber: "TAX-123" });
+    const anon = await browser().call("GET", "/api/portal/session");
+    expect(anon.json.authenticated).toBe(false);
+    expect(Object.keys(anon.json.business).sort()).toEqual(
+      ["accentColor", "dateFormat", "locale", "logoUrl", "name"].sort(),
+    );
+    expect(anon.json.business.name).toBe("Acme Books");
+    expect(JSON.stringify(anon.json)).not.toMatch(/555-0100|1 Main St|owner@acme|TAX-123/);
+    // A signed-in client still gets the business's details, as on their documents.
+    const holder = await signIn("ap@acme.example.com");
+    const own = await holder.call("GET", "/api/portal/session");
+    expect(own.json.authenticated).toBe(true);
+    expect(own.json.business).toMatchObject({ name: "Acme Books", phone: "555-0100" });
+  });
+});
+
 describe("sign-in emails go out after the response", () => {
   /** Posts without waiting for the background work, then checks the email hadn't been sent yet. */
   async function answeredBeforeSending(path: string, email: string) {
@@ -270,6 +309,38 @@ describe("sign-in emails go out after the response", () => {
 });
 
 describe("client portal documents", () => {
+  it("combines older lowercase currencies for balances and invoice selection", async () => {
+    const { t, signIn } = await setup();
+    const old = { clientSourceId: "c-acme", currencyCode: "usd", status: "sent", rawJson: {} };
+    t.db
+      .insert(schema.invoices)
+      .values({
+        ...old,
+        sourceId: "older-invoice",
+        amount: "14.00",
+        outstanding: "14.00",
+      })
+      .run();
+    t.db
+      .insert(schema.creditNotes)
+      .values({
+        ...old,
+        sourceId: "older-credit",
+        amount: "3.00",
+        remainingAmount: "3.00",
+      })
+      .run();
+    const b = await signIn("ap@acme.example.com");
+    const { data } = (await b.call("GET", "/api/portal/documents")).json;
+    expect(data.totals).toEqual({
+      outstanding: [{ currencyCode: "USD", amount: "114.00" }],
+      credit: [{ currencyCode: "USD", amount: "23.00" }],
+    });
+    expect(data.invoices.every((i: { currencyCode: string }) => i.currencyCode === "USD")).toBe(
+      true,
+    );
+  });
+
   it("lists only the signed-in client's sent invoices, estimates, payments and credits", async () => {
     const { signIn } = await setup();
     const b = await signIn("ap@acme.example.com");
@@ -399,7 +470,7 @@ describe("client portal documents", () => {
     const stolen = b.cookie;
     const out = await b.call("POST", "/api/portal/logout");
     expect(out.status).toBe(200);
-    expect(out.setCookie).toMatch(/freshbos_client_portal=;.*Max-Age=0/);
+    expect(out.setCookie).toMatch(/bosbooks_client_portal=;.*Max-Age=0/);
     b.cookie = stolen;
     expect((await b.call("GET", "/api/portal/documents")).status).toBe(401);
   });
@@ -427,7 +498,7 @@ describe("client and staff sessions are separate", () => {
     expect(session.json.authenticated).toBe(false);
     // The client token presented as a staff cookie or a bearer token.
     for (const headers of <Array<Record<string, string>>>[
-      { Cookie: `freshbos_session=${encodeURIComponent(token)}` },
+      { Cookie: `bosbooks_session=${encodeURIComponent(token)}` },
       { Authorization: `Bearer ${token}` },
     ]) {
       expect((await b.call("GET", "/api/resources/invoices", undefined, headers)).status).toBe(401);

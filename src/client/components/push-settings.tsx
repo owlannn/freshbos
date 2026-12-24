@@ -31,7 +31,7 @@ const UNSUPPORTED: Record<string, string> = {
   unsupported: "This browser can't get push notifications.",
   insecure: "Push notifications need the app to be opened over https.",
   "ios-not-installed":
-    "On iPhone and iPad, add Freshbos to your Home Screen first (Share → Add to Home Screen), then open it from there and turn notifications on.",
+    "On iPhone and iPad, add BosBooks to your Home Screen first (Share → Add to Home Screen), then open it from there and turn notifications on.",
 };
 
 export function PushSettings() {

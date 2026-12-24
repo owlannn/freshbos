@@ -14,11 +14,13 @@
 # (the conflicting files have conflict markers; fix them, then `git add` and `git commit`), 1 error.
 set -euo pipefail
 
-UPSTREAM_URL="${FRESHBOS_UPSTREAM_URL:-https://github.com/wesbos/freshbos.git}"
-# Update to the latest release (the newest vX.Y.Z tag). FRESHBOS_UPSTREAM_BRANCH=main follows every
+# BOSBOOKS_UPSTREAM_URL and BOSBOOKS_UPSTREAM_BRANCH were FRESHBOS_* before the rename; both work.
+UPSTREAM_URL="${BOSBOOKS_UPSTREAM_URL:-${FRESHBOS_UPSTREAM_URL:-https://github.com/wesbos/freshbos.git}}"
+# Update to the latest release (the newest vX.Y.Z tag). BOSBOOKS_UPSTREAM_BRANCH=main follows every
 # commit instead; with no releases yet, main is used.
-if [ -n "${FRESHBOS_UPSTREAM_BRANCH:-}" ]; then
-  UPSTREAM_BRANCH="$FRESHBOS_UPSTREAM_BRANCH"
+REQUESTED_BRANCH="${BOSBOOKS_UPSTREAM_BRANCH:-${FRESHBOS_UPSTREAM_BRANCH:-}}"
+if [ -n "$REQUESTED_BRANCH" ]; then
+  UPSTREAM_BRANCH="$REQUESTED_BRANCH"
 else
   LATEST_TAG=$(git ls-remote --tags --refs "$UPSTREAM_URL" 'v*' 2>/dev/null | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)
   UPSTREAM_BRANCH="${LATEST_TAG:-main}"

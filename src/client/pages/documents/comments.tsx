@@ -9,6 +9,7 @@ import { MessageSquare, Paperclip, X } from "lucide-react";
 import { useToast } from "../../components/toast";
 import { apiGet, apiSend, errorMessage } from "../../lib/api";
 import { useCanRequest } from "../../lib/can";
+import { writeQueryData } from "../../lib/query-cache";
 import { formatDateTime, formatFileSize } from "../../lib/format";
 import { useEstimateWording } from "../../lib/estimate-wording";
 import {
@@ -118,7 +119,7 @@ export function DocumentComments({
         body: replyText,
         parentSourceId,
       });
-      qc.setQueryData(key, res.data);
+      await writeQueryData(qc, key, res.data);
       setReplyText("");
       setReplyTo(null);
       toast("Reply posted.", "success");
@@ -172,7 +173,7 @@ export function DocumentComments({
         body: text,
         ...(pending.length ? { fileSourceIds: pending.map((f) => f.fileSourceId) } : {}),
       });
-      qc.setQueryData(key, res.data);
+      await writeQueryData(qc, key, res.data);
       setText("");
       if (pending.length) {
         setPending([]);
@@ -192,7 +193,8 @@ export function DocumentComments({
   return (
     <div
       className="card pad"
-      style={{ marginTop: 16 }}
+      // On an invoice or estimate another card follows, 24px below like the rest.
+      style={{ marginTop: 16, marginBottom: kind === "project" ? undefined : 24 }}
       aria-label={kind === "project" ? "Discussion" : "Client conversation"}
     >
       <h2 style={{ margin: 0, display: "flex", alignItems: "center", gap: 6, fontSize: "1.17em" }}>
@@ -251,13 +253,12 @@ export function DocumentComments({
                   <div style={{ marginTop: 8 }}>
                     <textarea
                       aria-label={`Reply to ${c.author}`}
-                      className="input"
-                      rows={2}
+                      className="textarea"
+                      rows={3}
                       autoFocus
                       placeholder="Write a reply…"
                       value={replyText}
                       onChange={(e) => setReplyText(e.target.value)}
-                      style={{ width: "100%", resize: "vertical" }}
                     />
                     {replyText.length > MAX_LENGTH ? (
                       <div role="alert" style={{ color: "var(--red)", fontSize: 13 }}>
@@ -307,12 +308,11 @@ export function DocumentComments({
         <>
           <textarea
             aria-label={kind === "project" ? "Write a post" : "Reply to the client"}
-            className="input"
+            className="textarea"
             rows={3}
             placeholder={kind === "project" ? "Write a post…" : "Reply to the client…"}
             value={text}
             onChange={(e) => setText(e.target.value)}
-            style={{ width: "100%", resize: "vertical" }}
           />
           {text.length > MAX_LENGTH ? (
             <div role="alert" style={{ color: "var(--red)", fontSize: 13, marginTop: 6 }}>

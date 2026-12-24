@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import { isInvoicePayable } from "./public-shared";
-import { getSavedCard, storeSavedCard } from "../payments/saved-cards";
+import { deleteSavedCard, getSavedCard, storeSavedCard } from "../payments/saved-cards";
 import { getOrCreatePublicToken } from "../services/auth-store";
 import {
   CLIENT_PORTAL_COOKIE_NAME,
@@ -312,6 +312,101 @@ async function setup(opts: { stripe?: boolean } = {}) {
     webhook,
   };
 }
+
+describe("choosing a saved method", () => {
+  const mc = { ...visa, brand: "mastercard", last4: "4444", paymentMethodId: "pm_mc" };
+  const bank = {
+    customerId: "cus_acme",
+    paymentMethodId: "pm_bank",
+    methodType: "us_bank_account" as const,
+    brand: null,
+    last4: "6789",
+    expMonth: null,
+    expYear: null,
+  };
+
+  it("lists only usable methods, default first, even if the default can't pay", async () => {
+    const s = await setup();
+    fakeStripe();
+    storeSavedCard(s.t.db, "c-acme", visa);
+    storeSavedCard(s.t.db, "c-acme", { ...mc, expYear: 2020 }, { makeDefault: false });
+    storeSavedCard(s.t.db, "c-acme", bank, { makeDefault: false });
+    const { methods } = (await s.info(s.tokens.a1)).json;
+    expect(methods).toMatchObject([
+      { id: getSavedCard(s.t.db, "c-acme")!.id, last4: "4242" },
+      { kind: "bank", last4: "6789" },
+    ]);
+    expect(JSON.stringify(methods)).not.toMatch(/\b(?:pm|cus)_/);
+    storeSavedCard(s.t.db, "c-acme", bank);
+    const eur = (await s.info(s.tokens.aEur)).json;
+    expect(eur.methods).toMatchObject([{ last4: "4242" }]);
+    expect(eur.data).toBeNull();
+    expect((await s.pay(s.tokens.aEur)).json.code).toBe("no_saved_method");
+    expect((await s.info(s.tokens.g1)).json.methods).toEqual([]);
+    expect((await s.info(undefined, s.lee)).json.methods).toEqual([]);
+  });
+
+  for (const count of [1, 2]) {
+    it(`charges only the choice across two clicks for ${count} invoice(s)`, async () => {
+      const s = await setup();
+      const stripe = fakeStripe();
+      storeSavedCard(s.t.db, "c-acme", mc);
+      const chosen = getSavedCard(s.t.db, "c-acme")!;
+      storeSavedCard(s.t.db, "c-acme", visa);
+      const defaultId = getSavedCard(s.t.db, "c-acme")!.id;
+      const invoices = [{ token: s.tokens.a1 }, { token: s.tokens.a2 }].slice(0, count);
+      const pay = (savedMethodId: string) =>
+        s.call(
+          "POST",
+          "/api/portal/pay-saved",
+          { invoices, savedMethodId, requestId: "req-choice" },
+          s.acme,
+        );
+      const [paid, retry] = await Promise.all([pay(chosen.id), pay(defaultId)]);
+      expect(paid.json.data.method).toBe("Mastercard ending 4444");
+      expect(retry.status).toBe(409);
+      expect(stripe.charges().map((c) => c.params.get("payment_method"))).toEqual(["pm_mc"]);
+      expect(getSavedCard(s.t.db, "c-acme")!.id).toBe(defaultId);
+    });
+
+    it(`refuses foreign or stale choices for ${count} invoice(s) without substituting the default`, async () => {
+      const s = await setup();
+      const stripe = fakeStripe();
+      storeSavedCard(s.t.db, "c-globex", {
+        ...visa,
+        customerId: "cus_other",
+        paymentMethodId: "pm_other",
+      });
+      storeSavedCard(s.t.db, "c-acme", mc);
+      const removed = getSavedCard(s.t.db, "c-acme")!;
+      deleteSavedCard(s.t.db, removed);
+      storeSavedCard(s.t.db, "c-acme", { ...mc, expYear: 2020 });
+      const expired = getSavedCard(s.t.db, "c-acme")!;
+      storeSavedCard(s.t.db, "c-acme", { ...bank, methodType: "sepa_debit" });
+      const wrongCurrency = getSavedCard(s.t.db, "c-acme")!;
+      storeSavedCard(s.t.db, "c-acme", visa);
+      const items =
+        count === 1
+          ? { token: s.tokens.a1 }
+          : { invoices: [{ token: s.tokens.a1 }, { token: s.tokens.a2 }] };
+      for (const card of [getSavedCard(s.t.db, "c-globex")!, removed, expired, wrongCurrency]) {
+        const res = await s.call(
+          "POST",
+          "/api/portal/pay-saved",
+          {
+            ...items,
+            savedMethodId: card.id,
+            requestId: "req-refuse",
+          },
+          s.acme,
+        );
+        expect(res.status).toBe(409);
+        expect(res.json.code).toBe("no_saved_method");
+      }
+      expect(stripe.charges()).toHaveLength(0);
+    });
+  }
+});
 
 describe("paying with the saved method in the client portal", () => {
   it("offers the account holder's saved card, without Stripe's ids", async () => {
@@ -869,6 +964,26 @@ describe("paying several invoices with the saved method in one charge (#604)", (
     expect((s.inv("a1").rawJson as any).card_charge).toBeUndefined();
     const types = [...s.paymentsOf("a1"), ...s.paymentsOf("a2")].map((p) => p.type);
     expect(types).toEqual(["ACH", "ACH"]);
+  });
+
+  it("records a shared bank debit started before the rename, whose metadata says freshbos_kind", async () => {
+    const s = await setup();
+    const stripe = fakeStripe({ offSession: "processing" });
+    storeSavedCard(s.t.db, "c-acme", bank);
+    await s.payMany([{ token: s.tokens.a1 }, { token: s.tokens.a2 }]);
+    const pi = stripe.intents.get("pi_ps1")!;
+    expect(pi.metadata).toMatchObject({ bosbooks_kind: "portal_saved_invoices" });
+    expect(pi.metadata.freshbos_kind).toBeUndefined();
+    const { bosbooks_kind: kind, ...rest } = pi.metadata as Record<string, string>;
+    pi.metadata = { ...rest, freshbos_kind: kind };
+    const event = {
+      id: "evt_multiold",
+      type: "payment_intent.succeeded",
+      data: { object: { ...pi, status: "succeeded", amount_received: pi.amount } },
+    };
+    expect(await s.webhook(event)).toBe(200);
+    expect(s.paymentsOf("a1").map((p) => p.amount)).toEqual(["100.00"]);
+    expect(s.paymentsOf("a2").map((p) => p.amount)).toEqual(["250.50"]);
   });
 
   it("is for the account holder's own session only", async () => {

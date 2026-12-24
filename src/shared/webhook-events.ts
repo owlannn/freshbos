@@ -7,7 +7,7 @@
 export const WEBHOOK_ACTIONS = ["create", "update", "delete"] as const;
 export type WebhookAction = (typeof WEBHOOK_ACTIONS)[number];
 
-/** The record types that send webhooks: FreshBooks' event noun and Freshbos' resource name. */
+/** The record types that send webhooks: FreshBooks' event noun and BosBooks' resource name. */
 export const WEBHOOK_RESOURCES = [
   { noun: "invoice", resource: "invoices", label: "Invoices" },
   { noun: "estimate", resource: "estimates", label: "Estimates" },

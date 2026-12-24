@@ -8,6 +8,8 @@
  * - Blobs bind and come back as ArrayBuffer.
  * - A statement with more than 100 bound parameters is refused, as workerd does
  *   (./sql-parameter-limit.ts).
+ * - A GLOB pattern over 50 bytes is refused, as Durable Object SQLite does (its
+ *   SQLITE_LIMIT_LIKE_PATTERN_LENGTH).
  */
 import Database from "better-sqlite3";
 import type {
@@ -36,10 +38,44 @@ function fromSqlite<T>(row: T): T {
   return row;
 }
 
+/** Durable Object SQLite's limit on a LIKE or GLOB pattern, in bytes. */
+export const DO_PATTERN_LENGTH_LIMIT = 50;
+
+/** SQLite's GLOB (case-sensitive; `*`, `?` and `[...]` classes with `^` and ranges) as a RegExp. */
+function globRegExp(pattern: string): RegExp {
+  let out = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "*") out += String.raw`[\s\S]*`;
+    else if (ch === "?") out += String.raw`[\s\S]`;
+    else if (ch === "[") {
+      const end = pattern.indexOf("]", i + 2);
+      if (end < 0) {
+        out += String.raw`\[`;
+        continue;
+      }
+      let body = pattern.slice(i + 1, end);
+      const negate = body.startsWith("^");
+      if (negate) body = body.slice(1);
+      out += `[${negate ? "^" : ""}${body.replaceAll(/[\\\]]/g, String.raw`\$&`)}]`;
+      i = end;
+    } else out += ch.replaceAll(/[.*+?^${}()|[\]\\/]/g, String.raw`\$&`);
+  }
+  return new RegExp(`^${out}$`, "u");
+}
+
 export function fakeDurableObjectStorage(
   sqlite: Database.Database,
   options: { transactionSync?: boolean } = {},
 ): CloudflareDurableObjectStorage {
+  // `x GLOB p` calls glob(p, x): refuse long patterns like the real thing.
+  sqlite.function("glob", { deterministic: true }, (pattern: unknown, value: unknown) => {
+    if (pattern === null || value === null) return null;
+    const p = String(pattern);
+    if (Buffer.byteLength(p) > DO_PATTERN_LENGTH_LIMIT)
+      throw new Error("LIKE or GLOB pattern too complex");
+    return globRegExp(p).test(String(value)) ? 1 : 0;
+  });
   const sql: CloudflareSqlStorage = {
     exec<T extends Record<string, SqlStorageValue>>(
       query: string,

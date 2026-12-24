@@ -293,6 +293,27 @@ export function DecimalField({
   );
 }
 
+/**
+ * Locks a form's fields while its save runs: spread the result on the element around them. What was
+ * typed then used to be lost, because the finished save leaves the page or loads the saved values.
+ * After a save that failed, focus goes back to where it was (locking takes it away).
+ */
+export function useLockWhileSaving(saving: boolean): { inert: boolean; "aria-busy": boolean } {
+  const focused = useRef<Element | null>(null);
+  useIsoLayoutEffect(() => {
+    if (saving) {
+      focused.current = document.activeElement;
+      return;
+    }
+    const before = focused.current;
+    focused.current = null;
+    // Unless the person has since moved to something else: then only the page around it has focus.
+    if (before instanceof HTMLElement && document.activeElement?.contains(before))
+      before.focus({ preventScroll: true });
+  }, [saving]);
+  return { inert: saving, "aria-busy": saving };
+}
+
 export function FormShell({
   title,
   onCancel,
@@ -319,9 +340,17 @@ export function FormShell({
   unsavedMessage?: string;
 }) {
   const unsaved = useUnsavedChanges(unsavedValues);
+  // Mutation status can arrive a render after the click, leaving time for another keystroke.
+  const [submitting, setSubmitting] = useState(false);
+  const busy = saving || submitting;
+  const lock = useLockWhileSaving(busy);
   const guarded = unsavedValues !== undefined;
   return (
-    <div style={{ display: "contents" }} {...(guarded ? unsaved.captureProps : {})}>
+    <div
+      className="page-measure"
+      style={{ display: "contents" }}
+      {...(guarded ? unsaved.captureProps : {})}
+    >
       {guarded ? <UnsavedChangesGuard isDirty={unsaved.isDirty} message={unsavedMessage} /> : null}
       <PageHeader
         title={title}
@@ -333,15 +362,20 @@ export function FormShell({
             {extraActions}
             <button
               className="btn primary"
-              onClick={() => void unsaved.whileSaving(onSave)}
-              disabled={saving}
+              onClick={() => {
+                setSubmitting(true);
+                void unsaved.whileSaving(onSave).finally(() => setSubmitting(false));
+              }}
+              disabled={busy}
             >
-              {saving ? "Saving…" : saveLabel}
+              {busy ? "Saving…" : saveLabel}
             </button>
           </>
         }
       />
-      <section className="card pad">{children}</section>
+      <section className="card pad" {...lock}>
+        {children}
+      </section>
     </div>
   );
 }
@@ -351,8 +385,7 @@ const FOCUSABLE =
 
 function focusableIn(root: HTMLElement): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-    (el) =>
-      !el.hasAttribute("inert") && (el.offsetParent !== null || el === document.activeElement),
+    (el) => !el.closest("[inert]") && (el.offsetParent !== null || el === document.activeElement),
   );
 }
 
