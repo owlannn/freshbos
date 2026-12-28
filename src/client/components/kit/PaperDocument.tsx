@@ -2634,22 +2634,14 @@ export function PaperDocumentEditor({
                         onPick={(opt) => applyCatalogChoice(idx, line, opt.value, opt.id)}
                         onChange={(val) => applyCatalogChoice(idx, line, val)}
                       />
-                      <GrowingTextarea
-                        className="input"
-                        aria-label="Line item description"
+                      <textarea
+                        className="textarea"
                         placeholder="Optional line item description..."
-                        minHeight={30}
                         style={{
                           fontSize: 12.5,
                           color: "#475569",
-                          padding: "5px 12px",
-                          lineHeight: "18px",
-                          fontFamily: "inherit",
-                          display: "block",
-                          minWidth: 0,
-                          width: "100%",
-                          maxWidth: "100%",
-                          boxSizing: "border-box",
+                          minHeight: 50,
+                          padding: "6px 10px",
                         }}
                         value={line.description ?? ""}
                         onChange={(e) => updateLine(idx, { description: e.target.value })}
