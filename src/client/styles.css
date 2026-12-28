@@ -2140,6 +2140,12 @@ a {
   color: var(--text);
   min-width: 0;
 }
+/* A text box, inside a Field or not: room above its text, and resized only in height. */
+textarea.input {
+  height: auto;
+  padding: 10px 12px;
+  resize: vertical;
+}
 .input:disabled,
 .select:disabled {
   background: var(--surface-subtle);
@@ -3370,15 +3376,23 @@ body:has(.ui-floating-timer:not(.ui-floating-timer-popout)) main.content {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
 }
-.field textarea.input {
+.field textarea.input,
+.bill-line textarea.input {
   height: auto;
   min-height: 80px;
   padding: 10px 12px;
   resize: vertical;
 }
-/* A time entry's note (NoteField): as tall as a one-line field, growing with its lines. */
-.field textarea.note-input {
+/* A text box is as tall as its text, up to most of the window; its corner still resizes it. */
+.textarea,
+.field textarea.input,
+.bill-line textarea.input {
   field-sizing: content;
+  max-height: 60vh;
+}
+/* A note or description (NoteField, TextField): as tall as a one-line field, growing with its lines. */
+.field textarea.note-input,
+.bill-line textarea.note-input {
   min-height: 36px;
   max-height: 216px;
   padding: 7px 12px;
@@ -4943,6 +4957,17 @@ input[data-refused]:focus {
   gap: 10px;
   align-items: start;
 }
+/* A line's name takes the first column; its description, the width of the line below. */
+.ui-paper-line-item {
+  display: contents;
+}
+.ui-paper-line-item > * {
+  min-width: 0;
+}
+.ui-paper-line-item > textarea {
+  grid-row: 2;
+  grid-column: 1 / 6;
+}
 /* The chosen client's actions and the business details link in the editor (#519). */
 .ui-paper-client-actions {
   display: flex;
@@ -4950,7 +4975,8 @@ input[data-refused]:focus {
   gap: 4px 12px;
   margin-top: 4px;
 }
-.ui-paper-client-actions button {
+.ui-paper-client-actions button,
+.ui-paper-edit-business {
   border: none;
   background: transparent;
   padding: 0;
@@ -4963,15 +4989,6 @@ input[data-refused]:focus {
 .ui-paper-client-actions button:hover,
 .ui-paper-edit-business:hover {
   text-decoration: underline;
-}
-.ui-paper-edit-business {
-  display: inline-block;
-  min-height: 24px;
-  line-height: 24px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--accent);
-  text-decoration: none;
 }
 /* Reordering lines (#518): the drag handle, the line being dragged and where it will land. */
 .ui-paper-line-action {
@@ -5043,7 +5060,11 @@ input[data-refused]:focus {
   .ui-paper-line-grid {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr);
   }
+  .ui-paper-line-item > textarea {
+    margin-top: 6px;
+  }
   .ui-paper-line-grid > :nth-child(1) {
+    display: block;
     grid-column: 1 / -1;
     grid-row: 1;
   }
@@ -5117,6 +5138,79 @@ input[data-refused]:focus {
   outline: 1px solid var(--accent);
   outline-offset: 0;
   border-color: var(--accent);
+}
+/* An invoice's or estimate's history: when, who, what. A comment stands out as a box. */
+.history-list {
+  display: grid;
+  gap: 12px;
+}
+.history-row {
+  display: grid;
+  /* Shrinks on a phone instead of pushing the text past the card. */
+  grid-template-columns: minmax(min-content, 120px) minmax(0, max-content) minmax(0, 1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  padding-bottom: 10px;
+}
+.history-row:not(:last-child) {
+  border-bottom: 1px solid var(--border-subtle);
+}
+.history-date {
+  color: var(--text-muted);
+}
+.history-actor {
+  font-weight: 600;
+}
+.history-comment {
+  padding: 8px 12px 10px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--surface-muted);
+}
+.history-comment-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 3px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+@media (max-width: 640px) {
+  .history-row {
+    grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+    gap: 4px 12px;
+  }
+  .history-row > :last-child {
+    grid-column: 1 / -1;
+  }
+}
+/* What an edit changed (AuditChangeList), a field to a line. */
+.audit-changes {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 0;
+  padding-left: 16px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.audit-changes .audit-field {
+  color: var(--text-muted);
+}
+.audit-changes summary {
+  color: var(--accent);
+  cursor: pointer;
+}
+.audit-changes .audit-text {
+  max-height: 240px;
+  overflow-y: auto;
+  margin: 2px 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  white-space: pre-wrap;
 }
 /* Expenses → Manage Categories */
 .category-manage-grid {
@@ -5847,7 +5941,8 @@ main.content:focus {
 }
 
 /* Lists: a row's amount and status under its first cell (NarrowRowSummary), on narrow screens only. */
-.list-narrow-summary {
+.list-narrow-summary,
+.btn.list-narrow-action {
   display: none;
 }
 /* A form or notice above a list's rows. */
@@ -5864,6 +5959,14 @@ main.content:focus {
     font-size: 13px;
     font-weight: 600;
     color: var(--ui-navy);
+  }
+  /* A client portal row's button, moved from its last cell, past the right edge, to its first. */
+  .btn.list-narrow-action {
+    display: inline-flex;
+    margin-top: 8px;
+  }
+  .btn.list-wide-action {
+    display: none;
   }
   /* As wide as the page (14px on each side), not as the table, and in place while it scrolls. */
   .list-notice {

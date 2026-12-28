@@ -301,6 +301,13 @@ describe("billed time stays as billed (#275)", () => {
     return { db, c, p, e, inv: res.data };
   };
 
+  it("refuses to clear the invoice on billed time with null", async () => {
+    const { db, e } = await billedHour();
+    expect(() =>
+      updateTypedResource(db, "timeEntries", e.sourceId, { invoiceSourceId: null }),
+    ).toThrow(/billed status/);
+  });
+
   it("start_timer and stop_timer refuse time billed on an invoice", async () => {
     const { db, e } = await billedHour();
     await expect(action(db, "timeEntries", e.sourceId, "start_timer", {})).rejects.toThrow(

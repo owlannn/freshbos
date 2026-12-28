@@ -19,7 +19,13 @@
 import { and, desc, eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { bankTransactionMatches, bankTransactions, taxPayments } from "../../db/schema";
-import { moneyDecimals, formatMinor, parseScaled } from "../../shared/money";
+import { currencyDecimalsProblem } from "../../shared/currencies";
+import {
+  formatMinor,
+  moneyDecimals,
+  parseScaled,
+  withoutThousandsCommas,
+} from "../../shared/money";
 import { businessDate, getBusinessProfile } from "../settings-store";
 import {
   BooksLockedError,
@@ -32,6 +38,7 @@ import {
   assertRecordDeletable,
   assertRecordUpdatable,
   isRecordReconciled,
+  unmatchEditedRecord,
 } from "./reconciliation-lock";
 import { inTransaction } from "./resources";
 
@@ -103,16 +110,17 @@ function optionalText(value: unknown, max: number): string | null {
   return v ? v.slice(0, max) : null;
 }
 
-/** Parses a user-entered amount ("150", "-20.50") into minor units of the currency. */
+/**
+ * Parses a user-entered amount ("150", "-20.50", "1,234.50") into minor units of the currency.
+ * A comma is read only as a thousands separator: "12,50" is refused with 400 rather than saved as
+ * 1,250.00, like every other amount the API takes (#1404).
+ */
 export function parseTaxPaymentAmount(value: unknown, currencyCode: string): number {
   const decimals = moneyDecimals(currencyCode);
-  const text =
-    typeof value === "number"
-      ? String(value)
-      : String(value ?? "")
-          .replaceAll(",", "")
-          .trim();
-  if (!text) throw fail(400, "Amount is required");
+  const raw = typeof value === "number" ? String(value) : String(value ?? "").trim();
+  if (!raw) throw fail(400, "Amount is required");
+  const text = withoutThousandsCommas(raw);
+  if (text === null) throw fail(400, "Enter the amount as a number, like 125.50");
   const scaled = parseScaled(text, decimals);
   if (scaled === null) throw fail(400, "Amount must be a number");
   // More decimals than the currency keeps are refused, not rounded away (#717).
@@ -206,10 +214,19 @@ function normalize(db: DatabaseClient, input: TaxPaymentInput, existing?: TaxPay
     : (existing?.currencyCode ?? "");
   const currencyCode = currencyRaw || getBusinessProfile(db).currency.toUpperCase();
   if (!/^[A-Z]{3}$/.test(currencyCode)) throw fail(400, "Currency must be a 3-letter code");
-  const amountMinor =
-    has("amount") || !existing
-      ? parseTaxPaymentAmount(input.amount, currencyCode)
-      : existing.amountMinor;
+  let amountMinor: number;
+  if (has("amount") || !existing) {
+    amountMinor = parseTaxPaymentAmount(input.amount, currencyCode);
+  } else if (currencyCode !== existing.currencyCode) {
+    // Keep the amount the person sees, scaled to the new currency's decimals (75.00 USD -> 75 JPY);
+    // refuse amounts with more decimals than the new currency holds (75.50 USD -> JPY).
+    const visible = formatMinor(existing.amountMinor, moneyDecimals(existing.currencyCode));
+    const problem = currencyDecimalsProblem(visible, currencyCode);
+    if (problem) throw fail(400, problem);
+    amountMinor = parseTaxPaymentAmount(visible, currencyCode);
+  } else {
+    amountMinor = existing.amountMinor;
+  }
   const periodStart = has("periodStart")
     ? optionalDate(input.periodStart, "Period start")
     : (existing?.periodStart ?? null);
@@ -288,6 +305,12 @@ export function updateTaxPayment(
       .set({ ...values, updatedAt: new Date().toISOString() })
       .where(eq(taxPayments.sourceId, sourceId))
       .run();
+    if (
+      existing.amountMinor !== values.amountMinor ||
+      existing.currencyCode.toUpperCase() !== values.currencyCode.toUpperCase()
+    ) {
+      unmatchEditedRecord(db, "taxPayments", sourceId);
+    }
     return getTaxPayment(db, sourceId);
   });
 }

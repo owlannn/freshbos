@@ -15,7 +15,7 @@ export const CLIENT_REQUEST_ID_KEY = "clientRequestId";
 export const EXPECTED_VERSION_KEY = "expectedVersion";
 
 /** JSON with object keys sorted, so the same record always hashes the same. */
-function stableJson(value: unknown): string {
+export function stableJson(value: unknown): string {
   if (value === undefined) return "null";
   if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;

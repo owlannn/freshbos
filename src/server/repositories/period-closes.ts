@@ -38,6 +38,7 @@ export function capturePostingSettings(db: DatabaseClient): PostingSettings {
     chart: loadChart(db),
     bankAccounts: loadBankAccountSettings(db),
     prepaymentsAsCash: true,
+    importedPrepaymentsMatched: true,
   };
 }
 
@@ -77,6 +78,7 @@ export function syncPeriodCloses(db: DatabaseClient, opts: { atStartup?: boolean
         settingsJson: {
           ...capturePostingSettings(db),
           prepaymentsAsCash: !opts.atStartup,
+          importedPrepaymentsMatched: !opts.atStartup,
         },
         createdAt: new Date().toISOString(),
       })

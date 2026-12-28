@@ -435,6 +435,18 @@ describe("FreshBooks parity for schedules and deposits (#314)", () => {
 });
 
 describe("a flat deposit (#314)", () => {
+  it("keeps a late fee credit from raising the deposit above the new total", () => {
+    const s = setup();
+    const inv = s.invoice({ paymentSchedule: null, depositAmount: 900 });
+    updateTypedResource(s.t.db, "invoices", inv.sourceId, {
+      lines: [
+        { name: "Consulting", qty: 1, unitCost: 1000 },
+        { name: "Late Fee", description: "Prior fee credited", qty: 1, unitCost: -200 },
+      ],
+    });
+    expect(s.row(inv.sourceId)).toMatchObject({ amount: "800.00", depositAmount: "800.00" });
+  });
+
   it("is never more than the invoice", () => {
     const s = setup();
     const inv = s.invoice({ paymentSchedule: null, depositAmount: 1500 });

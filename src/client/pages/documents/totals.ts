@@ -2,13 +2,17 @@
 // Same rules as the server (shared/document-math): discount before tax, lines and taxes rounded per line.
 import { fromMinor, toMinor } from "../../../shared/business";
 import { computeDocumentMath, lineCompounding } from "../../../shared/document-math";
-import { lineAmountMinor, moneyScale } from "../../../shared/money";
-import { isLateFeeLine } from "../../../shared/late-payments";
+import { moneyScale } from "../../../shared/money";
+import { isDiscountableLine, isLateFeeLine } from "../../../shared/late-payments";
+import { taxesFromMap } from "../../../shared/stored-totals";
+import type { TaxTotal } from "../../../shared/stored-totals";
 
 export type TotalsLine = {
   /** A late fee line (marked, or an imported "Late Fee") is left out of the invoice discount, as on the server. */
   name?: string | null;
   lateFee?: boolean;
+  /** An imported invoice's difference line: left out of the discount too. */
+  importAdjustment?: boolean;
   rate: number | string;
   qty: number | string;
   taxName1?: string | null;
@@ -17,14 +21,6 @@ export type TotalsLine = {
   taxPercent2?: number | null;
   /** The second tax is charged on the line plus the first (a stored line says so). */
   compoundedTax?: boolean | null;
-};
-
-export type TaxTotal = {
-  name: string;
-  percent: number;
-  /** Registration number from the configured tax record, when known. */
-  registrationNumber?: string;
-  amount: number;
 };
 
 export type DocumentTotals = {
@@ -41,15 +37,6 @@ export type DocumentTotals = {
 function n(v: unknown): number {
   const x = typeof v === "string" ? Number(v) : (v as number);
   return Number.isFinite(x) ? x : 0;
-}
-
-/** Line total in minor units: qty × unit price (up to 4 decimals), rounded once to the cent, as the server does. */
-export function lineTotalMinor(
-  line: Pick<TotalsLine, "rate" | "qty">,
-  /** In the currency's minor units (thousandths for KWD, moneyScale); cents without one. */
-  currency?: string | null,
-): number {
-  return lineAmountMinor(n(line.qty), n(line.rate), moneyScale(currency));
 }
 
 /**
@@ -72,11 +59,16 @@ export function computeDocumentTotals(
      * compounds when it says so (`compoundedTax`, as stored).
      */
     isCompound?: (taxName: string) => boolean;
+    /** A credit reverses the invoice's taxes even if their settings have since changed. */
+    keepStoredCompounding?: boolean;
+    /** Each tax is rounded once on the document, as some imported invoices' are (isTaxRoundedOnce). */
+    taxRoundedOnce?: boolean;
   } = {},
 ): DocumentTotals {
   // Each line in the order its taxes are charged: a compound tax goes second, on top of the first.
   const ordered = lines.map((l) => {
-    if (!opts.isCompound) return { ...l, compounded: Boolean(l.compoundedTax) };
+    if (!opts.isCompound || (opts.keepStoredCompounding && l.compoundedTax != null))
+      return { ...l, compounded: Boolean(l.compoundedTax) };
     const { swap, compounded } = lineCompounding(l, opts.isCompound);
     return swap
       ? {
@@ -95,13 +87,16 @@ export function computeDocumentTotals(
       unitCost: n(l.rate),
       taxRate1: l.taxName1 ? n(l.taxPercent1) : 0,
       taxRate2: l.taxName2 ? n(l.taxPercent2) : 0,
+      taxName1: l.taxName1,
+      taxName2: l.taxName2,
       compoundedTax: l.compounded,
-      discountable: !isLateFeeLine(l),
+      discountable: isDiscountableLine(l),
     })),
     {
       discountPercent: n(opts.discountPercent),
       discountAmount: n(opts.discountAmount),
       currency: opts.currency,
+      taxRoundedOnce: opts.taxRoundedOnce,
     },
   );
 
@@ -135,78 +130,6 @@ export function computeDocumentTotals(
     taxes: taxesFromMap(taxMap, opts.taxNumbers, scale),
     taxTotal: fromMinor(math.taxMinor, scale),
     total: fromMinor(math.totalMinor, scale),
-    depositBase: fromMinor(math.totalMinor - lateFeeMinor, scale),
-  };
-}
-
-function taxesFromMap(
-  taxMap: Map<string, { name: string; percent: number; minor: number }>,
-  taxNumbers?: Record<string, string | undefined>,
-  scale = 2,
-): TaxTotal[] {
-  return Array.from(taxMap.values()).map((t) => ({
-    name: t.name,
-    percent: t.percent,
-    registrationNumber: taxNumbers?.[t.name] || undefined,
-    amount: fromMinor(t.minor, scale),
-  }));
-}
-
-/** A stored line row (from the API): amount and tax amounts already worked out by the server. */
-export type StoredLine = {
-  amount?: unknown;
-  taxName1?: unknown;
-  taxRate1?: unknown;
-  taxAmount1?: unknown;
-  taxName2?: unknown;
-  taxRate2?: unknown;
-  taxAmount2?: unknown;
-};
-
-function money(v: unknown): number {
-  if (v && typeof v === "object" && "amount" in (v as Record<string, unknown>))
-    return n((v as Record<string, unknown>).amount);
-  return n(v);
-}
-
-/**
- * Totals of a saved document, read from what the server stored (line amounts, line tax amounts, the
- * discount and the total), so every view shows the same figures as the PDF and the client portal.
- */
-export function storedDocumentTotals(
-  lines: StoredLine[],
-  doc: { discountTotal?: unknown; amount?: unknown },
-  taxNumbers?: Record<string, string | undefined>,
-): Pick<DocumentTotals, "subtotal" | "discountAmount" | "taxes" | "taxTotal" | "total"> {
-  const taxMap = new Map<string, { name: string; percent: number; minor: number }>();
-  const add = (rawName: unknown, rate: unknown, amount: unknown) => {
-    const minor = toMinor(money(amount), 3);
-    if (!minor) return;
-    const name = String(rawName ?? "").trim() || "Tax";
-    const pct = n(rate);
-    const key = `${name}:${pct}`;
-    const cur = taxMap.get(key) ?? { name, percent: pct, minor: 0 };
-    cur.minor += minor;
-    taxMap.set(key, cur);
-  };
-  let subtotalMinor = 0;
-  for (const l of lines) {
-    subtotalMinor += toMinor(money(l.amount), 3);
-    add(l.taxName1, l.taxRate1, l.taxAmount1);
-    add(l.taxName2, l.taxRate2, l.taxAmount2);
-  }
-  const taxMinor = Array.from(taxMap.values()).reduce((a, t) => a + t.minor, 0);
-  const discountMinor = Math.abs(toMinor(money(doc.discountTotal), 3));
-  const totalMinor =
-    doc.amount != null && doc.amount !== ""
-      ? toMinor(money(doc.amount), 3)
-      : subtotalMinor - discountMinor + taxMinor;
-  return {
-    // In thousandths: exact for 2- and 3-decimal amounts alike (#460).
-    subtotal: fromMinor(subtotalMinor, 3),
-    discountAmount: fromMinor(discountMinor, 3),
-    taxes: taxesFromMap(taxMap, taxNumbers, 3),
-    taxTotal: fromMinor(taxMinor, 3),
-    total: fromMinor(totalMinor, 3),
+    depositBase: fromMinor(math.totalMinor - Math.max(0, lateFeeMinor), scale),
   };
 }

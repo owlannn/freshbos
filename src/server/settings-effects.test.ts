@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as schema from "../db/schema";
+import { configureEmailBinding } from "./services/email-service";
 import { generateNow } from "./recurring/recurring";
 import { createTypedResource, executeResourceAction, getResource } from "./repositories/resources";
 import { valueUnbilledTime } from "./repositories/time-rates";
@@ -17,6 +18,7 @@ let t: ReturnType<typeof createTestApp> | undefined;
 afterEach(() => {
   t?.close();
   t = undefined;
+  configureEmailBinding(null);
 });
 
 const any = (v: unknown) => v as Record<string, any>;
@@ -226,6 +228,9 @@ describe("Recurring Templates → apply client credit", () => {
   async function setupTemplate() {
     const app = await setupOwner();
     const db = app.db;
+    // Credit stays with the client when the invoice can't be emailed, so the email has to work here.
+    configureEmailBinding({ send: async () => ({ messageId: "<m1@example.com>" }) });
+    writeSettingsSection(db, "emails", { provider: "cloudflare", smtpFrom: "billing@example.com" });
     const client = any(
       createTypedResource(db, "clients", { organization: "Globex", email: "ap@example.com" }),
     );

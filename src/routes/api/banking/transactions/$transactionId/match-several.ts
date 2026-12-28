@@ -4,7 +4,7 @@ import { apiHandlers, callDb, readJson } from "../../../../../server/rpc";
 
 /**
  * POST /api/banking/transactions/:transactionId/match-several { records: [{ type, sourceId }] }:
- * match it to several records that add up to its amount (money in less money out).
+ * match it to several records, or supply additionalTransactionIds and one record.
  */
 export const Route = createFileRoute("/api/banking/transactions/$transactionId/match-several")({
   server: {

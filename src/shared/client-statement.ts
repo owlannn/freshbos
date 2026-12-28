@@ -13,8 +13,9 @@
  *  - an Overpayment credit is listed for information only: its money is already in the payment
  *    that overpaid, so subtracting it again would count it twice;
  *  - except an online payment that arrived for an invoice deleted meanwhile, kept as the client's
- *    credit with no payment record (src/server/payments/unapplied-payment.ts): that credit is the
- *    money received, so it is listed as a payment;
+ *    credit with no payment record (src/server/payments/unapplied-payment.ts), or a payment recorded
+ *    with no invoice, kept as credit the same way (#1407): that credit is the money received, so it
+ *    is listed as a payment;
  *  - applying a credit to an invoice (a payment made from credit) moves credit the statement
  *    already counted, so it isn't listed;
  *  - a refund of a credit (money paid back to the client) adds its amount.
@@ -22,7 +23,13 @@
  * A statement is in one currency. The client's own currency comes first; records in other
  * currencies get a statement (a section) of their own: computeClientStatements.
  */
-import { creditRefunds, isOverpaymentCreditType, overpaymentInvoiceSourceId } from "./credits";
+import {
+  creditRefunds,
+  isCreditApplicationPayment,
+  isCreditFundingPayment,
+  isOverpaymentCreditType,
+  overpaymentInvoiceSourceId,
+} from "./credits";
 import type { Translate } from "./document-i18n";
 import { isRealIsoDate } from "./iso-date";
 import { currencyMinor, formatCurrencyMinor } from "./money";
@@ -156,12 +163,18 @@ export function statementDate(value: unknown): string | null {
   return isRealIsoDate(s) ? s : null;
 }
 
-/** The online payment a credit holds because its invoice couldn't take it, or null. */
+/** The payment a credit holds because no invoice took it (online, or recorded on account), or null. */
 function unappliedPaymentOf(
   cn: StatementCreditInput,
 ): { gateway: string | null; invoiceNumber: string | null } | null {
   const raw =
     cn.rawJson && typeof cn.rawJson === "object" ? (cn.rawJson as Record<string, any>) : {};
+  const onAccount = raw.payment_on_account;
+  if (onAccount && typeof onAccount === "object")
+    return {
+      gateway: typeof onAccount.type === "string" ? onAccount.type : null,
+      invoiceNumber: null,
+    };
   const u = raw.unapplied_payment;
   if (!u || typeof u !== "object") return null;
   return {
@@ -200,9 +213,7 @@ export function statementPeriodProblem(
 
 /** A payment made by applying a credit (it moves credit the statement already counted). */
 export function isCreditApplication(p: StatementPaymentInput): boolean {
-  return (
-    Boolean(p.fromCredit) || Boolean(p.creditNoteSourceId) || (p.type ?? "").trim() === "Credit"
-  );
+  return isCreditApplicationPayment(p);
 }
 
 export function computeClientStatement(input: {
@@ -245,7 +256,13 @@ export function computeClientStatement(input: {
     });
   }
   for (const p of input.payments) {
-    if (isDeleted(p) || !inCurrency(p.currencyCode) || isCreditApplication(p)) continue;
+    if (
+      isDeleted(p) ||
+      !inCurrency(p.currencyCode) ||
+      isCreditApplication(p) ||
+      isCreditFundingPayment(p)
+    )
+      continue;
     const amount = currencyMinor(p.received ?? p.amount, currency);
     if (amount === 0) continue;
     const row = {

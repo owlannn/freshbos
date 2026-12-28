@@ -73,15 +73,18 @@ import {
   createAccountMapper,
   isActiveTax,
   loadCategoriesAt,
+  loadImportedPrepaymentRule,
   loadPrepaymentRule,
   loadTaxRules,
 } from "./account-mapping";
-import type { CategorySetting } from "./account-mapping";
+import type { CategorySetting, TaxSetting } from "./account-mapping";
 import { invoiceLineBasesMinor, isSalesCreditNote, loadTaxLines } from "./tax-lines";
 import type { TaxLine } from "./tax-lines";
 import type { LedgerLine, LedgerScope, ScopedLedgerLines } from "./ledger";
 import {
   allocateInvoiceCash,
+  loadImportedCreditPaid,
+  loadImportedPaymentIds,
   loadSalesCreditCash,
   expenseCost,
   invoiceIncome,
@@ -94,11 +97,15 @@ import { getBusinessProfile } from "../settings-store";
 import { describeAudit, describeEventPayload, readAudit } from "../../shared/audit-changes";
 import { isRecord } from "../app-helpers";
 import { loadReportRefunds } from "./report-refunds";
+import { paymentRefunds } from "../payments/refunds";
 import {
   creditRefunds,
+  isCreditApplicationPayment,
+  isCreditFundingPayment,
   isOverpaymentCreditType,
   isPrepaymentCreditType,
   overpaymentInvoiceSourceId,
+  resolveCreditApplications,
 } from "../../shared/credits";
 import {
   flatProjectBalance,
@@ -125,10 +132,16 @@ import {
 } from "../../shared/fiscal-year";
 import type { FiscalStart, MonthBucket as SharedMonthBucket } from "../../shared/fiscal-year";
 import {
+  divRound,
   moneyDecimals,
   formatMinor,
   lineAmountIn,
   moneyScale,
+  moneyText,
+  parseMinor,
+  parseScaled,
+  QTY_DECIMALS,
+  roundShift,
   storedMoney,
   toThousandths,
 } from "../../shared/money";
@@ -149,15 +162,17 @@ import { booksCached, memoOn, requestCached } from "./request-cache";
 import { IMPORT_ADJUSTMENT_KEY, LEGACY_IMPORT_ADJUSTMENT_KEY } from "../../shared/late-payments";
 import {
   isRecurringActive,
+  isRetainerActive,
   loadRecurringEvents,
   minDay,
   monthEnds,
   monthLabel,
   recurringTimeline,
+  retainerHistoryKey,
   statesAt,
 } from "../recurring/mrr-history";
 import {
-  deletedClientIds,
+  stoppedBillingClientIds,
   nextIssueDate,
   parseFrequency,
   scheduleAnchorDay,
@@ -224,12 +239,19 @@ export type ReportRow = {
   currency?: string;
   /** A second, quieter line under the label: Revenue by Client's primary contact (#964). */
   sublabel?: string;
-  /** Tells apart rows with the same label when two periods are compared (a client's id). */
+  /** Identifies a row independently of its display label (a client's id or a tax's name). */
   key?: string;
   /** Stable identifier for a collapsible section or parent row (#1003). */
   rowKey?: string;
   /** The `rowKey` of the parent row that folds this row when collapsed (#1003). */
   parentKey?: string;
+  /** Source identifiers for matching report lines across systems (e.g. FreshBooks comparison). */
+  sourceIds?: {
+    clientId?: string | null;
+    invoiceId?: string | null;
+    creditId?: string | null;
+    creditNumber?: string | null;
+  };
 };
 
 export type Report = {
@@ -482,7 +504,7 @@ let reportScale = 2;
 const toMinor = (v: number | string | null | undefined): number => amountToMinor(v, reportScale);
 const fromMinor = (minor: number): number => minorToAmount(minor, reportScale);
 /** Money rounded, half away from zero, to the report currency's decimals. */
-const roundAmount = (v: number): number => fromMinor(Math.round(v * 10 ** reportScale));
+const roundAmount = (v: number): number => fromMinor(parseMinor(v, reportScale));
 const mills = (v: number | string | null | undefined): number => amountToMinor(v, 3);
 const addMoney = (...amounts: Array<number | string | null | undefined>): number =>
   minorToAmount(
@@ -1031,7 +1053,9 @@ type EnrichedPayment = {
   amount: number;
   date: string;
   fromCredit: boolean;
-  /** The credit a payment from credit was taken from, when known. */
+  /** True for FreshBooks' payment row recording cash arriving for a prepayment credit. */
+  creditFunding: boolean;
+  /** The credit a payment from credit was taken from (or funded by, when `creditFunding`), when known. */
   creditNoteSourceId: string | null;
   visibilityState: number;
 };
@@ -1274,7 +1298,8 @@ function loadEnrichedPaymentsUncached(
       currencyCode: cur,
       amount: amt,
       date: dt,
-      fromCredit: Boolean(p.fromCredit || p.creditNoteSourceId),
+      fromCredit: isCreditApplicationPayment(p),
+      creditFunding: isCreditFundingPayment(p),
       creditNoteSourceId: p.creditNoteSourceId ?? null,
       visibilityState: p.visibilityState ?? 0,
     });
@@ -2101,17 +2126,7 @@ function buildReport(
       ),
   );
   const getPrepaymentRule = lazy(() => loadPrepaymentRule(db));
-  /**
-   * Cash basis: does this payment count as money received for its invoice? A cash payment does.
-   * A payment from an overpayment or prepayment credit does too: that cash was held as a liability
-   * when it came in, and becomes income when it pays this invoice. A payment from a credit note
-   * isn't cash. (A prepayment applied in a period closed before #390 keeps its old treatment.)
-   */
-  const paidInCash = (p: EnrichedPayment): boolean =>
-    !p.fromCredit ||
-    (p.creditNoteSourceId !== null &&
-      (getOverpaymentCreditIds().has(p.creditNoteSourceId) ||
-        (getPrepaymentCreditIds().has(p.creditNoteSourceId) && getPrepaymentRule()(p.date))));
+  const getImportedPrepaymentRule = lazy(() => loadImportedPrepaymentRule(db));
   /**
    * Cash-basis refunds of sales credit notes (negative receipts) and each credit's total and net,
    * shared with the dashboard (src/server/repositories/income.ts, #213).
@@ -2123,34 +2138,292 @@ function buildReport(
   );
   const getCreditRefunds = () => getSalesCreditCash().refunds;
   /**
-   * A payment from a sales credit note (#871): not cash, so Payments Collected leaves it out, but
-   * it settles part of the invoice and uses up part of the credit. The cash basis counts both: the
-   * invoice's share of revenue and tax for the part the credit settled, and the credit's own share
-   * given back (like a refund of the credit), on the date it was applied. With the same tax rates
-   * the two cancel; across rates (an untaxed return exchanged for a taxed sale) each document's own
-   * tax counts. Overpayment and prepayment credits keep their rules (paidInCash).
+   * Shared "which credit paid this" resolution for all active credit applications: explicit
+   * `creditNoteSourceId` keeps its link; unlinked FreshBooks credit applications (`from_credit:
+   * true`, no `creditid`) first take credits FreshBooks marked as used (`source_records.raw_json.paid`),
+   * then fall back to the client's oldest available credit in the same currency on or before that date.
    */
-  const isSalesCreditApplication = (p: EnrichedPayment): boolean =>
-    p.fromCredit &&
-    p.creditNoteSourceId !== null &&
-    !paidInCash(p) &&
-    getSalesCreditCash().totals.has(p.creditNoteSourceId) &&
-    !getPrepaymentCreditIds().has(p.creditNoteSourceId);
-  /** Counted in the cash basis's revenue and tax split: cash, or a sales credit applied. */
-  const settlesInCash = (p: EnrichedPayment): boolean =>
-    paidInCash(p) || isSalesCreditApplication(p);
+  const getCreditAllocations = lazy(() => {
+    const pays = getPayments();
+    const hasUnlinked = pays.some(
+      (p) => p.visibilityState !== 1 && p.fromCredit && !p.creditNoteSourceId,
+    );
+    const importedPaid = hasUnlinked
+      ? requestCached(db, "report-imported-credit-paid", () => loadImportedCreditPaid(db))
+      : undefined;
+    const importedIds = hasUnlinked
+      ? loadImportedPaymentIds(
+          db,
+          pays.filter((p) => p.fromCredit && p.creditNoteSourceId).map((p) => p.sourceId),
+        )
+      : undefined;
+    return resolveCreditApplications(
+      getCreditRows(),
+      pays,
+      baseCurrency,
+      importedPaid,
+      importedIds,
+    );
+  });
+  type CashPaymentSlice = {
+    id: string;
+    payment: EnrichedPayment;
+    creditNoteSourceId: string | null;
+    amount: number;
+    amountThousandths: number;
+    paidInCash: boolean;
+    isSalesCreditApplication: boolean;
+    settlesInCash: boolean;
+    unmatched: boolean;
+  };
+  const classifyCreditSlice = (
+    cnId: string,
+    date: string,
+  ): { paidInCash: boolean; isSalesCreditApplication: boolean } => {
+    const paidInCash =
+      getOverpaymentCreditIds().has(cnId) ||
+      (getPrepaymentCreditIds().has(cnId) && getPrepaymentRule()(date));
+    const isSalesCreditApplication =
+      !paidInCash && getSalesCreditCash().totals.has(cnId) && !getPrepaymentCreditIds().has(cnId);
+    return { paidInCash, isSalesCreditApplication };
+  };
+  /**
+   * Cash-basis view of every active payment, split into one slice per funding credit when an
+   * unlinked FreshBooks credit application spans two credits. A FreshBooks prepayment funding
+   * payment (`creditFunding`) is cash on account (not uninvoiced income), except in a period
+   * locked before this fix.
+   */
+  const getCashPaymentSlices = lazy((): CashPaymentSlice[] => {
+    const out: CashPaymentSlice[] = [];
+    const importedRule = getImportedPrepaymentRule();
+    for (const p of getPayments()) {
+      if (p.visibilityState === 1) continue;
+      if (p.creditFunding) {
+        if (importedRule(p.date)) continue;
+        // Period closed before this fix: keep the old treatment of the funding payment row.
+        const amt = receivedAmount(p);
+        const cls = p.creditNoteSourceId
+          ? classifyCreditSlice(p.creditNoteSourceId, p.date)
+          : { paidInCash: false, isSalesCreditApplication: false };
+        out.push({
+          id: p.sourceId,
+          payment: p,
+          creditNoteSourceId: p.creditNoteSourceId,
+          amount: amt,
+          amountThousandths: mills(amt),
+          ...cls,
+          settlesInCash: cls.paidInCash || cls.isSalesCreditApplication,
+          unmatched: false,
+        });
+        continue;
+      }
+      if (!p.fromCredit) {
+        const amt = receivedAmount(p);
+        out.push({
+          id: p.sourceId,
+          payment: p,
+          creditNoteSourceId: null,
+          amount: amt,
+          amountThousandths: mills(amt),
+          paidInCash: true,
+          isSalesCreditApplication: false,
+          settlesInCash: true,
+          unmatched: false,
+        });
+        continue;
+      }
+      if (p.creditNoteSourceId !== null) {
+        const cls = classifyCreditSlice(p.creditNoteSourceId, p.date);
+        out.push({
+          id: p.sourceId,
+          payment: p,
+          creditNoteSourceId: p.creditNoteSourceId,
+          amount: p.amount,
+          amountThousandths: mills(p.amount),
+          ...cls,
+          settlesInCash: cls.paidInCash || cls.isSalesCreditApplication,
+          unmatched: false,
+        });
+        continue;
+      }
+      // Unlinked credit application (`from_credit: true`, no `creditid`).
+      if (!importedRule(p.date)) {
+        out.push({
+          id: p.sourceId,
+          payment: p,
+          creditNoteSourceId: null,
+          amount: p.amount,
+          amountThousandths: mills(p.amount),
+          paidInCash: false,
+          isSalesCreditApplication: false,
+          settlesInCash: false,
+          unmatched: false,
+        });
+        continue;
+      }
+      const slices = getCreditAllocations().get(p.sourceId) ?? [];
+      if (slices.length === 0) {
+        out.push({
+          id: p.sourceId,
+          payment: p,
+          creditNoteSourceId: null,
+          amount: p.amount,
+          amountThousandths: mills(p.amount),
+          paidInCash: false,
+          isSalesCreditApplication: false,
+          settlesInCash: false,
+          unmatched: false,
+        });
+        continue;
+      }
+      slices.forEach((slice, idx) => {
+        const id = slices.length === 1 ? p.sourceId : `${p.sourceId}:credit:${idx}`;
+        const amt = minorToAmount(slice.amountThousandths, 3);
+        if (slice.creditNoteSourceId !== null) {
+          const cls = classifyCreditSlice(slice.creditNoteSourceId, p.date);
+          out.push({
+            id,
+            payment: p,
+            creditNoteSourceId: slice.creditNoteSourceId,
+            amount: amt,
+            amountThousandths: slice.amountThousandths,
+            ...cls,
+            settlesInCash: cls.paidInCash || cls.isSalesCreditApplication,
+            unmatched: false,
+          });
+        } else {
+          out.push({
+            id,
+            payment: p,
+            creditNoteSourceId: null,
+            amount: amt,
+            amountThousandths: slice.amountThousandths,
+            paidInCash: false,
+            isSalesCreditApplication: false,
+            settlesInCash: false,
+            unmatched: true,
+          });
+        }
+      });
+    }
+    return out;
+  });
+  /** Footnote for any unlinked credit payments in the period that could not be tied to a credit. */
+  const unmatchedCreditNotes = (): string[] => {
+    const unmatched = getCashPaymentSlices().filter(
+      (s) =>
+        s.unmatched &&
+        s.payment.currencyCode === currency &&
+        inRange(s.payment.date, period.start, period.end),
+    );
+    if (unmatched.length === 0) return [];
+    const count = new Set(unmatched.map((s) => s.payment.sourceId)).size;
+    const totalThousandths = unmatched.reduce((sum, s) => sum + s.amountThousandths, 0);
+    const totalText = `${moneyText(minorToAmount(totalThousandths, 3), currency)} ${currency}`;
+    return [
+      count === 1
+        ? `1 payment from credit (${totalText}) could not be matched to a client credit, so it isn't counted here.`
+        : `${count} payments from credit (${totalText}) could not be matched to a client credit, so they aren't counted here.`,
+    ];
+  };
+  /**
+   * Prepayment credits whose arrival payment was already counted as cash income in a period
+   * locked before this fix (prepaymentsAsCash was true, importedPrepaymentsMatched was not).
+   */
+  const getLockedCountedPrepaymentIds = lazy(() => {
+    const ids = new Set<string>();
+    const importedRule = getImportedPrepaymentRule();
+    const prepayRule = getPrepaymentRule();
+    const prepays = getPrepaymentCreditIds();
+    for (const p of getPayments()) {
+      if (p.visibilityState === 1 || !p.creditFunding || !p.creditNoteSourceId) continue;
+      if (importedRule(p.date)) continue;
+      if (prepays.has(p.creditNoteSourceId) && prepayRule(p.date)) {
+        ids.add(p.creditNoteSourceId);
+      }
+    }
+    return ids;
+  });
+  type LockedPrepaymentReversal = {
+    clientSourceId: string | null;
+    clientFallbackName?: string;
+    currencyCode: string;
+    date: string;
+    amount: number;
+    amountThousandths: number;
+  };
+  /**
+   * Open-period uses and refunds of a prepayment whose arrival was already counted as cash income
+   * in a locked period: taking that amount back out of cash income avoids double-counting across
+   * periods while still reporting the invoice's full sales tax in the period it was paid.
+   */
+  const getLockedPrepaymentReversals = lazy((): LockedPrepaymentReversal[] => {
+    const lockedIds = getLockedCountedPrepaymentIds();
+    if (lockedIds.size === 0) return [];
+    const importedRule = getImportedPrepaymentRule();
+    const out: LockedPrepaymentReversal[] = [];
+    for (const s of getCashPaymentSlices()) {
+      if (
+        !s.paidInCash ||
+        s.payment.creditFunding ||
+        !s.creditNoteSourceId ||
+        !lockedIds.has(s.creditNoteSourceId) ||
+        !importedRule(s.payment.date) ||
+        s.amountThousandths <= 0
+      )
+        continue;
+      out.push({
+        clientSourceId: s.payment.clientSourceId,
+        clientFallbackName: s.payment.clientFallbackName,
+        currencyCode: s.payment.currencyCode,
+        date: s.payment.date,
+        amount: s.amount,
+        amountThousandths: s.amountThousandths,
+      });
+    }
+    for (const cn of getCreditRows()) {
+      if (!lockedIds.has(cn.sourceId)) continue;
+      if (allowClient && !allowClient(cn.clientSourceId ?? null)) continue;
+      const cnCurrency = (cn.currencyCode || baseCurrency).toUpperCase();
+      for (const r of creditRefunds(cn.rawJson)) {
+        const rDate = (r.date ?? "").slice(0, 10);
+        if (!rDate || !importedRule(rDate)) continue;
+        const amtThousandths = Math.max(0, toThousandths(r.amount));
+        if (amtThousandths <= 0) continue;
+        out.push({
+          clientSourceId: cn.clientSourceId ?? null,
+          currencyCode: cnCurrency,
+          date: rDate,
+          amount: minorToAmount(amtThousandths, 3),
+          amountThousandths: amtThousandths,
+        });
+      }
+    }
+    return out;
+  });
+  const lockedPrepaymentNotes = (): string[] => {
+    const inPeriod = getLockedPrepaymentReversals().filter(
+      (r) => r.currencyCode === currency && inRange(r.date, period.start, period.end),
+    );
+    if (inPeriod.length === 0) return [];
+    const totalThousandths = inPeriod.reduce((sum, r) => sum + r.amountThousandths, 0);
+    const totalText = `${moneyText(minorToAmount(totalThousandths, 3), currency)} ${currency}`;
+    return [
+      `Reduced by ${totalText} for prepayments already counted as income in a locked period.`,
+    ];
+  };
   /** Each sales credit application, as the credit's side of it: a negative receipt on the credit. */
   const getCreditApplications = lazy(() =>
-    getPayments()
-      .filter((p) => p.visibilityState !== 1 && isSalesCreditApplication(p))
-      .map((p) => ({
-        id: `credit-apply:${p.sourceId}`,
+    getCashPaymentSlices()
+      .filter((s) => s.isSalesCreditApplication)
+      .map((s) => ({
+        id: `credit-apply:${s.id}`,
         invoiceSourceId: null,
-        creditNoteSourceId: p.creditNoteSourceId,
-        currencyCode: p.currencyCode,
-        clientSourceId: p.clientSourceId,
-        date: p.date,
-        amount: -p.amount,
+        creditNoteSourceId: s.creditNoteSourceId,
+        currencyCode: s.payment.currencyCode,
+        clientSourceId: s.payment.clientSourceId,
+        date: s.payment.date,
+        amount: -s.amount,
       })),
   );
   /** A sales credit's cash-basis steps: its refunds and its applications to invoices. */
@@ -2184,18 +2457,18 @@ function buildReport(
    * Cash-basis split of every payment into income and sales tax (#172), allocated in whole cents
    * over each invoice's payments in date order, up to the invoice's total: anything paid beyond it
    * is an overpayment (client credit), not income or tax. Payments from credit take their place in
-   * the order (they settle part of the invoice); `paidInCash` says which ones the reports count.
+   * the order (they settle part of the invoice); `settlesInCash` says which ones the reports count.
    */
   const getInvoiceCash = lazy(() =>
     allocateInvoiceCash(
       new Map(getInvoiceData().invoices.map((i) => [i.sourceId, i])),
       [
-        ...getPayments().map((p) => ({
-          id: p.sourceId,
-          invoiceSourceId: p.invoiceSourceId,
-          date: p.date,
-          amount: receivedAmount(p),
-          currencyCode: p.currencyCode,
+        ...getCashPaymentSlices().map((s) => ({
+          id: s.id,
+          invoiceSourceId: s.payment.invoiceSourceId,
+          date: s.payment.date,
+          amount: s.amount,
+          currencyCode: s.payment.currencyCode,
         })),
         ...getPaymentRefundReceipts(),
         ...getCreditSettlements(),
@@ -2390,13 +2663,12 @@ function buildReport(
           inRange(i.createDate, period.start, period.end),
       );
       // A payment from a credit note is not cash received, so the cash basis leaves it out; one
-      // from an overpayment credit counts (see paidInCash).
-      const periodPayments = getPayments().filter(
-        (p) =>
-          p.visibilityState !== 1 &&
-          settlesInCash(p) &&
-          p.currencyCode === currency &&
-          inRange(p.date, period.start, period.end),
+      // from an overpayment or prepayment credit counts (see getCashPaymentSlices).
+      const periodPayments = getCashPaymentSlices().filter(
+        (s) =>
+          s.settlesInCash &&
+          s.payment.currencyCode === currency &&
+          inRange(s.payment.date, period.start, period.end),
       );
 
       // Categories as they were on each expense's date: a locked period keeps its settings (#170).
@@ -2504,22 +2776,26 @@ function buildReport(
           const billed = minorToAmount(parts[1], scale);
           return { regular: addMoney(amt, -billed), billed };
         };
-        for (const p of periodPayments) {
-          const amt = receiptIncome(
-            getInvoiceCash().byEntry,
-            p.sourceId,
-            receivedAmount(p),
-            currency,
-          );
-          const { regular, billed } = splitCashReceipt(p.sourceId, p.invoiceSourceId, amt);
+        for (const s of periodPayments) {
+          const amt = receiptIncome(getInvoiceCash().byEntry, s.id, s.amount, currency);
+          const { regular, billed } = splitCashReceipt(s.id, s.payment.invoiceSourceId, amt);
           totalSales = addMoney(totalSales, regular);
           totalBilledExpenses = addMoney(totalBilledExpenses, billed);
-          const idx = bucketIndex(p.date);
+          const idx = bucketIndex(s.payment.date);
           if (idx >= 0) {
             salesMonthly[idx] = addMoney(salesMonthly[idx], regular);
             if (billed !== 0)
               billedExpensesMonthly[idx] = addMoney(billedExpensesMonthly[idx], billed);
           }
+        }
+        // Take back out of cash income any open-period use or refund of a prepayment whose arrival
+        // was already counted as income in a locked period, so totals across periods don't double.
+        for (const rev of getLockedPrepaymentReversals()) {
+          if (rev.currencyCode !== currency || !inRange(rev.date, period.start, period.end))
+            continue;
+          totalSales = addMoney(totalSales, -rev.amount);
+          const idx = bucketIndex(rev.date);
+          if (idx >= 0) salesMonthly[idx] = addMoney(salesMonthly[idx], -rev.amount);
         }
         // A refund of an online payment: income given back on the refund's date (#712). A
         // zero-total exchange invoice: its signed net on its date (#872).
@@ -2570,12 +2846,26 @@ function buildReport(
         amount: number;
       };
       const extraLines: ExtraLine[] = [];
-      // Only what the P&L reads from the ledger: income and expense lines not on an invoice, payment
-      // or expense in the period, and the lines of every bill (a cash-basis payment shares over them).
+      const periodBillPayments = isCash
+        ? db
+            .select()
+            .from(billPayments)
+            .all()
+            .filter(
+              (bp) =>
+                bp.visibilityState !== 1 &&
+                (bp.currencyCode || baseCurrency).toUpperCase() === currency &&
+                inRange(bp.date, period.start, period.end),
+            )
+        : [];
+      // A payment shares over its bill's lines even when the issue date is outside the period.
       const ledgerLines = getLedger({
-        key: "profit-loss",
+        key: `profit-loss|${isCash}|${period.start}`,
+        paidBillEntries: isCash
+          ? new Set(periodBillPayments.map((bp) => `bill-${bp.billSourceId}`))
+          : undefined,
         keep: (d) =>
-          (d.detailType === "bill" && d.accountType === "expense") ||
+          (isCash && d.detailType === "bill" && d.accountType === "expense") ||
           ((d.accountType === "income" || d.accountType === "expense") &&
             !docLine(d) &&
             inPeriod(d)),
@@ -2653,13 +2943,7 @@ function buildReport(
           list.push(d);
           billCostLinesById.set(d.entryId, list);
         }
-        for (const bp of db.select().from(billPayments).all()) {
-          if (
-            bp.visibilityState === 1 ||
-            (bp.currencyCode || baseCurrency).toUpperCase() !== currency
-          )
-            continue;
-          if (!inRange(bp.date, period.start, period.end)) continue;
+        for (const bp of periodBillPayments) {
           const step = billCash.byPayment.get(bp.sourceId);
           const date = (bp.date ?? "").slice(0, 10);
           // A payment that pays no bill (#257) is a Supplier Credit, not a cost: its step is all excess.
@@ -3230,6 +3514,8 @@ function buildReport(
             isCash
               ? "Also includes other income, bills when paid, and manual journal entries to income and expense accounts. Payments opens Payments Collected, which lists each payment with its sales tax; an overpayment credit counts here when it is applied to an invoice."
               : "Also includes credit notes, other income, bills, and manual journal entries to income and expense accounts, so net profit matches Current Year Earnings on the Balance Sheet.",
+            ...(isCash ? lockedPrepaymentNotes() : []),
+            ...(isCash ? unmatchedCreditNotes() : []),
             ...breakdownNotes,
           ],
         },
@@ -3239,7 +3525,15 @@ function buildReport(
     }
 
     case "tax-summary": {
-      const allTaxes = activeFirstTaxes(db.select().from(taxes).all());
+      const taxRules = loadTaxRules(db, business.expenseTaxRecoverable);
+      const liveTaxes = activeFirstTaxes(db.select().from(taxes).all());
+      // A period that ends in a locked one prints each tax's name, number and rate as they were when
+      // it was locked. A lock from before numbers were saved takes them from the same tax today.
+      const allTaxes: Array<Pick<TaxSetting, "name" | "number" | "amount">> =
+        taxRules.closeFor(period.end)?.settings.taxes.map((t) => ({
+          ...liveTaxes.find((l) => l.sourceId === t.sourceId),
+          ...t,
+        })) ?? liveTaxes;
       // Taxes are matched by name without regard to case (#970): "gst" on a line is the GST tax.
       const taxKey = (name: string) => name.trim().toLowerCase();
       const taxByName = new Map<string, (typeof allTaxes)[number]>();
@@ -3255,12 +3549,12 @@ function buildReport(
       const invoiceCash = isCashTax ? getInvoiceCash() : null;
       // A sales credit applied to an invoice settles both documents' revenue and tax (#871).
       const notCashIds = new Set(
-        getPayments()
-          .filter((p) => !settlesInCash(p))
-          .map((p) => p.sourceId),
+        getCashPaymentSlices()
+          .filter((s) => !s.settlesInCash)
+          .map((s) => s.id),
       );
       const cashCurrencyById = new Map<string, string>([
-        ...getPayments().map((p): [string, string] => [p.sourceId, p.currencyCode]),
+        ...getCashPaymentSlices().map((s): [string, string] => [s.id, s.payment.currencyCode]),
         ...getPaymentRefundReceipts().map((r): [string, string] => [r.id, r.currencyCode]),
         ...getCreditSettlements().map((r): [string, string] => [r.id, r.currencyCode]),
         ...getZeroSettlements().map((r): [string, string] => [r.id, r.currencyCode]),
@@ -3295,16 +3589,30 @@ function buildReport(
         : sumMoney(periodInvoices.map((i) => i.amount));
       // Total Invoiced covers the documents Taxable Invoiced does (#378): other income (cash, on its
       // date, either basis) adds, and a sales credit note takes off, on its date (accrual) or as it
-      // is refunded (cash), the same as its tax.
-      const otherIncomeInPeriod = sumMoney(
-        visible(db.select().from(otherIncomes).all())
-          .filter(
-            (oi) =>
-              oi.visibilityState !== 1 &&
-              (oi.currencyCode || baseCurrency).toUpperCase() === currency &&
-              inRange(oi.date, period.start, period.end),
-          )
-          .map((oi) => n(oi.amount)),
+      // is refunded (cash), the same as its tax. Refunded tips / Card Rounding keep their original
+      // receipt on their own date and take off each refund on its date, matching Profit & Loss (#712).
+      const reportRefunds = getReportRefunds();
+      const visibleOtherIncomes = visible(db.select().from(otherIncomes).all()).filter(
+        (oi) =>
+          oi.visibilityState !== 1 && (oi.currencyCode || baseCurrency).toUpperCase() === currency,
+      );
+      const otherIncomeIds = new Set(visibleOtherIncomes.map((oi) => oi.sourceId));
+      const otherIncomeInPeriod = addMoney(
+        sumMoney(
+          visibleOtherIncomes
+            .filter((oi) => inRange(oi.date, period.start, period.end))
+            .map((oi) => reportRefunds.received.get(`otherIncomes:${oi.sourceId}`) ?? n(oi.amount)),
+        ),
+        -sumMoney(
+          reportRefunds.lines
+            .filter(
+              (l) =>
+                l.table === "otherIncomes" &&
+                otherIncomeIds.has(l.sourceId) &&
+                inRange(l.date, period.start, period.end),
+            )
+            .map((l) => l.amount),
+        ),
       );
       const salesCreditsInPeriod = isCashTax
         ? sumMoney(
@@ -3330,6 +3638,11 @@ function buildReport(
         name: string;
         number: string | null;
         rate: string;
+        /**
+         * The rates charged in the period (#1409), as saved on its tax lines, so a locked period
+         * keeps the rate it was charged at when the tax's rate changes in Settings.
+         */
+        charged: Set<number>;
         /** Taxable sales (less credits), tax billed (less credits) and recoverable tax paid, minor units. */
         taxableMinor: number;
         billedMinor: number;
@@ -3351,6 +3664,7 @@ function buildReport(
             name: def?.name?.trim() || rawName.trim(),
             number: def?.number ?? null,
             rate: fallbackRate || def?.amount || "0",
+            charged: new Set(),
             taxableMinor: 0,
             billedMinor: 0,
             paidMinor: 0,
@@ -3376,9 +3690,7 @@ function buildReport(
       // On the cash basis an invoice's tax counts in the share of it paid in the period; credit
       // notes, other income and expenses count on their date. A vendor bill's tax counts on its
       // issue date (accrual) or as its payments in the period are made (cash, #160, #172).
-      const billCash = isCashTax
-        ? allocateBillCash(db, loadTaxRules(db, business.expenseTaxRecoverable), baseCurrency)
-        : null;
+      const billCash = isCashTax ? allocateBillCash(db, taxRules, baseCurrency) : null;
       const billPaymentIds = new Set<string>();
       if (billCash) {
         for (const bp of db.select().from(billPayments).all()) {
@@ -3390,20 +3702,17 @@ function buildReport(
         baseCurrency,
         invoices: getInvoiceData().invoices,
         invoiceLines: getInvoiceData().lines,
-        rules: loadTaxRules(db, business.expenseTaxRecoverable),
+        rules: taxRules,
       });
       // Taxable sales in total: each taxed line once, even with two taxes on it (each tax's row
       // shows the line's full amount, as FreshBooks does).
       let totalTaxableMinor = 0;
       const countedTaxable = new Set<string>();
-      /**
-       * Taxable Expenses in total (#970), per expense or bill (and per payment of it on the cash
-       * basis): its taxed amount before tax, once, in the share of its tax that counts here.
-       */
-      const purchaseDocs = new Map<
-        string,
-        { taxedMinor: number; fullOwed: number; owed: number }
-      >();
+      // Taxable Expenses in total (#970): each taxed document once per payment step (even with
+      // two taxes on it), using cumulative shares on the cash basis so split payments add up to
+      // the bill and whole-unit currencies (JPY) stay in whole units.
+      let totalPurchasesMinor = 0;
+      const countedPurchases = new Set<string>();
       /**
        * What an expense or bill's tax was paid on (#970): the base tax-lines.ts works out, else (an
        * amount entered by hand on part of an expense) the base that amount implies at its rate.
@@ -3416,30 +3725,22 @@ function buildReport(
       const addTaxLine = (
         tl: TaxLine,
         owedMinor: number,
-        salesShare: (base: number) => number = (base) => base,
+        share: (base: number) => number = (base) => base,
         stepId = "",
       ): void => {
         const b = ensureBucket(tl.taxName, tl.rate);
+        for (const rate of tl.rates ?? [tl.rate])
+          if (rate?.trim() && Number.isFinite(Number(rate))) b.charged.add(Number(rate));
         if (tl.source === "expense" || tl.source === "bill") {
           b.paidMinor -= owedMinor;
-          // On the cash basis a bill payment carries the share of the base its tax share is.
-          const full = purchaseBaseMinor(tl);
-          const base =
-            owedMinor === tl.owedMinor || tl.owedMinor === 0
-              ? full
-              : Math.round((full * owedMinor) / tl.owedMinor);
-          b.purchasesMinor += base;
+          b.purchasesMinor += share(purchaseBaseMinor(tl));
           const key = `${tl.source}:${tl.sourceId}|${stepId}`;
-          const doc = purchaseDocs.get(key) ?? {
-            taxedMinor: tl.docTaxedMinor,
-            fullOwed: 0,
-            owed: 0,
-          };
-          doc.fullOwed += tl.owedMinor;
-          doc.owed += owedMinor;
-          purchaseDocs.set(key, doc);
+          if (!countedPurchases.has(key)) {
+            countedPurchases.add(key);
+            totalPurchasesMinor += share(tl.docTaxedMinor);
+          }
         } else {
-          const taxableMinor = salesShare(tl.taxableMinor);
+          const taxableMinor = share(tl.taxableMinor);
           b.billedMinor += owedMinor;
           b.taxableMinor += taxableMinor;
           const key = `${tl.lineKey}|${stepId}`;
@@ -3565,14 +3866,16 @@ function buildReport(
             lines.map((tl) => sign * tl.owedMinor),
             taxKeys,
           );
-          const taxable = isBill
-            ? new Map<string, number>()
-            : stepTaxableMinor(doc, st, lines, 1, lineSignature);
+          const taxable = isBill ? null : stepTaxableMinor(doc, st, lines, 1, lineSignature);
+          // Cumulative share of each taxable base (cash-allocation.ts): split payments add up to
+          // the bill's exact base and whole-unit currencies (JPY) stay in whole units.
+          const billShare = (base: number) =>
+            docShareMinor(doc, base, st.afterMinor) - docShareMinor(doc, base, st.beforeMinor);
           lines.forEach((tl, i) =>
             addTaxLine(
               tl,
               sign * owedParts[i],
-              () => taxable.get(tl.lineKey) ?? 0,
+              isBill ? billShare : () => taxable!.get(tl.lineKey) ?? 0,
               String(stepIndex),
             ),
           );
@@ -3622,9 +3925,12 @@ function buildReport(
         const label = b.number ? `${b.name} (#${b.number})` : b.name;
         const paid = remitted(b.remittedMinor);
         return {
+          key: b.name,
           label,
           cells: [
-            `${b.rate}%`,
+            (b.charged.size ? [...b.charged].sort((x, y) => x - y) : [b.rate])
+              .map((rate) => `${rate}%`)
+              .join(", "),
             fromMinor(b.taxableMinor),
             fromMinor(b.billedMinor),
             fromMinor(b.purchasesMinor),
@@ -3640,12 +3946,6 @@ function buildReport(
       const sumBuckets = (pick: (b: TaxBucket) => number) =>
         fromMinor(allBuckets.reduce((sum, b) => sum + pick(b), 0));
       const totTaxable = fromMinor(totalTaxableMinor);
-      let totalPurchasesMinor = 0;
-      for (const d of purchaseDocs.values())
-        totalPurchasesMinor +=
-          d.owed === d.fullOwed || d.fullOwed === 0
-            ? d.taxedMinor
-            : Math.round((d.taxedMinor * d.owed) / d.fullOwed);
       const totPurchases = fromMinor(totalPurchasesMinor);
       const totBilled = sumBuckets((b) => b.billedMinor);
       const totPaid = sumBuckets((b) => b.paidMinor);
@@ -3716,6 +4016,7 @@ function buildReport(
           ...(earlierPeriodPayments.length
             ? [`Paid in these dates for earlier periods: ${earlierPeriodPayments.join("; ")}.`]
             : []),
+          ...(isCashTax ? unmatchedCreditNotes() : []),
         ],
       };
     }
@@ -3727,17 +4028,27 @@ function buildReport(
       const taxKeyOf = (name: string) => name.trim().toLowerCase();
       const wanted = params.tax?.trim() ? taxKeyOf(params.tax) : null;
       const inPeriod = taxPaymentsForPeriod(db, currency, period.start, period.end);
-      // The taxes it can be filtered to: every configured tax, and any other a payment names.
+      const summary = runReport(db, "tax-summary", {
+        start: period.start,
+        end: period.end,
+        currency,
+        method: accountingMethod,
+      });
       const taxOptions = new Map<string, string>();
+      const offerTax = (name: string | null | undefined) => {
+        if (!name?.trim()) return;
+        const key = taxKeyOf(name);
+        if (!taxOptions.has(key)) taxOptions.set(key, name.trim());
+      };
       for (const t of db
         .select({ name: taxes.name, visibilityState: taxes.visibilityState })
         .from(taxes)
         .all())
-        if (isActiveTax(t) && t.name?.trim() && !taxOptions.has(taxKeyOf(t.name)))
-          taxOptions.set(taxKeyOf(t.name), t.name.trim());
+        if (isActiveTax(t)) offerTax(t.name);
       for (const tp of db.select({ taxName: taxPayments.taxName }).from(taxPayments).all())
-        if (tp.taxName.trim() && !taxOptions.has(taxKeyOf(tp.taxName)))
-          taxOptions.set(taxKeyOf(tp.taxName), tp.taxName.trim());
+        offerTax(tp.taxName);
+      // A tax can be renamed after the period was locked, before its first payment.
+      for (const row of summary.rows) offerTax(row.key);
       const taxLabel = wanted ? (taxOptions.get(wanted) ?? params.tax!.trim()) : null;
       const list = inPeriod
         .filter((tp) => !wanted || taxKeyOf(tp.taxName) === wanted)
@@ -3794,20 +4105,10 @@ function buildReport(
         kind: "total",
         currencySuffix: true,
       });
-      const summary = runReport(db, "tax-summary", {
-        start: period.start,
-        end: period.end,
-        currency,
-        method: accountingMethod,
-      });
       const netCol = summary.columns.findIndex((c) => c.key === "netTaxOwing") - 1;
       // One tax: its row of the summary (none when it had no activity).
       const taxRow = wanted
-        ? summary.rows.find(
-            (r) =>
-              r.kind === "line" &&
-              (taxKeyOf(r.label) === wanted || taxKeyOf(r.label).startsWith(`${wanted} (#`)),
-          )
+        ? summary.rows.find((r) => r.key && taxKeyOf(r.key) === wanted)
         : undefined;
       const owing = wanted
         ? n(taxRow?.cells[netCol] ?? 0)
@@ -4768,7 +5069,9 @@ function buildReport(
         amount: number;
       };
       const refunds: Refund[] = [];
-      if (!ownExpenses && !chosenClients() && limitTo !== "clients" && !projectId) {
+      // Client Access counts like the Clients filter: a member limited to some clients sees only
+      // their expenses, so business-wide refunds stay out of their report.
+      if (!ownExpenses && !allowClient && !chosenClients() && limitTo !== "clients" && !projectId) {
         for (const { m, tx } of db
           .select({ m: bankTransactionMatches, tx: bankTransactions })
           .from(bankTransactionMatches)
@@ -5142,20 +5445,24 @@ function buildReport(
               r.date,
             );
           }
-          for (const p of getPayments()) {
+          for (const s of getCashPaymentSlices()) {
             if (
-              p.visibilityState === 1 ||
-              !settlesInCash(p) ||
-              p.currencyCode !== currency ||
-              !inRange(p.date, period.start, period.end)
+              !s.settlesInCash ||
+              s.payment.currencyCode !== currency ||
+              !inRange(s.payment.date, period.start, period.end)
             )
               continue;
             add(
-              p.clientSourceId,
-              p.clientFallbackName,
-              receiptIncome(getInvoiceCash().byEntry, p.sourceId, receivedAmount(p), currency),
-              p.date,
+              s.payment.clientSourceId,
+              s.payment.clientFallbackName,
+              receiptIncome(getInvoiceCash().byEntry, s.id, s.amount, currency),
+              s.payment.date,
             );
+          }
+          for (const rev of getLockedPrepaymentReversals()) {
+            if (rev.currencyCode !== currency || !inRange(rev.date, period.start, period.end))
+              continue;
+            add(rev.clientSourceId, rev.clientFallbackName, -rev.amount, rev.date);
           }
         } else {
           for (const inv of getInvoiceData().invoices) {
@@ -5288,6 +5595,8 @@ function buildReport(
               `${OTHER_INCOME_ROW} is income recorded under Other Income (or a journal entry) with no client assigned. It is included so the total equals Total Income on the Profit and Loss.`,
             ]
           : []),
+        ...(!outstandingMode && isCash ? lockedPrepaymentNotes() : []),
+        ...(!outstandingMode && isCash ? unmatchedCreditNotes() : []),
         ...breakdownNotes,
       ];
       return withIncomeOptions(
@@ -5341,11 +5650,14 @@ function buildReport(
 
       // Group invoices by client
       // By client, not by name: two clients can share one.
-      const byClient = new Map<string, { cname: string; invs: EnrichedInvoice[] }>();
+      const byClient = new Map<
+        string,
+        { clientId: string | null; cname: string; invs: EnrichedInvoice[] }
+      >();
       for (const i of invs) {
         const cname = clientName(i.clientSourceId, i.clientFallbackName);
         const key = i.clientSourceId ?? `name:${cname}`;
-        const group = byClient.get(key) ?? { cname, invs: [] };
+        const group = byClient.get(key) ?? { clientId: i.clientSourceId, cname, invs: [] };
         group.invs.push(i);
         byClient.set(key, group);
       }
@@ -5360,11 +5672,12 @@ function buildReport(
         invoiceListStatus(i, today, i.deposit).toUpperCase();
       const dateText = (i: EnrichedInvoice) => (dateOf(i) ?? "").slice(0, 10);
 
-      for (const { cname, invs: clientInvs } of byClient.values()) {
+      for (const { clientId, cname, invs: clientInvs } of byClient.values()) {
         rows.push({
           label: cname,
           cells: details ? ["", "", "", "", "", "", ""] : ["", "", "", "", "", "", ""],
           kind: "section",
+          ...(clientId ? { key: clientId } : {}),
         });
         let cAmt = 0;
         let cPaid = 0;
@@ -5439,6 +5752,7 @@ function buildReport(
               cells: ["", "", "", "", "", "", -discount],
               kind: "line",
               indentLevel: 2,
+              key: "discount",
             });
           }
         }
@@ -5454,6 +5768,7 @@ function buildReport(
             ? ["", count, "", "", cTax1, cTax2, cAmt]
             : ["", "", "", count, cAmt, cPaid, cOut],
           kind: "subtotal",
+          ...(clientId ? { key: clientId } : {}),
         });
       }
 
@@ -5570,6 +5885,9 @@ function buildReport(
       const incomeNote = (o: (typeof allIncomeRows)[number]) =>
         o.note || [o.sourceName, o.categoryName].filter(Boolean).join(" — ") || "—";
       const clientHref = (id: string | null | undefined) => (id ? `/clients/${id}` : null);
+      const creditNumberById = new Map(
+        getCreditRows().map((cn) => [cn.sourceId, cn.creditNumber ?? null]),
+      );
 
       type Line = {
         date: string;
@@ -5582,8 +5900,16 @@ function buildReport(
       };
       /** One currency's lines, newest first. */
       const linesIn = (cur: string): Line[] => {
+        const importedRule = getImportedPrepaymentRule();
         const pays = allVisiblePays.filter((p) => p.currencyCode === cur);
-        const cashPays = pays.filter((p) => !p.fromCredit);
+        const cashPays = pays.filter((p) => !p.fromCredit && !p.creditFunding);
+        // FreshBooks records a prepayment's payment method on its funding payment row.
+        const fundingPayByCredit = new Map<string, EnrichedPayment>();
+        for (const p of pays) {
+          if (p.creditFunding && p.creditNoteSourceId && importedRule(p.date)) {
+            fundingPayByCredit.set(p.creditNoteSourceId, p);
+          }
+        }
         const payKind = (p: EnrichedPayment) =>
           checkoutIds.has(p.sourceId) ? ("checkout-links" as const) : ("invoice" as const);
         const payById = new Map(cashPays.map((p) => [p.sourceId, p]));
@@ -5612,6 +5938,14 @@ function buildReport(
             null,
             p.invoiceSourceId && p.invoiceNumber ? `/invoices/${p.invoiceSourceId}` : null,
           ],
+          sourceIds: {
+            clientId: p.clientSourceId,
+            invoiceId: p.invoiceSourceId,
+            creditId: p.creditNoteSourceId,
+            creditNumber: p.creditNoteSourceId
+              ? (creditNumberById.get(p.creditNoteSourceId) ?? null)
+              : null,
+          },
           ...(allCurrencies ? { currency: cur } : {}),
         });
         const incomeRow = (
@@ -5632,6 +5966,7 @@ function buildReport(
           ],
           kind: "line",
           cellHrefs: [clientHref(o.clientSourceId)],
+          ...(o.clientSourceId ? { sourceIds: { clientId: o.clientSourceId } } : {}),
           ...(allCurrencies ? { currency: cur } : {}),
         });
         const out: Line[] = [];
@@ -5650,13 +5985,21 @@ function buildReport(
         // paid, but no money came in, so it isn't in the total.
         if (showsApplied) {
           for (const p of pays) {
-            if (!p.fromCredit || !inRange(p.date, period.start, period.end)) continue;
+            const asApplied = p.fromCredit || (p.creditFunding && !importedRule(p.date));
+            if (!asApplied || !inRange(p.date, period.start, period.end)) continue;
             out.push({
               date: p.date,
               amount: p.amount,
               method: "Credit",
               applied: true,
-              row: paymentRow(p, p.date, "Credit", p.note || "—", p.amount, `${p.date}*`),
+              row: paymentRow(
+                { ...p, fromCredit: true },
+                p.date,
+                "Credit",
+                p.note || "—",
+                p.amount,
+                `${p.date}*`,
+              ),
             });
           }
         }
@@ -5699,23 +6042,35 @@ function buildReport(
             if (allowClient && !allowClient(d.clientSourceId)) continue;
             if (!clientOk(d.clientSourceId)) continue;
             const amount = addMoney(d.debitAmount, -d.creditAmount);
+            const fundingPay =
+              d.creditNoteSourceId && importedRule(d.userEnteredDate)
+                ? fundingPayByCredit.get(d.creditNoteSourceId)
+                : undefined;
+            const recordedMethod = fundingPay?.type?.trim() || "";
             out.push({
               date: d.userEnteredDate,
               amount,
-              // No method is recorded on a credit: "Unspecified" in the Payment Method filter.
-              method: UNSPECIFIED_METHOD,
+              // Use the prepayment's funding payment method when known, else "Unspecified".
+              method: recordedMethod || UNSPECIFIED_METHOD,
               row: {
                 label: d.userEnteredDate,
                 cells: [
                   clientName(d.clientSourceId),
                   "Credit",
                   "—",
-                  "—",
+                  recordedMethod || "—",
                   d.description || (d.detailType === "prepayment" ? "Prepayment" : "Overpayment"),
                   amount,
                 ],
                 kind: "line",
                 cellHrefs: [clientHref(d.clientSourceId)],
+                sourceIds: {
+                  clientId: d.clientSourceId,
+                  creditId: d.creditNoteSourceId,
+                  creditNumber: d.creditNoteSourceId
+                    ? (creditNumberById.get(d.creditNoteSourceId) ?? null)
+                    : null,
+                },
                 ...(allCurrencies ? { currency: cur } : {}),
               },
             });
@@ -5749,6 +6104,115 @@ function buildReport(
             refund: true,
             row: incomeRow(o, r.date, "Refund", note, amount),
           });
+        }
+        // Refunds of client credits (prepayments, overpayments, and plain sales credit notes):
+        // each refund pays cash out on its own date (Dr Client Credits / Cr Cash), matching the
+        // Balance Sheet and Cash Flow. Filters keep or leave out each refund with the credit it
+        // refunds (or with the invoice payment that created an invoice-backed overpayment credit).
+        const creditRows = visible(getCreditRows()).filter(
+          (cn) =>
+            cn.visibilityState !== 1 &&
+            (cn.v3Status ?? cn.status ?? "").toLowerCase() !== "draft" &&
+            (cn.currencyCode || baseCurrency).toUpperCase() === cur &&
+            clientOk(cn.clientSourceId),
+        );
+        for (const cn of creditRows) {
+          const cnRefunds = creditRefunds(cn.rawJson);
+          if (cnRefunds.length === 0) continue;
+          const overpayment = isOverpaymentCreditType(cn.creditType);
+          const prepayment = isPrepaymentCreditType(cn.creditType);
+          const prepaymentCash = prepayment && getPrepaymentRule()(cn.date);
+          const linkedPayId =
+            overpayment &&
+            isRecord(cn.rawJson) &&
+            typeof cn.rawJson.overpayment_payment_source_id === "string"
+              ? cn.rawJson.overpayment_payment_source_id
+              : null;
+          const linkedPay = linkedPayId ? payById.get(linkedPayId) : undefined;
+          const invId = overpayment ? overpaymentInvoiceSourceId(cn) : null;
+          const originPay =
+            !linkedPay && invId
+              ? cashPays
+                  .filter((p) => p.invoiceSourceId === invId)
+                  .sort(
+                    (a, b) =>
+                      Number(Boolean(cn.date && a.date > cn.date)) -
+                        Number(Boolean(cn.date && b.date > cn.date)) ||
+                      b.date.localeCompare(a.date) ||
+                      // On a split day, follow the receipt that went over the invoice total.
+                      Number((getInvoiceCash().byEntry.get(b.sourceId)?.excessMinor ?? 0) > 0) -
+                        Number((getInvoiceCash().byEntry.get(a.sourceId)?.excessMinor ?? 0) > 0),
+                  )[0]
+              : undefined;
+          const kind = linkedPay
+            ? ("credit" as const)
+            : originPay
+              ? payKind(originPay)
+              : ("credit" as const);
+          if (!shows(kind)) continue;
+          const paymentForCell =
+            kind === "checkout-links" ? "Checkout Link" : kind === "invoice" ? "Invoice" : "Credit";
+          const invoiceCell = originPay?.invoiceNumber ? `#${originPay.invoiceNumber}` : "—";
+          const invoiceHref =
+            originPay?.invoiceSourceId && originPay?.invoiceNumber
+              ? `/invoices/${originPay.invoiceSourceId}`
+              : null;
+          const creditLabel = overpayment
+            ? `Overpayment credit #${cn.creditNumber ?? cn.sourceId}`
+            : prepayment
+              ? `Prepayment #${cn.creditNumber ?? cn.sourceId}`
+              : `Credit note #${cn.creditNumber ?? cn.sourceId}`;
+          for (const r of cnRefunds) {
+            const rDate = (r.date ?? "").slice(0, 10);
+            if (!rDate || !inRange(rDate, period.start, period.end)) continue;
+            const amount = -n(r.amount);
+            if (amount === 0) continue;
+            // Filter method matches the receipt that brought the cash in: the linked payment's
+            // method, Unspecified for prepayments / standalone overpayments (which have no method),
+            // or the refund's own method for a plain sales credit note (which has no receipt line).
+            const fundingPay =
+              prepaymentCash && importedRule(cn.date)
+                ? fundingPayByCredit.get(cn.sourceId)
+                : undefined;
+            const filterMethod = linkedPay
+              ? linkedPay.type || "Payment"
+              : originPay
+                ? originPay.type || "Payment"
+                : fundingPay?.type?.trim()
+                  ? fundingPay.type.trim()
+                  : overpayment || prepaymentCash
+                    ? UNSPECIFIED_METHOD
+                    : r.method || UNSPECIFIED_METHOD;
+            const note = r.note
+              ? `Refund of ${creditLabel} — ${r.note}`
+              : `Refund of ${creditLabel}`;
+            out.push({
+              date: rDate,
+              amount,
+              method: filterMethod,
+              refund: true,
+              row: {
+                label: rDate,
+                cells: [
+                  clientName(cn.clientSourceId),
+                  paymentForCell,
+                  invoiceCell,
+                  "Refund",
+                  note,
+                  amount,
+                ],
+                kind: "line",
+                cellHrefs: [clientHref(cn.clientSourceId), null, invoiceHref],
+                sourceIds: {
+                  clientId: cn.clientSourceId,
+                  invoiceId: originPay?.invoiceSourceId ?? null,
+                  creditId: cn.sourceId,
+                  creditNumber: cn.creditNumber ?? null,
+                },
+                ...(allCurrencies ? { currency: cur } : {}),
+              },
+            });
+          }
         }
         return out.sort((a, b) => b.date.localeCompare(a.date));
       };
@@ -6183,7 +6647,7 @@ function buildReport(
       }
 
       type ItemTotals = {
-        qty: number;
+        qty: bigint;
         unitTotal: number;
         count: number;
         tax: number;
@@ -6202,7 +6666,7 @@ function buildReport(
           continue;
         }
         const cur = byItem.get(key) ?? {
-          qty: 0,
+          qty: 0n,
           unitTotal: 0,
           count: 0,
           tax: 0,
@@ -6210,7 +6674,7 @@ function buildReport(
           amount: 0,
           lines: [],
         };
-        cur.qty = round2(cur.qty + l.quantity);
+        cur.qty += parseScaled(l.quantity, QTY_DECIMALS) ?? 0n;
         cur.unitTotal = addMoney(cur.unitTotal, l.unitCostAmount);
         cur.count += 1;
         cur.tax = addMoney(cur.tax, l.taxAmount1, l.taxAmount2);
@@ -6224,13 +6688,19 @@ function buildReport(
       const sorted = Array.from(byItem.entries()).sort((a, b) => b[1].amount - a[1].amount);
       const details = params.view === "details";
       const rows: ReportRow[] = [];
+      const shownUnits = (qty: bigint) =>
+        minorToAmount(Number(roundShift(qty, QTY_DECIMALS - 2)), 2);
       for (const [label, v] of sorted.slice(0, ITEM_SALES_ROW_LIMIT)) {
-        const avgPrice =
-          v.qty > 0
-            ? roundAmount(addMoney(v.amount, v.discount) / v.qty)
-            : roundAmount(v.unitTotal / v.count);
+        const qty = shownUnits(v.qty);
         if (!details) {
-          rows.push({ label, cells: [v.qty, avgPrice, v.discount, v.tax, v.amount], kind: "line" });
+          // Divide in minor units before rounding: 7.35 / 6 as a float is just below 1.225.
+          const gross = toMinor(v.amount) + toMinor(v.discount);
+          const avgMinor =
+            v.qty > 0n
+              ? divRound(BigInt(gross) * 10n ** BigInt(QTY_DECIMALS), v.qty)
+              : divRound(BigInt(toMinor(v.unitTotal)), BigInt(v.count));
+          const avgPrice = fromMinor(Number(avgMinor));
+          rows.push({ label, cells: [qty, avgPrice, v.discount, v.tax, v.amount], kind: "line" });
           continue;
         }
         // Detail: the item, then each invoice line it was sold on.
@@ -6257,12 +6727,12 @@ function buildReport(
         }
         rows.push({
           label: `Total ${label}`,
-          cells: ["", "", v.qty, "", v.discount, v.tax, v.amount],
+          cells: ["", "", qty, "", v.discount, v.tax, v.amount],
           kind: "subtotal",
         });
       }
 
-      const totQty = sumMoney(sorted.map(([, v]) => v.qty));
+      const totQty = sumMoney(sorted.map(([, v]) => shownUnits(v.qty)));
       const totTax = sumMoney(sorted.map(([, v]) => v.tax));
       const totDiscount = sumMoney(sorted.map(([, v]) => v.discount));
       const totAmt = sumMoney(sorted.map(([, v]) => v.amount));
@@ -6556,48 +7026,131 @@ function buildReport(
       const allOrders = visible(db.select().from(onlinePaymentOrders).all()).filter(
         (o) => (o.currencyCode || baseCurrency).toUpperCase() === currency,
       );
-      const list = allOrders.filter((o) => inRange(o.transactionDate, period.start, period.end));
-      // Refunds of a Stripe payment (src/server/payments/refunds.ts); the order keeps the gross.
-      const refundedOf = (o: (typeof allOrders)[number]) =>
-        n(isRecord(o.rawJson) ? (o.rawJson.refunded_amount as string | undefined) : 0);
-      // Net after refunds (#378): the gateway's stored net (gross less its fee) is what was paid
-      // out before any refund, so a refund comes off it the same as off a computed net.
-      const netOf = (o: (typeof allOrders)[number]) =>
-        o.netAmount
-          ? addMoney(n(o.netAmount), -refundedOf(o))
-          : addMoney(n(o.amount), -n(o.feeAmount), -refundedOf(o));
+      const payIds = [
+        ...new Set(
+          allOrders.map((o) => o.paymentSourceId).filter((id): id is string => Boolean(id)),
+        ),
+      ];
+      const payRefundsById = new Map<string, ReturnType<typeof paymentRefunds>>();
+      if (payIds.length > 0) {
+        for (const p of db
+          .select({ sourceId: payments.sourceId, rawJson: payments.rawJson })
+          .from(payments)
+          .where(
+            and(
+              inJsonArray(payments.sourceId, payIds),
+              sql`case when json_valid(${payments.rawJson}) then json_type(${payments.rawJson}, '$.stripe_refunds') end = 'array'`,
+            ),
+          )
+          .all()) {
+          const dated = paymentRefunds(p.rawJson).filter(
+            (r) =>
+              r.status === "succeeded" &&
+              typeof r.date === "string" &&
+              r.date.length >= 10 &&
+              n(r.amount) > 0,
+          );
+          if (dated.length > 0) payRefundsById.set(p.sourceId, dated);
+        }
+      }
       const invById = new Map(getInvoiceData().invoices.map((i) => [i.sourceId, i]));
 
-      const rows: ReportRow[] = list
-        .sort((a, b) => (b.transactionDate ?? "").localeCompare(a.transactionDate ?? ""))
-        .map((o) => {
-          const inv = o.invoiceSourceId ? invById.get(o.invoiceSourceId) : undefined;
-          const gross = n(o.amount);
-          const refunded = refundedOf(o);
-          const fee = n(o.feeAmount);
-          const net = netOf(o);
-          return {
-            label: (o.transactionDate ?? "").slice(0, 10),
-            cells: [
-              clientName(o.clientSourceId ?? inv?.clientSourceId),
-              inv?.invoiceNumber ? `#${inv.invoiceNumber}` : (o.invoiceSourceId ?? "—"),
-              o.gateway || "—",
-              o.chargeId ?? "—",
-              (o.status || "—").toUpperCase(),
-              gross,
-              refunded,
-              fee,
-              net,
-            ],
-            kind: "line",
-          };
-        });
+      type OnlineEntry = {
+        date: string;
+        sortKey: string;
+        order: (typeof allOrders)[number];
+        status: string;
+        charge: string;
+        gross: number;
+        refunded: number;
+        fee: number;
+        net: number;
+      };
+      const entries: OnlineEntry[] = [];
+      for (const o of allOrders) {
+        const datedRefunds = o.paymentSourceId ? (payRefundsById.get(o.paymentSourceId) ?? []) : [];
+        // Refunds of a Stripe/PayPal payment (src/server/payments/refunds.ts) each go on their own
+        // day so later refunds don't rewrite a closed period; undated legacy/imported totals stay
+        // on the order's own date.
+        const rawRefunded = n(
+          isRecord(o.rawJson) ? (o.rawJson.refunded_amount as string | undefined) : 0,
+        );
+        const datedTotal = sumMoney(datedRefunds.map((r) => n(r.amount)));
+        const undatedRefunded =
+          datedRefunds.length === 0 ? rawRefunded : Math.max(0, addMoney(rawRefunded, -datedTotal));
 
-      const totGross = sumMoney(list.map((o) => n(o.amount)));
-      const totRefunded = sumMoney(list.map(refundedOf));
-      const totFee = sumMoney(list.map((o) => n(o.feeAmount)));
-      const totNet = sumMoney(list.map(netOf));
-      if (list.length === 0) {
+        if (inRange(o.transactionDate, period.start, period.end)) {
+          const gross = n(o.amount);
+          const fee = n(o.feeAmount);
+          // Net after refunds (#378): the gateway's stored net (gross less its fee) is what was paid
+          // out before any refund, so any undated refund comes off it the same as off a computed net.
+          const net = o.netAmount
+            ? addMoney(n(o.netAmount), -undatedRefunded)
+            : addMoney(gross, -fee, -undatedRefunded);
+          const rawStatus = (o.status || "—").toUpperCase();
+          const status =
+            datedRefunds.length > 0 &&
+            undatedRefunded === 0 &&
+            (rawStatus === "REFUNDED" || rawStatus === "PARTIALLY_REFUNDED")
+              ? "PAID"
+              : rawStatus;
+          const date = (o.transactionDate ?? "").slice(0, 10);
+          entries.push({
+            date,
+            sortKey: `${date}:0:${o.sourceId}`,
+            order: o,
+            status,
+            charge: o.chargeId ?? "—",
+            gross,
+            refunded: undatedRefunded,
+            fee,
+            net,
+          });
+        }
+
+        for (const r of datedRefunds) {
+          const date = r.date.slice(0, 10);
+          if (!inRange(date, period.start, period.end)) continue;
+          const amount = n(r.amount);
+          entries.push({
+            date,
+            sortKey: `${date}:1:${r.id}`,
+            order: o,
+            status: "REFUND",
+            charge: o.chargeId ?? r.id,
+            gross: 0,
+            refunded: amount,
+            fee: 0,
+            net: -amount,
+          });
+        }
+      }
+
+      entries.sort((a, b) => b.sortKey.localeCompare(a.sortKey));
+      const rows: ReportRow[] = entries.map((e) => {
+        const inv = e.order.invoiceSourceId ? invById.get(e.order.invoiceSourceId) : undefined;
+        return {
+          label: e.date,
+          cells: [
+            clientName(e.order.clientSourceId ?? inv?.clientSourceId),
+            inv?.invoiceNumber ? `#${inv.invoiceNumber}` : (e.order.invoiceSourceId ?? "—"),
+            e.order.gateway || "—",
+            e.charge,
+            e.status,
+            e.gross,
+            e.refunded,
+            e.fee,
+            e.net,
+          ],
+          kind: "line",
+        };
+      });
+
+      const totGross = sumMoney(entries.map((e) => e.gross));
+      const totRefunded = sumMoney(entries.map((e) => e.refunded));
+      const totFee = sumMoney(entries.map((e) => e.fee));
+      const totNet = sumMoney(entries.map((e) => e.net));
+      if (entries.length === 0) {
         rows.push({
           label: "No online payments in this period",
           cells: ["", "", "", "", "", "", "", "", ""],
@@ -6616,7 +7169,7 @@ function buildReport(
         ...base,
         title: "Online Payments",
         subtitle: `Gateway Payouts & Transactions (${currency})`,
-        ...(list.some((o) => stripeConvertedFeeNote(o.rawJson, currency))
+        ...(entries.some((e) => e.fee > 0 && stripeConvertedFeeNote(e.order.rawJson, currency))
           ? {
               footnotes: [
                 "Some Stripe fees are approximate: Stripe charged them in the account's settlement currency, and they are converted at Stripe's exchange rate for the payment. Stripe's own figures are shown on each payment in Payments → Online Payments.",
@@ -7520,9 +8073,10 @@ function buildReport(
       for (const e of periodExps) {
         if (!e.projectSourceId || !projectIds.has(e.projectSourceId)) continue;
         const unbilledThen = billedAfter(e.invoiceSourceId)
-          ? Boolean(e.billable)
+          ? Boolean(e.billable) && !e.isPersonal
           : isUnbilledBillableExpense({
               billable: e.billable,
+              isPersonal: e.isPersonal,
               visibility_state: e.visibilityState,
               status: e.status,
               invoice_source_id: e.invoiceSourceId,
@@ -7968,7 +8522,8 @@ function buildReport(
       const add = (cur: Hours, t: (typeof entries)[number]) => {
         const secs = t.duration ?? 0;
         cur.total += secs;
-        if (t.billable) cur.billable += secs;
+        // No billable flag means billable, as in Time Entry Details.
+        if (t.billable !== false) cur.billable += secs;
         if (t.billed) cur.billed += secs;
       };
       const byMember = new Map<string, Hours>();
@@ -8130,7 +8685,7 @@ function buildReport(
       // lists the retainers, as before (MCP callers read those columns).
       const today = businessToday(business);
       // A deleted client's retainers are stopped (#342), as Recurring Revenue counts them.
-      const deletedClients = deletedClientIds(db);
+      const deletedClients = stoppedBillingClientIds(db);
       const liveRetainers = visible(db.select().from(retainers).all()).filter(
         (r) => r.visibilityState !== 1,
       );
@@ -8180,10 +8735,8 @@ function buildReport(
         for (const r of list) {
           const perYear = occurrencesPerYear(r.frequency);
           const amt = n(r.amount);
-          const active =
-            isRecurringActive(r) &&
-            !/archiv/i.test(r.status ?? "") &&
-            !deletedClients.has(r.clientSourceId ?? "");
+          const stopped = deletedClients.has(r.clientSourceId ?? "");
+          const active = isRecurringActive(r) && !/archiv/i.test(r.status ?? "") && !stopped;
           if (active) annualMinor += Math.round(toMinor(amt) * perYear);
           const current = currentRetainerPeriod(periodsOf.get(r.sourceId));
           rows.push({
@@ -8191,9 +8744,9 @@ function buildReport(
             cells: [
               clientName(r.clientSourceId),
               frequencyLabel(r.frequency),
-              r.status || "—",
+              stopped ? "Stopped" : r.status || "—",
               // Not the start date: a retainer with no next invoice has none (#973).
-              r.nextIssueDate?.slice(0, 10) || "—",
+              stopped ? "—" : r.nextIssueDate?.slice(0, 10) || "—",
               amt,
               active ? roundAmount(amt * perYear) : 0,
               current ? current.usage.usedHours : "—",
@@ -8484,11 +9037,12 @@ function buildReport(
       const inCurrency = (code: string | null) => (code || baseCurrency).toUpperCase() === currency;
       // A deleted client's templates are stopped (#342): they leave MRR from the day the client was
       // deleted until it's restored (#691).
+      const deletedClients = stoppedBillingClientIds(db);
       const deletedClientSince = new Map(
         db
           .select({ sourceId: clients.sourceId, updatedAt: clients.updatedAt })
           .from(clients)
-          .where(eq(clients.visibilityState, 1))
+          .where(inJsonArray(clients.sourceId, [...deletedClients]))
           .all()
           .map((c) => [c.sourceId, c.updatedAt ?? null] as const),
       );
@@ -8522,7 +9076,6 @@ function buildReport(
       /** A template's amount before tax over its total: shared with Recurring Templates (#1084). */
       const netShareOf = (p: typeof recurringProfiles.$inferSelect): number =>
         recurringNetShare(p, baseCurrency);
-      const deletedClients = new Set(deletedClientSince.keys());
       // Every template the member may see, deleted ones too: they count in the months they billed.
       const sources: Source[] = [
         ...visible(db.select().from(recurringProfiles).all()).map((p): Source => ({
@@ -8547,7 +9100,7 @@ function buildReport(
         // Retainers count as the Retainer Summary does: active, not archived, client not deleted.
         // Their fee carries no tax.
         ...visible(db.select().from(retainers).all()).map((r): Source => ({
-          sourceId: `retainer:${r.sourceId}`,
+          sourceId: retainerHistoryKey(r.sourceId),
           clientSourceId: r.clientSourceId,
           label: r.title || "Retainer",
           status: r.status,
@@ -8558,12 +9111,9 @@ function buildReport(
           currencyCode: r.currencyCode,
           visibilityState: r.visibilityState,
           updatedAt: r.updatedAt,
-          active:
-            isRecurringActive(r) &&
-            !/archiv/i.test(r.status ?? "") &&
-            !deletedClients.has(r.clientSourceId ?? ""),
+          active: isRetainerActive(r) && !deletedClients.has(r.clientSourceId ?? ""),
           netShare: 1,
-          eventsKey: null,
+          eventsKey: retainerHistoryKey(r.sourceId),
           // A retainer's "Number of invoices" lives in its raw JSON, as the retainer engine reads
           // it (src/server/recurring/retainers.ts).
           ...retainerOccurrences(r.rawJson),
@@ -8577,14 +9127,8 @@ function buildReport(
         Math.round(
           toMinor(n(s.amount)) * (shareOf.get(sourceId) ?? 1) * occurrencesPerYear(s.frequency),
         );
-      const profiles = all.filter(
-        (p) =>
-          p.active &&
-          inCurrency(p.currencyCode) &&
-          // A profile counts when it was created on or before the end of the period.
-          (!p.createDate || p.createDate.slice(0, 10) <= period.end),
-      );
-      const current = new Set(profiles.map((p) => p.sourceId));
+      const profiles: Source[] = [];
+      const current = new Set<string>();
       /**
        * Each running source's upcoming issue dates up to `until`, from its next issue date, ending
        * when a template's remaining invoices run out (#972: a template set to stop after 12 invoices
@@ -8635,17 +9179,28 @@ function buildReport(
       let projectionStops = false;
       for (const p of all) {
         const deletedAt = deletedClientSince.get(p.clientSourceId ?? "");
+        const history = (p.eventsKey && events.get(p.eventsKey)) || [];
         const timeline = recurringTimeline(
           {
             ...p,
             // Stopped when its client was deleted, not at the template's own last edit.
-            ...(deletedAt && isRecurringActive(p)
+            ...(deletedAt &&
+            (p.sourceId.startsWith("retainer:") ? isRetainerActive(p) : isRecurringActive(p))
               ? { updatedAt: deletedAt > (p.updatedAt ?? "") ? deletedAt : p.updatedAt }
               : {}),
           },
-          (p.eventsKey && events.get(p.eventsKey)) || [],
+          history,
           today,
         );
+        // Monthly and Annualized use the same history as the chart, even for a single past month.
+        const started = !p.createDate || p.createDate.slice(0, 10) <= period.end;
+        const hasHistory = history.length > 0 || Boolean(p.updatedAt);
+        const atEnd =
+          period.end < today && hasHistory ? statesAt(timeline, [period.end])[0] : started && p;
+        if (atEnd && atEnd.active && inCurrency(atEnd.currencyCode)) {
+          profiles.push({ ...p, ...atEnd });
+          current.add(p.sourceId);
+        }
         const ends = projectionEnd(p);
         const annual = statesAt(timeline, months).map((st, i) => {
           if (!st || !st.active || !inCurrency(st.currencyCode)) return 0;

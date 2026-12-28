@@ -12,6 +12,7 @@ import { expenseCategories, projects, recurringExpenses } from "../../db/schema"
 import { parseFrequency } from "../recurring/recurring";
 import { deleteRecurringExpenses, resumeNextDate } from "../recurring/recurring-expenses";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
+import { assertSavedClientExists } from "../repositories/resources";
 import { actorOf, isoDateField, PathId, stringOrNull } from "./domain-shared";
 import { hasDuplicateTax } from "../repositories/validation";
 import { ExpenseWriteSchema } from "./domain-expenses";
@@ -87,9 +88,15 @@ export const UpdateRecurringExpenseInput = z.object({
 type Template = z.infer<typeof RecurringExpenseTemplateSchema>;
 
 /** Checks the expense a template will create, so problems show now rather than on the run date. */
-function checkTemplate(ctx: OpContext, template: Template, currentProject?: string | null): void {
+function checkTemplate(
+  ctx: OpContext,
+  template: Template,
+  currentProject?: string | null,
+  currentClient?: string | null,
+): void {
   // Each expense it makes carries the template's client and project.
   assertClientRefsVisible(ctx, template as Record<string, unknown>);
+  assertSavedClientExists(ctx.db, "expenses", template, currentClient);
   // A member on assigned projects only puts expenses on those, as with a single expense.
   assertExpenseProjectAssigned(ctx, template as Record<string, unknown>, currentProject);
   const amount = Number(template.amount);
@@ -310,6 +317,7 @@ export const update = defineOp({
         ctx,
         body.template,
         stringOrNull(was.projectSourceId ?? was.project_source_id)?.trim() || null,
+        stringOrNull(was.clientSourceId ?? was.client_source_id)?.trim() || null,
       );
     const set: Partial<typeof recurringExpenses.$inferInsert> = {
       updatedAt: new Date().toISOString(),

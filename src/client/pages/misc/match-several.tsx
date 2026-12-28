@@ -18,21 +18,30 @@ const signed = (c: Candidate) => (c.moneyIn ? 1 : -1) * toMinor(c.amount, 3);
 
 export function MatchSeveralModal({
   tx,
+  multiple,
   busy,
   onBack,
   onMatch,
 }: {
   tx: Tx;
+  multiple: boolean;
   busy: boolean;
   onBack: () => void;
-  onMatch: (records: Array<{ type: string; sourceId: string }>) => void;
+  onMatch: (
+    records: Array<{ type: string; sourceId: string }>,
+    additionalTransactionIds: string[],
+  ) => void;
 }) {
   const url = `/api/banking/transactions/${encodeURIComponent(tx.sourceId)}/match?several=1`;
   const q = useQuery({
     queryKey: ["bank-tx-candidates", tx.sourceId, "several"],
-    queryFn: () => apiGet<{ candidates: Candidate[] }>(url),
+    queryFn: () =>
+      apiGet<{ candidates: Candidate[]; bankTransactions?: Omit<Candidate, "type">[] }>(url),
   });
   const all = q.data?.candidates ?? [];
+  const lines = q.data?.bankTransactions ?? [];
+  const [selected, setSelected] = useState<string[]>([]);
+  const [bankSearch, setBankSearch] = useState("");
   // The records it is matched to now are ticked, until the first change.
   const [changed, setChanged] = useState<Map<string, Candidate> | null>(null);
   const now = new Set(
@@ -51,12 +60,19 @@ export function MatchSeveralModal({
     enabled: all.length >= SEVERAL_LIMIT && typed !== "",
   });
   const toggle = (c: Candidate) => {
+    if (multiple) {
+      setChanged(new Map([[keyOf(c), c]]));
+      return;
+    }
     const next = new Map(chosen);
     if (!next.delete(keyOf(c))) next.set(keyOf(c), c);
     setChanged(next);
   };
 
-  const wanted = -toMinor(tx.amount, 3);
+  const wanted = lines.reduce(
+    (sum, t) => (selected.includes(t.sourceId) ? sum - toMinor(t.amount, 3) : sum),
+    -toMinor(tx.amount, 3),
+  );
   const total = [...chosen.values()].reduce((sum, c) => sum + signed(c), 0);
   const left = wanted - total;
   const listed = new Map(all.map((c) => [keyOf(c), c]));
@@ -79,7 +95,11 @@ export function MatchSeveralModal({
 
   return (
     <Modal
-      title={`Match ${tx.merchant || "transaction"} to several records`}
+      title={
+        multiple
+          ? "Match multiple transactions"
+          : `Match ${tx.merchant || "transaction"} to several records`
+      }
       onClose={onBack}
       footer={
         <>
@@ -89,9 +109,17 @@ export function MatchSeveralModal({
           <button
             type="button"
             className="btn primary"
-            disabled={busy || chosen.size < 2 || left !== 0}
+            disabled={
+              busy ||
+              !wanted ||
+              (multiple ? !selected.length || chosen.size !== 1 : chosen.size < 2) ||
+              left !== 0
+            }
             onClick={() =>
-              onMatch([...chosen.values()].map(({ type, sourceId }) => ({ type, sourceId })))
+              onMatch(
+                [...chosen.values()].map(({ type, sourceId }) => ({ type, sourceId })),
+                selected,
+              )
             }
           >
             Match
@@ -99,11 +127,76 @@ export function MatchSeveralModal({
         </>
       }
     >
-      <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
-        {formatDate(tx.date)} · Money {wanted < 0 ? "out" : "in"} {figure(wanted * way)}. Choose the
-        records it is made of.
-        {wanted < 0 ? "" : " Expenses, like a processing fee, are taken off."}
-      </p>
+      {multiple ? (
+        <>
+          <h4 style={{ margin: "0 0 8px" }}>Bank account transactions</h4>
+          {lines.length > 5 && (
+            <input
+              type="search"
+              className="input"
+              aria-label="Search bank transactions"
+              placeholder="Search by description, date or amount"
+              value={bankSearch}
+              onChange={(e) => setBankSearch(e.target.value)}
+            />
+          )}
+          <div style={{ maxHeight: 170, overflow: "auto" }}>
+            {[{ ...tx, label: tx.merchant || "Bank transaction" }, ...lines].map((t) => {
+              const fixed = t.sourceId === tx.sourceId;
+              const checked = fixed || selected.includes(t.sourceId);
+              if (
+                !checked &&
+                !`${t.label} ${formatDate(t.date)} ${t.amount}`
+                  .toLowerCase()
+                  .includes(bankSearch.trim().toLowerCase())
+              )
+                return null;
+              return (
+                <label
+                  key={t.sourceId}
+                  style={{
+                    display: "flex",
+                    gap: 10,
+                    alignItems: "center",
+                    padding: "6px 0",
+                    borderBottom: "1px solid var(--border)",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    disabled={fixed}
+                    checked={checked}
+                    onChange={() =>
+                      setSelected(
+                        checked
+                          ? selected.filter((id) => id !== t.sourceId)
+                          : [...selected, t.sourceId],
+                      )
+                    }
+                  />
+                  <span style={{ flex: 1, overflowWrap: "anywhere" }}>
+                    {t.label}
+                    <span className="muted" style={{ display: "block", fontSize: 13 }}>
+                      {formatDate(t.date)}
+                    </span>
+                  </span>
+                  <span>{figure(-toMinor(t.amount, 3))}</span>
+                </label>
+              );
+            })}
+          </div>
+          {!q.isLoading && !lines.length ? (
+            <p className="muted">No other unmatched transactions in this account and currency.</p>
+          ) : null}
+          <h4 style={{ margin: "12px 0 8px" }}>Choose one record</h4>
+        </>
+      ) : (
+        <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
+          {formatDate(tx.date)} · Money {wanted < 0 ? "out" : "in"} {figure(wanted * way)}. Choose
+          the records it is made of.
+          {wanted < 0 ? "" : " Expenses, like a processing fee, are taken off."}
+        </p>
+      )}
       {q.isLoading ? (
         <div className="muted">Looking for records…</div>
       ) : q.isError ? (
@@ -123,7 +216,7 @@ export function MatchSeveralModal({
             onChange={(e) => setSearch(e.target.value)}
             style={{ marginBottom: 8 }}
           />
-          <div style={{ maxHeight: 320, overflow: "auto" }}>
+          <div style={{ maxHeight: multiple ? 190 : 320, overflow: "auto" }}>
             <table className="tbl" style={{ width: "100%" }}>
               <thead>
                 <tr>
@@ -137,20 +230,21 @@ export function MatchSeveralModal({
                   <tr key={keyOf(c)} onClick={() => toggle(c)} style={{ cursor: "pointer" }}>
                     <td style={{ width: 28 }}>
                       <input
-                        type="checkbox"
+                        type={multiple ? "radio" : "checkbox"}
+                        name={multiple ? "record" : undefined}
                         aria-label={`${c.label}, ${formatDate(c.date)}, ${figure(signed(c) * way)}`}
                         checked={chosen.has(keyOf(c))}
                         onClick={(e) => e.stopPropagation()}
                         onChange={() => toggle(c)}
                       />
                     </td>
-                    <td>
+                    <td style={{ overflowWrap: "anywhere", whiteSpace: "normal" }}>
                       {c.label}
                       <div className="muted" style={{ fontSize: 13 }}>
                         {formatDate(c.date)}
                       </div>
                     </td>
-                    <td className="num">{figure(signed(c) * way)}</td>
+                    <td className="num">{figure(signed(c) * (multiple ? 1 : way))}</td>
                   </tr>
                 ))}
               </tbody>
@@ -168,7 +262,15 @@ export function MatchSeveralModal({
           ) : null}
         </>
       )}
-      {all.length > 0 ? (
+      {multiple ? (
+        <p aria-live="polite" style={{ margin: "12px 0 0", fontWeight: 600 }}>
+          {selected.length + 1} transactions · {figure(wanted)}
+          <br />
+          {chosen.size
+            ? `Difference ${figure(left)}`
+            : "Choose the record these transactions add up to."}
+        </p>
+      ) : all.length > 0 ? (
         <p aria-live="polite" style={{ margin: "12px 0 0", fontWeight: 600 }}>
           {chosen.size} chosen: {figure(total * way)} of {figure(wanted * way)}
           {left === 0 ? "" : ` (${figure(Math.abs(left))} ${isOver ? "over" : "left"})`}

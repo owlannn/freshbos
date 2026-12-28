@@ -5,7 +5,10 @@
  */
 import { eq } from "drizzle-orm";
 import { z } from "zod";
-import { creditNotes, expenses, otherIncomes, payments } from "../../db/schema";
+import { bankTransactions, creditNotes, expenses, otherIncomes, payments } from "../../db/schema";
+import { toThousandths } from "../../shared/money";
+import { transactionsMatchedTo } from "../repositories/bank-match-records";
+import { getBusinessProfile } from "../settings-store";
 import {
   completeReconciliation,
   createExpenseForTransaction,
@@ -21,6 +24,7 @@ import {
   setCleared,
   startReconciliation,
   suggestExpenseForTransaction,
+  transactionMatch,
   undoReconciliation,
   unmatchBankTransaction,
   updateReconciliation,
@@ -28,7 +32,7 @@ import {
 import { recordTransfer, suggestTransfers, transferCandidates } from "../banking/transfers";
 import { aiCategoryForBankTransaction } from "../ai/bank-category";
 import { actorOf, asClientError, PathId } from "./domain-shared";
-import { assertClientRefsVisible, assertVisible } from "./record-scope";
+import { assertClientRefsVisible, assertVisible, filterVisible } from "./record-scope";
 import { defineOp, OpError } from "./types";
 import type { OpContext } from "./types";
 import type { TransactionMatch } from "../services/reconciliation-service";
@@ -140,7 +144,7 @@ export const TransactionIdInput = z.object({ transactionId: PathId });
  * Verifies a bank-match target record is within the caller's scope before matching or returning
  * amount/label details. Throws 404 when the record exists outside the caller's scope.
  */
-function assertMatchRecordVisible(
+export function assertMatchRecordVisible(
   ctx: OpContext,
   type: string,
   rawSourceId: string | null | undefined,
@@ -194,6 +198,26 @@ function isMatchRecordVisible(ctx: OpContext, type: string, sourceId: string): b
   }
 }
 
+/**
+ * Refuses to change a bank line whose current match is a record outside the member's Client Access
+ * (or own-records scope): unmatching or replacing it would undo another client's match.
+ */
+export function assertCurrentMatchVisible(ctx: OpContext, transactionId: string): void {
+  if (!ctx.session) return;
+  const tx = ctx.db
+    .select()
+    .from(bankTransactions)
+    .where(eq(bankTransactions.sourceId, transactionId.trim()))
+    .get();
+  if (!tx) return;
+  const current = transactionMatch(ctx.db, tx);
+  if (!current) return;
+  const records = current.records ?? [{ type: current.type, sourceId: current.sourceId }];
+  for (const r of records)
+    if (r.sourceId && r.type in HIDDEN_MATCH_LABELS)
+      assertMatchRecordVisible(ctx, r.type, r.sourceId);
+}
+
 /** What a match to a record the member may not see reads as: its kind, no client or number. */
 const HIDDEN_MATCH_LABELS: Record<string, string> = {
   expense: "Expense",
@@ -228,14 +252,29 @@ export function visibleTransactionMatch(
 
 /**
  * A bank line held as a possible duplicate names the expense it looks like (vendor, date, amount).
- * When that expense is one the member may not see, the suggestion is left out of the row.
+ * The import's suggestion can outlive the expense or stop matching after an edit.
  */
 export function withoutHiddenSuggestion<T>(ctx: OpContext, row: T): T {
   if (!ctx.session || !row || typeof row !== "object") return row;
-  const raw = (row as { rawJson?: unknown }).rawJson;
+  const tx = row as Partial<typeof bankTransactions.$inferSelect>;
+  const raw = tx.rawJson;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return row;
   const id = (raw as Record<string, unknown>).suggestedExpenseSourceId;
-  if (typeof id !== "string" || !id || isMatchRecordVisible(ctx, "expense", id)) return row;
+  if (typeof id !== "string" || !id) return row;
+  const expense = ctx.db.select().from(expenses).where(eq(expenses.sourceId, id)).get();
+  const currency = (code: string | null) =>
+    (code || getBusinessProfile(ctx.db).currency).toUpperCase();
+  if (
+    expense &&
+    expense.visibilityState !== 1 &&
+    (tx.amount === undefined ||
+      Math.abs(toThousandths(tx.amount)) === toThousandths(expense.amount)) &&
+    (tx.currencyCode === undefined ||
+      currency(tx.currencyCode) === currency(expense.currencyCode)) &&
+    filterVisible(ctx, "expenses", [expense]).length &&
+    transactionsMatchedTo(ctx.db, "expense", id).length === 0
+  )
+    return row;
   const {
     suggestedExpense: _hiddenExpense,
     suggestedExpenseSourceId: _hiddenId,
@@ -268,16 +307,20 @@ export const matchCandidates = defineOp({
   run: (ctx, { transactionId, several, search }) =>
     asClientError(() => {
       const result = findMatchCandidates(ctx.db, transactionId, { several, search });
+      if (result.groupSize && !visibleTransactionMatch(ctx, result.transaction.match)?.sourceId) {
+        delete result.groupSize;
+        delete result.groupReconciled;
+      }
       const visibleCandidates = result.candidates.filter((c) =>
         isMatchRecordVisible(ctx, c.type, c.sourceId),
       );
-      if (several) return { ...result, candidates: visibleCandidates };
+      if (several) return withVisibleMatches(ctx, { ...result, candidates: visibleCandidates });
       // The other side of a transfer in another of your accounts comes first (#339); matching one
       // posts to …/transfer, which records both sides.
-      return {
+      return withVisibleMatches(ctx, {
         ...result,
         candidates: [...transferCandidates(ctx.db, transactionId), ...visibleCandidates],
-      };
+      });
     }),
 });
 
@@ -293,38 +336,48 @@ export const match = defineOp({
   input: z.object({ transactionId: PathId, body: MatchBody }),
   run: async (ctx, { transactionId, body }) => {
     assertMatchRecordVisible(ctx, body.type, body.sourceId);
+    assertCurrentMatchVisible(ctx, transactionId);
     const result = await asClientError(() => matchBankTransaction(ctx.db, transactionId, body));
     ctx.services.recordEvent("banking.transaction.match", "reconciliation", {
       transactionId,
       type: body.type,
       sourceId: body.sourceId ?? null,
     });
-    return result;
+    return withVisibleMatches(ctx, result);
   },
 });
 
 export const MatchSeveralBody = z.object({
+  additionalTransactionIds: z.array(PathId).max(499).optional(),
   records: z
     .array(z.object({ type: z.enum(RECORD_MATCH_TYPES), sourceId: z.string().min(1).max(300) }))
-    .min(2, "Choose at least two records to match")
+    .min(1)
     .max(500),
 });
 
-/** Matches a transaction to several records that add up to it (a payout less its fees). */
+/** Several transactions to one record, or one transaction to several records. */
 export const matchSeveral = defineOp({
   access: "session",
   input: TransactionIdInput.extend({ body: MatchSeveralBody }),
   run: async (ctx, { transactionId, body }) => {
     for (const rec of body.records) assertMatchRecordVisible(ctx, rec.type, rec.sourceId);
+    assertCurrentMatchVisible(ctx, transactionId);
+    for (const id of body.additionalTransactionIds ?? []) assertCurrentMatchVisible(ctx, id);
     const result = await asClientError(() =>
-      matchBankTransactionToSeveral(ctx.db, transactionId, body.records),
+      matchBankTransactionToSeveral(
+        ctx.db,
+        transactionId,
+        body.records,
+        body.additionalTransactionIds,
+      ),
     );
     ctx.services.recordEvent("banking.transaction.match", "reconciliation", {
       transactionId,
       type: "multiple",
       records: body.records,
+      additionalTransactionIds: body.additionalTransactionIds,
     });
-    return result;
+    return withVisibleMatches(ctx, result);
   },
 });
 
@@ -332,13 +385,14 @@ export const unmatch = defineOp({
   access: "session",
   input: TransactionIdInput,
   run: async (ctx, { transactionId }) => {
+    assertCurrentMatchVisible(ctx, transactionId);
     // A transfer recorded with both sides is unmatched on both.
     const result = await asClientError(() => unmatchBankTransaction(ctx.db, transactionId));
     ctx.services.recordEvent("banking.transaction.unmatch", "reconciliation", {
       transactionId,
       ...(result.counterpartSourceId ? { counterpartSourceId: result.counterpartSourceId } : {}),
     });
-    return result;
+    return withVisibleMatches(ctx, result);
   },
 });
 
@@ -358,6 +412,9 @@ export const transfer = defineOp({
   access: "session",
   input: TransactionIdInput.extend({ body: TransferBody }),
   run: async (ctx, { transactionId, body }) => {
+    // Both lines' matches are replaced, so neither may be matched to a record the member can't see.
+    assertCurrentMatchVisible(ctx, transactionId);
+    assertCurrentMatchVisible(ctx, body.counterpartSourceId);
     const result = await asClientError(() =>
       recordTransfer(ctx.db, transactionId, body.counterpartSourceId),
     );
@@ -366,7 +423,7 @@ export const transfer = defineOp({
       type: "transfer",
       counterpartSourceId: body.counterpartSourceId,
     });
-    return { ok: true as const, data: result, ...result };
+    return withVisibleMatches(ctx, { ok: true as const, data: result, ...result });
   },
 });
 

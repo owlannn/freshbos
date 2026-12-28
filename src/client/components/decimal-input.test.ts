@@ -94,6 +94,40 @@ describe("acceptDecimalText", () => {
     expect(decimalChange("abc", "0.00", MONEY, null, true).text).toBe("abc");
   });
 
+  it("keeps a pasted number's size where the comma is the decimal", () => {
+    const de = { ...RATE, decimalSeparator: "," as const };
+    // What the field shows after the paste is read again: "1.250" there would be 1,250.
+    for (const [pasted, value] of [
+      ["1,250", 1.25],
+      ["9,975", 9.975],
+      ["8,875 €", 8.875],
+      ["1.234,567", 1234.567],
+      ["1.250", 1250],
+    ] as const) {
+      const { text, refused } = decimalChange(pasted, "", de, null, true);
+      expect(refused, pasted).toBeUndefined();
+      expect(parseDecimalText(text, ","), pasted).toBe(value);
+    }
+  });
+
+  it("refuses two amounts pasted as one", () => {
+    for (const pasted of [
+      "$12 $34",
+      "$12\t$34",
+      "12\t345",
+      "12\n34",
+      "12 34",
+      "1234 567",
+      "5 € 50 €",
+    ]) {
+      const { text, refused } = decimalChange(pasted, "", MONEY, null, true);
+      expect(refused, pasted).toBeTruthy();
+      expect(text, pasted).toBe(pasted);
+    }
+    for (const pasted of ["$ 1 234 567.50\n", "\t12.50", "1\u202f234.50 €"])
+      expect(decimalChange(pasted, "", MONEY, null, true).refused, pasted).toBeUndefined();
+  });
+
   it("takes only a currency code off a pasted amount, not any three capitals", () => {
     expect(decimalChange("EUR100", "", MONEY, null, true)).toEqual({ text: "100" });
     expect(decimalChange("100 CAD", "", MONEY, null, true)).toEqual({ text: "100" });

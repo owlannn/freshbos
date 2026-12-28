@@ -7,6 +7,7 @@
  * Payments are only recorded from verified webhooks; nothing here pretends a charge happened.
  */
 import { metadataKey, metadataValue } from "./payments/metadata";
+import { PRIMARY_DO_NAME } from "./directory/identity";
 import { gatewayFetch } from "./gateway-fetch";
 import { fromStripeAmount, toStripeAmount, toStripeAmountExact } from "../shared/gateway-amounts";
 
@@ -245,6 +246,14 @@ type StripeErrorBody = {
   };
 };
 
+/**
+ * An idempotency key names its business, or two businesses on one Stripe account (#826) with the same
+ * invoice number would share a charge. Business #1's stay as they were.
+ */
+function businessKey(config: StripeConfig, key: string): string {
+  return config.business && config.business !== PRIMARY_DO_NAME ? `${key}-${config.business}` : key;
+}
+
 async function stripeCall(
   config: StripeConfig,
   method: "GET" | "POST",
@@ -257,11 +266,15 @@ async function stripeCall(
     "Stripe-Version": STRIPE_API_VERSION,
   };
   if (method === "POST") headers["Content-Type"] = "application/x-www-form-urlencoded";
-  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  if (idempotencyKey) headers["Idempotency-Key"] = businessKey(config, idempotencyKey);
   const resp = await gatewayFetch("Stripe", stripeUrl(config, path), {
     method,
     headers,
     body: method === "POST" ? (params?.toString() ?? "") : undefined,
+  }).catch((err: unknown) => {
+    throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+      stripeUnavailable: true,
+    });
   });
   return {
     ok: resp.ok,
@@ -275,7 +288,7 @@ function stripeError(status: number, json: StripeErrorBody): Error & { status: n
     new Error(
       json.error?.message ? `Stripe: ${json.error.message}` : `Stripe returned HTTP ${status}`,
     ),
-    { status },
+    { status, stripeUnavailable: status === 408 || status === 429 || status >= 500 },
   );
 }
 
@@ -491,7 +504,7 @@ export async function chargeSavedCard(
       // or 409 idempotency_key_in_use (it's making it). Not a 502, 503 or 504 (it may never have
       // started), a 429 (not stored) or any other answer: those are treated as no answer (#659).
       ...(status === 500 || (status === 409 && json.error?.code === "idempotency_key_in_use")
-        ? { replay: { key: input.idempotencyKey, body: params.toString() } }
+        ? { replay: { key: businessKey(config, input.idempotencyKey), body: params.toString() } }
         : {}),
     };
   if (ok && json.id && (json.status === "succeeded" || json.status === "processing")) {
@@ -1093,7 +1106,8 @@ export async function replayStripeCharge(
   let res: Awaited<ReturnType<typeof stripeCall>>;
   try {
     res = await stripeCall(
-      config,
+      // The key as it was sent.
+      { ...config, business: undefined },
       "POST",
       "/v1/payment_intents",
       new URLSearchParams(replay.body),
@@ -1189,7 +1203,14 @@ export async function cancelStripePaymentIntent(
   if (ok) return String(json.status ?? "canceled");
   // Already canceled, or past the point where it can be: report what it is now.
   const current = await getStripePaymentIntent(config, paymentIntentId);
-  if (current) return current.status;
+  // Still cancelable: the cancellation failed, so the caller must handle the error.
+  if (
+    current &&
+    !["requires_payment_method", "requires_confirmation", "requires_action"].includes(
+      current.status,
+    )
+  )
+    return current.status;
   throw stripeError(status, json);
 }
 

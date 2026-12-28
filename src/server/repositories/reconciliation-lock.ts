@@ -6,7 +6,7 @@
  * bill payment) is locked too: its amount and date can't change and it can't be deleted. Undoing
  * the reconciliation lifts the lock.
  */
-import { and, eq, not } from "drizzle-orm";
+import { and, eq, not, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import {
   bankReconciliationItems,
@@ -15,7 +15,13 @@ import {
   bankTransactions,
 } from "../../db/schema";
 import { parseMinor } from "../../shared/money";
-import { assertTransactionUnlocked, pairedBankMatch, validBankMatch } from "./lock-date";
+import { getBusinessProfile } from "../settings-store";
+import {
+  assertTransactionUnlocked,
+  bankTransactionMatch,
+  pairedBankMatch,
+  validBankMatch,
+} from "./lock-date";
 import { transactionsMatchedTo } from "./bank-match-records";
 
 export const RECONCILED_LOCK_MESSAGE =
@@ -57,7 +63,7 @@ export function nonExpenseMatchedTransactionIds(db: DatabaseClient): Set<string>
 }
 
 /** Match types for records that live in their own table, by resource name. */
-const MATCH_TYPE_BY_RESOURCE: Record<string, string> = {
+export const MATCH_TYPE_BY_RESOURCE: Record<string, string> = {
   payments: "payment",
   otherIncome: "other_income",
   otherIncomes: "other_income",
@@ -118,33 +124,86 @@ const day = (value: unknown) => (typeof value === "string" ? value.slice(0, 10) 
 /**
  * Refuses an update that changes a reconciled record's amount, date or currency, or deletes it
  * (`visState` 1). Other fields (notes, category, ...) stay editable, as in FreshBooks.
+ * Pass the values that will be saved (not the raw request body), so derived totals like an
+ * expense's tax-inclusive change are caught too.
  */
 export function assertRecordUpdatable(
   db: DatabaseClient,
   resource: string,
   sourceId: string,
   existing: Record<string, unknown>,
-  body: Record<string, unknown>,
+  next: Record<string, unknown>,
 ) {
   if (!(resource === "expenses" || resource in MATCH_TYPE_BY_RESOURCE)) return;
-  const amount = body.amount !== undefined ? readAmount(body.amount) : undefined;
-  const date = body.date ?? body.paidDate ?? body.paid_date;
-  const currency = body.currencyCode ?? body.currency_code;
-  const vis = body.visState ?? body.vis_state ?? body.visibilityState;
+  const amount = next.amount !== undefined ? readAmount(next.amount) : undefined;
+  const date = next.date ?? next.paidDate ?? next.paid_date;
+  const existingDate = existing.date ?? existing.paidDate ?? existing.paid_date;
+  const currency = next.currencyCode ?? next.currency_code;
+  const existingCurrency =
+    existing.currencyCode || existing.currency_code || getBusinessProfile(db).currency;
+  const vis = next.visState ?? next.vis_state ?? next.visibilityState;
   const changes =
     (amount !== undefined &&
+      amount !== null &&
       parseMinor(amount as string, 3) !== parseMinor(existing.amount as string, 3)) ||
-    (date !== undefined && day(date) !== day(existing.date)) ||
+    (date !== undefined && day(date) !== day(existingDate)) ||
     (currency !== undefined &&
-      existing.currencyCode &&
-      String(currency).toUpperCase() !== String(existing.currencyCode).toUpperCase()) ||
+      currency !== null &&
+      String(currency).toUpperCase() !== String(existingCurrency).toUpperCase()) ||
     (vis !== undefined && Number(vis) === 1);
   if (changes && isRecordReconciled(db, resource, sourceId)) throw lockError(RECORD_LOCK_MESSAGE);
 }
 
+/** Several lines sharing one record form a single match. Categories and transfers aren't records. */
+export function bankMatchGroup(db: DatabaseClient, txSourceId: string): string[] {
+  const row = bankTransactionMatch(db, txSourceId);
+  const ids = row?.expense
+    ? transactionsMatchedTo(db, "expense", row.expense)
+    : row?.type && row.id && Object.values(MATCH_TYPE_BY_RESOURCE).includes(row.type)
+      ? transactionsMatchedTo(db, row.type, row.id)
+      : [];
+  return ids.length > 1 ? ids : [];
+}
+
 /** Refuses to change or delete a bank transaction in a completed reconciliation. */
 export function assertBankTransactionUnlocked(db: DatabaseClient, txSourceId: string) {
-  if (isBankTransactionReconciled(db, txSourceId)) throw lockError(RECONCILED_LOCK_MESSAGE);
+  if (
+    isBankTransactionReconciled(db, txSourceId) ||
+    bankMatchGroup(db, txSourceId).some((id) => isBankTransactionReconciled(db, id))
+  )
+    throw lockError(RECONCILED_LOCK_MESSAGE);
+}
+
+/**
+ * When a matched record's amount, currency or direction changes, any bank line matched to it
+ * (alone or as one of several records) is unmatched again so the ledger never stays out of sync.
+ * Refuses (409) when that bank line is in a completed reconciliation or a locked period.
+ */
+export function unmatchEditedRecord(db: DatabaseClient, resource: string, sourceId: string): void {
+  const txIds = matchedTransactionIds(db, resource, sourceId);
+  if (txIds.length === 0) return;
+  releaseRecordMatch(db, txIds);
+}
+
+function releaseRecordMatch(db: DatabaseClient, txIds: string[]) {
+  for (const txId of txIds) {
+    if (isBankTransactionReconciled(db, txId)) throw lockError(RECONCILED_LOCK_MESSAGE);
+    assertTransactionUnlocked(db, "bankTransactions", txId);
+  }
+  for (const txId of txIds) {
+    db.delete(bankTransactionMatches)
+      .where(eq(bankTransactionMatches.bankTransactionSourceId, txId))
+      .run();
+    db.update(bankTransactions)
+      .set({
+        status: "unmatched",
+        // The edited record is still in the books. Sync must not create another expense.
+        rawJson: sql`json_set(coalesce(${bankTransactions.rawJson}, '{}'), '$.reviewReason', 'changed match')`,
+        matchedExpenseSourceId: null,
+      })
+      .where(eq(bankTransactions.sourceId, txId))
+      .run();
+  }
 }
 
 /**
@@ -169,6 +228,11 @@ export function transferCounterpart(db: DatabaseClient, txSourceId: string) {
 
 /** Call inside the transaction that removes or replaces the original match. */
 export function removeBankMatch(db: DatabaseClient, txSourceId: string) {
+  const group = bankMatchGroup(db, txSourceId);
+  if (group.length) {
+    releaseRecordMatch(db, group);
+    return null;
+  }
   const other = transferCounterpart(db, txSourceId);
   if (other) {
     assertBankTransactionUnlocked(db, other);

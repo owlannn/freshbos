@@ -180,6 +180,103 @@ describe("importExpense", () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it("computes rate-only expense taxes using slot-based compounding and string compounded_tax flags", () => {
+    sqlite = new Database(":memory:");
+    migrateDatabase(sqlite);
+    const ctx = makeContext(sqlite);
+
+    // Compound with rate-only unnamed slot 2: $100 + 5% ($5.00) + 10% on $105 ($10.50) = $115.50.
+    importExpense(ctx, {
+      expenseid: 901,
+      vendor: "North Shop",
+      amount: { amount: "115.50", code: "CAD" },
+      date: "2026-02-10",
+      compounded_tax: true,
+      taxName1: "GST",
+      taxPercent1: "5",
+      taxAmount1: null,
+      taxName2: null,
+      taxPercent2: "10",
+      taxAmount2: null,
+    });
+    // Compound when both slots share the same tax name.
+    importExpense(ctx, {
+      expenseid: 902,
+      vendor: "Same Tax Shop",
+      amount: { amount: "115.50", code: "CAD" },
+      date: "2026-02-10",
+      compounded_tax: "1",
+      taxName1: "VAT",
+      taxPercent1: "5",
+      taxAmount1: null,
+      taxName2: "VAT",
+      taxPercent2: "10",
+      taxAmount2: null,
+    });
+    // String "false" and "0" are non-compound: $100 + 5% ($5.00) + 10% ($10.00) = $115.00.
+    importExpense(ctx, {
+      expenseid: 903,
+      vendor: "Non-Compound False",
+      amount: { amount: "115.00", code: "CAD" },
+      date: "2026-02-10",
+      compounded_tax: "false",
+      taxName1: "GST",
+      taxPercent1: "5",
+      taxAmount1: null,
+      taxName2: "PST",
+      taxPercent2: "10",
+      taxAmount2: null,
+    });
+    importExpense(ctx, {
+      expenseid: 904,
+      vendor: "Non-Compound Zero",
+      amount: { amount: "115.00", code: "CAD" },
+      date: "2026-02-10",
+      compounded_tax: "0",
+      taxName1: "GST",
+      taxPercent1: "5",
+      taxAmount1: null,
+      taxName2: "PST",
+      taxPercent2: "10",
+      taxAmount2: null,
+    });
+
+    const taxesOf = (id: string) =>
+      sqlite!
+        .prepare(
+          "SELECT slot, tax_amount FROM expense_taxes WHERE expense_source_id = ? ORDER BY slot",
+        )
+        .all(id);
+    expect(taxesOf("901")).toEqual([
+      { slot: 1, tax_amount: "5.00" },
+      { slot: 2, tax_amount: "10.50" },
+    ]);
+    expect(taxesOf("902")).toEqual([
+      { slot: 1, tax_amount: "5.00" },
+      { slot: 2, tax_amount: "10.50" },
+    ]);
+    expect(taxesOf("903")).toEqual([
+      { slot: 1, tax_amount: "5.00" },
+      { slot: 2, tax_amount: "10.00" },
+    ]);
+    expect(taxesOf("904")).toEqual([
+      { slot: 1, tax_amount: "5.00" },
+      { slot: 2, tax_amount: "10.00" },
+    ]);
+    expect(
+      sqlite!
+        .prepare(
+          "SELECT source_id, compounded_tax FROM expenses WHERE source_id IN ('901','902','903','904') ORDER BY source_id",
+        )
+        .all(),
+    ).toEqual([
+      { source_id: "901", compounded_tax: 1 },
+      { source_id: "902", compounded_tax: 1 },
+      { source_id: "903", compounded_tax: 0 },
+      { source_id: "904", compounded_tax: 0 },
+    ]);
+  });
 });
 
 function makeContext(db: Database.Database): ImportContext {

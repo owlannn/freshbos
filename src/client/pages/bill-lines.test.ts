@@ -160,6 +160,37 @@ describe("bill form lines", () => {
       ).toEqual([600, 1057]);
     });
 
+    it("keeps the saved tax rule through the edit form until the taxes change", () => {
+      const changed = [
+        { name: "GST", percent: "5", compound: true },
+        { name: "PST", percent: "7" },
+      ];
+      for (const compound of [true, false]) {
+        const [saved] = billLinesFromRaw(
+          {
+            lines: [
+              {
+                amount: "100.00",
+                tax_name1: "GST",
+                tax_amount1: "5.00",
+                tax_name2: "PST",
+                tax_amount2: compound ? "7.35" : "7.00",
+                ...(compound ? { compounded_tax: true } : {}),
+              },
+            ],
+          },
+          null,
+          changed,
+        );
+        const edited = { ...saved!, quantity: "2" };
+        expect(billLinesBody([edited], true)[0]).toMatchObject({ compoundedTax: compound });
+        expect(billLineTaxesMinor(edited, changed)).toEqual([1000, compound ? 1470 : 1400]);
+        expect(billLinesBody([{ ...edited, taxName2: "QST" }], true)[0]).not.toHaveProperty(
+          "compoundedTax",
+        );
+      }
+    });
+
     it("sends the second tax and reads it back", () => {
       expect(
         billLinesBody([line({ rate: "10", taxName: "GST", taxName2: "PST", taxAmount2: "0.71" })]),

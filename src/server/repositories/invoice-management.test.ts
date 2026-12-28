@@ -93,11 +93,11 @@ describe("Assign to Project", () => {
     ).toThrow(/another client/);
   });
 
-  it("still lets the link be removed", () => {
+  it.each(["", null])("still lets the link be removed with %j", (projectSourceId) => {
     const db = setup();
     const { acmeProject, inv } = twoClients(db);
     updateTypedResource(db, "invoices", inv.sourceId, { projectSourceId: acmeProject.sourceId });
-    updateTypedResource(db, "invoices", inv.sourceId, { projectSourceId: "" });
+    updateTypedResource(db, "invoices", inv.sourceId, { projectSourceId });
     expect(invoice(db, inv.sourceId).rawJson.projectSourceId ?? null).toBeNull();
   });
 });

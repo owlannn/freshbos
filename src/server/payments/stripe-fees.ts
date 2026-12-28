@@ -27,7 +27,7 @@
  */
 import { and, eq, isNull, like, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { onlinePaymentOrders } from "../../db/schema";
+import { expenses, onlinePaymentOrders } from "../../db/schema";
 import {
   currencyMinor,
   formatCurrencyMinor,
@@ -35,6 +35,9 @@ import {
   roundMinorToCurrency,
 } from "../../shared/money";
 import { isRecord } from "../app-helpers";
+import { isDateLocked } from "../repositories/lock-date";
+import { isRecordReconciled } from "../repositories/reconciliation-lock";
+import { inTransaction } from "../repositories/resources";
 import {
   fromStripeAmount,
   getStripeBalanceTransaction,
@@ -238,6 +241,8 @@ export function repairConvertedStripeFees(db: DatabaseClient): number {
     const rate = Number(sf.exchange_rate);
     const fee = Number(sf.fee);
     if (!(rate > 0) || !Number.isFinite(fee) || typeof sf.currency !== "string") continue;
+    // Conversion also reallocates the fee across the charge, before fractional splits are checked.
+    if (isFeeSplitLocked(db, ordersOf(db, pi))) continue;
     const before = new Map(mine.map((r) => [r.id, r.feeAmount]));
     for (const r of mine)
       db.update(onlinePaymentOrders)
@@ -264,11 +269,32 @@ export function repairConvertedStripeFees(db: DatabaseClient): number {
   return changed;
 }
 
+/** Whether any order or linked fee expense of a charge is locked by the lock date or a finished reconciliation. */
+function isFeeSplitLocked(
+  db: DatabaseClient,
+  mine: Array<typeof onlinePaymentOrders.$inferSelect>,
+): boolean {
+  for (const o of mine) {
+    if (isDateLocked(db, o.transactionDate)) return true;
+    const expenseId = rawOf(o).fee_expense_source_id;
+    if (typeof expenseId !== "string" || !expenseId) continue;
+    if (isRecordReconciled(db, "expenses", expenseId)) return true;
+    const expense = db
+      .select({ date: expenses.date })
+      .from(expenses)
+      .where(eq(expenses.sourceId, expenseId))
+      .get();
+    if (expense && isDateLocked(db, expense.date)) return true;
+  }
+  return false;
+}
+
 /**
  * Fees of one charge shared by several invoices that were split into fractions of a whole-unit
  * currency (¥679.13 + ¥29.87) by versions before the split was made in the currency's steps (#765):
  * split again in whole units, the remainder on the largest, and each fee expense made from the old
- * figure (still unchanged by the owner) is corrected too. Returns how many orders changed.
+ * figure (still unchanged by the owner) is corrected too. Charges whose order or expense is in a
+ * locked period or a finished bank reconciliation are skipped. Returns how many orders changed.
  */
 export function repairFractionalFeeSplits(
   db: DatabaseClient,
@@ -293,6 +319,7 @@ export function repairFractionalFeeSplits(
     const mine = ordersOf(db, pi);
     const currency = (mine[0]?.currencyCode ?? "").toUpperCase();
     if (!currency || mine.some((o) => o.feeAmount === null || o.feeAmount === undefined)) continue;
+    if (isFeeSplitLocked(db, mine)) continue;
     const step = minorStep(currency);
     const amounts = mine.map((o) => currencyMinor(o.amount, currency));
     const total = roundMinorToCurrency(
@@ -300,18 +327,29 @@ export function repairFractionalFeeSplits(
       currency,
     );
     const shares = allocate(total / step, amounts).map((v) => v * step);
-    mine.forEach((o, i) => {
-      const was = o.feeAmount!;
-      const fee = formatCurrencyMinor(shares[i], currency);
-      if (currencyMinor(was, currency) === shares[i]) return;
-      db.update(onlinePaymentOrders)
-        .set({ feeAmount: fee, netAmount: formatCurrencyMinor(amounts[i] - shares[i], currency) })
-        .where(eq(onlinePaymentOrders.id, o.id))
-        .run();
-      const expense = rawOf(o).fee_expense_source_id;
-      if (typeof expense === "string" && expense) updateExpenseAmount(expense, fee, was);
-      changed += 1;
-    });
+    try {
+      changed += inTransaction(db, () => {
+        let updated = 0;
+        mine.forEach((o, i) => {
+          const was = o.feeAmount!;
+          const fee = formatCurrencyMinor(shares[i], currency);
+          if (currencyMinor(was, currency) === shares[i]) return;
+          db.update(onlinePaymentOrders)
+            .set({
+              feeAmount: fee,
+              netAmount: formatCurrencyMinor(amounts[i] - shares[i], currency),
+            })
+            .where(eq(onlinePaymentOrders.id, o.id))
+            .run();
+          const expense = rawOf(o).fee_expense_source_id;
+          if (typeof expense === "string" && expense) updateExpenseAmount(expense, fee, was);
+          updated += 1;
+        });
+        return updated;
+      });
+    } catch (err) {
+      console.error(`[BosBooks] Skipping fee split repair for charge ${pi}`, err);
+    }
   }
   return changed;
 }

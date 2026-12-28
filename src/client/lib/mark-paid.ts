@@ -1,5 +1,6 @@
 import { storedMoney } from "../../shared/money";
-import { ApiError } from "./api";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
+import { ApiError, newRequestId } from "./api";
 
 export type MarkPaidInvoice = {
   sourceId: string;
@@ -29,12 +30,20 @@ function balanceChanged(err: unknown): string | null {
 export async function markInvoicePaid(
   send: Send,
   inv: MarkPaidInvoice,
-  fields: { date: string; type: string; note: string; sendClientNotification?: boolean },
+  fields: {
+    date: string;
+    type: string;
+    note: string;
+    sendClientNotification?: boolean;
+    clientRequestId?: string;
+  },
   /** Stop, recording nothing, when the balance has risen above this (bulk Add Payments, #427). */
   atMost?: string,
 ): Promise<MarkPaidResult | { status: "balance_changed"; outstanding: string }> {
   // At the currency's scale: a KWD balance of 0.002 is 0.002, not 0.00 (#460).
   const cur = inv.currencyCode;
+  const { clientRequestId, ...restFields } = fields;
+  const requestId = clientRequestId ?? newRequestId();
   let amount = storedMoney(inv.outstanding ?? inv.amount ?? 0, cur);
   for (let attempt = 0; attempt < 3; attempt++) {
     if (Number(amount) <= 0) return { status: "already_paid" };
@@ -47,7 +56,8 @@ export async function markInvoicePaid(
         amount,
         expectedOutstanding: amount,
         currencyCode: inv.currencyCode || undefined,
-        ...fields,
+        ...restFields,
+        [CLIENT_REQUEST_ID_KEY]: requestId,
       });
       return { status: "paid", amount };
     } catch (err) {
@@ -66,6 +76,7 @@ export type BulkPaymentEntry = {
   /** The amount to record, as typed. */
   amount: string;
   sendClientNotification?: boolean;
+  clientRequestId?: string;
 };
 
 export type BulkPaymentResult =
@@ -88,23 +99,27 @@ export async function recordBulkPayment(
   const cur = inv.currencyCode;
   const listed = storedMoney(inv.outstanding ?? inv.amount ?? 0, cur);
   const amount = storedMoney(entry.amount, cur);
+  const requestId = entry.clientRequestId ?? newRequestId();
   const fields = {
     date: entry.date,
     type: entry.type,
     note: entry.note,
     ...(entry.sendClientNotification ? { sendClientNotification: true } : {}),
+    clientRequestId: requestId,
   };
   // A row left at the balance pays what the invoice owes now, but only when that is no more than
   // the list showed: a balance that rose (a payment deleted meanwhile) is reported, not paid (#427).
   if (amount === listed) return markInvoicePaid(send, inv, fields, listed);
   try {
+    const { clientRequestId: _cid, ...restFields } = fields;
     await send("/api/resources/payments", "POST", {
       invoiceSourceId: inv.sourceId,
       clientSourceId: inv.clientSourceId,
       amount,
       expectedOutstanding: listed,
       currencyCode: inv.currencyCode || undefined,
-      ...fields,
+      ...restFields,
+      [CLIENT_REQUEST_ID_KEY]: requestId,
     });
     return { status: "paid", amount };
   } catch (err) {

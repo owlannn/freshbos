@@ -21,27 +21,9 @@ const tokenPath = path.resolve(
   process.env.FRESHBOOKS_TOKEN_PATH || "./data/freshbooks-token.json",
 );
 
-const DEFAULT_SCOPES = [
-  "user:profile:read",
-  "user:account:read",
-  "user:clients:read",
-  "user:invoices:read",
-  "user:estimates:read",
-  "user:payments:read",
-  "user:expenses:read",
-  "user:billable_items:read",
-  "user:taxes:read",
-  "user:projects:read",
-  "user:time_entries:read",
-  "user:bills:read",
-  "user:bill_payments:read",
-  "user:bill_vendors:read",
-  "user:credit_notes:read",
-  "user:reports:read",
-  "user:journal_entries:read",
-  "user:other_income:read",
-  "user:retainers:read",
-];
+const DEFAULT_SCOPES = JSON.parse(
+  await readFile(new URL("../src/shared/freshbooks-scopes.json", import.meta.url), "utf-8"),
+);
 
 function requireEnv(name) {
   const value = process.env[name]?.trim();

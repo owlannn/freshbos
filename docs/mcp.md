@@ -147,6 +147,38 @@ On expenses and bills, those fields are money.
 - `list_expenses`, `get_expense`, `create_expense`, `update_expense`, `find_duplicate_expenses`
 - `list_payments`, `create_payment`
 
+Pass a unique `clientRequestId` (such as a UUID) on money-creating tool calls (`create_invoice`, `generate_invoice_from_time`, `create_payment`, `create_expense`, `create_resource` for `bills`, `billPayments`, `creditNotes`, `otherIncomes`, `manualJournalEntries`, and `invoice_action` with `apply_credit` or `duplicate`) so a retried call counts once and returns the original record instead of creating a duplicate.
+
+### Bank matching
+
+In **Banking**, show the account's transactions, or open a statement in **Reconcile**.
+Choose **Match** on one deposit, then **Match multiple transactions**. Tick the other
+deposits and select one record. For example, a $99.99 deposit and a later $0.01
+deposit can match one $100 payment, even across statements. Choose **Match** when
+the difference is zero. For one payout covering several payments and fees, use
+**Match several records** instead.
+
+- `bank_match_candidates` takes a `transactionId` from `list_resources` (resource `bankTransactions`). It returns available records and other unmatched bank lines. An optional `search` filters records by name, amount or date.
+- `match_bank_transactions` takes one transaction and several records, or several unmatched transactions from one account and one record. All amounts must be in the same currency. Bank deposits are negative in the API. The signed totals must agree exactly.
+- `unmatch_bank_transaction` takes a `transactionId`. Unmatching any line releases the whole group. In the app, choose **Change** to see how many transactions will be unmatched. Clear each line on its own statement. Finishing either statement locks the match until that reconciliation is undone.
+
+For the two deposits, use these tool arguments with the IDs returned by the lookup.
+
+```json
+{
+  "transactionId": "deposit-9999",
+  "additionalTransactionIds": ["deposit-1"],
+  "records": [{ "type": "payment", "sourceId": "payment-100" }]
+}
+```
+
+For REST, use `GET /api/banking/transactions/:transactionId/match?several=1`,
+then `POST /api/banking/transactions/:transactionId/match-several` with the same JSON
+except for `transactionId`, which goes in the path. Each record has a `sourceId` and
+a type of `payment`, `other_income`, `expense`, `bill_payment`, `tax_payment` (including
+tax refunds) or `credit_refund`. Use `POST /api/banking/transactions/:transactionId/unmatch`
+to release the match.
+
 ### Projects & Time Tracking
 
 - `list_projects`, `create_project`, `list_time_entries`, `create_time_entry`

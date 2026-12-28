@@ -1,4 +1,5 @@
 import {
+  booleanFlag,
   booleanToInteger,
   decodeJwtPayload,
   isRecord,
@@ -9,6 +10,7 @@ import {
   stringOrNull,
 } from "./context";
 import type { ImportContext, JsonRecord } from "./context";
+import { currencyMinor, formatCurrencyMinor, inclusiveTaxMinor } from "../shared/money";
 import {
   hasUncategorizedDuplicates,
   mergeUncategorizedCategories,
@@ -140,8 +142,7 @@ export function importExpense(ctx: ImportContext, raw: JsonRecord) {
       !ctx.overwrites,
     );
   ctx.sqlite.prepare("DELETE FROM expense_taxes WHERE expense_source_id = ?").run(expenseSourceId);
-  importExpenseTax(ctx, expenseSourceId, 1, raw.taxName1, raw.taxPercent1, raw.taxAmount1);
-  importExpenseTax(ctx, expenseSourceId, 2, raw.taxName2, raw.taxPercent2, raw.taxAmount2);
+  importExpenseTaxes(ctx, expenseSourceId, raw, amount);
   if (isRecord(raw.attachment)) importExpenseAttachment(ctx, expenseSourceId, raw.attachment);
 
   if (raw.bank_name || raw.transactionid) {
@@ -425,31 +426,89 @@ export function importExpenseCategory(ctx: ImportContext, raw: JsonRecord) {
     mergeUncategorizedCategories(ctx.sqlite, { prefer: (id) => id === categorySourceId });
 }
 
-function importExpenseTax(
+function importExpenseTaxes(
   ctx: ImportContext,
   expenseSourceId: string,
-  slot: number,
-  taxName: unknown,
-  taxPercent: unknown,
-  taxAmountValue: unknown,
+  raw: JsonRecord,
+  expenseAmount: { amount: string | null; code: string | null },
 ) {
-  if (taxName == null && taxPercent == null && taxAmountValue == null) return;
-  const taxAmount = money(taxAmountValue);
+  const rawSlots = [
+    {
+      slot: 1,
+      taxName: raw.taxName1,
+      taxPercent: raw.taxPercent1,
+      taxAmountValue: raw.taxAmount1,
+    },
+    {
+      slot: 2,
+      taxName: raw.taxName2,
+      taxPercent: raw.taxPercent2,
+      taxAmountValue: raw.taxAmount2,
+    },
+  ]
+    .filter((s) => s.taxName != null || s.taxPercent != null || s.taxAmountValue != null)
+    .map((s) => {
+      const parsedAmount = money(s.taxAmountValue);
+      const percent = stringOrNull(s.taxPercent);
+      const rate = Number(percent ?? 0);
+      return {
+        slot: s.slot,
+        taxName: stringOrNull(s.taxName),
+        taxPercent: percent,
+        rate: Number.isFinite(rate) && rate > 0 ? rate : 0,
+        taxAmount: parsedAmount.amount,
+        currencyCode: parsedAmount.code,
+      };
+    });
+  if (rawSlots.length === 0) return;
 
-  ctx.sqlite
-    .prepare(
-      `INSERT INTO expense_taxes (
-        expense_source_id, slot, tax_name, tax_percent, tax_amount, currency_code
-      ) VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      expenseSourceId,
-      slot,
-      stringOrNull(taxName),
-      stringOrNull(taxPercent),
-      taxAmount.amount,
-      taxAmount.code,
+  // FreshBooks sometimes omits taxAmount1/taxAmount2 and sends only rates. Derive missing amounts
+  // from the tax-inclusive total by slot (slot 2 compounds over slot 1 when compounded_tax is true),
+  // never matching by tax name so unnamed or same-name slots stay compound.
+  const needsDerive =
+    expenseAmount.amount !== null && rawSlots.some((s) => s.taxAmount === null && s.rate > 0);
+  if (needsDerive) {
+    const currency =
+      expenseAmount.code ?? stringOrNull(raw.currency_code) ?? ctx.identity.baseCurrency;
+    const totalMinor = currencyMinor(expenseAmount.amount!, currency);
+    const compounded = booleanFlag(raw.compounded_tax) === true;
+    const fixed = rawSlots.map((s) =>
+      s.taxAmount !== null ? currencyMinor(s.taxAmount, currency) : null,
     );
+    const derived = fixed.map((m) => m ?? 0);
+    if (compounded && rawSlots.length === 2) {
+      if (fixed[1] === null && rawSlots[1].rate > 0)
+        derived[1] = inclusiveTaxMinor(totalMinor, rawSlots[1].rate, currency);
+      if (fixed[0] === null && rawSlots[0].rate > 0)
+        derived[0] = inclusiveTaxMinor(totalMinor - derived[1], rawSlots[0].rate, currency);
+    } else {
+      const fixedSum = fixed.reduce<number>((sum, m) => sum + (m ?? 0), 0);
+      const rates = rawSlots.reduce<number>(
+        (sum, s, i) => sum + (fixed[i] === null && s.rate > 0 ? s.rate : 0),
+        0,
+      );
+      const base = totalMinor - fixedSum;
+      for (let i = 0; i < rawSlots.length; i++) {
+        if (fixed[i] === null && rawSlots[i].rate > 0)
+          derived[i] = inclusiveTaxMinor(base, rawSlots[i].rate, currency, rates);
+      }
+    }
+    for (let i = 0; i < rawSlots.length; i++) {
+      if (rawSlots[i].taxAmount === null && rawSlots[i].rate > 0) {
+        rawSlots[i].taxAmount = formatCurrencyMinor(derived[i], currency);
+        rawSlots[i].currencyCode ??= expenseAmount.code ?? stringOrNull(raw.currency_code);
+      }
+    }
+  }
+
+  const insert = ctx.sqlite.prepare(
+    `INSERT INTO expense_taxes (
+      expense_source_id, slot, tax_name, tax_percent, tax_amount, currency_code
+    ) VALUES (?, ?, ?, ?, ?, ?)`,
+  );
+  for (const s of rawSlots) {
+    insert.run(expenseSourceId, s.slot, s.taxName, s.taxPercent, s.taxAmount, s.currencyCode);
+  }
 }
 
 function importExpenseAttachment(ctx: ImportContext, expenseSourceId: string, raw: JsonRecord) {
@@ -604,7 +663,7 @@ export function importExpenseProfile(ctx: ImportContext, raw: JsonRecord, keepEx
     taxPercent2: stringOrNull(raw.taxPercent2),
     taxAmount2: taxAmount2.amount,
     markupPercent: stringOrNull(raw.markup_percent),
-    billable: Boolean(raw.billable ?? (stringOrNull(raw.clientid) ?? "0") !== "0"),
+    billable: booleanFlag(raw.billable) ?? (stringOrNull(raw.clientid) ?? "0") !== "0",
   };
   const now = new Date().toISOString();
   ctx.sqlite

@@ -164,3 +164,61 @@ it("discards a receipt waiting for review without touching the books", async () 
   const { status } = await app.request("DELETE", "/api/expenses/drafts/" + result.drafts[0]);
   expect(status).toBe(404);
 });
+
+it("refuses fractional JPY and over-precision USD amounts when saving a receipt draft", async () => {
+  const members = (await api("GET", "team-members")) as Array<{
+    sourceId?: string;
+    userSourceId?: string;
+  }>;
+  const ownerId = members[0].sourceId ?? members[0].userSourceId;
+  app.sqlite
+    .prepare(
+      `INSERT INTO expense_drafts (source_id, staff_source_id, fields_json, review_json, created_at)
+       VALUES ('draft-usd', ?, '{}', '{}', '2026-11-10T00:00:00Z'),
+              ('draft-jpy', ?, '{}', '{}', '2026-11-10T00:00:00Z')`,
+    )
+    .run(ownerId, ownerId);
+
+  const badUsd = await app.request("POST", "/api/expenses/drafts/draft-usd", {
+    vendor: "Precision Coffee",
+    date: "2026-11-15",
+    amount: 100.125,
+    currencyCode: "USD",
+  });
+  expect(badUsd.status).toBe(400);
+
+  const badJpy = await app.request("POST", "/api/expenses/drafts/draft-jpy", {
+    vendor: "Tokyo Coffee",
+    date: "2026-11-15",
+    amount: 100.5,
+    currencyCode: "JPY",
+  });
+  expect(badJpy.status).toBe(400);
+
+  expect(draftCount()).toBe(2);
+  const tbJpy = runReport(app.db, "trial-balance", {
+    currency: "JPY",
+    start: "2026-11-01",
+    end: "2026-11-30",
+    asOf: "2026-11-30",
+  });
+  expect(tbJpy.rows.at(-1)?.cells?.[1]).toBe(0);
+
+  const okJpy = await app.request("POST", "/api/expenses/drafts/draft-jpy", {
+    vendor: "Tokyo Coffee",
+    date: "2026-11-15",
+    amount: 100,
+    currencyCode: "JPY",
+  });
+  expect(okJpy.status).toBe(201);
+  expect(okJpy.json.data.amount).toBe("100.00");
+
+  const okUsd = await app.request("POST", "/api/expenses/drafts/draft-usd", {
+    vendor: "Precision Coffee",
+    date: "2026-11-15",
+    amount: 100.12,
+    currencyCode: "USD",
+  });
+  expect(okUsd.status).toBe(201);
+  expect(okUsd.json.data.amount).toBe("100.12");
+});

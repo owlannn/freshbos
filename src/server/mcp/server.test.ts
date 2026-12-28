@@ -300,6 +300,55 @@ describe("MCP server (/api/mcp)", () => {
     expect((await mcpPost(app, ping(1), second)).status).toBe(429);
   });
 
+  it("finds, matches and releases a split deposit using banking permissions", async () => {
+    const app = await setupOwner();
+    const add = async (kind: string, body: unknown) =>
+      (await app.request("POST", "/api/resources/" + kind, body)).json.data.sourceId;
+    const bankConnectionSourceId = await add("bankConnections", {
+      institutionName: "Example Bank",
+      accountName: "Checking",
+    });
+    const date = "2026-03-01";
+    const line = (amount: number) =>
+      add("bankTransactions", { bankConnectionSourceId, date, amount });
+    const transactionId = await line(-99.99);
+    const other = await line(-0.01);
+    const sourceId = await add("otherIncome", {
+      source: "Example",
+      category: "Other",
+      date,
+      amount: "100",
+    });
+    const token = async (readOnly: boolean) =>
+      (await app.request("POST", "/api/auth/tokens", { name: "Banking", readOnly })).json.token;
+    const write = await token(false);
+    const read = await token(true);
+    const call = async (name: string, args: unknown, auth = write) =>
+      (
+        await mcpPost(
+          app,
+          { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+          auth,
+        )
+      ).json.result.content[0].text;
+    const choices = JSON.parse(await call("bank_match_candidates", { transactionId }, read));
+    expect(choices.bankTransactions[0].sourceId).toBe(other);
+    const args = {
+      transactionId,
+      additionalTransactionIds: [other],
+      records: [{ type: "other_income", sourceId }],
+    };
+    expect(await call("match_bank_transactions", args, read)).toContain("read-only");
+    expect(JSON.parse(await call("match_bank_transactions", args)).groupSize).toBe(2);
+    expect(
+      JSON.parse(await call("unmatch_bank_transaction", { transactionId: other })).transaction
+        .match,
+    ).toBeNull();
+    expect(
+      JSON.parse(await call("bank_match_candidates", { transactionId })).transaction.match,
+    ).toBeNull();
+  });
+
   it("executes business, client, invoice, expense, and report tools end-to-end", async () => {
     const app = await setupOwner();
     const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Full Access" })).json;
@@ -641,5 +690,135 @@ describe("MCP server (/api/mcp)", () => {
     expect(legacyRead.status).toBe(200);
     expect(legacyRead.json.result.contents[0].uri).toBe("freshbos://schema/resources");
     expect(JSON.parse(legacyRead.json.result.contents[0].text)).toEqual(parsed);
+  });
+
+  it("accepts clientRequestId on money-creating tools so repeats count once and changed details fail", async () => {
+    const app = await setupOwner();
+    const { token } = (await app.request("POST", "/api/auth/tokens", { name: "Idem MCP" })).json;
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await mcpPost(
+        app,
+        { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+        token,
+      );
+      expect(res.status).toBe(200);
+      return res.json.result as { isError?: boolean; content: Array<{ text: string }> };
+    };
+
+    // create_expense accepts clientRequestId, replays once, and refuses changed amount.
+    const expArgs = {
+      vendor: "MCP Coffee",
+      amount: "12.50",
+      date: "2026-02-10",
+      clientRequestId: "mcp-exp-1",
+    };
+    const e1 = await call("create_expense", expArgs);
+    expect(e1.isError).toBeUndefined();
+    const e1Data = JSON.parse(e1.content[0].text);
+    const e2 = await call("create_expense", expArgs);
+    expect(e2.isError).toBeUndefined();
+    const e2Data = JSON.parse(e2.content[0].text);
+    expect(e2Data.replayed).toBe(true);
+    expect(e2Data.data.sourceId).toBe(e1Data.data.sourceId);
+
+    const eConflict = await call("create_expense", { ...expArgs, amount: "20.00" });
+    expect(eConflict.isError).toBe(true);
+    expect(eConflict.content[0].text).toMatch(/different details/i);
+
+    // create_invoice + create_payment + create_resource(bills, billPayments) accept clientRequestId.
+    const client = (
+      await app.request("POST", "/api/resources/clients", { organization: "Acme Inc." })
+    ).json.data;
+    const inv1 = JSON.parse(
+      (
+        await call("create_invoice", {
+          data: {
+            clientSourceId: client.sourceId,
+            status: "sent",
+            createDate: "2026-02-01",
+            lines: [{ name: "Work", qty: 1, unitCost: 100 }],
+          },
+          clientRequestId: "mcp-inv-1",
+        })
+      ).content[0].text,
+    );
+    const inv2 = JSON.parse(
+      (
+        await call("create_invoice", {
+          data: {
+            clientSourceId: client.sourceId,
+            status: "sent",
+            createDate: "2026-02-01",
+            lines: [{ name: "Work", qty: 1, unitCost: 100 }],
+          },
+          clientRequestId: "mcp-inv-1",
+        })
+      ).content[0].text,
+    );
+    expect(inv2.replayed).toBe(true);
+    expect(inv2.data.sourceId).toBe(inv1.data.sourceId);
+
+    const pay1 = JSON.parse(
+      (
+        await call("create_payment", {
+          data: {
+            invoiceSourceId: inv1.data.sourceId,
+            amount: "40.00",
+            date: "2026-02-10",
+            type: "Check",
+          },
+          clientRequestId: "mcp-pay-1",
+        })
+      ).content[0].text,
+    );
+    const pay2 = JSON.parse(
+      (
+        await call("create_payment", {
+          data: {
+            invoiceSourceId: inv1.data.sourceId,
+            amount: "40.00",
+            date: "2026-02-10",
+            type: "Check",
+          },
+          clientRequestId: "mcp-pay-1",
+        })
+      ).content[0].text,
+    );
+    expect(pay2.replayed).toBe(true);
+    expect(pay2.data.sourceId).toBe(pay1.data.sourceId);
+
+    const payDiff = await call("create_payment", {
+      data: {
+        invoiceSourceId: inv1.data.sourceId,
+        amount: "60.00",
+        date: "2026-02-10",
+        type: "Check",
+      },
+      clientRequestId: "mcp-pay-1",
+    });
+    expect(payDiff.isError).toBe(true);
+    expect(payDiff.content[0].text).toMatch(/different details/i);
+
+    // tools/list advertises clientRequestId on money-creating tools.
+    const listed = await mcpPost(app, { jsonrpc: "2.0", id: 2, method: "tools/list" }, token);
+    const byName = new Map(
+      (
+        listed.json.result.tools as Array<{
+          name: string;
+          inputSchema: { properties?: Record<string, unknown> };
+        }>
+      ).map((tool) => [tool.name, tool]),
+    );
+    for (const toolName of [
+      "create_invoice",
+      "create_expense",
+      "create_payment",
+      "create_resource",
+      "invoice_action",
+    ]) {
+      expect(byName.get(toolName)?.inputSchema.properties, toolName).toHaveProperty(
+        "clientRequestId",
+      );
+    }
   });
 });

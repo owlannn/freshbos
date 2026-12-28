@@ -11,12 +11,19 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
-import { ListTable as DataTable } from "../components/kit";
+import { ListTable as DataTable, NarrowRowSummary } from "../components/kit";
 import type { ListColumn } from "../components/kit";
 import { Modal } from "../components/form-bits";
 import { PageHeader } from "../components/ui";
 import { useToast } from "../components/toast";
-import { apiGet, apiSend, invalidateFinancialViews, useResourceList } from "../lib/api";
+import {
+  apiGet,
+  apiSend,
+  invalidateFinancialViews,
+  newRequestId,
+  useResourceList,
+} from "../lib/api";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import type { GenericRow } from "../lib/api";
 import { changesToSave } from "../lib/changed-fields";
 import { useClientNames } from "../lib/client-picker";
@@ -134,6 +141,9 @@ export function MileagePage() {
             <div className="ui-cell-sub">
               {[t.purpose, route].filter(Boolean).join(" · ") || "Business trip"}
             </div>
+            <NarrowRowSummary>
+              <span>{money(Number(t.amount), t.currency_code)}</span>
+            </NarrowRowSummary>
           </div>
         );
       },
@@ -345,6 +355,7 @@ function TripModal({
   const [openedBody] = useState(body);
 
   // What the trip is worth, from the server (the same rule it saves with).
+  const [requestId] = useState(newRequestId);
   const [debounced, setDebounced] = useState(body);
   const bodyKey = JSON.stringify(body);
   useEffect(() => {
@@ -381,7 +392,11 @@ function TripModal({
           ...stored,
           ...changesToSave("trips", openedBody, body, stored),
         });
-      } else result = await apiSend<TripSaved>("/api/expenses/mileage", "POST", body);
+      } else
+        result = await apiSend<TripSaved>("/api/expenses/mileage", "POST", {
+          ...body,
+          [CLIENT_REQUEST_ID_KEY]: requestId,
+        });
       await qc.invalidateQueries({ queryKey: TRIPS_KEY });
       await qc.invalidateQueries({ queryKey: ["expenses"] });
       await invalidateFinancialViews(qc);

@@ -3,6 +3,7 @@
  * (src/shared/client-list.ts), each client with its balances, and the Sent Emails tab paged too.
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
+import { runReport } from "../repositories/reports";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 
 let t: ReturnType<typeof createTestApp> | undefined;
@@ -136,6 +137,54 @@ describe("Clients list on the server", () => {
       credit: thousandths("creditBalanceJson"),
       billed: thousandths("grandTotalBalanceJson"),
     }).toEqual(listed.balances);
+  });
+
+  it("keeps archived credits in client balances, Clients list, Balance Sheet and statement", async () => {
+    t = createTestApp();
+    const app = t;
+    await app.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
+    const id = (
+      await app.request("POST", "/api/resources/clients", {
+        organization: "Northwind Co.",
+        email: "ap@northwind.example.com",
+      })
+    ).json.data.sourceId as string;
+    const kept = (
+      await app.request("POST", "/api/resources/creditNotes", {
+        clientSourceId: id,
+        currencyCode: "USD",
+        date: "2026-02-01",
+        lines: [{ name: "Goodwill", qty: 1, unitCost: 100 }],
+      })
+    ).json.data.sourceId as string;
+    const deleted = (
+      await app.request("POST", "/api/resources/creditNotes", {
+        clientSourceId: id,
+        currencyCode: "USD",
+        date: "2026-02-02",
+        lines: [{ name: "Removed", qty: 1, unitCost: 50 }],
+      })
+    ).json.data.sourceId as string;
+
+    expect(
+      (await app.request("POST", `/api/resources/creditNotes/${kept}/actions/archive`, {})).status,
+    ).toBe(200);
+    expect((await app.request("DELETE", `/api/resources/creditNotes/${deleted}`)).status).toBe(200);
+
+    const bs = runReport(app.db, "balance-sheet", { asOf: "2026-02-28" });
+    expect(bs.rows.find((r) => r.label.includes("Client Credits"))?.cells[0]).toBe(100);
+
+    const stmt = (await app.request("GET", `/api/clients/${id}/statement?format=json`)).json.data;
+    expect(stmt.creditBalanceMinor).toBe(10000);
+
+    const stored = (await app.request("GET", `/api/resources/clients/${id}`)).json.data;
+    expect(stored.creditBalanceJson?.[0]?.amount).toEqual({ amount: "100.00", code: "USD" });
+
+    const list = (await app.request("GET", "/api/clients/list?limit=50")).json.data;
+    expect(list.rows[0].balances.credit).toEqual({ USD: 100000 });
+
+    const filtered = (await app.request("GET", "/api/clients/list?balanceStatus=credit")).json.data;
+    expect(filtered.rows.map((r: Row) => r.sourceId)).toEqual([id]);
   });
 
   it("pages the Sent Emails tab", async () => {

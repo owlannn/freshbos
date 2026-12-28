@@ -62,6 +62,23 @@ beforeAll(async () => {
 afterAll(() => t?.close());
 
 describe("rates keep their currency (#788)", () => {
+  it("checks invoice rate overrides like project rates in the invoice currency", async () => {
+    const rate = 10.125;
+    const project = await api("POST", "/api/resources/projects", {
+      clientSourceId: usdClient,
+      title: "Print run",
+      rate,
+    });
+    expect(project.status).toBe(400);
+    const id = await logTime(usdClient, { duration: 360000 });
+    const path = `/api/resources/timeEntries/${id}/actions/generate_invoice`;
+    const res = await api("POST", path, { rate });
+    expect(res.status).toBe(400);
+    expect(res.json.error).toBe(project.json.error);
+    const kwd = await api("POST", path, { rate, currencyCode: "KWD", preview: true });
+    expect(rates(kwd)).toEqual([rate]);
+  });
+
   it("bills the USD default hourly rate for USD time only", async () => {
     const usd = await logTime(usdClient);
     expect(rates(await preview(usdClient, [usd]))).toEqual([50]);
@@ -94,6 +111,22 @@ describe("rates keep their currency (#788)", () => {
     // USD time falls back to the $50 default rate, never ¥12000 as dollars.
     expect(rates(await preview(usdClient, [usd]))).toEqual([50]);
   });
+
+  it.each(["tasks", "services", "items"])(
+    "keeps a KWD rate when reading and saving %s in a USD business",
+    async (resource) => {
+      const path = `/api/resources/${resource}`;
+      const created = await api("POST", path, { name: "Binding", rate: 25, currencyCode: "KWD" });
+      const sourceId = created.json.data.sourceId;
+      const detail = `${path}/${sourceId}`;
+      const row = (await api("GET", detail)).json.data;
+      const saved = await api("PUT", detail, row);
+      const expected = { sourceId, currencyCode: "KWD", amount: "25.000" };
+      expect(row).toMatchObject(expected);
+      expect(saved.json.data).toMatchObject(expected);
+      expect((await api("GET", path)).json.data).toContainEqual(expect.objectContaining(expected));
+    },
+  );
 
   it("bills a task rate only for time in its currency", async () => {
     t.db

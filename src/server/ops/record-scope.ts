@@ -362,10 +362,9 @@ export function assertMayDelete(ctx: OpContext, resource: string, row: unknown):
     return;
   }
   if (resource === "expenses") {
+    // Billed expenses are refused by the delete itself (409), for every role.
     const staff = row.staffSourceId ?? row.staff_source_id;
     if (staff === null || staff === undefined || !scope.ownerIds.has(String(staff))) throw denied;
-    if (Number(row.status) === 2 || row.invoiceSourceId || row.invoice_source_id)
-      throw new OpError(409, "This expense is on an invoice, so it can't be deleted");
     return;
   }
   throw denied;

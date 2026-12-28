@@ -99,4 +99,43 @@ describe("importing a credit's remaining amount", () => {
       sqlite!.prepare("SELECT remaining_amount AS r FROM credit_notes WHERE source_id = '7'").get(),
     ).toEqual({ r: remaining });
   });
+
+  it("keeps the full amount remaining when paid is null or omitted", () => {
+    const c = ctx();
+    const { paid: _omitted, ...withoutPaid } = credit;
+    importDomainRecord(c, "creditNotes", {
+      ...withoutPaid,
+      creditid: 8,
+      id: 8,
+      credit_type: "Goodwill",
+      amount: { amount: "250.00", code: "USD" },
+      paid: null,
+    });
+    importDomainRecord(c, "creditNotes", {
+      ...withoutPaid,
+      creditid: 9,
+      id: 9,
+      credit_type: "Goodwill",
+      amount: { amount: "1000", code: "JPY" },
+    });
+    importDomainRecord(c, "creditNotes", {
+      ...withoutPaid,
+      creditid: 10,
+      id: 10,
+      credit_type: "Goodwill",
+      amount: { amount: "50.250", code: "KWD" },
+      paid: null,
+    });
+    expect(
+      sqlite!
+        .prepare(
+          "SELECT source_id AS id, remaining_amount AS r FROM credit_notes ORDER BY CAST(source_id AS INTEGER)",
+        )
+        .all(),
+    ).toEqual([
+      { id: "8", r: "250.00" },
+      { id: "9", r: "1000" },
+      { id: "10", r: "50.250" },
+    ]);
+  });
 });

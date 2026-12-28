@@ -17,10 +17,10 @@
  */
 import { and, inArray, isNotNull, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { onlinePaymentOrders, otherIncomes, payments } from "../../db/schema";
+import { onlinePaymentOrders, payments } from "../../db/schema";
 import { fromThousandths, toThousandths } from "../../shared/money";
 import { isRecord } from "../app-helpers";
-import { CARD_ROUNDING_CATEGORY, TIPS_CATEGORY } from "../payments/unapplied-payment";
+import { EXTRA_KINDS, loadChargeIncome } from "../payments/charge-income";
 
 /** One refund's part of a payment or of the income booked with its charge: money going out. */
 export type ReportRefundLine = {
@@ -39,11 +39,6 @@ export type ReportRefunds = {
   received: Map<string, number>;
   lines: ReportRefundLine[];
 };
-
-const EXTRAS = [
-  { category: CARD_ROUNDING_CATEGORY, key: "card_rounding" },
-  { category: TIPS_CATEGORY, key: "tip" },
-] as const;
 
 type Refund = { id: string; amount: string; status: string; date: string; at?: string | null };
 
@@ -101,40 +96,14 @@ export function loadReportRefunds(db: DatabaseClient): ReportRefunds {
       .all())
       if (o.paymentSourceId) orders.set(o.paymentSourceId, o);
 
-  const extraIncomes = db
-    .select()
-    .from(otherIncomes)
-    .where(
-      inArray(
-        otherIncomes.categoryName,
-        EXTRAS.map((e) => e.category),
-      ),
-    )
-    .all()
-    .filter((o) => (o.visibilityState ?? 0) !== 1);
-  // The income of one kind booked with a charge: as refunds.ts finds it (by the charge it names, or
-  // the note of one booked before that was kept).
-  const extraFor = (tx: string, invoiceSourceId: string | null, kind: (typeof EXTRAS)[number]) =>
-    extraIncomes.find((r) => {
-      if (r.categoryName !== kind.category) return false;
-      const meta = isRecord(r.rawJson) ? r.rawJson[kind.key] : null;
-      // A charge that paid several invoices (#698): the income is the invoice's own.
-      if (isRecord(meta))
-        return (
-          meta.transaction_id === tx &&
-          (!invoiceSourceId ||
-            !meta.invoice_source_id ||
-            meta.invoice_source_id === invoiceSourceId)
-        );
-      return (r.note ?? "").endsWith(` ${tx})`);
-    }) ?? null;
+  const extraFor = loadChargeIncome(db);
 
   for (const p of refunded) {
     const order = orders.get(p.sourceId);
     if (!order?.chargeId) continue;
     const chargedMinor = toThousandths(order.amount);
-    const extras = EXTRAS.flatMap((kind) => {
-      const income = extraFor(order.chargeId!, order.invoiceSourceId, kind);
+    const extras = EXTRA_KINDS.flatMap((kind) => {
+      const income = extraFor(order, kind);
       if (!income) return [];
       const meta =
         isRecord(income.rawJson) && isRecord(income.rawJson[kind.key])

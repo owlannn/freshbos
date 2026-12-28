@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
-import { base64UrlToString, bytesToBase64Url, decodeJwtPayload, sourceId } from "./context";
+import {
+  base64UrlToString,
+  booleanFlag,
+  booleanToInteger,
+  bytesToBase64Url,
+  decodeJwtPayload,
+  sourceId,
+} from "./context";
 
 describe("Workers-compatible encoding helpers", () => {
   it("encodes base64url exactly like Node's Buffer", () => {
@@ -29,5 +36,20 @@ describe("Workers-compatible encoding helpers", () => {
     const jwt = `h.${Buffer.from(JSON.stringify({ original_filename: "receipt.pdf" })).toString("base64url")}.s`;
     expect(decodeJwtPayload(jwt)).toEqual({ original_filename: "receipt.pdf" });
     expect(decodeJwtPayload("not-a-jwt")).toBeNull();
+  });
+
+  it("reads boolean, numeric and string flags without treating 'false' or '0' as true", () => {
+    for (const v of [true, 1, "true", "TRUE", " 1 "]) {
+      expect(booleanFlag(v), String(v)).toBe(true);
+      expect(booleanToInteger(v), String(v)).toBe(1);
+    }
+    for (const v of [false, 0, "false", "FALSE", "0", " 0 "]) {
+      expect(booleanFlag(v), String(v)).toBe(false);
+      expect(booleanToInteger(v), String(v)).toBe(0);
+    }
+    for (const v of [null, undefined, "", "maybe", Number.NaN]) {
+      expect(booleanFlag(v), String(v)).toBeNull();
+      expect(booleanToInteger(v), String(v)).toBeNull();
+    }
   });
 });

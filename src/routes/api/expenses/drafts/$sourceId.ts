@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { ExpenseWriteSchema } from "../../../../server/ops/domain-expenses";
+import { ExpenseCreateSchema } from "../../../../server/ops/domain-expenses";
 import { apiHandlers, callDb, readJson } from "../../../../server/rpc";
 
 /**
@@ -12,7 +12,7 @@ export const Route = createFileRoute("/api/expenses/drafts/$sourceId")({
       POST: async ({ request, params }) =>
         callDb(request, "expenses.drafts.save", {
           sourceId: params.sourceId,
-          body: await readJson(request, ExpenseWriteSchema),
+          body: await readJson(request, ExpenseCreateSchema),
         }),
       DELETE: ({ request, params }) =>
         callDb(request, "expenses.drafts.discard", { sourceId: params.sourceId }),

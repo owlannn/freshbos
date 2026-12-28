@@ -324,6 +324,7 @@ const billLike = (b: BillColumns) => ({
   outstandingAmount: b.outstandingAmount,
   currencyCode: b.currencyCode,
   dueDate: b.dueDate,
+  issueDate: b.issueDate,
   rawJson: {
     currency: b.rawCurrency,
     due_date: b.rawDue,
@@ -452,8 +453,9 @@ export const billsPage = defineOp({
 
     const offset = input.offset ?? 0;
     const page = matching.slice(offset, offset + (input.limit ?? 30)).map((r) => r.sourceId);
-    // Totals over every active bill the member may see, kept per currency (thousandths, #460).
-    const active = every.filter((b) => Number(b.visibilityState ?? 0) === 0).map(billLike);
+    // Totals over every bill the member may see, kept per currency (thousandths, #460). Archived
+    // bills still owed count, as in the unpaid and overdue filters.
+    const owed = every.filter((b) => Number(b.visibilityState ?? 0) !== 1).map(billLike);
     const currencies = Array.from(
       new Set([base, ...listed.map((r) => (r.currencyCode || base).toUpperCase())]),
     ).sort();
@@ -461,7 +463,7 @@ export const billsPage = defineOp({
       data: {
         rows: billsByIds(ctx, page, review),
         total: matching.length,
-        totals: billListTotals(active, today, base),
+        totals: billListTotals(owed, today, base),
         currencies,
         review: {
           payments: reviewPayments,
@@ -549,10 +551,11 @@ export const vendorBills = defineOp({
         .map((b) => b.sourceId);
       return { data: { rows: billsByIds(ctx, ids, new Map()) } };
     }
-    const active = every.filter((b) => Number(b.visibilityState ?? 0) === 0);
+    // Archived bills still owed count, as in the Bills list's totals.
+    const kept = every.filter((b) => Number(b.visibilityState ?? 0) !== 1);
     const byVendor = new Map<string, BillColumns[]>();
     const byName = new Map<string, BillColumns[]>();
-    for (const b of active) {
+    for (const b of kept) {
       const [map, key] = b.vendorSourceId
         ? [byVendor, b.vendorSourceId]
         : [byName, normName(b.rawVendor)];
@@ -565,7 +568,7 @@ export const vendorBills = defineOp({
       billListTotals(list.map(billLike), today, base).outstanding;
     return {
       data: {
-        totals: billListTotals(active.map(billLike), today, base),
+        totals: billListTotals(kept.map(billLike), today, base),
         byVendor: Object.fromEntries(Array.from(byVendor, ([id, list]) => [id, outstanding(list)])),
         byName: Object.fromEntries(Array.from(byName, ([name, list]) => [name, outstanding(list)])),
       },

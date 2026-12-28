@@ -1,3 +1,4 @@
+import { booleanFlag } from "../shared/freshbooks-flags";
 import type { DatabaseClient, SqliteDatabase } from "../db/d1-adapter";
 import type { ClientAccess } from "../shared/client-access";
 import type { CapabilityKey, ModuleKey } from "../shared/roles";
@@ -158,10 +159,11 @@ export function numberOrNull(value: unknown): number | null {
   return null;
 }
 
+export { booleanFlag };
+
 export function booleanToInteger(value: unknown): number | null {
-  if (typeof value === "boolean") return value ? 1 : 0;
-  if (typeof value === "number") return value ? 1 : 0;
-  return null;
+  const flag = booleanFlag(value);
+  return flag === null ? null : flag ? 1 : 0;
 }
 
 export function money(value: unknown): { amount: string | null; code: string | null } {

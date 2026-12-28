@@ -14,9 +14,11 @@
  *
  * All arithmetic is done in integer minor units.
  */
+import { and, eq, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
+import { inJsonArray } from "../../db/sql-lists";
 import { fromMinor, toMinor } from "../../shared/business";
-import { minorStep, moneyScale } from "../../shared/money";
+import { minorStep, moneyScale, toThousandths } from "../../shared/money";
 
 /** Minor units of a currency (cents, or fils for KWD and the other three-decimal currencies, #481). */
 const minorIn = (v: number, currency?: string | null): number => toMinor(v, moneyScale(currency));
@@ -26,7 +28,7 @@ import { loadPrepaymentRule, loadTaxRules } from "./account-mapping";
 import { allocateCash } from "./cash-allocation";
 import type { CashDocument, CashStep } from "./cash-allocation";
 import { creditNoteTaxLines, loadExpenseTaxSplit } from "./tax-lines";
-import { creditNotes } from "../../db/schema";
+import { creditNotes, sourceRecords } from "../../db/schema";
 import {
   creditRefunds,
   isOverpaymentCreditType,
@@ -244,4 +246,63 @@ export function expenseCost(
   currency?: string | null,
 ): number {
   return amountOfMinor(minorIn(amount, currency) - recoverableTaxMinor, currency);
+}
+
+/**
+ * FreshBooks' original `paid` amount (in thousandths) for each imported credit note, read from
+ * `source_records` so `recomputeCreditNoteBalance` (which overwrites `credit_notes.raw_json.paid`
+ * with the remaining balance) can never distort it. Credits created in BosBooks have no
+ * `source_records` row and are omitted from the map.
+ */
+export function loadImportedCreditPaid(
+  db: DatabaseClient,
+  creditSourceIds?: readonly string[],
+): Map<string, number> {
+  if (creditSourceIds && creditSourceIds.length === 0) return new Map();
+  const rows = db
+    .select({
+      sourceId: sourceRecords.sourceId,
+      paidAmount: sql<unknown>`case when json_valid(${sourceRecords.rawJson}) then coalesce(json_extract(${sourceRecords.rawJson}, '$.paid.amount'), json_extract(${sourceRecords.rawJson}, '$.paid')) end`,
+    })
+    .from(sourceRecords)
+    .where(
+      creditSourceIds
+        ? and(
+            eq(sourceRecords.endpointId, "creditNotes"),
+            inJsonArray(sourceRecords.sourceId, creditSourceIds),
+          )
+        : eq(sourceRecords.endpointId, "creditNotes"),
+    )
+    .all();
+  const out = new Map<string, number>();
+  for (const r of rows) {
+    if (r.paidAmount === null || r.paidAmount === undefined || r.paidAmount === "") continue;
+    const raw =
+      typeof r.paidAmount === "number" || typeof r.paidAmount === "string"
+        ? r.paidAmount
+        : String(r.paidAmount);
+    out.set(r.sourceId, Math.max(0, toThousandths(raw)));
+  }
+  return out;
+}
+
+/** Which of these payments came from FreshBooks (they have a `source_records` row). */
+export function loadImportedPaymentIds(
+  db: DatabaseClient,
+  paymentSourceIds: readonly string[],
+): Set<string> {
+  if (paymentSourceIds.length === 0) return new Set();
+  return new Set(
+    db
+      .select({ sourceId: sourceRecords.sourceId })
+      .from(sourceRecords)
+      .where(
+        and(
+          eq(sourceRecords.endpointId, "payments"),
+          inJsonArray(sourceRecords.sourceId, paymentSourceIds),
+        ),
+      )
+      .all()
+      .map((r) => r.sourceId),
+  );
 }

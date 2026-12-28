@@ -116,7 +116,7 @@ describe("estimate numbers (#509)", () => {
 });
 
 describe("estimate Valid Until (#509)", () => {
-  it("saves the date on create and edit, and clears it", async () => {
+  it.each(["", null])("saves the date and clears it with %j", async (dueDate) => {
     const { clientSourceId } = await setup();
     const est = await newEstimate({ clientSourceId, dueDate: "2027-01-31" });
     expect((await getEstimate(est.sourceId)).rawJson.dueDate).toBe("2027-01-31");
@@ -125,7 +125,7 @@ describe("estimate Valid Until (#509)", () => {
     // An edit that doesn't send it keeps it.
     await t!.request("PUT", `/api/resources/estimates/${est.sourceId}`, { notes: "Thanks" });
     expect((await getEstimate(est.sourceId)).rawJson.dueDate).toBe("2027-02-28");
-    await t!.request("PUT", `/api/resources/estimates/${est.sourceId}`, { dueDate: "" });
+    await t!.request("PUT", `/api/resources/estimates/${est.sourceId}`, { dueDate });
     expect((await getEstimate(est.sourceId)).rawJson.dueDate).toBeUndefined();
     const bad = await t!.request("PUT", `/api/resources/estimates/${est.sourceId}`, {
       dueDate: "2027-02-31",
@@ -188,6 +188,25 @@ describe("accepted and converted estimates keep their status (#509)", () => {
 });
 
 describe("deleting the converted invoice (#509)", () => {
+  it("restores a never-sent draft converted before the previous status was recorded", async () => {
+    const { clientSourceId } = await setup();
+    const est = await newEstimate({ clientSourceId, status: "draft" });
+    const conv = await action(est.sourceId, "convert_to_invoice");
+    expect(conv.status).toBe(200);
+    t!.sqlite
+      .prepare(
+        "UPDATE estimates SET status = '6', raw_json = json_remove(raw_json, '$.status_before_invoiced') WHERE source_id = ?",
+      )
+      .run(est.sourceId);
+    const invoice = `/api/resources/invoices/${conv.json.invoiceSourceId}`;
+    expect((await t!.request("DELETE", invoice)).status).toBe(200);
+    expect(await getEstimate(est.sourceId)).toMatchObject({
+      invoiced: false,
+      uiStatus: "draft",
+      displayStatus: "draft",
+    });
+  });
+
   it("returns the estimate to its status so it can be converted again; restoring relinks it", async () => {
     const { clientSourceId } = await setup();
     const est = await newEstimate({ clientSourceId });
@@ -300,5 +319,21 @@ describe("converted estimates (#690)", () => {
     const accept = await action(est.sourceId, "accept", { onBehalfOfClient: true });
     expect(accept.status).toBe(409);
     expect((await getEstimate(est.sourceId)).uiStatus).toBe("invoiced");
+  });
+
+  it("keep a never-sent draft hidden from the client when they are saved again", async () => {
+    const { clientSourceId } = await setup();
+    const est = await newEstimate({ clientSourceId, status: "draft" });
+    expect((await action(est.sourceId, "convert_to_invoice")).status).toBe(200);
+    const stored = () =>
+      t!.sqlite
+        .prepare("SELECT display_status FROM estimates WHERE source_id = ?")
+        .get(est.sourceId);
+    expect(stored()).toEqual({ display_status: "draft" });
+    const saved = await t!.request("PUT", `/api/resources/estimates/${est.sourceId}`, {
+      notes: "Thanks",
+    });
+    expect(saved.status, JSON.stringify(saved.json)).toBe(200);
+    expect(stored()).toEqual({ display_status: "draft" });
   });
 });

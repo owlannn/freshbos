@@ -284,7 +284,7 @@ it("refunds are checked on their own date when deleted", async () => {
   expect(view(dec).cash).toBe(before.dec.cash + 500);
 });
 
-it("an action can't make a record dated in the locked period", async () => {
+it("a copy of a record from the locked period is dated today, or refused when today is locked too", async () => {
   const income = await add("otherIncomes", {
     source: "Example Sale",
     date: "2026-11-10",
@@ -299,8 +299,17 @@ it("an action can't make a record dated in the locked period", async () => {
     `/api/resources/otherIncomes/${income.sourceId}/actions/duplicate`,
     {},
   );
-  expect(dup.status).toBe(409);
+  expect(dup.status).toBe(200);
+  expect(dup.json.data.date > "2026-11-30").toBe(true);
   expect(view(nov)).toEqual(before);
+
+  await api("PUT", "settings/accounting", { financialLockDate: "2099-12-31" });
+  const refused = await app.request(
+    "POST",
+    `/api/resources/otherIncomes/${income.sourceId}/actions/duplicate`,
+    {},
+  );
+  expect(refused.status).toBe(409);
 });
 
 it("the categorizer leaves expenses in the locked period alone", async () => {
@@ -346,4 +355,133 @@ it("deleting a bank-created expense unmatches its transaction; a re-sync doesn't
   await api("POST", `resources/expenses/${expenseId}/actions/restore`);
   const [restored] = bankRows();
   expect([restored.status, restored.matchedExpenseSourceId]).toEqual(["imported", expenseId]);
+});
+
+it("refuses money edits on an open invoice with a payment, credit or refund in a locked period", async () => {
+  const client = await add("clients", { organization: "Example Customer", currencyCode: "CAD" });
+  const invoice = await add("invoices", {
+    clientSourceId: client.sourceId,
+    status: "sent",
+    createDate: "2026-12-01",
+    dueDate: "2026-12-31",
+    currencyCode: "CAD",
+    lines: [{ name: "Panel", description: "Original", qty: 1, unitCost: 100 }],
+  });
+  const payment = await add("payments", {
+    invoiceSourceId: invoice.sourceId,
+    date: "2026-11-10",
+    amount: 55,
+    currencyCode: "CAD",
+    type: "Check",
+  });
+  await close();
+
+  const novCash = () => ({
+    income: card(report("profit-loss", nov, "cash"), "Total Income"),
+    tax: card(report("tax-summary", nov, "cash"), "Net Tax Owing"),
+  });
+  const before = novCash();
+  expect(before).toEqual({ income: 5500, tax: 0 });
+
+  const edit = (body: Record<string, unknown>) =>
+    app.request("PUT", `/api/resources/invoices/${invoice.sourceId}`, body);
+
+  // Adding tax, changing price, adding discount, changing currency or marking draft are refused.
+  const taxEdit = await edit({
+    lines: [{ name: "Panel", qty: 1, unitCost: 100, taxName1: "Field", taxPercent1: 10 }],
+  });
+  expect(taxEdit.status).toBe(409);
+  expect(taxEdit.json.error).toContain(payment.sourceId);
+  expect(taxEdit.json.error).toMatch(/Nov 10, 2026|2026-11-10/);
+  expect(taxEdit.json.error).toContain("Settings → Accounting");
+
+  expect((await edit({ lines: [{ name: "Panel", qty: 1, unitCost: 120 }] })).status).toBe(409);
+  expect((await edit({ discountValue: 10 })).status).toBe(409);
+  expect((await edit({ discountTotal: 10 })).status).toBe(409);
+  expect((await edit({ currencyCode: "USD" })).status).toBe(409);
+  expect((await edit({ status: "draft" })).status).toBe(409);
+  expect((await app.request("DELETE", `/api/resources/invoices/${invoice.sourceId}`)).status).toBe(
+    409,
+  );
+  const bulkDel = await app.request("POST", "/api/invoices/bulk", {
+    action: "delete",
+    sourceIds: [invoice.sourceId],
+  });
+  expect(bulkDel.status).toBe(200);
+  expect(bulkDel.json.done).toBe(0);
+  expect(bulkDel.json.failed).toHaveLength(1);
+  expect(novCash()).toEqual(before);
+
+  // Non-money edits (note, due date, line description) still save and leave November untouched.
+  expect(
+    (
+      await edit({
+        notes: "Updated note",
+        dueDate: "2027-01-15",
+        lines: [{ name: "Panel", description: "Clarified", qty: 1, unitCost: 100 }],
+      })
+    ).status,
+  ).toBe(200);
+  expect(novCash()).toEqual(before);
+
+  // An invoice whose payments are all after the lock date can still be edited freely.
+  const openInv = await add("invoices", {
+    clientSourceId: client.sourceId,
+    status: "sent",
+    createDate: "2026-12-01",
+    currencyCode: "CAD",
+    lines: [{ name: "Panel", qty: 1, unitCost: 100 }],
+  });
+  await add("payments", {
+    invoiceSourceId: openInv.sourceId,
+    date: "2026-12-05",
+    amount: 55,
+    currencyCode: "CAD",
+    type: "Check",
+  });
+  expect(
+    (
+      await app.request("PUT", `/api/resources/invoices/${openInv.sourceId}`, {
+        lines: [{ name: "Panel", qty: 1, unitCost: 100, taxName1: "Field", taxPercent1: 10 }],
+      })
+    ).status,
+  ).toBe(200);
+
+  // A credit application in the locked period also blocks money edits on a later invoice.
+  await api("PUT", "settings/accounting", { financialLockDate: null });
+  const credit = await add("creditNotes", {
+    clientSourceId: client.sourceId,
+    date: "2026-11-05",
+    currencyCode: "CAD",
+    lines: [{ name: "Return", qty: 1, unitCost: 40 }],
+  });
+  const creditedInv = await add("invoices", {
+    clientSourceId: client.sourceId,
+    status: "sent",
+    createDate: "2026-12-01",
+    currencyCode: "CAD",
+    lines: [{ name: "Panel", qty: 1, unitCost: 100 }],
+  });
+  await api("POST", `resources/invoices/${creditedInv.sourceId}/actions/apply_credit`, {
+    creditNoteSourceId: credit.sourceId,
+    date: "2026-11-12",
+    amount: 40,
+  });
+  await close();
+  const creditedEdit = await app.request("PUT", `/api/resources/invoices/${creditedInv.sourceId}`, {
+    lines: [{ name: "Panel", qty: 1, unitCost: 100, taxName1: "Field", taxPercent1: 10 }],
+  });
+  expect(creditedEdit.status).toBe(409);
+  expect(creditedEdit.json.error).toMatch(/Nov 12, 2026|2026-11-12/);
+  expect(creditedEdit.json.error).toContain("Settings → Accounting");
+
+  // Moving the lock date back lets the edit go through.
+  await api("PUT", "settings/accounting", { financialLockDate: "2026-11-01" });
+  expect(
+    (
+      await edit({
+        lines: [{ name: "Panel", qty: 1, unitCost: 100, taxName1: "Field", taxPercent1: 10 }],
+      })
+    ).status,
+  ).toBe(200);
 });

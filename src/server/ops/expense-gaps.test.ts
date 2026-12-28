@@ -170,6 +170,26 @@ describe("mileage", () => {
     expect(bad.status).toBe(400);
   });
 
+  it("refuses a decimal comma instead of recording 100 times the distance (#1404)", async () => {
+    const trip = (distance: string) =>
+      req(ownerCookie, "POST", "/api/expenses/mileage", {
+        date: "2026-03-06",
+        distance,
+        rateId: "custom",
+        customRate: "1",
+        customUnit: "mi",
+        customCurrency: "EUR",
+      });
+    for (const typed of ["12,50", "0,500", "1,25"]) {
+      const res = await trip(typed);
+      expect([typed, res.status]).toEqual([typed, 400]);
+      expect(res.json.error).toMatch(/period for decimals/);
+    }
+    const long = await trip("1,250.5");
+    expect(long.status).toBe(201);
+    expect(long.json.data.amount).toBe("1250.50");
+  });
+
   it("updates and deletes the trip's expense with it", async () => {
     const trip = (
       await req(ownerCookie, "POST", "/api/expenses/mileage", {

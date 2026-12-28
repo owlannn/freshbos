@@ -295,6 +295,13 @@ describe("the bell and Client Access", () => {
       label: "Other Customer",
       message: "The template has no lines.",
     });
+    t.services.recordEvent("recurring.error", "recurring", {
+      userSourceId: null,
+      retainerSourceId: "retainer-2",
+      clientSourceId: "c2",
+      label: "Other Customer",
+      message: "The retainer invoice failed.",
+    });
 
     const bell = async (cookie: string) => {
       const res = await as(cookie, "GET", "/api/notifications");
@@ -316,5 +323,6 @@ describe("the bell and Client Access", () => {
     const ownerBell = await bell(app.member("admin").cookie);
     expect(ownerBell).toContain("Statement for Other Customer");
     expect(ownerBell).toContain("A recurring invoice for Other Customer");
+    expect(ownerBell).toContain("A retainer invoice for Other Customer");
   });
 });

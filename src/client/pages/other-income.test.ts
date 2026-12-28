@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vite-plus/test";
+import type { TaxSlot } from "./other-income";
 import {
   OTHER_INCOME_CATEGORIES,
   categoryForSource,
+  editIncomeTax,
   otherIncomeCategoryOptions,
   otherIncomeSuggestedTaxes,
   otherIncomeTaxesOf,
   parseOtherIncomeCsv,
   pastOtherIncomeSources,
+  taxSlotsForNewAmount,
 } from "./other-income";
 
 // #362 (reported by tommyent): the Other Income form against FreshBooks' "How do I track other income?".
@@ -114,6 +117,43 @@ describe("parseOtherIncomeCsv", () => {
       taxes: [],
     });
   });
+  it("refuses a decimal comma instead of reading 12,50 as 1,250", () => {
+    const row = { date: "2026-03-15", source: "Example Shop" };
+    const { rows, problems } = parseOtherIncomeCsv(
+      [
+        { ...row, amount: "12,50" },
+        { ...row, amount: "€0,500" },
+        { ...row, amount: "$1,200.50", tax: "$ 9,50" },
+        { ...row, amount: "$1,200.50", tax: "1,000" },
+      ],
+      opts,
+    );
+    expect(problems).toEqual([
+      "Line 2: amount must be a number greater than zero",
+      "Line 3: amount must be a number greater than zero",
+      "Line 4: tax amount must be a number",
+    ]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ amount: "1200.50", taxes: [{ amount: "1000.00" }] });
+  });
+  it("refuses more decimals than the currency keeps instead of rounding them", () => {
+    const row = { date: "2026-01-05", source: "Example Shop", taxName: "Tax A" };
+    const { rows, problems } = parseOtherIncomeCsv(
+      [
+        { ...row, amount: "1.005", taxAmount: "" },
+        { ...row, amount: "10.00", taxAmount: "0.125" },
+        { ...row, amount: "100.5", taxAmount: "", currency: "JPY" },
+      ],
+      { baseCurrency: "USD", clients: [] },
+    );
+    expect(rows).toEqual([]);
+    expect(problems).toEqual([
+      "Line 2: Enter the amount with no more than 2 decimal places",
+      "Line 3: tax: Enter the amount with no more than 2 decimal places",
+      "Line 4: JPY amounts are whole numbers: enter the amount with no decimals",
+    ]);
+  });
+
   it("checks every row before importing any", () => {
     const { rows, problems } = parseOtherIncomeCsv(
       [
@@ -133,6 +173,44 @@ describe("parseOtherIncomeCsv", () => {
       "Line 5: the tax can't be more than the amount, which includes it",
     ]);
     expect(parseOtherIncomeCsv([], opts).problems).toEqual(["No rows found in the CSV"]);
+  });
+});
+
+describe("taxSlotsForNewAmount", () => {
+  it("recalculates the other saved tax when an override changes before the total", () => {
+    const saved = [
+      { name: "Tax A", percent: "5", amount: "4.00" },
+      { name: "Tax B", percent: "10", amount: "10.00" },
+    ];
+    const suggest = (amount: number, slots: TaxSlot[]) =>
+      otherIncomeSuggestedTaxes(amount, slots, () => false);
+    const edited = editIncomeTax(saved, suggest(114, saved), 0, { amount: "3", manual: true });
+    const next = taxSlotsForNewAmount(edited, suggest(114, edited));
+    expect(next.map((s, i) => s.amount || suggest(223, next)[i])).toEqual(["3", "20.00"]);
+  });
+
+  it("keeps a manual tax when a partially typed amount happens to match it", () => {
+    const slots = [{ name: "GST", percent: "10", amount: "1.00" }];
+    // Replace 110 with 1100. While typing 11 the suggested tax is exactly 1.
+    const edit = (previous: typeof slots, amount: number) =>
+      taxSlotsForNewAmount(
+        previous,
+        otherIncomeSuggestedTaxes(amount, previous, () => false),
+      );
+    expect(edit(edit(edit(slots, 110), 1), 11)[0].amount).toBe("1.00");
+  });
+
+  it("lets a tax worked out from its rate follow the amount, and keeps one typed by hand", () => {
+    const slot = (amount: string) => ({ name: "Sales Tax", percent: "10", amount });
+    expect(taxSlotsForNewAmount([slot("10.00")], ["10.00"])).toEqual([slot("")]);
+    expect(taxSlotsForNewAmount([slot("7.25")], ["10.00"])).toMatchObject([slot("7.25")]);
+    const typed = { ...slot("10.00"), manual: true };
+    expect(taxSlotsForNewAmount([typed], ["10.00"])).toEqual([typed]);
+    // No rate to work it out from.
+    expect(taxSlotsForNewAmount([slot("10.00"), slot("")], [null, null])).toEqual([
+      slot("10.00"),
+      slot(""),
+    ]);
   });
 });
 
@@ -160,6 +238,23 @@ describe("otherIncomeSuggestedTaxes (#437)", () => {
     const qst = { name: "QST", percent: "9" };
     expect(otherIncomeSuggestedTaxes(114.45, [gst, qst], compound)).toEqual(["5.00", "9.45"]);
     expect(otherIncomeSuggestedTaxes(114.45, [qst, gst], compound)).toEqual(["9.45", "5.00"]);
+  });
+  it("takes a tax typed by hand out of the amount before working out the other", () => {
+    // 114 with 4 typed for the first: 10% of the 100 left is 10, not 9.91.
+    const slots = [
+      { name: "Tax A", percent: "5", amount: "4.00" },
+      { name: "Tax B", percent: "10", amount: "" },
+    ];
+    expect(otherIncomeSuggestedTaxes(114, slots, compound)[1]).toBe("10.00");
+    // A tax with no rate is always typed, and is taken out the same way.
+    const [, rated] = [{ ...slots[0], percent: null }, slots[1]];
+    expect(
+      otherIncomeSuggestedTaxes(114, [{ ...slots[0], percent: null }, rated], compound)[1],
+    ).toBe("10.00");
+    // The typed one still says what its own rate gives, so an unchanged tax follows a new amount.
+    expect(
+      otherIncomeSuggestedTaxes(115, [{ ...slots[0], amount: "5.00" }, slots[1]], compound)[0],
+    ).toBe("5.00");
   });
   it("suggests nothing for an empty slot, a tax without a rate, or no amount", () => {
     expect(

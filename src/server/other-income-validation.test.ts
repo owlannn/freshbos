@@ -60,6 +60,7 @@ describe("Other Income API validation", () => {
     expect((await edit({ date: "2026-02-30" })).status).toBe(400);
     expect((await edit({ amount: "-1" })).status).toBe(400);
     expect((await edit({ currencyCode: "ABC" })).status).toBe(400);
+    expect((await edit({ currencyCode: null })).status).toBe(400);
     // 100.00 can be written in JPY; 100.50 can't.
     expect((await edit({ amount: "100.50" })).status).toBe(200);
     expect((await edit({ currencyCode: "JPY" })).json.error).toContain("whole numbers");

@@ -17,6 +17,8 @@
  */
 import { isRealIsoDay } from "../../shared/iso-date";
 import { isCreditAccount, openingBalanceOf } from "../repositories/opening-balance";
+import { loadReportRefunds } from "../repositories/report-refunds";
+import type { ReportRefunds } from "../repositories/report-refunds";
 import { and, asc, eq, gte, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import {
@@ -35,9 +37,19 @@ import {
   payments,
   taxPayments,
 } from "../../db/schema";
-import { creditRefunds, isOverpaymentCreditType } from "../../shared/credits";
+import {
+  creditRefunds,
+  isCreditApplicationPayment,
+  isOverpaymentCreditType,
+} from "../../shared/credits";
 import { billPaymentLabel, clientDisplayName } from "../repositories/record-labels";
-import { moneyDecimals, formatMinor, parseMinor, parseScaled } from "../../shared/money";
+import {
+  formatMinor,
+  moneyDecimals,
+  parseMinor,
+  parseScaled,
+  withoutThousandsCommas,
+} from "../../shared/money";
 import { createTypedResource, inTransaction, updateTypedResource } from "../repositories/resources";
 import { getBusinessProfile } from "../settings-store";
 import {
@@ -51,12 +63,15 @@ import {
 } from "../repositories/bank-match-records";
 import {
   assertBankTransactionUnlocked,
+  bankMatchGroup,
+  dropOneWayTransfer,
   removeBankMatch,
   isBankTransactionReconciled,
 } from "../repositories/reconciliation-lock";
 import {
   POSTING_BANK_MATCH_TYPES,
   assertBankMatchUnlocked,
+  bankTransactionMatch,
   validBankMatch,
   assertDateUnlocked,
   assertTransactionUnlocked,
@@ -65,6 +80,7 @@ import {
   categorizeTransaction,
   cleanMerchantDisplayName,
   createExpenseFromBankTx,
+  reviewReasonOf,
 } from "./banking-service";
 
 // ---------------------------------------------------------------------------
@@ -161,11 +177,18 @@ export function reconciliationMath(input: {
   };
 }
 
-/** Parses a user-entered balance ("1234.56", "-20", 15) into minor units, or throws a 400. */
+/** Parses a user-entered balance ("1234.56", "-20", "1,234.56", 15) into minor units, or throws a 400. */
 export function parseBalanceMinor(value: unknown, decimals: number, field: string): number {
   if (value === null || value === undefined || value === "")
     throw fail(400, `${field} is required`);
-  const text = typeof value === "number" ? String(value) : String(value).replaceAll(",", "").trim();
+  const raw = typeof value === "number" ? String(value) : String(value).trim();
+  if (!raw) throw fail(400, `${field} is required`);
+  const text = withoutThousandsCommas(raw);
+  if (text === null)
+    throw fail(
+      400,
+      `${field} must be a number. Use a period for decimals (like 12.50), not a comma.`,
+    );
   const scaled = parseScaled(text, decimals);
   if (scaled === null) throw fail(400, `${field} must be a number`);
   // More decimals than the account's currency keeps are refused, not rounded away (#717).
@@ -315,6 +338,7 @@ function loadRecord(
   sourceId: string,
   baseCurrency: string,
   decimals = 2,
+  refunds?: ReportRefunds,
 ): RecordInfo | null {
   const cur = (c: string | null | undefined) => (c || baseCurrency).toUpperCase();
   if (type === "expense") {
@@ -346,13 +370,14 @@ function loadRecord(
         date: payments.date,
         visibilityState: payments.visibilityState,
         fromCredit: payments.fromCredit,
+        creditNoteSourceId: payments.creditNoteSourceId,
         invoiceSourceId: payments.invoiceSourceId,
         clientSourceId: payments.clientSourceId,
       })
       .from(payments)
       .where(eq(payments.sourceId, sourceId))
       .get();
-    if (!p || p.visibilityState === 1 || p.fromCredit) return null;
+    if (!p || p.visibilityState === 1 || isCreditApplicationPayment(p)) return null;
     const inv = p.invoiceSourceId
       ? db
           .select({ number: invoices.invoiceNumber })
@@ -364,9 +389,10 @@ function loadRecord(
     const detail = [client, inv?.number ? `Invoice #${inv.number}` : null]
       .filter(Boolean)
       .join(", ");
+    const received = refunds?.received.get(`payments:${sourceId}`);
     return {
       sourceId,
-      amountMinor: parseMinor(p.amount, decimals),
+      amountMinor: parseMinor(received ?? p.amount, decimals),
       currencyCode: cur(p.currencyCode),
       date: (p.date ?? "").slice(0, 10),
       label: `Payment${detail ? ` — ${detail}` : ""}`,
@@ -375,9 +401,10 @@ function loadRecord(
   if (type === "other_income") {
     const o = db.select().from(otherIncomes).where(eq(otherIncomes.sourceId, sourceId)).get();
     if (!o || o.visibilityState === 1) return null;
+    const received = refunds?.received.get(`otherIncomes:${sourceId}`);
     return {
       sourceId,
-      amountMinor: parseMinor(o.amount, decimals),
+      amountMinor: parseMinor(received ?? o.amount, decimals),
       currencyCode: cur(o.currencyCode),
       date: (o.date ?? "").slice(0, 10),
       label: `Other income${o.sourceName ? ` — ${o.sourceName}` : ""}`,
@@ -619,23 +646,34 @@ export function findMatchCandidates(
     moneyIn: boolean;
   }> = [];
   // The records it is matched to now are offered too, to change the match.
-  const ours = opts.several ? ownRecords(transactionMatch(db, tx, baseCurrency)) : [];
+  const group = bankMatchGroup(db, txSourceId);
+  const ours =
+    opts.several && !group.length ? ownRecords(transactionMatch(db, tx, baseCurrency)) : [];
+  const refunds = loadReportRefunds(db);
+  const effectiveAmount = (
+    type: RecordMatchType,
+    id: string,
+    stored: string | null | undefined,
+  ) => {
+    if (type === "payment") return refunds.received.get(`payments:${id}`) ?? stored;
+    if (type === "other_income") return refunds.received.get(`otherIncomes:${id}`) ?? stored;
+    return stored;
+  };
   for (const type of types) {
     const taken = matchedRecordIds(db, type);
     const own = new Set(ours.flatMap((r) => (r.type === type ? [r.sourceId] : [])));
     const near = recordsNear(db, type, txDate)
-      .filter(
-        (r) =>
-          !own.has(r.id) &&
-          !taken.has(r.id) &&
-          (opts.several || r.amount == null || parseMinor(r.amount, decimals) === wanted),
-      )
+      .filter((r) => {
+        if (own.has(r.id) || taken.has(r.id)) return false;
+        if (opts.several || r.amount == null) return true;
+        return parseMinor(effectiveAmount(type, r.id, r.amount), decimals) === wanted;
+      })
       .sort((a, b) => distance(a.date) - distance(b.date));
     // Closest first, so the rest needn't be read once there are enough.
     let found = 0;
     for (const id of [...own, ...near.map((r) => r.id)]) {
       if (found >= limit) break;
-      const rec = loadRecord(db, type, id, baseCurrency, decimals);
+      const rec = loadRecord(db, type, id, baseCurrency, decimals, refunds);
       if (!rec || rec.currencyCode !== currency) continue;
       const moneyIn = recordIsMoneyIn(type, rec);
       if (!opts.several && (rec.amountMinor !== wanted || moneyIn !== txMinor < 0)) continue;
@@ -651,6 +689,51 @@ export function findMatchCandidates(
   return {
     transaction: describeTransaction(db, tx, baseCurrency),
     candidates: out.slice(0, limit),
+    ...(group.length
+      ? {
+          groupSize: group.length,
+          groupReconciled: group.some((id) => isBankTransactionReconciled(db, id)),
+        }
+      : {}),
+    ...(opts.several && tx.bankConnectionSourceId && !search
+      ? {
+          bankTransactions: db
+            .select({
+              sourceId: bankTransactions.sourceId,
+              merchant: bankTransactions.merchant,
+              description: bankTransactions.description,
+              date: bankTransactions.date,
+              amount: bankTransactions.amount,
+              currency: bankTransactions.currencyCode,
+            })
+            .from(bankTransactions)
+            .leftJoin(
+              bankTransactionMatches,
+              eq(bankTransactions.sourceId, bankTransactionMatches.bankTransactionSourceId),
+            )
+            .where(
+              and(
+                eq(bankTransactions.bankConnectionSourceId, tx.bankConnectionSourceId),
+                isNull(bankTransactions.matchedExpenseSourceId),
+                isNull(bankTransactionMatches.bankTransactionSourceId),
+              ),
+            )
+            .all()
+            .filter(
+              (t) =>
+                t.sourceId !== txSourceId &&
+                (t.currency || baseCurrency).toUpperCase() === currency &&
+                parseMinor(t.amount, decimals) !== 0,
+            )
+            .sort((a, b) => distance(a.date ?? "") - distance(b.date ?? ""))
+            .map((t) => ({
+              sourceId: t.sourceId,
+              label: t.merchant || t.description || "Bank transaction",
+              date: t.date ?? "",
+              amount: formatMinor(parseMinor(t.amount, decimals), decimals),
+            })),
+        }
+      : {}),
   };
 }
 
@@ -758,7 +841,10 @@ export function matchBankTransaction(
         );
       if (!moneyOut && !MONEY_IN_TYPES.includes(recType))
         throw fail(400, "Money coming in can only match a payment, other income or a tax refund");
-      const rec = loadRecord(db, recType, recordId, baseCurrency, decimals);
+      // Only amount checks need refunds. Listing match labels would scan all payments per row.
+      const refunds =
+        recType === "payment" || recType === "other_income" ? loadReportRefunds(db) : undefined;
+      const rec = loadRecord(db, recType, recordId, baseCurrency, decimals, refunds);
       if (!rec) throw fail(404, "Record to match not found");
       if (recordIsMoneyIn(recType, rec) === moneyOut)
         throw fail(
@@ -805,26 +891,7 @@ export function matchBankTransaction(
       tx,
       type === "expense" && recordId ? [recordId] : [],
     );
-    clearDeletedMultipleMatch(db, tx.sourceId);
-    if (type === "expense") {
-      db.update(bankTransactions)
-        .set({ matchedExpenseSourceId: recordId, status: "imported" })
-        .where(eq(bankTransactions.sourceId, tx.sourceId))
-        .run();
-    } else {
-      db.insert(bankTransactionMatches)
-        .values({
-          bankTransactionSourceId: tx.sourceId,
-          matchType: type,
-          matchSourceId: recordId,
-          createdAt: new Date().toISOString(),
-        })
-        .run();
-      db.update(bankTransactions)
-        .set({ matchedExpenseSourceId: null, status: "matched" })
-        .where(eq(bankTransactions.sourceId, tx.sourceId))
-        .run();
-    }
+    saveSingleMatch(db, tx, type, recordId);
     return {
       transaction: describeTransaction(db, getTransaction(db, tx.sourceId), baseCurrency),
       deletedExpenseSourceId,
@@ -832,11 +899,41 @@ export function matchBankTransaction(
   });
 }
 
+function saveSingleMatch(
+  db: DatabaseClient,
+  tx: BankTransactionRow,
+  type: MatchType,
+  recordId: string | null,
+) {
+  clearDeletedMultipleMatch(db, tx.sourceId);
+  if (type === "expense") {
+    db.update(bankTransactions)
+      .set({ matchedExpenseSourceId: recordId, status: "imported" })
+      .where(eq(bankTransactions.sourceId, tx.sourceId))
+      .run();
+  } else {
+    db.insert(bankTransactionMatches)
+      .values({
+        bankTransactionSourceId: tx.sourceId,
+        matchType: type,
+        matchSourceId: recordId,
+        createdAt: new Date().toISOString(),
+      })
+      .run();
+    db.update(bankTransactions)
+      .set({ matchedExpenseSourceId: null, status: "matched" })
+      .where(eq(bankTransactions.sourceId, tx.sourceId))
+      .run();
+  }
+}
+
 /**
  * Removes a transaction's match before another replaces it. An expense created automatically from the
  * transaction is deleted, unless the new match keeps it (`keepExpenses`); returns its id.
  */
 function dropCurrentMatch(db: DatabaseClient, tx: BankTransactionRow, keepExpenses: string[]) {
+  if (bankMatchGroup(db, tx.sourceId).length)
+    throw fail(409, "Unmatch the group before changing this transaction's match");
   // Lock Date (#211): marking a line as owner's equity or a loan posts it on its date, and
   // replacing such a mark (or the expense made from the line) removes a posting. So does any match
   // in an account with its own ledger account.
@@ -861,7 +958,7 @@ function dropCurrentMatch(db: DatabaseClient, tx: BankTransactionRow, keepExpens
 }
 
 /**
- * Matches a bank transaction to several records that add up to it, as FreshBooks does for a deposit
+ * Matches several bank transactions to one record, or a bank transaction to several records that add up to it, as FreshBooks does for a deposit
  * made of more than one entry: money in less money out, so a payout of $240 is a $250 payment and a
  * $10 fee. Replaces any earlier match.
  */
@@ -869,6 +966,7 @@ export function matchBankTransactionToSeveral(
   db: DatabaseClient,
   txSourceId: string,
   records: Array<{ type: RecordMatchType; sourceId: string }>,
+  additionalTransactionIds: string[] = [],
 ) {
   return inTransaction(db, () => {
     const tx = getTransaction(db, txSourceId);
@@ -876,14 +974,18 @@ export function matchBankTransactionToSeveral(
     const baseCurrency = getBusinessProfile(db).currency;
     const currency = (tx.currencyCode || baseCurrency).toUpperCase();
     const decimals = moneyDecimals(currency);
-    if (records.length < 2) throw fail(400, "Choose at least two records to match");
+    const grouped = additionalTransactionIds.length > 0;
+    if (grouped && records.length !== 1)
+      throw fail(400, "Choose one record for several bank transactions");
+    if (!grouped && records.length < 2) throw fail(400, "Choose at least two records to match");
     if (new Set(records.map((r) => `${r.type} ${r.sourceId}`)).size !== records.length)
       throw fail(400, "Each record can be matched once");
     // Its own records are free to be matched again when the match is changed.
-    const ours = ownRecords(transactionMatch(db, tx, baseCurrency));
+    const ours = grouped ? [] : ownRecords(transactionMatch(db, tx, baseCurrency));
+    const refunds = loadReportRefunds(db);
     let totalMinor = 0;
     for (const { type, sourceId } of records) {
-      const rec = loadRecord(db, type, sourceId, baseCurrency, decimals);
+      const rec = loadRecord(db, type, sourceId, baseCurrency, decimals, refunds);
       if (!rec) throw fail(404, "Record to match not found");
       if (rec.currencyCode !== currency)
         throw fail(400, `${rec.label} is in ${rec.currencyCode}, the transaction in ${currency}`);
@@ -894,6 +996,40 @@ export function matchBankTransactionToSeveral(
         throw fail(409, `${rec.label} is already matched to another bank transaction`);
       // A bank transaction's amount is positive for money out.
       totalMinor += recordIsMoneyIn(type, rec) ? -rec.amountMinor : rec.amountMinor;
+    }
+    if (grouped) {
+      const ids = [txSourceId, ...additionalTransactionIds];
+      if (new Set(ids).size !== ids.length) throw fail(400, "Choose each bank transaction once");
+      const lines = [tx, ...additionalTransactionIds.map((id) => getTransaction(db, id))];
+      let sum = 0;
+      for (const line of lines) {
+        if (
+          !tx.bankConnectionSourceId ||
+          line.bankConnectionSourceId !== tx.bankConnectionSourceId ||
+          (line.currencyCode || baseCurrency).toUpperCase() !== currency
+        )
+          throw fail(400, "Choose transactions from the same account and currency");
+        assertBankTransactionUnlocked(db, line.sourceId);
+        assertBankMatchUnlocked(db, line);
+        if (transactionMatch(db, line, baseCurrency))
+          throw fail(409, "Choose unmatched bank transactions");
+        const amount = parseMinor(line.amount, decimals);
+        sum += amount;
+        if (!amount || !Number.isSafeInteger(sum))
+          throw fail(400, "Invalid bank transaction amount");
+      }
+      if (!sum || sum !== totalMinor)
+        throw fail(400, "The bank transactions must add up to the record");
+      const record = records[0]!;
+      for (const line of lines) {
+        dropOneWayTransfer(db, line.sourceId);
+        saveSingleMatch(db, line, record.type, record.sourceId);
+      }
+      return {
+        transaction: describeTransaction(db, getTransaction(db, txSourceId), baseCurrency),
+        groupSize: lines.length,
+        deletedExpenseSourceId: null,
+      };
     }
     const txMinor = parseMinor(tx.amount, decimals);
     if (txMinor === 0) throw fail(400, "A transaction of zero has nothing to match");
@@ -1116,10 +1252,23 @@ export function unmatchBankTransaction(db: DatabaseClient, txSourceId: string) {
     assertBankTransactionUnlocked(db, txSourceId);
     // Lock Date: unmarking owner's equity or a loan removes its posting.
     assertTransactionUnlocked(db, "bankTransactions", tx.sourceId);
-    if (matchedRecords(db, tx.sourceId).length > 0) removeMultipleMatch(db, tx.sourceId);
+    const type = bankTransactionMatch(db, tx.sourceId)?.type;
+    const keepsRecord =
+      tx.matchedExpenseSourceId ||
+      type === MULTIPLE_MATCH ||
+      RECORD_MATCH_TYPES.some((t) => t === type);
+    if (type === MULTIPLE_MATCH) removeMultipleMatch(db, tx.sourceId);
     const counterpartSourceId = removeBankMatch(db, tx.sourceId);
     db.update(bankTransactions)
-      .set({ matchedExpenseSourceId: null, status: "unmatched" })
+      .set({
+        matchedExpenseSourceId: null,
+        status: "unmatched",
+        // Unmatch keeps the records. Sync and the categorizer must not book the charge again.
+        rawJson:
+          keepsRecord && !reviewReasonOf(tx.rawJson)
+            ? sql`json_set(${bankTransactions.rawJson}, '$.reviewReason', 'changed match')`
+            : undefined,
+      })
       .where(eq(bankTransactions.sourceId, tx.sourceId))
       .run();
     return {
@@ -1268,7 +1417,7 @@ export function getReconciliation(db: DatabaseClient, sourceId: string) {
   const baseCurrency = getBusinessProfile(db).currency;
   const items = itemsOf(db, rec.sourceId);
   const ticked = new Map(items.map((i) => [i.bankTransactionSourceId, i.amountMinor]));
-  const candidates = candidateTransactions(db, rec, recs);
+  const candidates = candidateTransactions(db, rec, recs, baseCurrency);
 
   const transactions = candidates.map((tx) => ({
     ...describeTransaction(db, tx, baseCurrency),
@@ -1313,6 +1462,7 @@ function candidateTransactions(
   db: DatabaseClient,
   rec: ReconciliationRow,
   recs: ReconciliationRow[],
+  baseCurrency: string,
 ): BankTransactionRow[] {
   const floor = reconciliationFloor(recs);
   const mine = new Set(itemsOf(db, rec.sourceId).map((i) => i.bankTransactionSourceId));
@@ -1329,13 +1479,8 @@ function candidateTransactions(
     .all()
     .filter((tx) => {
       if (mine.has(tx.sourceId)) return true;
-      const date = (tx.date ?? "").slice(0, 10);
-      if (!date || date > rec.statementEndDate) return false;
-      if (floor && date < floor) return false;
+      if (txReconciliationProblem(tx, rec, floor, baseCurrency)) return false;
       if (elsewhere.has(tx.sourceId)) return false;
-      // A statement is in one currency: the balance can't add up another one's amounts.
-      if (tx.currencyCode && tx.currencyCode.toUpperCase() !== rec.currencyCode.toUpperCase())
-        return false;
       // A completed reconciliation lists only what it cleared.
       return rec.status !== "completed";
     })
@@ -1508,6 +1653,21 @@ export function updateReconciliation(
   return getReconciliation(db, sourceId);
 }
 
+/** Why a bank transaction doesn't belong in an in-progress reconciliation, or null when it does. */
+function txReconciliationProblem(
+  tx: BankTransactionRow,
+  rec: ReconciliationRow,
+  floor: string | null,
+  baseCurrency: string,
+): "account" | "period" | "currency" | null {
+  if (tx.bankConnectionSourceId !== rec.bankConnectionSourceId) return "account";
+  const date = (tx.date ?? "").slice(0, 10);
+  if (!date || date > rec.statementEndDate || (floor && date < floor)) return "period";
+  if ((tx.currencyCode || baseCurrency).toUpperCase() !== rec.currencyCode.toUpperCase())
+    return "currency";
+  return null;
+}
+
 /** Ticks (cleared = true) or unticks transactions in a reconciliation in progress. */
 export function setCleared(
   db: DatabaseClient,
@@ -1519,7 +1679,11 @@ export function setCleared(
     const rec = getReconciliationRow(db, sourceId);
     requireDraft(rec);
     const recs = accountReconciliations(db, rec.bankConnectionSourceId);
-    const allowed = new Set(candidateTransactions(db, rec, recs).map((t) => t.sourceId));
+    const floor = reconciliationFloor(recs);
+    const baseCurrency = getBusinessProfile(db).currency;
+    const allowed = new Set(
+      candidateTransactions(db, rec, recs, baseCurrency).map((t) => t.sourceId),
+    );
     const decimals = moneyDecimals(rec.currencyCode);
     for (const txId of new Set(transactionSourceIds)) {
       if (!cleared) {
@@ -1536,6 +1700,11 @@ export function setCleared(
       if (!allowed.has(txId))
         throw fail(400, `Transaction ${txId} isn't in this statement period for this account`);
       const tx = getTransaction(db, txId);
+      if (txReconciliationProblem(tx, rec, floor, baseCurrency))
+        throw fail(
+          400,
+          `Transaction ${txId} isn't in this statement period or currency for this account`,
+        );
       db.insert(bankReconciliationItems)
         .values({
           reconciliationSourceId: sourceId,
@@ -1566,10 +1735,29 @@ export function completeReconciliation(
   inTransaction(db, () => {
     const rec = getReconciliationRow(db, sourceId);
     requireDraft(rec);
+    const recs = accountReconciliations(db, rec.bankConnectionSourceId);
+    const floor = reconciliationFloor(recs);
     const decimals = moneyDecimals(rec.currencyCode);
-    // Snapshot the amounts the period cleared with.
+    const outOfAccount: string[] = [];
+    const baseCurrency = getBusinessProfile(db).currency;
+    const outOfPeriod: string[] = [];
+    const wrongCurrency: string[] = [];
+    // Snapshot the amounts the period cleared with, checking each transaction still belongs here.
     for (const item of itemsOf(db, sourceId)) {
-      const tx = getTransaction(db, item.bankTransactionSourceId);
+      const tx = db
+        .select()
+        .from(bankTransactions)
+        .where(eq(bankTransactions.sourceId, item.bankTransactionSourceId))
+        .get();
+      if (!tx)
+        throw fail(
+          409,
+          "A cleared transaction was removed from the bank feed. Untick it before finishing.",
+        );
+      const problem = txReconciliationProblem(tx, rec, floor, baseCurrency);
+      if (problem === "account") outOfAccount.push(tx.sourceId);
+      else if (problem === "period") outOfPeriod.push(tx.sourceId);
+      else if (problem === "currency") wrongCurrency.push(tx.sourceId);
       db.update(bankReconciliationItems)
         .set({ amountMinor: parseMinor(tx.amount, decimals) })
         .where(
@@ -1580,6 +1768,25 @@ export function completeReconciliation(
         )
         .run();
     }
+    if (outOfAccount.length > 0)
+      throw fail(
+        409,
+        `${outOfAccount.length} cleared transaction${outOfAccount.length === 1 ? " doesn't" : "s don't"} belong to this bank account. Untick ${outOfAccount.length === 1 ? "it" : "them"} before finishing.`,
+      );
+    if (outOfPeriod.length > 0) {
+      const range = floor
+        ? `${floor} to ${rec.statementEndDate}`
+        : `on or before ${rec.statementEndDate}`;
+      throw fail(
+        409,
+        `${outOfPeriod.length} cleared transaction${outOfPeriod.length === 1 ? " is" : "s are"} outside this statement period (${range}). Untick ${outOfPeriod.length === 1 ? "it" : "them"} or fix the date before finishing.`,
+      );
+    }
+    if (wrongCurrency.length > 0)
+      throw fail(
+        409,
+        `${wrongCurrency.length} cleared transaction${wrongCurrency.length === 1 ? " isn't" : "s aren't"} in ${rec.currencyCode}. Untick ${wrongCurrency.length === 1 ? "it" : "them"} or fix the currency before finishing.`,
+      );
     const detail = getReconciliation(db, sourceId);
     if (!detail.summary.balanced)
       throw fail(

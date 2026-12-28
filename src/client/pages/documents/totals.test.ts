@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
-import { computeDocumentTotals, storedDocumentTotals } from "./totals";
+import { storedDocumentTotals } from "../../../shared/stored-totals";
+import { computeDocumentTotals } from "./totals";
+import { editorTaxes } from "./editor-taxes";
 
 it("shows an unnamed imported tax in the saved total like the PDF and ledger", () => {
   const totals = storedDocumentTotals(
@@ -11,6 +13,14 @@ it("shows an unnamed imported tax in the saved total like the PDF and ledger", (
 });
 
 describe("computeDocumentTotals", () => {
+  it("keeps the deposit base within the total when crediting a prior late fee", () => {
+    const totals = computeDocumentTotals([
+      { name: "Consulting", rate: 1000, qty: 1 },
+      { name: "Late Fee", rate: -200, qty: 1 },
+    ]);
+    expect(totals).toMatchObject({ total: 800, depositBase: 800 });
+  });
+
   it("applies the discount before tax", () => {
     const t = computeDocumentTotals([{ rate: 100, qty: 1, taxName1: "VAT", taxPercent1: 20 }], {
       discountPercent: 10,
@@ -87,5 +97,41 @@ describe("computeDocumentTotals with compound taxes", () => {
     const stored = { ...line, taxName1: "GST", taxPercent1: 5, taxName2: "PST", taxPercent2: 7 };
     expect(computeDocumentTotals([{ ...stored, compoundedTax: true }]).total).toBe(1123.5);
     expect(computeDocumentTotals([stored]).total).toBe(1120);
+  });
+
+  it("still charges a deleted tax on top of the other one, as the server saves it", () => {
+    const saved = [
+      {
+        ...line,
+        taxName1: "GST",
+        taxPercent1: 5,
+        taxName2: "PST",
+        taxPercent2: 7,
+        compoundedTax: true,
+      },
+    ];
+    const deleted = {
+      id: 1,
+      name: "PST",
+      sourceId: "1",
+      compound: true,
+      visibilityState: 1,
+      amount: "7",
+      number: null,
+    };
+    expect(computeDocumentTotals(saved, editorTaxes([deleted])).total).toBe(1123.5);
+    const active = {
+      ...deleted,
+      id: 2,
+      sourceId: "2",
+      name: "pst",
+      compound: false,
+      visibilityState: 0,
+    };
+    expect(computeDocumentTotals(saved, editorTaxes([deleted, active])).total).toBe(1120);
+    // A renamed tax no longer matches the old name on the server.
+    expect(computeDocumentTotals(saved, editorTaxes([{ ...active, name: "Other" }])).total).toBe(
+      1120,
+    );
   });
 });

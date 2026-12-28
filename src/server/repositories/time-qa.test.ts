@@ -482,6 +482,11 @@ describe("editing time entries", () => {
         clientSourceId: other.sourceId,
         projectSourceId: portal.sourceId,
       });
+      // Naming another client doesn't bill the project's time to that client.
+      put(kept, { clientSourceId: refs.clientSourceId });
+      expect(te(db, kept).clientSourceId).toBe(other.sourceId);
+      put(kept, { projectSourceId: refs.projectSourceId, clientSourceId: other.sourceId });
+      expect(te(db, kept)).toMatchObject(refs);
       put(kept, { projectSourceId: null, clientSourceId: null });
       expect(te(db, kept)).toMatchObject({ clientSourceId: null, projectSourceId: null });
 

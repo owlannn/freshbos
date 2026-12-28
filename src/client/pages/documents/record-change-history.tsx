@@ -2,12 +2,38 @@
 // and each accounting field's value before and after.
 import {
   AUDIT_ACTION_LABELS,
+  auditChangeValues,
   auditFieldLabel,
-  formatAuditValue,
   NO_TRACKED_CHANGES,
 } from "../../../shared/audit-changes";
-import { formatDate } from "../../lib/format";
-import { useRecordChanges } from "./history";
+import type { AuditFieldChange, AuditValue } from "../../../shared/audit-changes";
+import { recordChangeDate, useRecordChanges } from "./history";
+
+/** What an edit changed, a field to a line. Of a long text, the part that changed, then all of it. */
+export function AuditChangeList({ changes }: { changes: AuditFieldChange[] }) {
+  const whole = (value: AuditValue) => (value === null || value === "" ? "(none)" : String(value));
+  return (
+    <ul className="audit-changes">
+      {changes.map((c) => {
+        const { from, to, shortened } = auditChangeValues(c);
+        return (
+          <li key={c.field}>
+            <span className="audit-field">{auditFieldLabel(c.field)}:</span> {from} → {to}
+            {shortened ? (
+              <details>
+                <summary>Show full text</summary>
+                <div className="audit-field">Before</div>
+                <div className="audit-text">{whole(c.from)}</div>
+                <div className="audit-field">After</div>
+                <div className="audit-text">{whole(c.to)}</div>
+              </details>
+            ) : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
 
 export function RecordChangeHistory({
   resource,
@@ -39,20 +65,13 @@ export function RecordChangeHistory({
             <div>
               <strong>{AUDIT_ACTION_LABELS[c.action]}</strong> by {c.actor} ·{" "}
               <span style={{ color: "var(--text-muted)" }} title={c.timeZone}>
-                {formatDate(c.localAt.slice(0, 10))} {c.localAt.slice(11, 16)}
+                {recordChangeDate(c)}
               </span>
             </div>
             {c.action === "update" && c.changes.length === 0 ? (
               <div style={{ color: "var(--text-muted)" }}>{NO_TRACKED_CHANGES}</div>
             ) : c.action === "update" || c.action === "restore" || c.action === "delete" ? (
-              <ul style={{ margin: "4px 0 0", paddingLeft: 16 }}>
-                {c.changes.map((f) => (
-                  <li key={f.field}>
-                    {auditFieldLabel(f.field)}: {formatAuditValue(f.field, f.from)} →{" "}
-                    {formatAuditValue(f.field, f.to)}
-                  </li>
-                ))}
-              </ul>
+              <AuditChangeList changes={c.changes} />
             ) : null}
           </li>
         ))}

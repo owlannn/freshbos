@@ -37,6 +37,19 @@ async function setup() {
 }
 
 describe("a driver's later trips in the year", () => {
+  it("reports the same number of changed trips when the first answer was lost", async () => {
+    const s = await setup();
+    await s.add("2026-02-01", 4900);
+    const june = (await s.add("2026-06-01", 100)).data;
+    const body = { ...s.trip("2026-03-01", 1000), clientRequestId: "late-trip" };
+    expect(await s.send("POST", "/mileage", body)).toMatchObject({ laterTripsChanged: 1 });
+    expect(await s.send("POST", "/mileage", body)).toMatchObject({
+      replayed: true,
+      laterTripsChanged: 1,
+    });
+    expect(await s.amounts(june)).toEqual(["67.00", "67.00"]);
+  });
+
   it("are valued again when an earlier trip is added, changed or deleted", async () => {
     const s = await setup();
     await s.add("2026-02-01", 4900);
@@ -298,5 +311,27 @@ describe("a driver's later trips in the year", () => {
     expect(late).toMatchObject({ laterTripsChanged: 1 });
     expect(await s.amounts(apr5)).toEqual(["25.00", "25.00"]);
     expect(await s.amounts(apr6)).toEqual(["55.00", "55.00"]);
+  });
+
+  it("refuses deleting or editing a closed-month trip even after its expense is deleted", async () => {
+    const s = await setup();
+    const jan = (await s.add("2026-01-15", 5000)).data;
+    const feb = (await s.add("2026-02-10", 100)).data;
+    expect(await s.amounts(feb)).toEqual(["67.00", "67.00"]);
+
+    await s.send("DELETE", `/${jan.expense_source_id}`);
+    writeSettingsSection(s.app.db, "accounting", { financialLockDate: "2026-01-31" });
+
+    const del = await s.app.request("DELETE", `/api/expenses/mileage/${jan.source_id}`);
+    expect(del.status).toBe(409);
+
+    const edit = await s.app.request(
+      "PUT",
+      `/api/expenses/mileage/${jan.source_id}`,
+      s.trip("2026-02-15", 5000),
+    );
+    expect(edit.status).toBe(409);
+
+    expect(await s.amounts(feb)).toEqual(["67.00", "67.00"]);
   });
 });

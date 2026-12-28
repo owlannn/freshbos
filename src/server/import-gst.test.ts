@@ -5,6 +5,13 @@ import { createTestApp, TEST_OWNER } from "./test-utils";
 import { runReport } from "./repositories/reports";
 
 import { importDomainRecord } from "../importers";
+import { copiedInvoiceSettings, copyLines } from "../client/pages/documents/line-taxes";
+import { mapRawLinesToPaperLines } from "../client/pages/forms";
+import { computeDocumentTotals } from "../client/pages/documents/totals";
+import {
+  creditDraftToApiLines,
+  creditNoteToDrafts,
+} from "../client/pages/documents/credit-note-lines";
 let app: ReturnType<typeof createTestApp>;
 const cents = (n: unknown) => {
   if (n == null || !Number.isFinite(Number(n))) throw Error("Missing monetary value");
@@ -302,6 +309,107 @@ it.each([
   expect(Object.fromEntries(Object.entries(summary).map(([k, v]) => [k, v[1]]))).toEqual(taxes);
   const stored = app.sqlite.prepare("SELECT count(*) AS n FROM invoice_lines").get();
   expect(stored).toEqual({ n: lines.length });
+});
+
+it("keeps the calculated percentage deposit when an imported estimate is sent back", async () => {
+  importRecord("estimates", {
+    id: 3,
+    estimateid: 3,
+    vis_state: 0,
+    create_date: "2026-11-01",
+    deposit_percentage: "25",
+    amount: money(100000),
+    lines: [line(100000)],
+  });
+  const path = "resources/estimates/3";
+  const saved = await api("GET", path);
+  expect(saved.depositAmount).toBe("250.00");
+  await api("PUT", path, saved);
+  const edited = await api("PUT", path, { lines: [{ name: "Work", qty: 1, unitCost: 2000 }] });
+  expect(edited.depositAmount).toBe("500.00");
+});
+
+it("keeps an imported credit's compound tax when editing a returned line", async () => {
+  importDocument("creditNotes", 4515, [line(4000, qst)]);
+  const path = "resources/creditNotes/3";
+  const { lines } = await api("GET", path);
+  expect(lines[0]).toMatchObject({
+    taxRate1: "5",
+    taxRate2: "7.5",
+    compoundedTax: true,
+    taxAmount1: "2.00",
+    taxAmount2: "3.15",
+  });
+  const edited = await api("PUT", path, { lines: [{ ...lines[0], qty: 2 }] });
+  expect(edited.amount).toBe("90.30");
+});
+
+it("keeps tax rounded once when editing an imported credit's description", async () => {
+  importDocument("creditNotes", 2280, [line(1010, qst), line(1010, qst)]);
+  const path = "resources/creditNotes/3";
+  const drafts = creditNoteToDrafts(await api("GET", path));
+  expect(drafts).toHaveLength(2);
+  drafts[0].description = "Returned item";
+  await api("PUT", path, { lines: creditDraftToApiLines(drafts, "CAD") });
+  expect((await api("GET", path)).amount).toBe("22.80");
+});
+
+it("credits an invoice whose line IDs sort differently from the import", async () => {
+  importDocument("invoices", 2121, [
+    line(1010, { ...gst, lineid: 2 }),
+    line(1010, { ...gst, lineid: 1 }),
+  ]);
+  const credit = await create("creditNotes", { invoiceSourceId: "3" });
+  expect(credit.amount).toBe("21.21");
+});
+
+it("duplicates invoices and credits with their original tax rounding", async () => {
+  importDocument("invoices", 2121, [line(1010, gst), line(1010, gst)]);
+  const invoice = await api("GET", "resources/invoices/3");
+  const fromForm = await create("invoices", {
+    ...copiedInvoiceSettings(invoice, invoice.rawJson),
+    lines: copyLines(invoice.rawJson.lines),
+  });
+  const copy = await api("POST", "resources/invoices/3/actions/duplicate", {});
+  const credit = await create("creditNotes", { invoiceSourceId: "3" });
+  const copyCredit = await api(
+    "POST",
+    `resources/creditNotes/${credit.sourceId}/actions/duplicate`,
+    {},
+  );
+  expect([fromForm.amount, copy.amount, copyCredit.amount]).toEqual(["21.21", "21.21", "21.21"]);
+});
+
+it.each(["false", "0"])(
+  "shows a saved invoice with compounded_tax %j before taxes load",
+  async (flag) => {
+    importDocument("invoices", 11200, [line(10000, { ...both, compounded_tax: flag })]);
+    const invoice = await api("GET", "resources/invoices/3");
+    const lines = mapRawLinesToPaperLines(invoice.rawJson);
+    expect(computeDocumentTotals(lines).total).toBe(Number(invoice.amount));
+  },
+);
+
+it("keeps a string false tax flag when editing or duplicating an imported credit", async () => {
+  importDocument("creditNotes", 11200, [line(10000, { ...both, compounded_tax: "false" })]);
+  const path = "resources/creditNotes/3";
+  const copy = await api("POST", path + "/actions/duplicate", {});
+  const drafts = creditNoteToDrafts(await api("GET", path));
+  const edit = await api("PUT", path, { lines: creditDraftToApiLines(drafts, "CAD") });
+  expect([copy.amount, edit.amount]).toEqual(["112.00", "112.00"]);
+});
+
+it("duplicates an imported credit at its original rates", async () => {
+  importDocument("creditNotes", 2280, [line(1010, qst), line(1010, qst)]);
+  const copy = await api("POST", "resources/creditNotes/3/actions/duplicate", {});
+  expect(copy.amount).toBe("22.80");
+});
+
+it("keeps imported compounding on a duplicate even without a current tax setting", async () => {
+  importDocument("invoices", 2282, [line(1010, qst), line(1010, qst)]);
+  const invoice = await api("GET", "resources/invoices/3");
+  const copy = await create("invoices", { lines: copyLines(invoice.rawJson.lines) });
+  expect(copy.amount).toBe("22.82");
 });
 
 it("reads the taxes of an imported credit note as rates, not dollars", () => {

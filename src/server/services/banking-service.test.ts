@@ -719,6 +719,56 @@ describe("statement import", () => {
     ]);
   });
 
+  it("refuses CSV and OFX lines whose amount has more decimals than the currency holds, naming the row", () => {
+    seedSettings();
+    expect(() =>
+      parseAndImportBankStatement(db, {
+        content: "Date,Description,Amount\n2026-02-01,Coffee,-100.50\n",
+        filename: "jpy.csv",
+        defaultCurrency: "JPY",
+        amountSign: "positive-in",
+      }),
+    ).toThrow(/Row 2:.*JPY amounts are whole numbers/);
+
+    // Whole yen (even written .00) is accepted.
+    const okJpy = parseStatementRaw(db, {
+      content: "Date,Description,Amount\n2026-02-01,Coffee,-100.00\n",
+      filename: "jpy-ok.csv",
+      defaultCurrency: "JPY",
+      amountSign: "positive-in",
+    });
+    expect(okJpy.transactions).toHaveLength(1);
+    expect(okJpy.transactions[0].amount).toBe(100);
+
+    // 3 decimals in USD refused, 3 decimals in KWD accepted.
+    expect(() =>
+      parseStatementRaw(db, {
+        content: "Date,Description,Amount\n2026-02-01,Coffee,-10.00\n2026-02-02,Tea,-10.125\n",
+        filename: "usd.csv",
+        defaultCurrency: "USD",
+        amountSign: "positive-in",
+      }),
+    ).toThrow(/Row 3:.*2 decimal places/);
+
+    const okKwd = parseStatementRaw(db, {
+      content: "Date,Description,Amount\n2026-02-02,Tea,-10.125\n",
+      filename: "kwd.csv",
+      defaultCurrency: "KWD",
+      amountSign: "positive-in",
+    });
+    expect(okKwd.transactions[0].amount).toBe(10.125);
+
+    // OFX fractional yen refused too.
+    const jpyOfx = [
+      "<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><CURDEF>JPY</CURDEF><BANKTRANLIST>",
+      "<STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260201</DTPOSTED><TRNAMT>-100.50</TRNAMT><FITID>1</FITID><NAME>Coffee</NAME></STMTTRN>",
+      "</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>",
+    ].join("");
+    expect(() => parseStatementRaw(db, { content: jpyOfx, format: "ofx" })).toThrow(
+      /Row 1:.*JPY amounts are whole numbers/,
+    );
+  });
+
   it("does not sync a different connection when the requested one is missing", async () => {
     await expect(syncBankConnection(db, "nope")).rejects.toThrow(/not found/);
   });

@@ -3,6 +3,7 @@
 // works out the lines (generate_invoice with preview: true and includeExpenses), so the editor bills
 // the same amounts as Generate Invoice; this turns them into editor lines.
 import type { PaperLineItem } from "../../components/kit/PaperDocument";
+import { lineAmountIn } from "../../../shared/money";
 
 /** A line the preview returns: time (lists time entries) or an expense (has expenseSourceId). */
 export type UnbilledPreviewLine = {
@@ -32,6 +33,7 @@ export function unbilledCandidates(
   timeLines: UnbilledPreviewLine[],
   expenseLines: UnbilledPreviewLine[],
   current: PaperLineItem[],
+  currency?: string,
 ): UnbilledCandidate[] {
   const billedTime = new Set(current.flatMap((l) => l.modernTimeEntries ?? []));
   const billedExpenses = new Set(current.map((l) => l.expenseSourceId).filter(Boolean));
@@ -53,7 +55,7 @@ export function unbilledCandidates(
       key: flatWithoutTime ? `flat:${l.projectSourceId}` : `time:${ids.join(",")}`,
       kind: "time",
       line: l,
-      amount: l.amount ?? l.qty * l.unitCost,
+      amount: l.amount ?? lineAmountIn(l.qty, l.unitCost, currency),
     });
   }
   for (const l of expenseLines) {
@@ -62,7 +64,7 @@ export function unbilledCandidates(
       key: `expense:${l.expenseSourceId}`,
       kind: "expense",
       line: l,
-      amount: l.amount ?? l.qty * l.unitCost,
+      amount: l.amount ?? lineAmountIn(l.qty, l.unitCost, currency),
     });
   }
   return out;

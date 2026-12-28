@@ -110,6 +110,26 @@ it("leaves out taxes with nothing in the period", () => {
   expect(empty.rows.some((x) => x.kind === "total")).toBe(true);
 });
 
+it("matches the tax name even when another locked tax looks like its numbered label", async () => {
+  const other = await api("POST", "resources/taxes", {
+    name: "GST (#2)",
+    amount: "13",
+    number: "B",
+  });
+  await api("POST", "resources/otherIncomes", {
+    sourceName: "Market stall",
+    date: "2026-03-12",
+    currencyCode: "CAD",
+    amount: "113.00",
+    taxes: [{ name: "GST (#2)", percent: "13", amount: "13.00" }],
+  });
+  await api("POST", "tax-payments", { taxName: "GST", date: "2026-04-15", amount: "20" });
+  await api("PUT", "settings/accounting", { financialLockDate: year.end });
+  await api("PUT", "resources/taxes/" + other.sourceId, { name: "Regional" });
+  const gst = runReport(app.db, "tax-payments", { ...year, tax: "gst" });
+  expect(gst.summaryCards?.map((card) => card.value)).toEqual([45, 20, 25]);
+});
+
 it("filters Tax Payments to one tax, with that tax's Net Tax Owing", async () => {
   await api("POST", "tax-payments", { taxName: "GST", date: "2026-04-15", amount: "20" });
   await api("POST", "tax-payments", { taxName: "PST", date: "2026-04-01", amount: "4" });
@@ -242,4 +262,133 @@ it("gives Tax Payments one subtotal per tax, whatever the case of its name", asy
     );
     expect(totals.map((x) => [x.label, x.cells[col(r, "amount")]])).toEqual([["Total GST", 15]]);
   }
+});
+
+it("keeps split-paid bill Taxable Expenses adding up to the bill across USD, JPY (whole yen) and KWD", async () => {
+  const totalOf = (r: Report) =>
+    r.rows.find((x) => x.kind === "total")!.cells[col(r, "taxableExpenses")];
+  const taxOf = (r: Report) => rowOf(r, "GST")!.cells[col(r, "taxableExpenses")];
+
+  // 1. CAD/USD (2 decimals): $100.01 + $5.00 GST = $105.01, paid $52.50 then $52.51.
+  const cadVendor = await api("POST", "resources/billVendors", {
+    name: "Split Supplier",
+    currencyCode: "CAD",
+  });
+  const cadBill = await api("POST", "resources/bills", {
+    vendorSourceId: cadVendor.sourceId,
+    billNumber: "SPLIT-1",
+    issueDate: "2026-01-10",
+    dueDate: "2026-02-10",
+    currencyCode: "CAD",
+    status: "unpaid",
+    lines: [{ category: "Supplies", amount: "100.01", taxName: "GST" }],
+  });
+  await api("POST", "resources/billPayments", {
+    billSourceId: cadBill.sourceId,
+    amount: "52.50",
+    date: "2026-01-15",
+    currencyCode: "CAD",
+  });
+  await api("POST", "resources/billPayments", {
+    billSourceId: cadBill.sourceId,
+    amount: "52.51",
+    date: "2026-02-15",
+    currencyCode: "CAD",
+  });
+  const cadAll = runReport(app.db, "tax-summary", {
+    currency: "CAD",
+    start: "2026-01-01",
+    end: "2026-02-28",
+    method: "cash",
+  });
+  expect([taxOf(cadAll), totalOf(cadAll)]).toEqual([100.01, 100.01]);
+  const cadJan = runReport(app.db, "tax-summary", {
+    currency: "CAD",
+    start: "2026-01-01",
+    end: "2026-01-31",
+    method: "cash",
+  });
+  const cadFeb = runReport(app.db, "tax-summary", {
+    currency: "CAD",
+    start: "2026-02-01",
+    end: "2026-02-28",
+    method: "cash",
+  });
+  expect([taxOf(cadJan), taxOf(cadFeb)]).toEqual([50, 50.01]);
+  expect([totalOf(cadJan), totalOf(cadFeb)]).toEqual([50, 50.01]);
+
+  // 2. JPY (0 decimals): ¥1,001 + ¥50 GST = ¥1,051, paid ¥525 then ¥526 (must stay whole yen).
+  const jpyVendor = await api("POST", "resources/billVendors", {
+    name: "Tokyo Paper",
+    currencyCode: "JPY",
+  });
+  const jpyBill = await api("POST", "resources/bills", {
+    vendorSourceId: jpyVendor.sourceId,
+    billNumber: "JPY-1",
+    issueDate: "2026-03-01",
+    dueDate: "2026-03-31",
+    currencyCode: "JPY",
+    status: "unpaid",
+    lines: [{ category: "Supplies", amount: "1001", taxName: "GST" }],
+  });
+  await api("POST", "resources/billPayments", {
+    billSourceId: jpyBill.sourceId,
+    amount: "525",
+    date: "2026-03-10",
+    currencyCode: "JPY",
+  });
+  const jpyPart = runReport(app.db, "tax-summary", {
+    currency: "JPY",
+    start: "2026-03-01",
+    end: "2026-03-31",
+    method: "cash",
+  });
+  expect([taxOf(jpyPart), totalOf(jpyPart)]).toEqual([500, 500]);
+  await api("POST", "resources/billPayments", {
+    billSourceId: jpyBill.sourceId,
+    amount: "526",
+    date: "2026-04-10",
+    currencyCode: "JPY",
+  });
+  const jpyAll = runReport(app.db, "tax-summary", {
+    currency: "JPY",
+    start: "2026-03-01",
+    end: "2026-04-30",
+    method: "cash",
+  });
+  expect([taxOf(jpyAll), totalOf(jpyAll)]).toEqual([1001, 1001]);
+
+  // 3. KWD (3 decimals): 100.001 + 5.000 GST = 105.001, paid in 3 parts (35.000, 35.000, 35.001).
+  const kwdVendor = await api("POST", "resources/billVendors", {
+    name: "Kuwait Supplies",
+    currencyCode: "KWD",
+  });
+  const kwdBill = await api("POST", "resources/bills", {
+    vendorSourceId: kwdVendor.sourceId,
+    billNumber: "KWD-1",
+    issueDate: "2026-05-01",
+    dueDate: "2026-05-31",
+    currencyCode: "KWD",
+    status: "unpaid",
+    lines: [{ category: "Supplies", amount: "100.001", taxName: "GST" }],
+  });
+  for (const [date, amount] of [
+    ["2026-05-05", "35.000"],
+    ["2026-05-15", "35.000"],
+    ["2026-05-25", "35.001"],
+  ] as const) {
+    await api("POST", "resources/billPayments", {
+      billSourceId: kwdBill.sourceId,
+      amount,
+      date,
+      currencyCode: "KWD",
+    });
+  }
+  const kwdAll = runReport(app.db, "tax-summary", {
+    currency: "KWD",
+    start: "2026-05-01",
+    end: "2026-05-31",
+    method: "cash",
+  });
+  expect([taxOf(kwdAll), totalOf(kwdAll)]).toEqual([100.001, 100.001]);
 });

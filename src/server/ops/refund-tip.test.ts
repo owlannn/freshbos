@@ -6,8 +6,13 @@ import { createHmac } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
+import * as refunds from "../repositories/report-refunds";
 import { createTypedResource } from "../repositories/resources";
 import { writeSettingsSection } from "../settings-store";
+import {
+  findMatchCandidates,
+  matchBankTransactionToSeveral,
+} from "../services/reconciliation-service";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 
 const WEBHOOK_SECRET = "whsec_refund_tip";
@@ -189,6 +194,77 @@ const tipIncome = (s: Awaited<ReturnType<typeof paidInvoice>>) =>
     .find((o) => o.categoryName === "Tips")!;
 
 describe("refunding a Stripe payment with a tip (#548)", () => {
+  it("keeps the online tip with its charge, but lets a manual tip be deleted", async () => {
+    const s = await paidInvoice("KWD", "100.125", 101375, "1.250");
+    const tip = tipIncome(s);
+    const path = `/api/resources/otherIncomes/${tip.sourceId}`;
+    const manual = await s.t.request("POST", "/api/resources/otherIncomes", {
+      categoryName: "Tips",
+      sourceName: "Counter",
+      note: tip.note,
+      amount: "1.250",
+      currencyCode: "KWD",
+    });
+    expect(manual.status).toBe(201);
+    expect(
+      (await s.t.request("DELETE", `/api/resources/otherIncomes/${manual.json.data.sourceId}`))
+        .status,
+    ).toBe(200);
+    for (const body of [
+      { amount: "1.251" },
+      { currency_code: "USD" },
+      { clientSourceId: null },
+      { date: "2025-01-01" },
+      { payment_type: "Cash" },
+      { taxes: [{ name: "Tax", amount: "0.100" }] },
+      { vis_state: 1 },
+    ]) {
+      const edit = await s.t.request("PUT", path, body);
+      expect.soft(edit.status, JSON.stringify(body)).toBe(409);
+    }
+    const removed = await s.t.request("DELETE", `/api/resources/otherIncome/${tip.sourceId}`);
+    expect(removed.status).toBe(409);
+    expect(removed.json.error).toMatch(/Stripe.*refund/i);
+    expect(tipIncome(s)).toEqual(tip);
+  });
+
+  it("keeps the Card Rounding with its charge too, and refunds it after a category edit", async () => {
+    const s = await paidInvoice("KWD", "24.696", 25700, "1.000");
+    const rounding = s.t.db
+      .select()
+      .from(schema.otherIncomes)
+      .all()
+      .find((o) => o.categoryName === "Card Rounding")!;
+    const path = `/api/resources/otherIncomes/${rounding.sourceId}`;
+    expect((await s.t.request("PUT", path, { amount: "9.000" })).status).toBe(409);
+    const removed = await s.t.request("DELETE", path);
+    expect(removed.status).toBe(409);
+    expect(removed.json.error).toMatch(/card rounding.*Stripe.*refund/i);
+    expect((await s.t.request("PUT", path, { categoryName: "Fees" })).status).toBe(200);
+    fakeStripeRefunds("kwd").dashboardRefund(25700);
+    expect((await s.chargeRefunded()).status).toBe(200);
+    expect(s.incomes()).toEqual([
+      ["Fees", "0.000"],
+      ["Tips", "0.000"],
+    ]);
+  });
+
+  it("still refunds and reports a tip after editing its category and note", async () => {
+    const s = await paidInvoice("USD", "100.00", 11000, "10.00");
+    const tip = tipIncome(s);
+    const edit = await s.t.request("PUT", `/api/resources/otherIncomes/${tip.sourceId}`, {
+      categoryName: "Gratuities",
+      note: "Thank you",
+      amount: "10",
+      clientSourceId: tip.clientSourceId,
+    });
+    expect(edit.status).toBe(200);
+    fakeStripeRefunds("usd");
+    expect((await s.t.request("POST", s.path, {})).status).toBe(200);
+    expect(s.incomes()).toEqual([["Gratuities", "0.00"]]);
+    expect(refunds.loadReportRefunds(s.t.db).received.get(`otherIncomes:${tip.sourceId}`)).toBe(10);
+  });
+
   it("takes a partial refund off the payment, and a full refund reverses the tip", async () => {
     const s = await paidInvoice("USD", "100.00", 11000, "10.00");
     expect(s.payment().amount).toBe("100.00");
@@ -322,8 +398,64 @@ describe("refunding a Stripe payment with a tip (#548)", () => {
       .where(eq(schema.otherIncomes.sourceId, tip.sourceId))
       .run();
     expect(tipIncome(s).note).toContain("(Stripe pi_1)");
+    const path = `/api/resources/otherIncomes/${tip.sourceId}`;
+    expect((await s.t.request("DELETE", path)).status).toBe(409);
+    expect((await s.t.request("PUT", path, { note: "Thank you" })).status).toBe(200);
     fakeStripeRefunds("usd");
     expect((await s.t.request("POST", s.path, {})).status).toBe(200);
     expect(s.incomes()).toEqual([["Tips", "0.00"]]);
+  });
+
+  it("matches a fully refunded payment and tip to their original bank deposit", async () => {
+    const s = await paidInvoice("USD", "100.00", 11000, "10.00");
+    fakeStripeRefunds("usd");
+    expect((await s.t.request("POST", s.path, {})).status).toBe(200);
+    expect(s.payment().amount).toBe("0.00");
+    expect(tipIncome(s).amount).toBe("0.00");
+
+    s.t.db
+      .insert(schema.bankConnections)
+      .values({
+        sourceId: "acct-tip",
+        institutionName: "Example Bank",
+        currencyCode: "USD",
+        rawJson: {},
+      })
+      .run();
+    s.t.db
+      .insert(schema.bankTransactions)
+      .values({
+        sourceId: "tx-tip-110",
+        bankConnectionSourceId: "acct-tip",
+        date: s.payment().date,
+        amount: "-110.00",
+        currencyCode: "USD",
+        rawJson: {},
+      })
+      .run();
+
+    const several = findMatchCandidates(s.t.db, "tx-tip-110", { several: true }).candidates;
+    expect(several).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: "payment",
+          sourceId: s.payment().sourceId,
+          amount: "100.00",
+        }),
+        expect.objectContaining({
+          type: "other_income",
+          sourceId: tipIncome(s).sourceId,
+          amount: "10.00",
+        }),
+      ]),
+    );
+    const queries = vi.spyOn(refunds, "loadReportRefunds");
+    matchBankTransactionToSeveral(s.t.db, "tx-tip-110", [
+      { type: "payment", sourceId: s.payment().sourceId },
+      { type: "other_income", sourceId: tipIncome(s).sourceId },
+    ]);
+    // Building the match labels must not scan every refunded payment again per record.
+    expect(queries).toHaveBeenCalledTimes(1);
+    queries.mockRestore();
   });
 });

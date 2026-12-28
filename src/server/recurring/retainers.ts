@@ -19,25 +19,35 @@
 import { trackAutomaticChanges } from "../audit/record-changes";
 import { and, eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { retainerPeriods, retainers } from "../../db/schema";
+import { clients, retainerPeriods, retainers } from "../../db/schema";
 import { loadReportBusinessInfo, businessToday } from "../repositories/business-info";
 import { isDateLocked } from "../repositories/lock-date";
 import { addLockedSkip } from "./locked-skips";
 import type { LockedSkip } from "./locked-skips";
-import { createTypedResource, getResource, withStoredAmounts } from "../repositories/resources";
+import {
+  createTypedResource,
+  getResource,
+  inTransaction,
+  withStoredAmounts,
+} from "../repositories/resources";
 import { retainerPeriodsWithUsage } from "../repositories/retainer-usage";
 import {
   addDays,
   clientBillingBlock,
-  deletedClientIds,
+  stoppedBillingClientIds,
   deliverIssuedInvoice,
+  errorText,
+  failedToday,
+  issuedCount,
   moreDue,
+  reportCutOff,
   RECURRING_ACTOR,
   nextIssueDate,
   parseFrequency,
   scheduleAlarmAt,
 } from "./recurring";
 import type { Deps, RecordEvent } from "./recurring";
+import { recordRetainerHistory } from "./mrr-history";
 import { storedMoney } from "../../shared/money";
 
 type Retainer = typeof retainers.$inferSelect;
@@ -111,22 +121,29 @@ export function dueRetainers(
   today = businessToday(loadReportBusinessInfo(db)),
   sourceId?: string,
 ): Retainer[] {
-  const deletedClients = deletedClientIds(db);
+  const deletedClients = stoppedBillingClientIds(db);
   return db
     .select()
     .from(retainers)
     .where(sourceId ? eq(retainers.sourceId, sourceId) : undefined)
     .all()
-    .filter((r) => isDueCandidate(r, deletedClients) && r.nextIssueDate!.slice(0, 10) <= today);
+    .filter((r) => {
+      if (!isDueCandidate(r, deletedClients)) return false;
+      const next = r.nextIssueDate!.slice(0, 10);
+      return next <= today && !failedToday(r, next, today);
+    });
 }
 
 /** When the alarm should next run for retainers: now if a period is due, else early on the next start. */
 export function retainersPendingAt(db: DatabaseClient, now = Date.now()): number | null {
   let earliest: string | null = null;
-  const deletedClients = deletedClientIds(db);
+  const today = businessToday(loadReportBusinessInfo(db));
+  const deletedClients = stoppedBillingClientIds(db);
   for (const r of db.select().from(retainers).all()) {
     if (!isDueCandidate(r, deletedClients)) continue;
-    const d = r.nextIssueDate!.slice(0, 10);
+    const next = r.nextIssueDate!.slice(0, 10);
+    // A period that failed today is tried again tomorrow.
+    const d = failedToday(r, next, today) ? addDays(today, 1) : next;
     if (!earliest || d < earliest) earliest = d;
   }
   return scheduleAlarmAt(db, earliest, now);
@@ -140,6 +157,8 @@ export type RetainerIssueResult = {
   sent: boolean;
   sendError?: string;
   skipped?: "already-issued";
+  /** Invoices made by a run cut off before it counted them (reportCutOff). */
+  recoveredCount?: number;
 };
 
 /** Writes the period row; false when it already exists (the period was issued before). */
@@ -182,10 +201,17 @@ function feeLine(r: Retainer, periodStart: string, periodEnd: string) {
 
 /** Creates the invoice for one period of a retainer. Idempotent per (retainer, period start). */
 async function issuePeriod(
-  deps: Deps,
+  deps: Deps & { recordEvent?: RecordEvent },
   r: Retainer,
   periodStart: string,
-  opts: { send: boolean; invoiceDate?: string; recordEvent?: RecordEvent },
+  opts: {
+    send: boolean;
+    invoiceDate?: string;
+    recordEvent?: RecordEvent;
+    issuedBefore?: number;
+    /** Runs in the transaction that saves the invoice. */
+    onInvoiced?: (invoiceSourceId: string) => void;
+  },
 ): Promise<RetainerIssueResult> {
   const periodEnd = retainerPeriodEnd(r, periodStart);
   const base: RetainerIssueResult = {
@@ -195,21 +221,45 @@ async function issuePeriod(
     invoiceSourceId: null,
     sent: false,
   };
-  if (!claimPeriod(deps, r, periodStart, periodEnd)) return { ...base, skipped: "already-issued" };
+  if (!claimPeriod(deps, r, periodStart, periodEnd)) {
+    const made = deps.db
+      .select({ invoiceSourceId: retainerPeriods.invoiceSourceId })
+      .from(retainerPeriods)
+      .where(eqPeriod(r.sourceId, periodStart))
+      .get();
+    const recoveredCount = reportCutOff(
+      deps,
+      made?.invoiceSourceId ?? undefined,
+      { retainerSourceId: r.sourceId },
+      opts.recordEvent ?? deps.recordEvent,
+    );
+    return { ...base, skipped: "already-issued", recoveredCount };
+  }
   const issueDate = opts.invoiceDate ?? periodStart;
-  const invoice = withStoredAmounts(() =>
-    createTypedResource(deps.db, "invoices", {
-      clientSourceId: r.clientSourceId,
-      currencyCode: r.currencyCode ?? undefined,
-      createDate: issueDate,
-      dueDate: addDays(issueDate, DUE_DAYS),
-      status: "draft",
-      description: r.description || r.title || "Retainer",
-      notes: r.notes ?? undefined,
-      terms: r.terms ?? undefined,
-      lines: [feeLine(r, periodStart, periodEnd)],
-    }),
-  ) as Record<string, unknown> | undefined;
+  let invoice: Record<string, unknown> | undefined;
+  try {
+    invoice = withStoredAmounts(() =>
+      inTransaction(deps.db, () => {
+        const made = createTypedResource(deps.db, "invoices", {
+          clientSourceId: r.clientSourceId,
+          currencyCode: r.currencyCode ?? undefined,
+          createDate: issueDate,
+          dueDate: addDays(issueDate, DUE_DAYS),
+          status: "draft",
+          description: r.description || r.title || "Retainer",
+          notes: r.notes ?? undefined,
+          terms: r.terms ?? undefined,
+          lines: [feeLine(r, periodStart, periodEnd)],
+        }) as Record<string, unknown> | undefined;
+        if (made) opts.onInvoiced?.(String(made.sourceId));
+        return made;
+      }),
+    );
+  } catch (err) {
+    // Nothing was billed for this period: release it, so it is tried again, as a template's date is.
+    deps.db.delete(retainerPeriods).where(eqPeriod(r.sourceId, periodStart)).run();
+    throw err;
+  }
   const invoiceSourceId = invoice ? String(invoice.sourceId) : null;
   deps.db
     .update(retainerPeriods)
@@ -224,6 +274,7 @@ async function issuePeriod(
   audit.watch("invoices", invoiceSourceId);
   const delivered = await deliverIssuedInvoice(deps, invoiceSourceId, {
     send: opts.send,
+    issuedBefore: opts.issuedBefore,
     clientSourceId: r.clientSourceId,
     includePdf: rawOf(r).include_pdf !== false,
     retainerSourceId: r.sourceId,
@@ -244,7 +295,14 @@ function eqPeriod(retainerSourceId: string, periodStart: string) {
  * Moves a retainer on past `issued` new periods. `before` is the retainer when they were started: while
  * they were emailed it may have been paused, edited or invoiced by hand, and that stays.
  */
-function advance(db: DatabaseClient, before: Retainer, nextStart: string, issued: number) {
+function advance(
+  db: DatabaseClient,
+  before: Retainer,
+  nextStart: string,
+  issued: number,
+  /** The period whose invoice couldn't be made: tried again tomorrow (failedToday). */
+  failed: { issueDate: string; failedOn: string; message: string } | null,
+) {
   const r = loadRetainer(db, before.sourceId) ?? before;
   const next = r.nextIssueDate === before.nextIssueDate ? nextStart : r.nextIssueDate;
   const raw = rawOf(r);
@@ -253,6 +311,11 @@ function advance(db: DatabaseClient, before: Retainer, nextStart: string, issued
   const finished = total > 0 && count >= total;
   raw.next_issue_date = finished ? null : next;
   raw.occurrences = count;
+  delete raw.issue_error;
+  if (failed) raw.issue_error = failed;
+  const today = finished ? businessToday(loadReportBusinessInfo(db)) : "";
+  if (finished)
+    recordRetainerHistory(db, [r.sourceId], today, { backfill: true, backfillOnly: true });
   db.update(retainers)
     .set({
       nextIssueDate: finished ? null : next,
@@ -262,6 +325,7 @@ function advance(db: DatabaseClient, before: Retainer, nextStart: string, issued
     })
     .where(eq(retainers.sourceId, r.sourceId))
     .run();
+  if (finished) recordRetainerHistory(db, [r.sourceId], today);
 }
 
 /**
@@ -280,22 +344,36 @@ export function resumeClientRetainers(
     .from(retainers)
     .where(eq(retainers.clientSourceId, clientSourceId))
     .all();
-  for (const r of rows) {
-    if (!isDueCandidate(r)) continue;
-    const start = r.nextIssueDate!.slice(0, 10);
-    let next = start;
-    // Bounded: a daily retainer stopped for decades is still a few thousand steps.
-    for (let i = 0; i < 40_000; i++) {
-      const end = retainerPeriodEnd(r, next);
-      if (!end || end <= next || end > today) break;
-      next = end;
-    }
-    if (next === start) continue;
-    db.update(retainers)
-      .set({ nextIssueDate: next, rawJson: { ...rawOf(r), next_issue_date: next } })
-      .where(eq(retainers.sourceId, r.sourceId))
-      .run();
+  for (const r of rows) skipEndedPeriods(db, r, today);
+}
+
+/** A deleted retainer restored picks up the same way: the periods it missed aren't billed. */
+export function resumeRetainer(
+  db: DatabaseClient,
+  sourceId: string,
+  today = businessToday(loadReportBusinessInfo(db)),
+): void {
+  const r = db.select().from(retainers).where(eq(retainers.sourceId, sourceId)).get();
+  // Advance a paused schedule too, or subsequent activation bills the deleted months.
+  if (r) skipEndedPeriods(db, { ...r, status: "active" }, today);
+}
+
+/** Moves a retainer's next invoice date to the period running today. */
+function skipEndedPeriods(db: DatabaseClient, r: Retainer, today: string): void {
+  if (!isDueCandidate(r)) return;
+  const start = r.nextIssueDate!.slice(0, 10);
+  let next = start;
+  // Bounded: a daily retainer stopped for decades is still a few thousand steps.
+  for (let i = 0; i < 40_000; i++) {
+    const end = retainerPeriodEnd(r, next);
+    if (!end || end <= next || end > today) break;
+    next = end;
   }
+  if (next === start) return;
+  db.update(retainers)
+    .set({ nextIssueDate: next, rawJson: { ...rawOf(r), next_issue_date: next } })
+    .where(eq(retainers.sourceId, r.sourceId))
+    .run();
 }
 
 /**
@@ -334,6 +412,7 @@ export async function runRetainer(
     rawOf(r).send_email === true &&
     !moreDue(deps.db, dates, next, today, already, total);
   const results: RetainerIssueResult[] = [];
+  let failed: { issueDate: string; error: unknown } | null = null;
   for (let i = 0; i < dates.length; i++) {
     // A missed period in locked books (Settings → Accounting) isn't back-dated into the closed period.
     if (isDateLocked(deps.db, dates[i])) {
@@ -348,15 +427,45 @@ export async function runRetainer(
       next = dates[i];
       break;
     }
-    results.push(
-      await issuePeriod(deps, r, dates[i], {
-        send: sendAutomatically && i === dates.length - 1,
-        recordEvent: opts.recordEvent,
-      }),
-    );
+    try {
+      results.push(
+        await issuePeriod(deps, r, dates[i], {
+          send: sendAutomatically && i === dates.length - 1,
+          issuedBefore: i === dates.length - 1 ? issuedCount(results) : 0,
+          recordEvent: opts.recordEvent,
+        }),
+      );
+    } catch (error) {
+      failed = { issueDate: dates[i], error };
+      next = dates[i];
+      break;
+    }
   }
-  advance(deps.db, r, next, results.filter((x) => x.invoiceSourceId).length);
+  advance(
+    deps.db,
+    r,
+    next,
+    issuedCount(results),
+    failed && {
+      issueDate: failed.issueDate,
+      failedOn: today,
+      message: errorText(failed.error),
+    },
+  );
+  if (failed) throw failed.error;
   return results;
+}
+
+/** The client a retainer bills, for messages to the owner. */
+function clientLabel(deps: Deps, r: Retainer): string {
+  const client = r.clientSourceId
+    ? deps.db
+        .select({ organization: clients.organization })
+        .from(clients)
+        .where(eq(clients.sourceId, r.clientSourceId))
+        .get()
+    : undefined;
+  return client?.organization || r.title || "a client";
 }
 
 /** Retainers processed per alarm step (matching recurring invoices). */
@@ -395,9 +504,13 @@ export async function runRetainersStep(
         });
       }
     } catch (err) {
-      deps.recordEvent("retainer.error", "recurring", {
+      deps.recordEvent("recurring.error", "recurring", {
+        // Saving runs the scheduler too. Its failure must reach the member who saved.
+        userSourceId: null,
         retainerSourceId: r.sourceId,
-        message: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+        clientSourceId: r.clientSourceId,
+        label: clientLabel(deps, r),
+        message: errorText(err),
       });
     }
   }
@@ -411,22 +524,32 @@ function loadRetainer(db: DatabaseClient, sourceId: string): Retainer | undefine
   return db.select().from(retainers).where(eq(retainers.sourceId, sourceId)).get();
 }
 
+function loadBillableRetainer(
+  db: DatabaseClient,
+  sourceId: string,
+): { ok: true; retainer: Retainer } | { ok: false; error: string } {
+  const r = loadRetainer(db, sourceId);
+  if (!r || (r.visibilityState ?? 0) === 1) return { ok: false, error: "Retainer not found" };
+  if (!r.clientSourceId)
+    return { ok: false, error: "Choose a client for this retainer before invoicing it." };
+  const clientBlock = clientBillingBlock(db, r.clientSourceId);
+  if (clientBlock) return { ok: false, error: `This retainer's client ${clientBlock}.` };
+  return { ok: true, retainer: r };
+}
+
 /**
  * generate_invoice on a retainer: invoices its next period now, as a draft dated today, and moves the
  * retainer on. Refuses a period that hasn't started yet unless `early: true`.
  */
 export async function generateRetainerInvoice(
-  deps: Deps,
+  deps: Deps & { recordEvent?: RecordEvent },
   sourceId: string,
-  body: { early?: unknown },
+  body: { early?: unknown; onInvoiced?: (invoiceSourceId: string) => void },
   today = businessToday(loadReportBusinessInfo(deps.db)),
 ): Promise<ActionResult> {
-  const r = loadRetainer(deps.db, sourceId);
-  if (!r || (r.visibilityState ?? 0) === 1) return { ok: false, error: "Retainer not found" };
-  if (!r.clientSourceId)
-    return { ok: false, error: "Choose a client for this retainer before invoicing it." };
-  const clientBlock = clientBillingBlock(deps.db, r.clientSourceId);
-  if (clientBlock) return { ok: false, error: `This retainer's client ${clientBlock}.` };
+  const checked = loadBillableRetainer(deps.db, sourceId);
+  if (!checked.ok) return checked;
+  const r = checked.retainer;
   if (!(num(r.amount) > 0))
     return { ok: false, error: "Set the retainer fee before invoicing it." };
   const periodStart = (r.nextIssueDate || r.startDate || today).slice(0, 10);
@@ -437,10 +560,14 @@ export async function generateRetainerInvoice(
       error: `The next retainer period starts on ${periodStart}. It was already invoiced up to then. Send early: true to invoice it now.`,
     };
   }
-  const issued = await issuePeriod(deps, r, periodStart, { send: false, invoiceDate: today });
+  const issued = await issuePeriod(deps, r, periodStart, {
+    send: false,
+    invoiceDate: today,
+    onInvoiced: body.onInvoiced,
+  });
   const nextStart = issued.periodEnd;
   // Already issued (say by the alarm a moment ago): move on so the next call bills the next period.
-  advance(deps.db, r, nextStart, issued.invoiceSourceId ? 1 : 0);
+  advance(deps.db, r, nextStart, issuedCount([issued]), null);
   if (!issued.invoiceSourceId)
     return {
       ok: false,
@@ -463,11 +590,12 @@ export async function generateRetainerInvoice(
 export function invoiceRetainerExcess(
   db: DatabaseClient,
   sourceId: string,
-  body: { periodStart?: unknown },
+  body: { periodStart?: unknown; onInvoiced?: (invoiceSourceId: string) => void },
   today = businessToday(loadReportBusinessInfo(db)),
 ): ActionResult {
-  const r = loadRetainer(db, sourceId);
-  if (!r) return { ok: false, error: "Retainer not found" };
+  const checked = loadBillableRetainer(db, sourceId);
+  if (!checked.ok) return checked;
+  const r = checked.retainer;
   const periods = retainerPeriodsWithUsage(db, today, [sourceId]).get(sourceId) ?? [];
   const wanted = typeof body.periodStart === "string" ? body.periodStart.slice(0, 10) : null;
   const period = wanted
@@ -493,27 +621,30 @@ export function invoiceRetainerExcess(
     return { ok: false, error: "Set an excess hourly rate on the retainer to bill excess hours." };
   const included = period.usage.includedHours ?? 0;
   const inv = withStoredAmounts(() =>
-    createTypedResource(db, "invoices", {
-      clientSourceId: r.clientSourceId,
-      currencyCode: period.currencyCode ?? r.currencyCode ?? undefined,
-      createDate: today,
-      dueDate: addDays(today, DUE_DAYS),
-      status: "draft",
-      description: `${r.title || "Retainer"}: excess hours`,
-      lines: [
-        {
-          name: `${r.title || "Retainer"}: excess hours`,
-          description: `${period.periodStart} to ${period.lastDay} · ${period.usage.usedHours} hrs logged, ${included} hrs included`,
-          qty: period.usage.excessHours,
-          unitCost: rate,
-        },
-      ],
+    inTransaction(db, () => {
+      const made = createTypedResource(db, "invoices", {
+        clientSourceId: r.clientSourceId,
+        currencyCode: period.currencyCode ?? r.currencyCode ?? undefined,
+        createDate: today,
+        dueDate: addDays(today, DUE_DAYS),
+        status: "draft",
+        description: `${r.title || "Retainer"}: excess hours`,
+        lines: [
+          {
+            name: `${r.title || "Retainer"}: excess hours`,
+            description: `${period.periodStart} to ${period.lastDay} · ${period.usage.usedHours} hrs logged, ${included} hrs included`,
+            qty: period.usage.excessHours,
+            unitCost: rate,
+          },
+        ],
+      }) as Record<string, unknown>;
+      db.update(retainerPeriods)
+        .set({ excessInvoiceSourceId: String(made.sourceId) })
+        .where(eqPeriod(sourceId, period.periodStart))
+        .run();
+      body.onInvoiced?.(String(made.sourceId));
+      return made;
     }),
-  ) as Record<string, unknown>;
-  const invoiceSourceId = String(inv.sourceId);
-  db.update(retainerPeriods)
-    .set({ excessInvoiceSourceId: invoiceSourceId })
-    .where(eqPeriod(sourceId, period.periodStart))
-    .run();
-  return { ok: true, data: inv, invoiceSourceId };
+  );
+  return { ok: true, data: inv, invoiceSourceId: String(inv.sourceId) };
 }

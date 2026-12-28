@@ -330,6 +330,23 @@ describe("expense validation", () => {
 });
 
 describe("expense categories", () => {
+  it("removes the category from the expense and its raw record", () => {
+    const db = setup();
+    const cat = any(
+      createTypedResource(db, "expenseCategories", { category: "Print", isCogs: true }),
+    );
+    const expense = any(
+      createTypedResource(db, "expenses", { amount: 25, categorySourceId: cat.sourceId }),
+    );
+    expect(expense.isCogs).toBe(true);
+    updateTypedResource(db, "expenses", expense.sourceId, { categorySourceId: null });
+    expect(getResource(db, "expenses", expense.sourceId)).toMatchObject({
+      categorySourceId: null,
+      isCogs: false,
+      rawJson: { categoryid: null, is_cogs: false },
+    });
+  });
+
   it("refuses a second Uncategorized category under another spelling (#687)", () => {
     const db = setup();
     const canon = any(
@@ -612,8 +629,58 @@ describe("billable expenses on invoices", () => {
       }),
     ).toThrow(/already on another invoice/);
 
+    // Billed expense can't be deleted or marked personal while on the invoice.
+    expect(() => deleteTypedResource(db, "expenses", e.sourceId)).toThrow(
+      /is on an invoice, so it can't be deleted/,
+    );
+    expect(() => updateTypedResource(db, "expenses", e.sourceId, { isPersonal: true })).toThrow(
+      /is on an invoice, so its personal status can't change/,
+    );
+
     deleteTypedResource(db, "invoices", inv.sourceId);
     after = any(getResource(db, "expenses", e.sourceId));
     expect([after.status, after.invoiceSourceId]).toEqual([1, null]);
+
+    // Deleting the invoice frees the expense to be marked personal or deleted.
+    updateTypedResource(db, "expenses", e.sourceId, { isPersonal: true, billable: false });
+    expect(any(getResource(db, "expenses", e.sourceId)).isPersonal).toBe(true);
+    deleteTypedResource(db, "expenses", e.sourceId);
+    expect(any(getResource(db, "expenses", e.sourceId)).visibilityState).toBe(1);
+  });
+
+  it("removing an expense line from an invoice frees the expense to be deleted or marked personal", () => {
+    const db = setup();
+    const c = any(createTypedResource(db, "clients", { organization: "Northwind Cycles" }));
+    const e = any(
+      createTypedResource(db, "expenses", {
+        vendor: "Cloud Host",
+        amount: 100,
+        billable: true,
+        clientSourceId: c.sourceId,
+      }),
+    );
+    const inv = any(
+      createTypedResource(db, "invoices", {
+        clientSourceId: c.sourceId,
+        status: "draft",
+        lines: [
+          { name: "Consulting", qty: 1, unitCost: 500 },
+          { name: "Cloud Host", qty: 1, unitCost: 100, expenseSourceId: e.sourceId },
+        ],
+      }),
+    );
+
+    expect(() => deleteTypedResource(db, "expenses", e.sourceId)).toThrow(/on an invoice/);
+    expect(() => updateTypedResource(db, "expenses", e.sourceId, { isPersonal: true })).toThrow(
+      /on an invoice/,
+    );
+
+    updateTypedResource(db, "invoices", inv.sourceId, {
+      lines: [{ name: "Consulting", qty: 1, unitCost: 500 }],
+    });
+    updateTypedResource(db, "expenses", e.sourceId, { isPersonal: true, billable: false });
+    expect(any(getResource(db, "expenses", e.sourceId)).isPersonal).toBe(true);
+    deleteTypedResource(db, "expenses", e.sourceId);
+    expect(any(getResource(db, "expenses", e.sourceId)).visibilityState).toBe(1);
   });
 });

@@ -30,7 +30,7 @@ export function availableCredits(
     .filter(
       (c) =>
         c.clientSourceId === clientSourceId &&
-        vis(c) === 0 &&
+        vis(c) !== 1 &&
         (c.currencyCode || cur).toUpperCase() === cur &&
         creditRemainingThousandths(c) > 0,
     )
@@ -49,7 +49,7 @@ export function creditByCurrency(
 ): Map<string, number> {
   const out = new Map<string, number>();
   for (const c of credits) {
-    if (c.clientSourceId !== clientSourceId || vis(c) !== 0) continue;
+    if (c.clientSourceId !== clientSourceId || vis(c) === 1) continue;
     const cents = creditRemainingThousandths(c);
     if (cents <= 0) continue;
     const cur = (c.currencyCode || fallbackCurrency).toUpperCase();
@@ -63,7 +63,7 @@ export function overpaymentCreditFor(
   credits: GenericRow[],
   invoiceSourceId: string,
 ): GenericRow | undefined {
-  return credits.find((c) => vis(c) === 0 && overpaymentInvoiceSourceId(c) === invoiceSourceId);
+  return credits.find((c) => vis(c) !== 1 && overpaymentInvoiceSourceId(c) === invoiceSourceId);
 }
 
 /**
@@ -74,19 +74,19 @@ export async function applyCreditsToInvoice(
   invoiceSourceId: string,
   credits: GenericRow[],
   outstandingThousandths: number,
+  /** One id for the form, made when it opens: pressing Apply again applies each credit once. */
+  formId: string,
 ): Promise<number> {
   let left = outstandingThousandths;
   let applied = 0;
-  // Each application has its own request id: a request sent again applies its credit once.
-  const batch = crypto.randomUUID();
-  for (const [i, c] of credits.entries()) {
+  for (const c of credits) {
     if (left <= 0) break;
     const cents = Math.min(left, creditRemainingThousandths(c));
     if (cents <= 0) continue;
     await apiSend(`/api/resources/invoices/${invoiceSourceId}/actions/apply_credit`, "POST", {
       creditNoteSourceId: c.sourceId,
       amount: fromThousandths(cents),
-      requestId: `${batch}-${i}`,
+      requestId: `${formId}-${c.sourceId}`,
     });
     left -= cents;
     applied += cents;
@@ -98,6 +98,8 @@ export async function applyCreditsToInvoice(
 export function refundCredit(
   creditSourceId: string,
   body: {
+    clientRequestId?: string;
+    requestId?: string;
     amount: string;
     date: string;
     method?: string;

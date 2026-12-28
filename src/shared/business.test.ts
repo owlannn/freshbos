@@ -10,23 +10,30 @@ import {
 
 describe("toMinor / fromMinor", () => {
   it("converts decimal amounts to whole cents, rounding to the nearest cent", () => {
-    expect(toMinor(0)).toBe(0);
-    expect(toMinor(12.34)).toBe(1234);
-    expect(toMinor("12.34")).toBe(1234);
-    expect(toMinor("0.1")).toBe(10);
+    expect(toMinor(0, 2)).toBe(0);
+    expect(toMinor(12.34, 2)).toBe(1234);
+    expect(toMinor("12.34", 2)).toBe(1234);
+    expect(toMinor("0.1", 2)).toBe(10);
     // 0.1 + 0.2 is 0.30000000000000004 in floating point: still 30 cents.
-    expect(toMinor(0.1 + 0.2)).toBe(30);
-    expect(toMinor(19.999)).toBe(2000);
-    expect(toMinor(-5.25)).toBe(-525);
+    expect(toMinor(0.1 + 0.2, 2)).toBe(30);
+    expect(toMinor(19.999, 2)).toBe(2000);
+    expect(toMinor(-5.25, 2)).toBe(-525);
+    // Half a cent rounds away from zero, as it's written: 2.135 is 213.49999999999997 in floats.
+    for (const [amount, cents] of [
+      [1.005, 101],
+      [2.135, 214],
+      [-299.995, -30000],
+    ] as const)
+      expect(toMinor(amount, 2)).toBe(cents);
   });
 
   it("treats missing and non-numeric input as zero instead of NaN", () => {
-    expect(toMinor(null)).toBe(0);
-    expect(toMinor(undefined)).toBe(0);
-    expect(toMinor("")).toBe(0);
-    expect(toMinor("abc")).toBe(0);
-    expect(toMinor(Number.NaN)).toBe(0);
-    expect(toMinor(Number.POSITIVE_INFINITY)).toBe(0);
+    expect(toMinor(null, 2)).toBe(0);
+    expect(toMinor(undefined, 2)).toBe(0);
+    expect(toMinor("", 2)).toBe(0);
+    expect(toMinor("abc", 2)).toBe(0);
+    expect(toMinor(Number.NaN, 2)).toBe(0);
+    expect(toMinor(Number.POSITIVE_INFINITY, 2)).toBe(0);
   });
 
   it("supports currencies with other numbers of decimals", () => {
@@ -40,8 +47,8 @@ describe("toMinor / fromMinor", () => {
 
   it("round-trips every cent value from 0.00 to 99.99 exactly", () => {
     for (let cents = 0; cents < 10_000; cents++) {
-      expect(toMinor(fromMinor(cents))).toBe(cents);
-      expect(toMinor((cents / 100).toFixed(2))).toBe(cents);
+      expect(toMinor(fromMinor(cents, 2), 2)).toBe(cents);
+      expect(toMinor((cents / 100).toFixed(2), 2)).toBe(cents);
     }
   });
 });

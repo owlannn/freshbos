@@ -52,6 +52,8 @@ export type TaxLine = {
   currencyCode: string;
   taxName: string;
   rate: string | null;
+  /** Every rate of this tax on a vendor bill, whose lines are added up per tax. */
+  rates?: string[];
   /** Effect on the tax owed: + tax charged on a sale, − a sales credit or recoverable tax paid. */
   owedMinor: number;
   /**
@@ -267,7 +269,7 @@ export function creditNoteTaxLines(db: DatabaseClient, baseCurrency: string): Ta
 export function otherIncomeTaxes(
   taxesJson: unknown,
   currency?: string | null,
-): Array<{ name: string; rate: string | null; amountMinor: number }> {
+): Array<{ name: string; rate: string | null; amountMinor: number; compound: boolean | null }> {
   return (
     (Array.isArray(taxesJson) ? (taxesJson as Array<Record<string, unknown>>) : [])
       .map((t) => ({
@@ -275,13 +277,15 @@ export function otherIncomeTaxes(
         name: String(t.name ?? t.taxName ?? "Tax").trim() || "Tax",
         rate: t.percent ?? t.rate ?? t.taxPercent ?? null,
         amountMinor: minorIn(t.amount ?? t.taxAmount, currency),
+        compound: typeof t.compound === "boolean" ? t.compound : null,
       }))
       // A named 0% tax stays: its taxable amount counts in the Sales Tax Summary (#970).
       .filter((t) => t.amountMinor !== 0 || t.named)
-      .map(({ name, rate, amountMinor }) => ({
+      .map(({ name, rate, amountMinor, compound }) => ({
         name,
         rate: rate === null ? null : String(rate),
         amountMinor,
+        compound,
       }))
   );
 }
@@ -289,6 +293,8 @@ export function otherIncomeTaxes(
 /**
  * Tax lines charged on other income. Each tax is charged on the amount less its taxes, except that a
  * compound second tax beside a primary one (lineCompounding) is charged on that plus the primary tax.
+ * Whether a tax was compound is the flag saved with it when it was charged (#1409); an entry saved
+ * without one (an import) uses the tax's setting.
  */
 export function otherIncomeTaxLines(db: DatabaseClient, baseCurrency: string): TaxLine[] {
   const out: TaxLine[] = [];
@@ -313,7 +319,10 @@ export function otherIncomeTaxLines(db: DatabaseClient, baseCurrency: string): T
     const net = minorIn(oi.amount, currency) - taxMinor;
     const { swap, compounded } =
       list.length === 2
-        ? lineCompounding({ taxName1: list[0].name, taxName2: list[1].name }, isCompound)
+        ? lineCompounding(
+            { taxName1: list[0].name, taxName2: list[1].name },
+            (name) => list.find((t) => t.name === name)?.compound ?? isCompound(name),
+          )
         : { swap: false, compounded: false };
     const compoundAt = compounded ? (swap ? 0 : 1) : -1;
     // The primary tax first: the Tax Summary counts an entry's taxable amount from its first line.
@@ -343,7 +352,7 @@ export type ExpenseTaxSplit = {
   /** Tax that is part of the expense's cost. */
   nonRecoverableMinor: number;
   /** Every recorded tax, recoverable or not, in slot order (the order they are charged). */
-  taxes: Array<{ name: string; amountMinor: number; slot: number }>;
+  taxes: Array<{ name: string; rate: string | null; amountMinor: number; slot: number }>;
 };
 
 /**
@@ -403,14 +412,10 @@ export function loadExpenseTaxSplit(
       taxes: [],
     };
     const name = t.taxName?.trim() || "Tax";
-    split.taxes.push({ name, amountMinor: minor, slot: t.slot });
+    const tax = { name, rate: t.taxPercent ?? null, amountMinor: minor, slot: t.slot };
+    split.taxes.push(tax);
     if (rules.recoverable(name, expense?.date)) {
-      split.recoverable.push({
-        name,
-        rate: t.taxPercent ?? null,
-        amountMinor: minor,
-        slot: t.slot,
-      });
+      split.recoverable.push(tax);
       split.recoverableMinor += minor;
     } else {
       split.nonRecoverableMinor += minor;
@@ -423,21 +428,34 @@ export function loadExpenseTaxSplit(
 /**
  * The base each of an expense's two taxes was charged on, by slot: the net, except that a compound
  * tax beside a primary tax (lineCompounding) is charged on the net plus the primary tax, as the
- * expense form works it out (taxesOnAmountMinor).
+ * expense form works it out (taxesOnAmountMinor). `compoundedTax` is what the expense saved when it
+ * was charged (#1409), so a later change to a tax's Compound setting doesn't move it; an expense
+ * without it uses the settings. The saved flag doesn't say which tax was on top, so use the
+ * recorded rates and amounts when they settle the order.
  */
 function expenseTaxBase(
   net: number,
   recorded: ExpenseTaxSplit["taxes"],
   slot: number,
   isCompound: (taxName: string) => boolean,
+  compoundedTax: boolean | null,
+  currency: string,
 ): number {
   if (recorded.length !== 2) return net;
   const [first, second] = recorded;
-  const { swap, compounded } = lineCompounding(
-    { taxName1: first.name, taxName2: second.name },
-    isCompound,
-  );
+  const live = lineCompounding({ taxName1: first.name, taxName2: second.name }, isCompound);
+  const compounded = compoundedTax ?? live.compounded;
   if (!compounded) return net;
+  let swap = live.swap;
+  if (compoundedTax) {
+    const firstOnTop =
+      isTaxAtRate(first.amountMinor, net + second.amountMinor, first.rate, currency) &&
+      isTaxAtRate(second.amountMinor, net, second.rate, currency);
+    const secondOnTop =
+      isTaxAtRate(second.amountMinor, net + first.amountMinor, second.rate, currency) &&
+      isTaxAtRate(first.amountMinor, net, first.rate, currency);
+    if (firstOnTop !== secondOnTop) swap = firstOnTop;
+  }
   const [primary, compound] = swap ? [second, first] : [first, second];
   return slot === compound.slot ? net + primary.amountMinor : net;
 }
@@ -471,6 +489,7 @@ export function expenseTaxLines(
       date: expenses.date,
       amount: expenses.amount,
       currencyCode: expenses.currencyCode,
+      compoundedTax: expenses.compoundedTax,
     })
     .from(expenses)
     .all()) {
@@ -481,7 +500,14 @@ export function expenseTaxLines(
     const currency = (e.currencyCode || baseCurrency).toUpperCase();
     const net = minorIn(e.amount, currency) - s.recoverableMinor - s.nonRecoverableMinor;
     for (const t of s.recoverable) {
-      const base = expenseTaxBase(net, s.taxes, t.slot, isCompound);
+      const base = expenseTaxBase(
+        net,
+        s.taxes,
+        t.slot,
+        isCompound,
+        e.compoundedTax ?? null,
+        currency,
+      );
       out.push({
         source: "expense",
         sourceId: e.sourceId,
@@ -529,6 +555,7 @@ export function billTaxLines(db: DatabaseClient, rules: TaxRules, baseCurrency: 
         currencyCode: currency,
         taxName: t.name,
         rate: t.percent,
+        rates: t.percents,
         owedMinor: -t.amountMinor,
         taxableMinor: bases.get(t.name) ?? null,
         docTaxedMinor,

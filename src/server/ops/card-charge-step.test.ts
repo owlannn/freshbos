@@ -450,6 +450,59 @@ describe("KWD invoice payments by card (#523)", () => {
     expect(s.income()).toEqual([["Card Rounding", "0.007"]]);
   });
 
+  it("a checkout link sale keeps the tax that was charged when the tax changes before the payment", async () => {
+    const s = await setup();
+    s.t.db
+      .insert(schema.taxes)
+      .values({ sourceId: "tx9", name: "GST", amount: "7.5", rawJson: {} })
+      .run();
+    s.t.db
+      .insert(schema.checkoutLinks)
+      .values({
+        sourceId: "cl9",
+        name: "Consultation",
+        amount: "8.20",
+        currencyCode: "USD",
+        taxSourceId: "tx9",
+        rawJson: {},
+      })
+      .run();
+    const slug = getOrCreatePublicToken(s.t.sqlite, "checkout_link", "cl9");
+    const pay = async () => {
+      const res = await s.call("POST", `/api/public/checkout-links/${slug}/checkout`, {
+        customerName: "Jane Doe",
+        email: "jane@example.com",
+      });
+      expect(res.status, JSON.stringify(res.json)).toBe(200);
+      expect(s.stripe.last().amount_total).toBe(882);
+    };
+    const sale = () => {
+      const inv = s.t.db.select().from(schema.invoices).all().at(-1)!;
+      const line = s.t.db
+        .select()
+        .from(schema.invoiceLines)
+        .where(eq(schema.invoiceLines.invoiceSourceId, inv.sourceId))
+        .get()!;
+      return [inv.amount, inv.outstanding, line.taxName1, line.taxRate1, line.taxAmount1];
+    };
+
+    await pay();
+    s.t.db.update(schema.taxes).set({ amount: "10" }).where(eq(schema.taxes.sourceId, "tx9")).run();
+    await s.paid();
+    expect(sale()).toEqual(["8.82", "0.00", "GST", "7.5", "0.62"]);
+
+    // The same when the link's tax is gone by then.
+    s.t.db
+      .update(schema.taxes)
+      .set({ amount: "7.5" })
+      .where(eq(schema.taxes.sourceId, "tx9"))
+      .run();
+    await pay();
+    s.t.db.delete(schema.taxes).where(eq(schema.taxes.sourceId, "tx9")).run();
+    await s.paid();
+    expect(sale()).toEqual(["8.82", "0.00", "GST", "7.5", "0.62"]);
+  });
+
   it("pays several KWD invoices from the portal: each line rounded up, each invoice closed exactly", async () => {
     const s = await setup();
     const a = s.invoice("k5", "24.695");

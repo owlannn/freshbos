@@ -98,6 +98,137 @@ const CARD = "Cards Payable (2100) — Card (2222) (2100-1)";
 const COST = "Operating Expenses (6000) — Uncategorized Expenses";
 
 describe("balances per bank account and card", () => {
+  it("posts each part of a payment on its bank date, once, and respects the first line's lock", async () => {
+    const checking = await bankAccount("Checking");
+    await ownAccount(checking);
+    const client = await add("clients", { organization: "Tamarack Press" });
+    const invoice = await add("invoices", {
+      clientSourceId: client.sourceId,
+      createDate: "2026-03-01",
+      status: "sent",
+      lines: [{ name: "Print", qty: 1, unitCost: 120 }],
+    });
+    const pay = await add("payments", {
+      invoiceSourceId: invoice.sourceId,
+      amount: "100.00",
+      date: "2026-03-10",
+    });
+    const a = await line(checking, "2026-03-31", -99.99);
+    const b = await line(checking, "2026-04-01", -0.01);
+    const group = () =>
+      api("POST", `banking/transactions/${b}/match-several`, {
+        additionalTransactionIds: [a],
+        records: [{ type: "payment", sourceId: pay.sourceId }],
+      });
+    await lock("2026-03-31");
+    expect(await statusOf(group())).toBe(409);
+    expect(balances()[CHECKING]).toBeUndefined();
+    await lock(null);
+    await group();
+    expect(balances("2026-03-31")[CHECKING]).toBe(99.99);
+    expect(balances()[CHECKING]).toBe(100);
+    expect(balances()["Cash (1000)"]).toBeUndefined();
+    expect(report("balance-sheet").rows.find((r) => r.label.includes("Checking"))?.cells[0]).toBe(
+      100,
+    );
+    const gl = report("general-ledger").rows;
+    const end = gl.findIndex((r) => r.kind === "subtotal" && r.label.includes("Checking"));
+    expect(gl.slice(end - 2, end + 1).map((r) => r.cells.slice(1))).toEqual([
+      [99.99, "", 99.99],
+      [0.01, "", 100],
+      [100, 0, 100],
+    ]);
+    await lock("2026-03-31");
+    expect(await statusOf(api("POST", `banking/transactions/${b}/unmatch`))).toBe(409);
+    await lock(null);
+    const next = await add("clients", { organization: "Spruce Studio" });
+    await api("PUT", `resources/invoices/${invoice.sourceId}`, { clientSourceId: next.sourceId });
+    await api("POST", `clients/${client.sourceId}/merge`, { duplicateSourceId: next.sourceId });
+    expect(await statusOf(api("DELETE", `resources/invoices/${invoice.sourceId}`))).toBe(409);
+    expect(balances()[CHECKING]).toBe(100);
+    const path = `resources/payments/${pay.sourceId}`;
+    await api("PUT", path, { amount: "90.00" });
+    expect(balances()[CHECKING]).toBeUndefined();
+    await api("PUT", path, { amount: "100.00" });
+    await group();
+    await api("DELETE", path);
+    expect(balances()[CHECKING]).toBeUndefined();
+    await match(b, "transfer");
+    await api("POST", path + "/actions/undelete", {});
+    expect((await api("GET", `resources/bankTransactions/${a}`)).status).toBe("unmatched");
+    expect(balances()[CHECKING]).toBe(0.01);
+  });
+
+  it("checks both balances when a bank account changes currency", async () => {
+    const id = await bankAccount("Checking");
+    const edit = (body: unknown) => api("PUT", `resources/bankConnections/${id}`, body);
+    await edit({ balance: "75.50" });
+    expect(await statusOf(edit({ currencyCode: "JPY" }))).toBe(400);
+    await edit({ balance: "75.00", openingBalance: "2.50", openingBalanceDate: "2026-01-01" });
+    expect(await statusOf(edit({ currencyCode: "JPY" }))).toBe(400);
+    expect(await edit({ currencyCode: "JPY", openingBalance: "2" })).toMatchObject({
+      balance: "75.00",
+      currencyCode: "JPY",
+    });
+    expect(await edit({ currencyCode: "KWD" })).toMatchObject({
+      balance: "75.000",
+      currencyCode: "KWD",
+    });
+  });
+
+  it("keeps an edited match for review instead of booking the same charge again on sync", async () => {
+    const bank = await bankAccount("Checking");
+    const tx = await line(bank, "2026-02-01", 50);
+    const exp = await expense("2026-02-01", 50);
+    await match(tx, "expense", exp);
+    await api("PUT", `expenses/${exp}`, { amount: "30.00" });
+    const second = await line(bank, "2026-02-02", 80);
+    await match(second, "expense", await expense("2026-02-02", 80));
+    await api("PUT", `resources/bankTransactions/${second}`, { amount: "95.00" });
+    await api("POST", `banking/connections/${bank}/sync`);
+    expect(app.db.select().from(expenses).all()).toHaveLength(2);
+    for (const id of [tx, second])
+      expect((await api("GET", `resources/bankTransactions/${id}`)).status).toBe("unmatched");
+  });
+
+  it("doesn't book retained expenses again after Unmatch", async () => {
+    const bank = await bankAccount("Checking");
+    await api("POST", "banking/import-statement", {
+      bankConnectionSourceId: bank,
+      filename: "statement.csv",
+      content: "Date,Description,Amount\n2026-02-01,Juniper Paper,-50.00",
+    });
+    const [charge] = app.db.select().from(bankTransactions).all();
+    expect(charge!.matchedExpenseSourceId).toBeTruthy();
+    const split = await line(bank, "2026-02-02", 70);
+    await matchSeveral(split, [
+      { type: "expense", sourceId: await expense("2026-02-02", 30) },
+      { type: "expense", sourceId: await expense("2026-02-02", 40) },
+    ]);
+    for (const id of [charge!.sourceId, split])
+      await api("POST", `banking/transactions/${id}/unmatch`);
+    const preview = await api("POST", "apps/expense-categorizer/run", { dryRun: true });
+    expect.soft(preview.createdExpensesCount).toBe(0);
+    await api("POST", `banking/connections/${bank}/sync`);
+    expect(app.db.select().from(expenses).all()).toHaveLength(3);
+    for (const tx of app.db.select().from(bankTransactions).all())
+      expect(tx).toMatchObject({ status: "unmatched", matchedExpenseSourceId: null });
+    await match(charge!.sourceId, "expense", charge!.matchedExpenseSourceId!);
+  });
+
+  it("keeps the match of an imported expense when its currency is only filled in", async () => {
+    const tx = await line(await bankAccount("Checking"), "2026-02-01", 50);
+    const exp = await expense("2026-02-01", 50);
+    await match(tx, "expense", exp);
+    app.db.update(expenses).set({ currencyCode: null }).run();
+    const matched = async () =>
+      (await api("GET", `resources/bankTransactions/${tx}`)).matchedExpenseSourceId;
+    await api("PUT", `resources/expenses/${exp}`, { currencyCode: "USD", notes: "Paper" });
+    expect(await matched()).toBe(exp);
+    await api("PUT", `resources/expenses/${exp}`, { currencyCode: "EUR" });
+    expect(await matched()).toBeNull();
+  });
+
   it("posts as before until the bank account has an account of its own", async () => {
     const checking = await bankAccount("Checking");
     await match(await line(checking, "2026-03-04", 40), "expense", await expense("2026-03-02", 40));
@@ -526,6 +657,34 @@ describe("a new bank account or card (#832)", () => {
 });
 
 describe("choosing the account", () => {
+  it("refuses to move a bank line without editing it or breaking its match", async () => {
+    const checking = await bankAccount("Checking");
+    const savings = await bankAccount("Savings", "savings", "2222");
+    const tx = await line(checking, "2026-04-05", 40);
+    const id = await expense("2026-04-05", 40);
+    await match(tx, "expense", id);
+    const path = `resources/bankTransactions/${tx}`;
+    for (const change of [
+      { bankConnectionSourceId: savings },
+      { bankConnectionSourceId: "missing" },
+      { bank_connection_source_id: savings },
+    ]) {
+      const res = await app.request("PUT", "/api/" + path, {
+        ...change,
+        merchant: "Other",
+        amount: 50,
+      });
+      expect(res.status).toBe(400);
+      expect(res.json.error).toContain("correct account");
+    }
+    expect(await api("GET", path)).toMatchObject({ merchant: "Line", matchedExpenseSourceId: id });
+    const saved = await api("PUT", path, { bankConnectionSourceId: checking, merchant: "Paper" });
+    expect(saved).toMatchObject({
+      merchant: "Paper",
+      matchedExpenseSourceId: id,
+    });
+  });
+
   it("adds one account per bank account, and one parent for cards", async () => {
     const card = await bankAccount("Card", "credit card", "2222");
     const second = await bankAccount("Other card", "credit card", "3333");
@@ -803,5 +962,362 @@ describe("the lock date", () => {
       .run();
     await ownAccount(checking);
     expect(balances()).toEqual({ "Cash (1000)": -40, [COST]: 40 });
+  });
+
+  it("checks the existing amount against the new currency before breaking a match", async () => {
+    const tx = await line(await bankAccount("Checking"), "2026-04-05", 12.34);
+    const id = await expense("2026-04-05", 12.34);
+    await match(tx, "expense", id);
+    const path = `resources/bankTransactions/${tx}`;
+    expect(await statusOf(api("PUT", path, { currencyCode: "JPY" }))).toBe(400);
+    expect(await api("GET", path)).toMatchObject({ matchedExpenseSourceId: id, amount: "12.34" });
+    expect(await api("PUT", path, { currencyCode: "KWD", amount: "12.345" })).toMatchObject({
+      status: "unmatched",
+      amount: "12.345",
+    });
+    expect(await statusOf(api("PUT", path, { currencyCode: "USD" }))).toBe(400);
+    expect((await api("PUT", path, { currencyCode: "JPY", amount: 12 })).amount).toBe("12.00");
+  });
+
+  it("unmatches a bank line when its amount, currency or date changes, keeps the match on a note edit, and refuses bad amounts", async () => {
+    const checking = await bankAccount("Checking");
+    await ownAccount(checking);
+
+    // 1. Matched to an invoice payment: editing description keeps the match; changing amount unmatches
+    // and removes the Checking/Cash transfer from the ledger.
+    const client = await add("clients", { organization: "Northwind Co", currencyCode: "USD" });
+    const inv = await add("invoices", {
+      clientSourceId: client.sourceId,
+      currencyCode: "USD",
+      createDate: "2026-04-01",
+      status: "sent",
+      lines: [{ name: "Work", qty: 1, unitCost: 100 }],
+    });
+    const pay = await add("payments", {
+      invoiceSourceId: inv.sourceId,
+      clientSourceId: client.sourceId,
+      currencyCode: "USD",
+      amount: "100.00",
+      date: "2026-04-02",
+    });
+    const deposit = await line(checking, "2026-04-02", -100);
+    await match(deposit, "payment", pay.sourceId);
+    expect(balances()[CHECKING]).toBe(100);
+    expect(balances()["Cash (1000)"] ?? 0).toBe(0);
+
+    // Non-money edit keeps the match.
+    await api("PUT", `resources/bankTransactions/${deposit}`, { description: "Wire from client" });
+    expect((await api("GET", `resources/bankTransactions/${deposit}`)).status).toBe("matched");
+    expect(balances()[CHECKING]).toBe(100);
+
+    // Non-numeric amount is refused with 400 instead of saved as 0.
+    for (const bad of ["abc", "", null]) {
+      expect(
+        await statusOf(api("PUT", `resources/bankTransactions/${deposit}`, { amount: bad })),
+        String(bad),
+      ).toBe(400);
+    }
+    expect((await api("GET", `resources/bankTransactions/${deposit}`)).amount).toBe("-100.00");
+
+    // Changing the amount breaks the match and leaves Checking at 0 and Cash at +100 (the payment).
+    await api("PUT", `resources/bankTransactions/${deposit}`, { amount: -999 });
+    expect((await api("GET", `resources/bankTransactions/${deposit}`)).status).toBe("unmatched");
+    expect(balances()[CHECKING] ?? 0).toBe(0);
+    expect(balances()["Cash (1000)"]).toBe(100);
+
+    // 2. Matched to an expense: changing currency or date breaks the expense match too.
+    const exp = await expense("2026-04-05", 40);
+    const charge = await line(checking, "2026-04-05", 40);
+    await match(charge, "expense", exp);
+    await api("PUT", `resources/bankTransactions/${charge}`, { date: "2026-04-06" });
+    const afterDate = await api("GET", `resources/bankTransactions/${charge}`);
+    expect(afterDate.status).toBe("unmatched");
+    expect(afterDate.matchedExpenseSourceId).toBeNull();
+
+    // Re-match and change currency.
+    await match(charge, "expense", exp);
+    await api("PUT", `resources/bankTransactions/${charge}`, { currencyCode: "EUR" });
+    const afterCurrency = await api("GET", `resources/bankTransactions/${charge}`);
+    expect(afterCurrency.status).toBe("unmatched");
+    expect(afterCurrency.matchedExpenseSourceId).toBeNull();
+
+    // 3. Matched to multiple records: changing amount breaks the multi-match and frees the records.
+    const inc1 = await otherIncome("2026-04-10", 20);
+    const inc2 = await otherIncome("2026-04-10", 30);
+    const multi = await line(checking, "2026-04-10", -50);
+    await matchSeveral(multi, [
+      { type: "other_income", sourceId: inc1 },
+      { type: "other_income", sourceId: inc2 },
+    ]);
+    await api("PUT", `resources/bankTransactions/${multi}`, { amount: -55 });
+    expect((await api("GET", `resources/bankTransactions/${multi}`)).status).toBe("unmatched");
+    // The previously matched records can be matched again without 409.
+    const fresh = await line(checking, "2026-04-10", -20);
+    expect(await statusOf(match(fresh, "other_income", inc1))).toBe(200);
+
+    // 4. Finished reconciliation and locked period still refuse edits (409).
+    const lockedLine = await line(checking, "2026-03-10", 25);
+    const lockedExp = await expense("2026-03-10", 25);
+    await match(lockedLine, "expense", lockedExp);
+    await lock("2026-03-31");
+    expect(
+      await statusOf(api("PUT", `resources/bankTransactions/${lockedLine}`, { amount: 30 })),
+    ).toBe(409);
+    await lock(null);
+
+    const recRes = await app.request("POST", "/api/banking/reconciliations", {
+      bankConnectionSourceId: checking,
+      statementEndDate: "2026-03-31",
+      openingBalance: "0.00",
+      endingBalance: "-25.00",
+    });
+    expect(recRes.status, JSON.stringify(recRes.json)).toBe(201);
+    const recId = recRes.json.reconciliation.sourceId as string;
+    expect(
+      (
+        await app.request("POST", `/api/banking/reconciliations/${recId}/clear`, {
+          transactionSourceIds: [lockedLine],
+          cleared: true,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (await app.request("POST", `/api/banking/reconciliations/${recId}/finish`, {})).status,
+    ).toBe(200);
+    expect(
+      await statusOf(api("PUT", `resources/bankTransactions/${lockedLine}`, { amount: 30 })),
+    ).toBe(409);
+  });
+
+  it("unmatches the bank line when a matched payment, expense, other income, bill payment or tax payment changes amount, currency or direction", async () => {
+    const checking = await bankAccount("Checking");
+    await ownAccount(checking);
+
+    const client = await add("clients", { organization: "Southwind Co", currencyCode: "USD" });
+    const inv = await add("invoices", {
+      clientSourceId: client.sourceId,
+      currencyCode: "USD",
+      createDate: "2026-04-01",
+      status: "sent",
+      lines: [{ name: "Work", qty: 1, unitCost: 100 }],
+    });
+    const pay = await add("payments", {
+      invoiceSourceId: inv.sourceId,
+      clientSourceId: client.sourceId,
+      currencyCode: "USD",
+      amount: "100.00",
+      date: "2026-04-02",
+    });
+    const exp = await expense("2026-04-03", 50);
+    const inc = await otherIncome("2026-04-04", 40);
+    const vendor = await add("billVendors", { name: "Paper Mill", currencyCode: "USD" });
+    const bill = await add("bills", {
+      vendorSourceId: vendor.sourceId,
+      issueDate: "2026-04-01",
+      dueDate: "2026-04-30",
+      amount: "30.00",
+      currencyCode: "USD",
+      status: "unpaid",
+    });
+    const bpay = await add("billPayments", {
+      billSourceId: bill.sourceId,
+      vendorSourceId: vendor.sourceId,
+      amount: "30.00",
+      currencyCode: "USD",
+      date: "2026-04-05",
+      type: "Bank Transfer",
+    });
+    await add("taxes", { name: "GST", amount: "5" });
+    const tpayRes = await app.request("POST", "/api/tax-payments", {
+      taxName: "GST",
+      date: "2026-04-06",
+      amount: "20.00",
+      currencyCode: "USD",
+    });
+    expect(tpayRes.status, JSON.stringify(tpayRes.json)).toBe(201);
+    const tpay = tpayRes.json as { sourceId: string };
+
+    const txPay = await line(checking, "2026-04-02", -100);
+    const txExp = await line(checking, "2026-04-03", 50);
+    const txInc = await line(checking, "2026-04-04", -40);
+    const txBpay = await line(checking, "2026-04-05", 30);
+    const txTpay = await line(checking, "2026-04-06", 20);
+    await match(txPay, "payment", pay.sourceId);
+    await match(txExp, "expense", exp);
+    await match(txInc, "other_income", inc);
+    await match(txBpay, "bill_payment", bpay.sourceId);
+    await match(txTpay, "tax_payment", tpay.sourceId);
+
+    // Everything matched into Checking (+100 - 50 + 40 - 30 - 20 = +40); Cash is 0.
+    expect(balances()[CHECKING]).toBe(40);
+    expect(balances()["Cash (1000)"] ?? 0).toBe(0);
+
+    // Non-money edits keep every match (bill payments can't be edited at all).
+    await api("PUT", `resources/payments/${pay.sourceId}`, { note: "Wire ref 1" });
+    await api("PUT", `expenses/${exp}`, { notes: "Office paper" });
+    await api("PUT", `resources/otherIncomes/${inc}`, { note: "Interest" });
+    expect(
+      await statusOf(api("PUT", `resources/billPayments/${bpay.sourceId}`, { amount: "25.00" })),
+    ).toBe(400);
+    expect(
+      (await app.request("PATCH", `/api/tax-payments/${tpay.sourceId}`, { notes: "Q1" })).status,
+    ).toBe(200);
+    for (const id of [txPay, txInc, txBpay, txTpay]) {
+      expect((await api("GET", `resources/bankTransactions/${id}`)).status, id).toBe("matched");
+    }
+    expect((await api("GET", `resources/bankTransactions/${txExp}`)).matchedExpenseSourceId).toBe(
+      exp,
+    );
+
+    // Changing amount/direction unmatches each bank line and keeps Cash vs Checking accurate.
+    await api("PUT", `resources/payments/${pay.sourceId}`, { amount: "60.00" });
+    await api("PUT", `expenses/${exp}`, { amount: "10.00" });
+    await api("PUT", `resources/otherIncomes/${inc}`, { amount: "15.00" });
+    // Direction flip on tax payment: +20.00 remittance -> -20.00 refund.
+    expect(
+      (await app.request("PATCH", `/api/tax-payments/${tpay.sourceId}`, { amount: "-20.00" }))
+        .status,
+    ).toBe(200);
+
+    for (const id of [txPay, txExp, txInc, txTpay]) {
+      const tx = await api("GET", `resources/bankTransactions/${id}`);
+      expect(tx.status, id).toBe("unmatched");
+      expect(tx.matchedExpenseSourceId, id).toBeNull();
+    }
+    // Only the untouched $30 bill payment remains matched in Checking (-30); Cash = +60 - 10 + 15 + 20 = +85.
+    expect(balances()[CHECKING]).toBe(-30);
+    expect(balances()["Cash (1000)"]).toBe(85);
+
+    // Changing currency on a matched expense unmatches its bank line too.
+    const expCur = await expense("2026-04-08", 12);
+    const txCur = await line(checking, "2026-04-08", 12);
+    await match(txCur, "expense", expCur);
+    await api("PUT", `expenses/${expCur}`, { currencyCode: "EUR" });
+    expect((await api("GET", `resources/bankTransactions/${txCur}`)).status).toBe("unmatched");
+    expect(
+      (await api("GET", `resources/bankTransactions/${txCur}`)).matchedExpenseSourceId,
+    ).toBeNull();
+
+    // Multi-match: changing one record's amount unmatches the shared bank line.
+    const incA = await otherIncome("2026-04-10", 20);
+    const incB = await otherIncome("2026-04-10", 30);
+    const txMulti = await line(checking, "2026-04-10", -50);
+    await matchSeveral(txMulti, [
+      { type: "other_income", sourceId: incA },
+      { type: "other_income", sourceId: incB },
+    ]);
+    await api("PUT", `resources/otherIncomes/${incA}`, { amount: "25.00" });
+    expect((await api("GET", `resources/bankTransactions/${txMulti}`)).status).toBe("unmatched");
+
+    // A matched record whose bank line is in a locked period can't change amount (409).
+    const openExp = await expense("2026-04-12", 18);
+    const lockedTx = await line(checking, "2026-03-20", 18);
+    await match(lockedTx, "expense", openExp);
+    await lock("2026-03-31");
+    expect(await statusOf(api("PUT", `expenses/${openExp}`, { amount: "19.00" }))).toBe(409);
+    expect(
+      (await api("GET", `resources/bankTransactions/${lockedTx}`)).matchedExpenseSourceId,
+    ).toBe(openExp);
+    expect((await api("GET", `resources/expenses/${openExp}`)).amount).toBe("18.00");
+  });
+
+  it("refuses restoring an auto-created bank expense while its bank line is matched elsewhere, then allows it after unmatching", async () => {
+    const vendor = await add("billVendors", { name: "Rent Vendor" });
+    const bill = await add("bills", {
+      vendorSourceId: vendor.sourceId,
+      issueDate: "2026-05-01",
+      dueDate: "2026-05-30",
+      currencyCode: "USD",
+      lines: [{ description: "Rent", amount: 500 }],
+    });
+    const bp = await add("billPayments", {
+      billSourceId: bill.sourceId,
+      amount: 500,
+      date: "2026-05-05",
+      type: "Bank Transfer",
+    });
+
+    const imp = await app.request("POST", "/api/banking/import-statement", {
+      content: "Date,Description,Amount\n2026-05-05,Rent Wire,-500.00\n",
+      filename: "may.csv",
+      institutionName: "Example Bank",
+      accountName: "Checking",
+      defaultCurrency: "USD",
+      autoConvertExpenses: true,
+      amountSign: "positive-in",
+    });
+    expect(imp.status).toBe(200);
+    const tx = app.db.select().from(bankTransactions).all()[0]!;
+    const autoExpId = tx.matchedExpenseSourceId!;
+    expect(autoExpId).toMatch(/^local-bank-/);
+
+    // Matching the bank line to the bill payment deletes the auto-created expense.
+    await match(tx.sourceId, "bill_payment", bp.sourceId);
+
+    // Filling a missing currency on an imported line must not free it for a second expense.
+    app.db
+      .update(bankTransactions)
+      .set({ currencyCode: null })
+      .where(eq(bankTransactions.sourceId, tx.sourceId))
+      .run();
+    const filled = await api("PUT", `resources/bankTransactions/${tx.sourceId}`, {
+      currencyCode: "USD",
+    });
+    expect(filled.status).toBe("matched");
+
+    // Every way of bringing that deleted expense back is refused while the line is matched.
+    for (const [method, path, body] of [
+      ["POST", `resources/expenses/${autoExpId}/actions/restore`, {}],
+      ["POST", `resources/expenses/${autoExpId}/actions/undelete`, {}],
+      ["POST", `resources/expenses/${autoExpId}/actions/archive`, {}],
+      ["POST", `resources/expenses/${autoExpId}/actions/resolve_duplicate`, { archive: true }],
+      ["PUT", `expenses/${autoExpId}`, { visibilityState: 0 }],
+      ["PUT", `resources/expenses/${autoExpId}`, { visibilityState: 0 }],
+      ["PUT", `resources/expenses/${autoExpId}`, { vis_state: 0 }],
+      ["PUT", `resources/expenses/${autoExpId}`, { visibilityState: 2 }],
+    ] as const) {
+      const res = await app.request(method, `/api/${path}`, body);
+      expect(res.status, `${method} ${path}`).toBe(409);
+      expect(String(res.json.error), `${method} ${path}`).toMatch(/matched to something else/i);
+    }
+
+    const pl = report("profit-loss", "2026-05-01", "2026-05-31");
+    const netProfit = Number(
+      pl.rows.find((r) => String(r.label).startsWith("Net Profit"))?.cells?.[0],
+    );
+    expect(netProfit).toBe(-500);
+
+    // Once the bank line is unmatched, restoring the expense works and matches it back.
+    await api("POST", `banking/transactions/${tx.sourceId}/unmatch`, {});
+    const expensePath = `resources/expenses/${autoExpId}`;
+    for (const change of [{ amount: "490.00" }, { amount: "500.00", currencyCode: "EUR" }]) {
+      await api("PUT", expensePath, { visibilityState: 0, ...change });
+      await api("POST", `banking/connections/${tx.bankConnectionSourceId}/sync`, {});
+      expect(
+        (await api("GET", `resources/bankTransactions/${tx.sourceId}`)).matchedExpenseSourceId,
+      ).toBeNull();
+      await api("DELETE", expensePath);
+    }
+    for (const [method, path, body] of [
+      ["PUT", expensePath, { visibilityState: 0, currencyCode: "USD" }],
+      ["POST", `resources/expenses/${autoExpId}/actions/archive`, {}],
+      ["POST", `resources/expenses/${autoExpId}/actions/resolve_duplicate`, { archive: true }],
+    ] as const) {
+      await api(method, path, body);
+      expect(
+        (await api("GET", `resources/bankTransactions/${tx.sourceId}`)).matchedExpenseSourceId,
+      ).toBe(autoExpId);
+      await api("DELETE", `resources/expenses/${autoExpId}`);
+    }
+    const restored = await app.request(
+      "POST",
+      `/api/resources/expenses/${autoExpId}/actions/restore`,
+      {},
+    );
+    expect(restored.status).toBe(200);
+    expect(
+      app.db.select().from(bankTransactions).where(eq(bankTransactions.sourceId, tx.sourceId)).get()
+        ?.matchedExpenseSourceId,
+    ).toBe(autoExpId);
   });
 });

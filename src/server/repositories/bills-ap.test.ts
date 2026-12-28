@@ -97,6 +97,57 @@ function pay(b: { sourceId: string; vendorSourceId: string }, amount: number, da
   });
 }
 
+it("only a payment pays a bill: a new one is unpaid or a draft, whatever status is sent", async () => {
+  const owed = async () => ({
+    list: (await api("GET", "bills/list?view=active")).totals.outstanding,
+    aging: Number(report("accounts-payable-aging").rows.at(-1)?.cells.at(-1)),
+    ledger: Math.abs(balance("Accounts Payable")),
+  });
+
+  for (const status of ["paid", "Partial", "archived", "deleted", "open"]) {
+    const res = await app.request("POST", "/api/resources/bills", {
+      amount: "100.00",
+      issueDate: "2026-11-08",
+      dueDate: "2026-11-08",
+      currencyCode: "CAD",
+      status,
+    });
+    expect(res.status, status).toBe(400);
+    expect(res.json.error).toContain("record a bill payment");
+  }
+  expect(await owed()).toEqual({ list: {}, aging: 0, ledger: 0 });
+
+  const unpaid = await bill(100, "2026-11-08", 0, { status: "Unpaid" });
+  expect(unpaid.status).toBe("unpaid");
+  const draft = await bill(40, "2026-11-09", 0, { bill_number: "B-2", status: "draft" });
+  expect(draft.status).toBe("draft");
+  // The Bills page, Accounts Payable Aging and the ledger agree on what is owed.
+  expect(await owed()).toEqual({ list: { CAD: 100_000 }, aging: 100, ledger: 100 });
+
+  await pay(unpaid, 100, "2026-11-10");
+  expect((await api("GET", `resources/bills/${unpaid.sourceId}`)).status).toBe("paid");
+  expect(await owed()).toEqual({ list: {}, aging: 0, ledger: 0 });
+});
+
+it("keeps an early payment's categories and gross profit even when the bill is dated after the report", async () => {
+  await api("POST", "resources/expenseCategories", { category: "Timber", isCogs: true });
+  const b = await bill(700, "2026-12-01", 0, {
+    lines: [
+      { category: "Rent", amount: "500.00" },
+      { category: "Timber", amount: "200.00" },
+    ],
+  });
+  await pay(b, 700, "2026-11-20");
+  for (const end of ["2026-12-31", "2026-11-30"]) {
+    const { rows } = report("profit-loss", end, "cash");
+    const november = (label: string) => rows.find((r) => r.label === label)?.cells[0];
+    expect([november("Rent"), november("Timber"), november("Gross Profit")]).toEqual([
+      500, 200, -200,
+    ]);
+  }
+  expect(card("profit-loss", "Total Expenses")).toBe(0);
+});
+
 function aging(end = "2026-11-30") {
   const row = report("accounts-payable-aging", end).rows.find(
     (r) => r.label === "Total Accounts Payable (CAD)",
@@ -559,5 +610,98 @@ describe("restoring a deleted bill (#342)", () => {
     const restored = await api("GET", `resources/bills/${b.sourceId}`);
     expect(restored.status).toBe("partial");
     expect(aging()).toBe(30);
+  });
+
+  it("refuses duplicating a bill payment so the bill isn't double-paid", async () => {
+    const b = await bill(100);
+    const p = await pay(b, 40, "2026-11-10");
+    const res = await app.request(
+      "POST",
+      `/api/resources/billPayments/${p.sourceId}/actions/duplicate`,
+      {},
+    );
+    expect(res.status).toBe(400);
+    expect(res.json.error).toBe("Bill payments can't be duplicated. Record a new payment instead.");
+    const after = await api("GET", `resources/bills/${b.sourceId}`);
+    expect(after.paidAmount).toBe("40.00");
+    expect(after.outstandingAmount).toBe("60.00");
+    expect(after.payments).toHaveLength(1);
+  });
+
+  it("duplicates a bill with the same vendor, lines, taxes and currency, dated today and unpaid", async () => {
+    const gst = await api("POST", "resources/taxes", {
+      name: "GST",
+      amount: "5",
+      recoverable: true,
+    });
+    const qst = await api("POST", "resources/taxes", {
+      name: "QST",
+      amount: "10",
+      recoverable: true,
+      compound: true,
+    });
+    const eurVendor = await api("POST", "resources/billVendors", {
+      name: "Euro Paper Co",
+      currencyCode: "EUR",
+    });
+    const orig = await api("POST", "resources/bills", {
+      vendorSourceId: eurVendor.sourceId,
+      billNumber: "INV-SUP-99",
+      issueDate: "2026-01-10",
+      dueDate: "2026-02-09",
+      currencyCode: "EUR",
+      notes: "Monthly paper order",
+      lines: [
+        {
+          description: "Cardstock",
+          category: "Office Supplies",
+          quantity: 2,
+          unitCost: 50,
+          taxName1: "GST",
+          taxName2: "QST",
+        },
+        {
+          description: "Ink",
+          category: "Office Supplies",
+          amount: 40,
+          taxName1: "GST",
+        },
+      ],
+    });
+    // Pay the original bill in full to prove the copy starts unpaid with no payments.
+    await api("POST", "resources/billPayments", {
+      billSourceId: orig.sourceId,
+      vendorSourceId: eurVendor.sourceId,
+      amount: orig.amount,
+      currencyCode: "EUR",
+      date: "2026-01-15",
+      type: "Bank Transfer",
+    });
+    expect((await api("GET", `resources/bills/${orig.sourceId}`)).status).toBe("paid");
+
+    // The saved tax order and bases survive a change in which tax compounds.
+    await api("PUT", `resources/taxes/${qst.sourceId}`, { compound: false });
+    await api("PUT", `resources/taxes/${gst.sourceId}`, { compound: true });
+    const res = await app.request(
+      "POST",
+      `/api/resources/bills/${orig.sourceId}/actions/duplicate`,
+      {},
+    );
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    const copy = res.json.data;
+    expect(copy.sourceId).not.toBe(orig.sourceId);
+    expect(copy.billNumber).not.toBe(orig.billNumber);
+    expect(copy.vendorSourceId).toBe(eurVendor.sourceId);
+    expect(copy.currencyCode).toBe("EUR");
+    expect(copy.notes).toBe("Monthly paper order");
+    expect(copy.status).toBe("unpaid");
+    expect(copy.paidAmount).toBe("0.00");
+    expect(copy.outstandingAmount).toBe(orig.amount);
+    expect(copy.amount).toBe(orig.amount);
+    expect(copy.payments).toEqual([]);
+    expect(copy.issueDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(copy.issueDate).not.toBe("2026-01-10");
+    expect(copy.dueDate).toBe(copy.issueDate);
+    expect(copy.rawJson.lines).toEqual(orig.rawJson.lines);
   });
 });

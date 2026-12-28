@@ -7,7 +7,14 @@
  */
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { apiGet, apiSend, invalidateFinancialViews, useResourceList } from "../lib/api";
+import {
+  apiGet,
+  apiSend,
+  invalidateFinancialViews,
+  newRequestId,
+  useResourceList,
+} from "../lib/api";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import type { ExpenseRow, GenericRow } from "../lib/api";
 import { money } from "../lib/format";
 import { toMinor } from "../../shared/business";
@@ -108,6 +115,7 @@ export function MarkAsBillPaymentModal({
     return billsToPay(billsQuery.data ?? [], names, currency, vendors[0] ?? "");
   }, [billsQuery.data, vendorsQuery.data, currency, vendors[0]]);
 
+  const [requestId] = useState(newRequestId);
   const problem =
     currencies.length > 1
       ? "Select expenses in one currency: a bill is paid in its own currency."
@@ -125,6 +133,7 @@ export function MarkAsBillPaymentModal({
       const res = await apiSend<{ paid: number }>("/api/expenses/mark-bill-payment", "POST", {
         sourceIds: rows.map((r) => text(r.source_id ?? r.sourceId)),
         billSourceId: billId,
+        [CLIENT_REQUEST_ID_KEY]: requestId,
       });
       for (const key of ["expenses", "bills", "billPayments", "resources"])
         await qc.invalidateQueries({ queryKey: [key] });

@@ -155,9 +155,15 @@ test("a sidebar section slides open and shut, and switches at once with reduced 
   expect(atOnce.partway).toBeCloseTo(atOnce.total, 1);
 });
 
-test("the business menu closes when one of its links is followed", async ({ page }) => {
+test("the business box fills the sidebar, and its menu closes when a link is followed", async ({
+  page,
+}) => {
   await page.goto("/");
-  await page.locator(".biz-switcher").click();
+  const business = page.locator(".biz-switcher");
+  // As wide as the sidebar, so its shade when pointed at and its line reach both edges.
+  const inside = await page.locator("#app-sidebar").evaluate((el) => el.clientWidth);
+  expect((await business.boundingBox())?.width).toBe(inside);
+  await business.click();
   const menu = page.getByRole("menu").filter({ hasText: "My Account" });
   await menu.getByRole("menuitem", { name: "My Account" }).click();
   await expect(page).toHaveURL(/\/account$/);

@@ -1,7 +1,10 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 import { describe, expect, it } from "vite-plus/test";
-import { freshBooksEndpoints } from "../../shared/freshbooks-endpoints";
+import { allFreshBooksEndpoints, freshBooksEndpoints } from "../../shared/freshbooks-endpoints";
 import {
   buildAuthorizeUrl,
+  FRESHBOOKS_IMPORT_SCOPES,
   FreshBooksApiError,
   FreshBooksClient,
   FRESHBOOKS_HOSTS,
@@ -153,6 +156,36 @@ describe("FreshBooks OAuth helpers", () => {
         .split(" ")
         .every((s) => s.endsWith(":read")),
     ).toBe(true);
+  });
+
+  it("uses the exact same read-only scope list (including user:teams:read) in scripts/freshbooks-auth.mjs and the app client", () => {
+    const out = execFileSync(
+      process.execPath,
+      [path.resolve("scripts/freshbooks-auth.mjs"), "--auth-url"],
+      {
+        env: {
+          ...process.env,
+          FRESHBOOKS_CLIENT_ID: "cid",
+          FRESHBOOKS_REDIRECT_URI: "https://books.example.com/cb",
+        },
+        encoding: "utf-8",
+      },
+    ).trim();
+    const url = new URL(out);
+    const cliScopes = url.searchParams.get("scope")!.split(" ");
+    expect(cliScopes).toEqual(FRESHBOOKS_IMPORT_SCOPES);
+    expect(cliScopes).toContain("user:teams:read");
+
+    const endpointReadScopes = [
+      ...new Set(
+        allFreshBooksEndpoints
+          .flatMap((e) => e.scopes)
+          .filter((s) => s.startsWith("user:") && s.endsWith(":read")),
+      ),
+    ];
+    for (const scope of endpointReadScopes) {
+      expect(FRESHBOOKS_IMPORT_SCOPES).toContain(scope);
+    }
   });
 
   it("exchanges a code and computes the expiry", async () => {

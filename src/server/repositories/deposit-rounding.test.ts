@@ -37,6 +37,22 @@ async function setup() {
 }
 
 describe("a saved deposit", () => {
+  it.each(["invoices", "estimates"])(
+    "keeps its percentage when saving the returned %s document",
+    async (resource) => {
+      const s = await setup();
+      const doc = await s.make(resource, "USD", "1000", { depositPercent: 25 });
+      const path = `${resource}/${doc.sourceId}`;
+      await s.send("PUT", path, await s.send("GET", path));
+      await s.send("PUT", path, { lines: [{ name: "Work", qty: 1, unitCost: 2000 }] });
+      expect(await s.deposit(resource, doc.sourceId)).toBe(500);
+      // Its amount changed in what was returned: the new amount counts, not the percentage beside it.
+      await s.send("PUT", path, { ...(await s.send("GET", path)), depositAmount: "300" });
+      const flat = await s.send("GET", path);
+      expect([flat.depositAmount, flat.depositPercentage]).toEqual(["300.00", null]);
+    },
+  );
+
   it.each(["invoices", "estimates"])("is whole yen: half of ¥131 is ¥66 (%s)", async (resource) => {
     const s = await setup();
     const doc = await s.make(resource, "JPY", "131", { depositPercent: 50 });
@@ -55,6 +71,19 @@ describe("a saved deposit", () => {
       expect(await s.deposit(resource, doc.sourceId)).toBe(50.55);
       await s.send("PUT", path, { currencyCode: "JPY" });
       expect(await s.deposit(resource, doc.sourceId)).toBe(51);
+    },
+  );
+
+  it.each(["invoices", "estimates"])(
+    "of a fixed amount is at most the total after its lines change (%s)",
+    async (resource) => {
+      const s = await setup();
+      const doc = await s.make(resource, "USD", "200", { depositAmount: 150 });
+      const path = `${resource}/${doc.sourceId}`;
+      await s.send("PUT", path, { lines: [{ name: "Design", qty: 1, unitCost: "180" }] });
+      expect(await s.deposit(resource, doc.sourceId)).toBe(150);
+      await s.send("PUT", path, { lines: [{ name: "Design", qty: 1, unitCost: "40" }] });
+      expect(await s.deposit(resource, doc.sourceId)).toBe(40);
     },
   );
 

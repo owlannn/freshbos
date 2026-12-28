@@ -18,7 +18,7 @@ import { config as loadDotEnv } from "dotenv";
 import { z } from "zod";
 import { localDatabasePath } from "../../db/node-sqlite";
 
-loadDotEnv();
+loadDotEnv({ quiet: true });
 
 const rootDir = process.cwd();
 

@@ -1,7 +1,19 @@
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { appEvents, expenseCategories, expenses, onlinePaymentOrders } from "../../db/schema";
+import {
+  appEvents,
+  bankConnections,
+  bankTransactions,
+  expenseCategories,
+  expenses,
+  onlinePaymentOrders,
+} from "../../db/schema";
 import { runReport } from "../repositories/reports";
+import {
+  matchBankTransaction,
+  setCleared,
+  startReconciliation,
+} from "../services/reconciliation-service";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { FEE_EXPENSE_BATCH, recordFeeExpenses, runFeeExpensesStep } from "./fee-expenses";
 import { applyStripeBalanceTransaction } from "./stripe-fees";
@@ -257,6 +269,250 @@ describe("processing fees as expenses", () => {
       feeExpensesFrom: "2026-02-30",
     });
     expect(r.status).toBe(400);
+  });
+
+  it("skips fractional fee splits in closed months or finished reconciliations and keeps recording newer fees", async () => {
+    // A converted split passes through both fee repairs.
+    const stripe_fee = {
+      status: "converted",
+      currency: "CAD",
+      fee: 19,
+      net: 881,
+      exchange_rate: 0.9,
+    };
+    const closedExp = (
+      await t.request("POST", "/api/expenses", {
+        vendor: "Stripe",
+        date: "2026-01-12",
+        amount: "11",
+        currencyCode: "JPY",
+      })
+    ).json.data as { sourceId: string };
+    t.sqlite
+      .prepare("UPDATE expenses SET amount = '10.40' WHERE source_id = ?")
+      .run(closedExp.sourceId);
+    t.db
+      .insert(onlinePaymentOrders)
+      .values([
+        {
+          sourceId: "stripe-pi_lck-1",
+          gateway: "Stripe",
+          chargeId: "pi_lck",
+          transactionDate: "2026-01-12",
+          status: "paid",
+          amount: "600.00",
+          feeAmount: "10.40",
+          netAmount: "589.60",
+          currencyCode: "JPY",
+          rawJson: { fee_expense_source_id: closedExp.sourceId, stripe_fee },
+        },
+        {
+          sourceId: "stripe-pi_lck-2",
+          gateway: "Stripe",
+          chargeId: "pi_lck",
+          transactionDate: "2026-01-12",
+          status: "paid",
+          amount: "400.00",
+          feeAmount: "10.60",
+          netAmount: "389.40",
+          currencyCode: "JPY",
+          rawJson: { stripe_fee },
+        },
+      ])
+      .run();
+
+    await save("accounting", { financialLockDate: "2026-01-31" });
+    const janBefore = runReport(t.db, "profit-loss", {
+      start: "2026-01-01",
+      end: "2026-01-31",
+      currency: "JPY",
+      method: "accrual",
+    }).summaryCards?.find((c) => c.label === "Total Expenses")?.value;
+
+    // Reconciled open-month fractional JPY fee split
+    const recExp = (
+      await t.request("POST", "/api/expenses", {
+        vendor: "Stripe",
+        date: "2026-02-05",
+        amount: "11",
+        currencyCode: "JPY",
+      })
+    ).json.data as { sourceId: string };
+    t.sqlite
+      .prepare("UPDATE expenses SET amount = '10.50' WHERE source_id = ?")
+      .run(recExp.sourceId);
+    t.db
+      .insert(bankConnections)
+      .values({
+        sourceId: "conn-fee-1",
+        institutionName: "Bank",
+        accountName: "JPY Checking",
+        accountType: "checking",
+        currencyCode: "JPY",
+        status: "connected",
+        rawJson: {},
+      })
+      .run();
+    t.db
+      .insert(bankTransactions)
+      .values({
+        sourceId: "tx-fee-1",
+        bankConnectionSourceId: "conn-fee-1",
+        date: "2026-02-05",
+        amount: "10.50",
+        currencyCode: "JPY",
+        description: "Stripe fee",
+        status: "unmatched",
+        rawJson: {},
+      })
+      .run();
+    matchBankTransaction(t.db, "tx-fee-1", { type: "expense", sourceId: recExp.sourceId });
+    const rec = startReconciliation(
+      t.db,
+      {
+        bankConnectionSourceId: "conn-fee-1",
+        statementStartDate: "2026-02-01",
+        statementEndDate: "2026-02-28",
+        openingBalance: "100",
+        endingBalance: "90",
+      },
+      null,
+    );
+    setCleared(t.db, rec.reconciliation.sourceId, ["tx-fee-1"], true);
+    t.sqlite
+      .prepare(
+        "UPDATE bank_reconciliations SET status = 'completed', completed_at = '2026-03-01T00:00:00Z' WHERE source_id = ?",
+      )
+      .run(rec.reconciliation.sourceId);
+
+    // Unlocked open-month fractional JPY fee split (should still be repaired)
+    const openExp = (
+      await t.request("POST", "/api/expenses", {
+        vendor: "Stripe",
+        date: "2026-02-08",
+        amount: "11",
+        currencyCode: "JPY",
+      })
+    ).json.data as { sourceId: string };
+    t.sqlite
+      .prepare("UPDATE expenses SET amount = '10.40' WHERE source_id = ?")
+      .run(openExp.sourceId);
+
+    t.db
+      .insert(onlinePaymentOrders)
+      .values([
+        {
+          sourceId: "stripe-pi_rec-1",
+          gateway: "Stripe",
+          chargeId: "pi_rec",
+          transactionDate: "2026-02-05",
+          status: "paid",
+          amount: "500.00",
+          feeAmount: "10.50",
+          netAmount: "489.50",
+          currencyCode: "JPY",
+          rawJson: { fee_expense_source_id: recExp.sourceId },
+        },
+        {
+          sourceId: "stripe-pi_rec-2",
+          gateway: "Stripe",
+          chargeId: "pi_rec",
+          transactionDate: "2026-02-05",
+          status: "paid",
+          amount: "500.00",
+          feeAmount: "10.50",
+          netAmount: "489.50",
+          currencyCode: "JPY",
+          rawJson: {},
+        },
+        {
+          sourceId: "stripe-pi_open-1",
+          gateway: "Stripe",
+          chargeId: "pi_open",
+          transactionDate: "2026-02-08",
+          status: "paid",
+          amount: "600.00",
+          feeAmount: "10.40",
+          netAmount: "589.60",
+          currencyCode: "JPY",
+          rawJson: { fee_expense_source_id: openExp.sourceId },
+        },
+        {
+          sourceId: "stripe-pi_open-2",
+          gateway: "Stripe",
+          chargeId: "pi_open",
+          transactionDate: "2026-02-08",
+          status: "paid",
+          amount: "400.00",
+          feeAmount: "10.60",
+          netAmount: "389.40",
+          currencyCode: "JPY",
+          rawJson: {},
+        },
+        {
+          sourceId: "stripe-pi_feb_ok",
+          gateway: "Stripe",
+          chargeId: "pi_feb_ok",
+          transactionDate: "2026-02-10",
+          status: "paid",
+          amount: "100.00",
+          feeAmount: "3.20",
+          netAmount: "96.80",
+          currencyCode: "USD",
+          rawJson: {},
+        },
+      ])
+      .run();
+
+    await switchOn("2026-01-01");
+
+    // 1. Closed January stays untouched.
+    const janAfter = runReport(t.db, "profit-loss", {
+      start: "2026-01-01",
+      end: "2026-01-31",
+      currency: "JPY",
+      method: "accrual",
+    }).summaryCards?.find((c) => c.label === "Total Expenses")?.value;
+    expect(janAfter).toBe(janBefore);
+    expect(
+      t.db
+        .select()
+        .from(onlinePaymentOrders)
+        .where(eq(onlinePaymentOrders.sourceId, "stripe-pi_lck-1"))
+        .get()?.feeAmount,
+    ).toBe("10.40");
+
+    // 2. Reconciled split stays in sync (order and expense both 10.50).
+    expect(
+      t.db
+        .select()
+        .from(onlinePaymentOrders)
+        .where(eq(onlinePaymentOrders.sourceId, "stripe-pi_rec-1"))
+        .get()?.feeAmount,
+    ).toBe("10.50");
+    expect(
+      t.db.select().from(expenses).where(eq(expenses.sourceId, recExp.sourceId)).get()?.amount,
+    ).toBe("10.50");
+
+    // 3. Unlocked open-period split is still repaired (600/1000 of 21 -> 13 and 8).
+    expect(
+      t.db
+        .select()
+        .from(onlinePaymentOrders)
+        .where(eq(onlinePaymentOrders.sourceId, "stripe-pi_open-1"))
+        .get()?.feeAmount,
+    ).toBe("13.00");
+    expect(
+      t.db.select().from(expenses).where(eq(expenses.sourceId, openExp.sourceId)).get()?.amount,
+    ).toBe("13.00");
+
+    // 4. Newer open-period fee expense is still recorded.
+    const febOrder = t.db
+      .select()
+      .from(onlinePaymentOrders)
+      .where(eq(onlinePaymentOrders.sourceId, "stripe-pi_feb_ok"))
+      .get();
+    expect((febOrder?.rawJson as Record<string, unknown>)?.fee_expense_source_id).toBeTruthy();
   });
 });
 

@@ -30,12 +30,14 @@ import {
   formatMinor,
   moneyAmountProblem,
   parseMinor,
+  storedMoney,
 } from "../../shared/money";
 import type { AppServices } from "../app-context";
 import { isRecord, stringOrNull } from "../app-helpers";
 import { isSavedChargePending, paypalCaptureUnknown } from "../payments/saved-cards";
 import { rateLimit, resolvePublicToken } from "../services/auth-store";
 import { getBusinessProfile, readSettings } from "../settings-store";
+import { storedDocumentTotals } from "../../shared/stored-totals";
 import { uniqueTaxesByName } from "../repositories/account-mapping";
 import { documentBrandFrom, taxRegistrationNumbers } from "../../shared/document-style";
 import type { PayPalConfig } from "../paypal";
@@ -386,7 +388,7 @@ export function lineDto(l: LineRow) {
     name: l.name ?? "",
     description: l.description ?? "",
     lineType: l.lineType ?? null,
-    quantity: l.quantity ?? "0",
+    quantity: l.quantity ?? "1",
     unitCostAmount: l.unitCostAmount ?? "0",
     amount: l.amount ?? "0",
     taxName1: l.taxName1 ?? null,
@@ -404,23 +406,16 @@ export function totalsFor(
   total: string | null,
   currency?: string | null,
 ) {
-  const subtotalMinor = sumMinor(
-    lines.map((l) => l.amount),
-    currency,
-  );
-  const taxMinor = sumMinor(
-    lines.flatMap((l) => [l.taxAmount1, l.taxAmount2]),
-    currency,
-  );
-  const discountMinor = currencyMinor(discountTotal, currency);
-  const totalMinor = Number(total)
-    ? currencyMinor(total, currency)
-    : subtotalMinor + taxMinor - discountMinor;
+  const totals = storedDocumentTotals(lines, {
+    discountTotal,
+    amount: total,
+    currencyCode: currency,
+  });
   return {
-    subtotal: formatCurrencyMinor(subtotalMinor, currency),
-    taxTotal: formatCurrencyMinor(taxMinor, currency),
-    discountTotal: formatCurrencyMinor(discountMinor, currency),
-    total: formatCurrencyMinor(totalMinor, currency),
+    subtotal: storedMoney(totals.subtotal, currency),
+    taxTotal: storedMoney(totals.taxTotal, currency),
+    discountTotal: storedMoney(discountTotal ?? 0, currency),
+    total: storedMoney(totals.total, currency),
   };
 }
 

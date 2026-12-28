@@ -4,8 +4,8 @@ import { apiHandlers, callDb, readJson } from "../../../../server/rpc";
 
 /**
  * POST /api/expenses/duplicates/check { amount, currencyCode, date, vendor, taxes...,
- * receiptFileSourceId?, excludeSourceId?, draftSourceId?, onlyUnmatchedManual? }: the expenses an
- * expense about to be saved looks like (#301), with a score and the reasons. Saves nothing.
+ * receiptFileSourceId?, excludeSourceId?, draftSourceId?, onlyUnmatchedManual?, bankTransactionSourceId? }
+ * returns similar expenses (#301), with a score and the reasons. Saves nothing.
  */
 export const Route = createFileRoute("/api/expenses/duplicates/check")({
   server: {

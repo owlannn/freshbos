@@ -695,6 +695,30 @@ describe("auto-bill on recurring invoices", () => {
     expect(s.events("invoice.autobill_failed")).toHaveLength(0);
   });
 
+  it("keeps credit when email fails while the card charge is still unconfirmed", async () => {
+    const s = await setup({ email: true });
+    fakeStripe({ charge: "unreachable" });
+    s.saveCard();
+    configureEmailBinding({
+      send: async () => {
+        throw new Error("Mailbox unavailable");
+      },
+    });
+    createTypedResource(s.t.db, "creditNotes", {
+      clientSourceId: s.client.sourceId,
+      date: "2026-12-01",
+      amount: 40,
+    });
+    const tpl = await s.template({ autoBill: true, sendEmail: true });
+    const [result] = await s.run(tpl.sourceId);
+    expect(result.sendError).toContain("Mailbox unavailable");
+    const id = result.invoiceSourceId!;
+    expect(s.invoice(id).rawJson).toMatchObject({ autobill: { status: "pending" } });
+    expect(result.creditApplied).toBe("40.00");
+    expect((await s.webhook(succeeded(id, "pi_auto_1", 146000))).status).toBe(200);
+    expect(s.invoice(id)).toMatchObject({ v3Status: "paid", outstanding: "0.00" });
+  });
+
   it("keeps the pay link off and tells the owner when Stripe can't be reached", async () => {
     const s = await setup({ email: true });
     fakeStripe({ charge: "unreachable" });

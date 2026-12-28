@@ -57,7 +57,7 @@ export type TimeRateResolver = {
   billedSeconds: (seconds: number) => number;
   /** The currency an entry bills in (its client's, else its project's client's, else base). */
   currencyOf: (te: RateEntry) => string;
-  /** The business's base currency: the default hourly rate's and task rates' currency. */
+  /** The default hourly rate's currency, also used for task rates without a code. */
   baseCurrency: string;
 };
 
@@ -86,6 +86,11 @@ export function noRateAdvice(currencies: Iterable<string>, baseCurrency: string)
     return "Set a rate on the project, service or team member, or a default hourly rate in Settings.";
   const list = foreign.join(", ");
   return `Time billed in ${list} needs a rate in ${list}: rates aren't converted, so the default hourly rate and ${base} service, task and team member rates aren't used for it. Set a ${list} rate on the project, a ${list} service rate, or the member's rate in the project's Team Rates.`;
+}
+
+export function taskRateCurrency(rawJson: unknown, base: string): string {
+  const code = (rawJson as { rate?: { code?: unknown } } | null)?.rate?.code;
+  return typeof code === "string" && code ? code.toUpperCase() : base;
 }
 
 /** Loads every rate once; `rateFor` then values entries without more queries. */
@@ -117,10 +122,7 @@ export function timeRateResolver(db: DatabaseClient): TimeRateResolver {
       .from(tasks)
       .all()
       .map((t) => {
-        const raw = (t.rawJson ?? {}) as Record<string, unknown>;
-        const rate =
-          raw.rate && typeof raw.rate === "object" ? (raw.rate as Record<string, unknown>) : {};
-        const code = typeof rate.code === "string" && rate.code ? rate.code.toUpperCase() : base;
+        const code = taskRateCurrency(t.rawJson, base);
         return [t.sourceId, { rate: n(t.rateAmount), code }] as const;
       }),
   );

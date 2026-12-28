@@ -199,7 +199,8 @@ created in FreshBooks since the last run. A re-run never creates duplicates:
 every record is matched on its FreshBooks ID.
 
 - By default, records that were already imported are **left as they are**, so
-  edits you made to them in BosBooks are kept. Only new records are added.
+  edits you made to them in BosBooks are kept. Only new records are added. A new
+  payment counts toward the invoice or bill it pays.
 - Tick **Overwrite records imported earlier with FreshBooks' current copy** to
   replace previously imported records with what is in FreshBooks now. A recurring
   template that has already made an invoice in BosBooks is left as it is, also
@@ -224,6 +225,16 @@ are worked out again. A deleted record is kept, and listed in the summary, when:
 This happens in both modes. The check is skipped for a kind of record when the
 run already rewrote every record imported earlier, so a first import makes no
 extra calls.
+
+Clients deleted in FreshBooks stay out unless a live imported record (an
+invoice, estimate, payment, credit, project, time entry, expense, recurring
+invoice or recurring expense) still points to them. When one does, the import
+looks up those deleted clients (`search[vis_state]=1`) and brings them in as
+**archived**: they stay out of the active client list and nothing about them is
+emailed, while their client page, statement and links still open, and the import
+summary says how many came in this way. Re-running the import repairs books
+imported earlier in both modes; a client you restore to active in BosBooks stays
+restored. If an account refuses `search[vis_state]`, the import still finishes.
 If a FreshBooks record happens to have the same ID as a record you created in
 BosBooks, that FreshBooks record is not imported and the import lists it in
 its messages. So are the records that belong to it: when a FreshBooks client is
@@ -308,18 +319,22 @@ passes the keys set in `.dev.vars` to it.
    `FRESHBOOKS_BUSINESS_ID`.
 
    ```sh
-   pnpm run freshbooks:export      # add --only=clients,invoices for a subset
+   pnpm run freshbooks:export      # add --only=users,clients,invoices for a subset
    pnpm run freshbooks:files
    pnpm run freshbooks:import      # add --mode=refresh to overwrite earlier imports
    pnpm run freshbooks:validate
    ```
 
-   The export refreshes an expired token and retries rate-limited requests by
-   itself.
+   When using `--only`, include `users` so the download and import can identify
+   your business. The export refreshes an expired token and retries rate-limited
+   requests by itself.
 
    `freshbooks:import` keeps to the lock date the same way the in-app import
    does: a record that would change the books on or before it is left out and
    listed in the output, including with `--mode=refresh`.
+
+   To see whether the numbers came over right,
+   [check your reports against FreshBooks](#check-your-reports-against-freshbooks).
 
 5. Load the result into your Worker. Set the same `ADMIN_SEED_TOKEN` on the
    Worker (`pnpm exec cf workers secrets update ADMIN_SEED_TOKEN --type secret_text`)
@@ -340,3 +355,35 @@ passes the keys set in `.dev.vars` to it.
 
 Snapshots under `data/` contain your private financial data: never commit
 them.
+
+## Check your reports against FreshBooks
+
+`pnpm run freshbooks:compare` puts BosBooks' reports next to the ones
+FreshBooks gives you and lists every amount that differs: Sales Tax Summary,
+Profit and Loss, Trial Balance, Payments Collected and Invoice Details.
+
+It uses a fresh copy of your FreshBooks data on your own computer, so you can
+run it before you move or after, whichever way you import. Nothing changes in
+FreshBooks or in your BosBooks online.
+
+1. Do steps 1 to 3 of the
+   [command-line import](#command-line-import-advancedoffline).
+2. Export, import into the local copy, and compare:
+
+   ```sh
+   pnpm run freshbooks:export      # every year; or one period: --start=2026-01-01 --end=2026-12-31
+   pnpm run freshbooks:import
+   pnpm run freshbooks:compare     # add --report=tax-summary for one report
+   ```
+
+`0 difference(s)` after a report means it matches. A difference shows both
+amounts and the records to look at first:
+
+```
+- [profit-loss] (2025-01-01..2025-12-31, CAD, accrual) Net Profit: FreshBooks 900.00 CAD vs BosBooks 870.00 CAD (diff -30.00 CAD). Records that no longer match FreshBooks' copy: invoice 2001, payment 3001.
+```
+
+If you think BosBooks is wrong, run the comparison again with `--share` and
+[open an issue](https://github.com/wesbos/freshbos/issues) with the output. It
+leaves out names, invoice numbers and the amounts themselves, and shows only
+the size of each difference. Read it before you post it.

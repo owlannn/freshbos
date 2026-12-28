@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
+import { runReport } from "../repositories/reports";
 import { createTypedResource, getResource, updateTypedResource } from "../repositories/resources";
 import { writeSettingsSection } from "../settings-store";
 import { configureEmailBinding } from "../services/email-service";
@@ -439,6 +440,107 @@ describe("issuing recurring invoices", () => {
     expect(sentInv.outstanding).toBe("60.00");
     expect(any(getResource(t.db, "creditNotes", cn.sourceId)).remainingAmount).toBe("0.00");
     expect(invoices()).toHaveLength(2);
+  });
+
+  it("uses only the part of a split overpayment received by the missed date", async () => {
+    const { t, deps, template, client, profile } = setup({ email: true });
+    const original = any(
+      createTypedResource(t.db, "invoices", {
+        clientSourceId: client.sourceId,
+        status: "sent",
+        createDate: "2027-01-01",
+        lines: [{ name: "Design", qty: 1, unitCost: 100 }],
+      }),
+    );
+    for (const [date, amount] of [
+      ["2027-01-25", 110],
+      ["2027-02-03", 20],
+    ]) {
+      createTypedResource(t.db, "payments", { invoiceSourceId: original.sourceId, date, amount });
+    }
+    const tpl = template({ nextDate: "2027-02-01", sendEmail: true });
+    const results = await runProfile(deps, profile(tpl.sourceId), { today: "2027-02-05" });
+    expect(results).toMatchObject([{ sent: true, creditApplied: "10.00" }]);
+  });
+
+  it("uses only credit available on a missed invoice date after the lock date", async () => {
+    const { t, deps, template, client, profile, invoices } = setup({ email: true });
+    for (const date of ["2027-01-01", "2027-02-03"]) {
+      createTypedResource(t.db, "creditNotes", {
+        clientSourceId: client.sourceId,
+        date,
+        amount: 40,
+      });
+    }
+    writeSettingsSection(t.db, "accounting", { financialLockDate: "2027-01-31" });
+    const tpl = template({ nextDate: "2027-01-01", sendEmail: true });
+    const results = await runProfile(deps, profile(tpl.sourceId), { today: "2027-02-05" });
+    expect(results).toMatchObject([
+      { issueDate: "2027-02-01", sent: true, creditApplied: "40.00" },
+    ]);
+    expect(invoices()).toMatchObject([{ outstanding: "1460.00" }]);
+    expect(t.db.select().from(schema.payments).all()).toMatchObject([{ date: "2027-02-01" }]);
+  });
+
+  it("rolls back client credit when email delivery fails and dates applied credit on the invoice date", async () => {
+    // 1) Email not configured -> send fails, credit is rolled back, draft stays unpaid.
+    const failed = setup({ email: false });
+    const cnFail = any(
+      createTypedResource(failed.t.db, "creditNotes", {
+        clientSourceId: failed.client.sourceId,
+        date: "2026-01-05",
+        amount: 100,
+      }),
+    );
+    const tplFail = failed.template({
+      nextDate: "2027-02-01",
+      sendEmail: true,
+      lines: [{ name: "Monthly Hosting", qty: 1, unitCost: 150 }],
+    });
+    const events: string[] = [];
+    const [failRes] = await runProfile(failed.deps, failed.profile(tplFail.sourceId), {
+      today: "2027-02-01",
+      recordEvent: (type) => void events.push(type),
+    });
+    expect(failRes.sent).toBe(false);
+    expect(failRes.creditApplied).toBeUndefined();
+    expect(events).not.toContain("recurring.credit_applied");
+    const draftInv = any(getResource(failed.t.db, "invoices", failRes.invoiceSourceId!));
+    expect(draftInv.displayStatus).toBe("draft");
+    expect(draftInv.outstanding).toBe("150.00");
+    expect(draftInv.rawJson).not.toHaveProperty("draft_until_paid");
+    expect(failed.t.db.select().from(schema.payments).all()).toHaveLength(0);
+    expect(any(getResource(failed.t.db, "creditNotes", cnFail.sourceId)).remainingAmount).toBe(
+      "100.00",
+    );
+
+    // 2) Email succeeds -> credit is dated on the invoice date (2027-02-01), never creating negative 2026 AR.
+    const ok = setup({ email: true });
+    const cnOk = any(
+      createTypedResource(ok.t.db, "creditNotes", {
+        clientSourceId: ok.client.sourceId,
+        date: "2026-01-05",
+        amount: 100,
+      }),
+    );
+    const tplOk = ok.template({
+      nextDate: "2027-02-01",
+      sendEmail: true,
+      lines: [{ name: "Monthly Hosting", qty: 1, unitCost: 150 }],
+    });
+    const [okRes] = await runProfile(ok.deps, ok.profile(tplOk.sourceId), { today: "2027-02-01" });
+    expect(okRes.sent).toBe(true);
+    expect(okRes.creditApplied).toBe("100.00");
+    expect(ok.sends).toHaveLength(1);
+    const pay = ok.t.db.select().from(schema.payments).all()[0]!;
+    expect(pay.date).toBe("2027-02-01");
+    expect(any(getResource(ok.t.db, "creditNotes", cnOk.sourceId)).remainingAmount).toBe("0.00");
+    const bsDec2026 = runReport(ok.t.db, "balance-sheet", {
+      asOf: "2026-12-31",
+      currency: "USD",
+    });
+    const ar2026 = bsDec2026.rows.find((r) => /Accounts Receivable/i.test(r.label));
+    expect(Number(ar2026?.cells[0] ?? 0)).toBe(0);
   });
 });
 

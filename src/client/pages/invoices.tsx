@@ -22,7 +22,6 @@ import {
   CreditCard,
   DollarSign,
   FileDown,
-  FileEdit,
   FileText,
   FolderPlus,
   History,
@@ -51,6 +50,7 @@ import {
   fetchInvoicesByNumbers,
   invalidateFinancialViews,
   invalidateResource,
+  newRequestId,
   useCreateResource,
   useDeleteResource,
   useResource,
@@ -58,6 +58,7 @@ import {
   useSettingsSection,
   useUpdateResource,
 } from "../lib/api";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import type { ClientRow, GenericRow, InvoiceRow, PaymentRow, Raw } from "../lib/api";
 import { fetchClientNames, useClientsByIds, useClientsNamed } from "../lib/client-picker";
 import { ClientPicker } from "../components/client-picker";
@@ -163,7 +164,7 @@ import {
   invoiceDeposit,
   documentStyle,
 } from "./documents/line-taxes";
-import { storedDocumentTotals } from "./documents/totals";
+import { storedDocumentTotals } from "../../shared/stored-totals";
 import { RECURRING_FREQUENCIES, frequencyCode } from "./documents/recurring-template";
 import { frequencyLabel } from "./recurring-schedule";
 import { NotFoundState, errorMessage, useRunAction } from "./documents/states";
@@ -177,6 +178,7 @@ import {
   useCurrentUserName,
   useRecordChanges,
 } from "./documents/history";
+import { DocumentHistory } from "./documents/document-history";
 import { useBusinessProfile, useToday } from "../lib/business";
 import {
   addDaysISO,
@@ -200,6 +202,7 @@ import {
 import type { DateOrder, InvoiceCsvMapping, PlannedInvoice } from "../lib/invoice-csv";
 import { defaultCurrency, defaultLocale, formatDate, money, moneyWithCode } from "../lib/format";
 import { markInvoicePaid, recordBulkPayment } from "../lib/mark-paid";
+import { oncePerRecord } from "../lib/once-per-record";
 import {
   invoiceMoreActions,
   MARK_PAID_METHOD,
@@ -214,6 +217,7 @@ import {
   templateFilterLabel,
 } from "../lib/invoice-search";
 import { daysOverdue, receivableBalance, summarizeReceivables } from "../../shared/receivables";
+import { isTaxRoundedOnce } from "../../shared/tax-rounding";
 import { recurringMonthlyByCurrency } from "../../shared/recurring-revenue";
 import type { InvoiceBucket, InvoiceListSearch } from "../lib/invoice-search";
 import { DecimalInput } from "../components/decimal-input";
@@ -505,6 +509,7 @@ export function InvoicesPage() {
 
   // One copy per click: a second click (or a double click) while the first is saving does nothing.
   const [duplicating, setDuplicating] = useState(false);
+  const [copyOnce] = useState(oncePerRecord);
   const duplicate = async (i: InvoiceRow) => {
     if (duplicating) return;
     setDuplicating(true);
@@ -518,20 +523,23 @@ export function InvoicesPage() {
     run(async () => {
       const raw = (i.rawJson ?? {}) as Raw;
       const lines = copyLines(raw.lines);
-      const created = await createInvoice.mutateAsync({
-        clientSourceId: i.clientSourceId,
-        currencyCode: i.currencyCode ?? defaultCurrency(),
-        createDate: today,
-        dueDate: duplicateDueDate(i, today),
-        status: "draft",
-        lines,
-        description: invoiceDescription(i),
-        notes: raw.notes,
-        terms: raw.terms,
-        ...copiedDocumentFields(i, raw),
-        ...copiedInvoiceSettings(i, raw),
-        ...duplicatedScheduleFields(raw, i.createDate, today),
-      });
+      const created = await copyOnce(i.sourceId, (requestId) =>
+        createInvoice.mutateAsync({
+          [CLIENT_REQUEST_ID_KEY]: requestId,
+          clientSourceId: i.clientSourceId,
+          currencyCode: i.currencyCode ?? defaultCurrency(),
+          createDate: today,
+          dueDate: duplicateDueDate(i, today),
+          status: "draft",
+          lines,
+          description: invoiceDescription(i),
+          notes: raw.notes,
+          terms: raw.terms,
+          ...copiedDocumentFields(i, raw),
+          ...copiedInvoiceSettings(i, raw),
+          ...duplicatedScheduleFields(raw, i.createDate, today),
+        }),
+      );
       toast(`Duplicated invoice ${i.invoiceNumber ?? i.sourceId}`, "success");
       if (created.data?.sourceId) {
         navigate({
@@ -609,26 +617,7 @@ export function InvoicesPage() {
     return payable;
   };
   const bulkActions: BulkAction<InvoiceRow>[] = [
-    {
-      // FreshBooks: Bulk Actions → Edit and Duplicate, for one checked invoice.
-      label: "Edit",
-      icon: <FileEdit size={13} />,
-      isVisible: (rows) => rows.length === 1 && (rows[0].visibilityState ?? 0) === 0,
-      onClick: ([inv]) =>
-        void navigate({
-          to: "/invoices/$invoiceId/edit",
-          params: (p) => ({ ...p, invoiceId: inv.sourceId }),
-        }),
-    },
-    {
-      label: "Duplicate",
-      icon: <Copy size={13} />,
-      isVisible: (rows) => rows.length === 1,
-      onClick: ([inv], clearSelection) => {
-        clearSelection();
-        void duplicate(inv);
-      },
-    },
+    // No Edit or Duplicate: both take one invoice, and its row has a button for each.
     {
       // FreshBooks: Bulk Actions → Send by Email, each invoice to its client with the default email.
       label: "Send by Email",
@@ -1226,6 +1215,7 @@ export function InvoicesPage() {
             onQuickAdd={() => navigate({ to: "/invoices/new" })}
             rows={pageRows}
             columns={columns}
+            defaultSortKey="dates"
             rowKey={(i) => i.sourceId}
             loading={tableQuery === null || invoicesPage.isLoading}
             loadError={pageData ? undefined : invoicesPage.error}
@@ -1464,7 +1454,7 @@ export function InvoicesPage() {
           today={today}
           issueDates={bulkPaid.rows.map((r) => r.createDate)}
           onClose={() => setBulkPaid(null)}
-          onConfirm={async ({ date, method }) => {
+          onConfirm={async ({ date, method, batchId }) => {
             const unpaid = bulkPaid.rows;
             let done = 0;
             let alreadyPaid = 0;
@@ -1475,6 +1465,7 @@ export function InvoicesPage() {
                   date,
                   type: method,
                   note: "Marked as paid",
+                  clientRequestId: `${batchId}-${inv.sourceId}`,
                 });
                 if (result.status === "paid") done++;
                 else alreadyPaid++;
@@ -1517,7 +1508,7 @@ export function InvoicesPage() {
             };
           })}
           onClose={() => setBulkPayments(null)}
-          onConfirm={async ({ entries, sendClientNotification }) => {
+          onConfirm={async ({ entries, sendClientNotification, batchId }) => {
             const byId = new Map(bulkPayments.rows.map((r) => [r.sourceId, r]));
             const paid: string[] = [];
             const skipped: string[] = [];
@@ -1532,6 +1523,7 @@ export function InvoicesPage() {
                 const result = await recordBulkPayment(apiSend, inv, {
                   ...entry,
                   sendClientNotification,
+                  clientRequestId: `${batchId}-${inv.sourceId}`,
                 });
                 if (result.status === "paid") paid.push(label);
                 else if (result.status === "already_paid") skipped.push(label);
@@ -1814,11 +1806,12 @@ function ImportInvoicesCsvModal({ onClose }: { onClose: () => void }) {
       line: i.line,
       text: `${named(i)}: ${i.problem ?? i.differs}`,
     }));
+    const importBatchId = newRequestId();
     const made = new Map<string, string>();
     const imported: PlannedInvoice[] = [];
     let tried = 0;
     setProgress({ done: 0, total: queue.length });
-    for (const inv of queue) {
+    for (const [idx, inv] of queue.entries()) {
       if (stopped.current) break;
       tried++;
       try {
@@ -1830,11 +1823,10 @@ function ImportInvoicesCsvModal({ onClose }: { onClose: () => void }) {
           ).data.sourceId;
           made.set(key, clientId);
         }
-        await apiSend(
-          "/api/resources/invoices",
-          "POST",
-          importedInvoiceBody(inv, clientId, status),
-        );
+        await apiSend("/api/resources/invoices", "POST", {
+          ...importedInvoiceBody(inv, clientId, status),
+          [CLIENT_REQUEST_ID_KEY]: `${importBatchId}-${idx}`,
+        });
         imported.push(inv);
       } catch (err) {
         failed.push({
@@ -2260,7 +2252,7 @@ export function InvoiceDetailPage() {
   const clients = { data: clientDetail.data?.data ? [clientDetail.data.data] : [] };
   const creditNotes = useResourceList<GenericRow>("creditNotes", undefined, {
     enabled: Boolean(invoiceClientId),
-    list: { clientSourceId: invoiceClientId },
+    list: { clientSourceId: invoiceClientId, includeArchived: true },
   });
   const auditLogs = useResourceList<GenericRow>("auditLogs", undefined, {
     list: { entitySourceId: invoiceId },
@@ -2278,10 +2270,13 @@ export function InvoiceDetailPage() {
   const run = useRunAction();
   const updateInvoice = useUpdateResource("invoices");
   const dupInvoice = useCreateResource<InvoiceRow>("invoices");
+  const [copyOnce] = useState(oncePerRecord);
   const duplicating = useRef(false);
   // Mark as Paid in progress: a second click does nothing until it's done.
   const markingPaid = useRef(false);
-  const attachments = useDocumentAttachments("invoice", invoiceId);
+  // A deleted invoice has none: asking for them only shows an error.
+  const isOpenable = Boolean(data?.data) && Number(data?.data.visibilityState ?? 0) !== 1;
+  const attachments = useDocumentAttachments("invoice", isOpenable ? invoiceId : undefined);
 
   const [showPayment, setShowPayment] = useState(false);
   const [showChargeCard, setShowChargeCard] = useState(false);
@@ -2305,7 +2300,6 @@ export function InvoiceDetailPage() {
   }, [emailRequest]);
   const [showAssign, setShowAssign] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
-  const [commentText, setCommentText] = useState("");
 
   const taxNumbers = useDocumentTaxNumbers();
   if (isLoading) return <Loading />;
@@ -2337,7 +2331,11 @@ export function InvoiceDetailPage() {
   const invPayments = (payments.data ?? []).filter((p) => p.invoiceSourceId === invoiceId);
 
   // Show the totals the server stored (same figures as the PDF and the client portal), never a recomputation.
-  const stored = storedDocumentTotals(inv.lines ?? rawLines, inv, taxNumbers);
+  const stored = storedDocumentTotals(
+    inv.lines ?? rawLines,
+    { ...inv, currencyCode: currency },
+    taxNumbers,
+  );
   const totalAmount = stored.total;
   // The server keeps paid/outstanding in sync with recorded payments; display what it says.
   const amountDue = inv.outstanding != null ? Number(inv.outstanding) : totalAmount;
@@ -2479,20 +2477,23 @@ export function InvoiceDetailPage() {
   };
   const duplicateInvoice = () =>
     run(async () => {
-      const r = await dupInvoice.mutateAsync({
-        clientSourceId: inv.clientSourceId,
-        currencyCode: currency,
-        createDate: today,
-        dueDate: duplicateDueDate(inv, today),
-        status: "draft",
-        description: invoiceDescription(inv),
-        notes: raw.notes,
-        terms: raw.terms,
-        ...copiedDocumentFields(inv, raw),
-        ...copiedInvoiceSettings(inv, raw),
-        ...duplicatedScheduleFields(raw, inv.createDate, today),
-        lines: copyLines(rawLines),
-      });
+      const r = await copyOnce(inv.sourceId, (requestId) =>
+        dupInvoice.mutateAsync({
+          [CLIENT_REQUEST_ID_KEY]: requestId,
+          clientSourceId: inv.clientSourceId,
+          currencyCode: currency,
+          createDate: today,
+          dueDate: duplicateDueDate(inv, today),
+          status: "draft",
+          description: invoiceDescription(inv),
+          notes: raw.notes,
+          terms: raw.terms,
+          ...copiedDocumentFields(inv, raw),
+          ...copiedInvoiceSettings(inv, raw),
+          ...duplicatedScheduleFields(raw, inv.createDate, today),
+          lines: copyLines(rawLines),
+        }),
+      );
       toast("Invoice duplicated", "success");
       const id = r.data?.sourceId;
       if (id) navigate({ to: "/invoices/$invoiceId", params: (p) => ({ ...p, invoiceId: id }) });
@@ -2558,6 +2559,7 @@ export function InvoiceDetailPage() {
       discountPercent: amt(raw.discountPercent ?? raw.discount_value ?? 0),
       discountAmount: Math.abs(amt(inv.discountTotal ?? 0)),
       paid: amountPaid,
+      taxRoundedOnce: isTaxRoundedOnce(inv.lines, inv.amount, currency),
     });
     if (!badDebt) {
       toast(
@@ -2733,15 +2735,13 @@ export function InvoiceDetailPage() {
     timezone,
   );
 
-  const handleAddComment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!commentText.trim()) return;
+  const addComment = async (text: string) => {
     const ok = await run(
       () =>
         createAuditLog.mutateAsync({
           category: "comment",
-          title: commentText.trim(),
-          description: commentText.trim(),
+          title: text,
+          description: text,
           createdAt: new Date().toISOString(),
           actorName: currentUserName || undefined,
           entityType: "invoice",
@@ -2751,10 +2751,10 @@ export function InvoiceDetailPage() {
         }),
       "Couldn't add the comment",
     );
-    if (!ok) return;
-    setCommentText("");
+    if (!ok) return false;
     refresh();
     toast("Comment added to invoice history", "success");
+    return true;
   };
 
   return (
@@ -3041,11 +3041,15 @@ export function InvoiceDetailPage() {
           </button>
         </div>
 
-        <AutoPayBar
-          invoiceSourceId={inv.sourceId}
-          currency={inv.currencyCode ?? defaultCurrency()}
-        />
-        <PayPalHoldBar invoiceSourceId={inv.sourceId} />
+        {!isDeleted && (
+          <>
+            <AutoPayBar
+              invoiceSourceId={inv.sourceId}
+              currency={inv.currencyCode ?? defaultCurrency()}
+            />
+            <PayPalHoldBar invoiceSourceId={inv.sourceId} />
+          </>
+        )}
 
         {/* Client Outstanding Invoices Info Alert Banner */}
         {clientOutstandingInvoices.length > 0 && (
@@ -3147,8 +3151,12 @@ export function InvoiceDetailPage() {
                 : null
           }
         />
-        <DocumentAttachments kind="invoice" sourceId={inv.sourceId} />
-        <DocumentComments kind="invoice" sourceId={inv.sourceId} />
+        {!isDeleted && (
+          <>
+            <DocumentAttachments kind="invoice" sourceId={inv.sourceId} />
+            <DocumentComments kind="invoice" sourceId={inv.sourceId} />
+          </>
+        )}
 
         {overpaidBy > 0 ? (
           <div className="credit-notice" role="status">
@@ -3202,9 +3210,11 @@ export function InvoiceDetailPage() {
             </div>
             {canRecordPayment ? (
               <div className="actions" style={{ display: "flex", gap: 8 }}>
-                <button type="button" className="btn sm" onClick={() => setShowApplyCredit(true)}>
-                  Apply Credit
-                </button>
+                {amountDue > 0 ? (
+                  <button type="button" className="btn sm" onClick={() => setShowApplyCredit(true)}>
+                    Apply Credit
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="btn sm primary"
@@ -3336,78 +3346,14 @@ export function InvoiceDetailPage() {
           />
         ) : null}
 
-        {/* Collapsible History and Comments Section */}
-        <section id="invoice-history-section" className="card" style={{ marginBottom: 40 }}>
-          {/* A real button (WCAG 4.1.2): it says whether the section is open. */}
-          <h2 className="card-head" style={{ margin: 0, fontSize: 18 }}>
-            <button
-              type="button"
-              className="section-toggle"
-              aria-expanded={historyOpen}
-              aria-controls="invoice-history-body"
-              onClick={() => setHistoryOpen((v) => !v)}
-            >
-              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                {historyOpen ? (
-                  <ChevronDown size={18} aria-hidden="true" />
-                ) : (
-                  <ChevronRight size={18} aria-hidden="true" />
-                )}
-                History and Comments ({historyItems.length})
-              </span>
-              <span className="muted" style={{ fontSize: 12, fontWeight: 400 }} aria-hidden="true">
-                {historyOpen ? "Hide" : "Show"}
-              </span>
-            </button>
-          </h2>
-
-          {historyOpen && (
-            <div id="invoice-history-body" style={{ padding: "16px 24px 24px" }}>
-              <form onSubmit={handleAddComment} style={{ marginBottom: 20 }}>
-                <textarea
-                  className="textarea"
-                  aria-label="Comment"
-                  rows={3}
-                  placeholder="Write a comment..."
-                  value={commentText}
-                  onChange={(e) => setCommentText(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="btn primary sm"
-                  style={{ marginTop: 8 }}
-                  disabled={!commentText.trim() || createAuditLog.isPending}
-                >
-                  Add Comment
-                </button>
-              </form>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {historyItems.map((ev, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      display: "grid",
-                      // Shrinks on a phone instead of pushing the text past the card.
-                      gridTemplateColumns:
-                        "minmax(min-content, 120px) minmax(0, max-content) minmax(0, 1fr)",
-                      overflowWrap: "anywhere",
-                      gap: 12,
-                      fontSize: 13,
-                      paddingBottom: 10,
-                      borderBottom:
-                        idx < historyItems.length - 1 ? "1px solid var(--border-subtle)" : "none",
-                    }}
-                  >
-                    <span style={{ color: "var(--text-muted)" }}>{ev.date}</span>
-                    <span style={{ fontWeight: 600, color: "var(--text)" }}>{ev.actor}</span>
-                    <span style={{ color: "var(--text)", whiteSpace: "pre-wrap" }}>{ev.text}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
+        <DocumentHistory
+          kind="invoice"
+          events={historyItems}
+          open={historyOpen}
+          onToggle={() => setHistoryOpen((v) => !v)}
+          saving={createAuditLog.isPending}
+          onAddComment={addComment}
+        />
       </div>
 
       {/* Modals */}
@@ -3755,6 +3701,8 @@ interface RecurringProfileRow {
   autoBill?: boolean | null;
   /** Invoices it issued with an AutoPay retry still to run (#842). */
   pendingAutoPayRetries?: number | null;
+  /** Its own To and Cc addresses that aren't its client's (#1499). */
+  recipientsNotOnClient?: string[];
   /** Invoices issued so far, and how many in total (0 = until stopped). */
   occurrences?: number | null;
   totalOccurrences?: number | null;
@@ -3836,12 +3784,17 @@ export function RecurringTemplatesPage() {
     [...(templates.data ?? []), ...(archivedTemplates.data ?? [])].map((r) => r.clientSourceId),
   );
   const names = useMemo(() => clientNameMap(templateClients.data), [templateClients.data]);
-  // A deleted client's templates are stopped until the client is restored (#342, #691).
+  // A deleted client's templates are stopped until the client is restored (#342, #691), one the
+  // import brought in as archived because FreshBooks had deleted it included (deletedClientIds).
   const deletedClients = useMemo(
     () =>
       new Set(
         (templateClients.data ?? [])
-          .filter((c) => Number(c.visibilityState ?? 0) === 1)
+          .filter(
+            (c) =>
+              Number(c.visibilityState ?? 0) === 1 ||
+              (Number(c.visibilityState ?? 0) === 2 && c.rawJson?.deleted_in_freshbooks === true),
+          )
           .map((c) => c.sourceId),
       ),
     [templateClients.data],
@@ -3943,6 +3896,20 @@ export function RecurringTemplatesPage() {
           <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
             <div className="cell-main">{cName}</div>
             <div className="cell-sub">{r.sourceNumber ?? r.sourceId}</div>
+            {r.recipientsNotOnClient?.length ? (
+              // An older template can still email a previous client's addresses (#1499).
+              <div
+                className="cell-sub"
+                style={{ color: "var(--amber)" }}
+                title={`${r.recipientsNotOnClient.join(", ")} ${r.recipientsNotOnClient.length === 1 ? "isn't" : "aren't"} one of ${cName === "—" ? "the client" : cName}'s addresses`}
+              >
+                Emails an address that isn&apos;t {cName === "—" ? "the client" : cName}&apos;s
+              </div>
+            ) : null}
+            <NarrowRowSummary>
+              <span>{moneyCode(r.amount ?? 0, r.currencyCode ?? defaultCurrency())}</span>
+              <StatusBadge status={clientDeleted(r) ? "Stopped" : templateStatusLabel(r.status)} />
+            </NarrowRowSummary>
           </div>
         );
       },
@@ -4262,6 +4229,9 @@ interface RetainerRow {
   /** The period today falls in (else the latest), with the time drawn down in it. */
   currentPeriod?: RetainerPeriod | null;
   periods?: RetainerPeriod[];
+  /** Its client was deleted: it bills nothing until the client is restored (#342, #1471). */
+  billingStopped?: boolean;
+  stoppedReason?: string | null;
 }
 
 /** One retainer period and its drawdown (src/server/repositories/retainer-usage.ts). */
@@ -4351,6 +4321,7 @@ export function RetainersPage() {
     else toast(`${verb} ${list.length} retainer(s)`, "success");
   };
   const run = useRunAction();
+  const [invoiceOnce] = useState(oncePerRecord);
 
   // ?new=retainer (the dashboard's Create New… menu) opens New Retainer.
   const [showModal, setShowModal] = useState(useOpenNewParam("retainer"));
@@ -4396,8 +4367,13 @@ export function RetainersPage() {
             <div className="cell-main">{r.frequency || (raw.frequency as string) || "Monthly"}</div>
             <div className="cell-sub">
               Started {formatDate(r.startDate || (raw.startDate as string))}
-              {r.nextIssueDate ? ` · Next invoice ${formatDate(r.nextIssueDate)}` : ""}
+              {!r.billingStopped && r.nextIssueDate
+                ? ` · Next invoice ${formatDate(r.nextIssueDate)}`
+                : ""}
             </div>
+            {r.billingStopped ? (
+              <div className="cell-sub">{r.stoppedReason || "Stopped: the client was deleted"}</div>
+            ) : null}
           </div>
         );
       },
@@ -4447,7 +4423,7 @@ export function RetainersPage() {
             )}
           </div>
           <div className="cell-sub">
-            <StatusBadge status={templateStatusLabel(r.status)} />
+            <StatusBadge status={r.billingStopped ? "Stopped" : templateStatusLabel(r.status)} />
           </div>
         </div>
       ),
@@ -4591,13 +4567,18 @@ export function RetainersPage() {
                 // The server bills the next period (fee, included hours, excess rate) and moves the
                 // retainer on to the period after it.
                 const call = (body: Record<string, unknown>) =>
-                  postResourceAction<{
-                    ok: boolean;
-                    error?: string;
-                    code?: string;
-                    invoiceSourceId?: string;
-                    nextIssueDate?: string;
-                  }>("retainers", r.sourceId, "generate_invoice", body).catch((err) => {
+                  invoiceOnce(`${r.sourceId}:${body.early === true}`, (requestId) =>
+                    postResourceAction<{
+                      ok: boolean;
+                      error?: string;
+                      code?: string;
+                      invoiceSourceId?: string;
+                      nextIssueDate?: string;
+                    }>("retainers", r.sourceId, "generate_invoice", {
+                      ...body,
+                      [CLIENT_REQUEST_ID_KEY]: requestId,
+                    }),
+                  ).catch((err) => {
                     if (err instanceof ApiError && err.body && typeof err.body === "object")
                       return err.body as {
                         ok: boolean;

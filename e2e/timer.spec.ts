@@ -686,6 +686,78 @@ test("a timer started as another tab logs its time isn't cleared with it", async
   await expect(timer.getByLabel("Note")).toHaveValue(note);
 });
 
+// #1446: the pop-out logs the held time and then notes that its clear reached the server. The first
+// tab, hearing of the log a little late, starts the entry whose ▶ was pressed just as that note
+// arrives. The note is about the old timer: it mustn't stop the one the first tab just started.
+test("a timer started as another tab finishes clearing isn't stopped by that clear", async ({
+  page,
+  context,
+}) => {
+  // Make the race certain: the first tab hears other tabs late, and loses any tie on its tab id.
+  await page.addInitScript(() => {
+    const uuid = crypto.randomUUID.bind(crypto);
+    crypto.randomUUID = () => `00000000${uuid().slice(8)}` as ReturnType<typeof uuid>;
+    const late = new WeakMap<object, EventListener>();
+    const add = window.addEventListener.bind(window);
+    const remove = window.removeEventListener.bind(window);
+    window.addEventListener = ((type: string, listener: EventListener, options?: unknown) => {
+      if (type !== "storage" || typeof listener !== "function") {
+        return add(type, listener, options as AddEventListenerOptions);
+      }
+      const delayed: EventListener = (e) => void setTimeout(() => listener(e), 500);
+      late.set(listener, delayed);
+      return add(type, delayed, options as AddEventListenerOptions);
+    }) as typeof window.addEventListener;
+    window.removeEventListener = ((type: string, listener: EventListener, options?: unknown) =>
+      remove(
+        type,
+        late.get(listener) ?? listener,
+        options as EventListenerOptions,
+      )) as typeof window.removeEventListener;
+  });
+  const note = uniq("Started late");
+  await create(page, "timeEntries", {
+    duration: 3600,
+    isLogged: true,
+    note,
+    startedAt: `${today()}T12:00:00`,
+  });
+  const timer = page.getByRole("complementary", { name: "Time Tracking Timer" });
+  await page.goto("/time-tracking");
+  await page.evaluate(() => {
+    const held = JSON.stringify({ running: false, elapsedSec: 930, startedAtMs: null });
+    const keys = Object.keys(localStorage).filter((k) => k.startsWith("bosbooks:timer:v2:"));
+    for (const key of ["bosbooks:timer:v2", ...keys]) localStorage.setItem(key, held);
+  });
+  await page.reload();
+  await page
+    .getByRole("row")
+    .filter({ hasText: note })
+    .getByRole("button", { name: "Start or resume a timer for this entry" })
+    .click();
+  await expect(timer.getByRole("alert")).toContainText("00:15:30");
+
+  const popout = await context.newPage();
+  await popout.addInitScript(() => {
+    const uuid = crypto.randomUUID.bind(crypto);
+    crypto.randomUUID = () => `ffffffff${uuid().slice(8)}` as ReturnType<typeof uuid>;
+  });
+  await popout.goto("/timer");
+  const cleared = popout.waitForResponse(
+    (r) => r.request().method() === "DELETE" && r.url().endsWith("/api/timer"),
+  );
+  await popout.getByRole("button", { name: "Log Time" }).click();
+  await cleared;
+
+  await expect(timer.getByRole("button", { name: "Pause" })).toBeVisible();
+  // Long enough for the pop-out's late note about its clear to reach the first tab.
+  await page.waitForTimeout(1500);
+  await expect(timer.getByRole("button", { name: "Pause" })).toBeVisible();
+  await expect(timer.getByLabel("Note")).toHaveValue(note);
+  await expect(popout.getByLabel("Note")).toHaveValue(note);
+  await savesDone();
+});
+
 test("refocusing during a slow reset doesn't bring the old timer back", async ({
   page,
   context,
@@ -902,6 +974,122 @@ test("a second tab never writes back the timer it received from another tab", as
   await other.close();
 });
 
+// Letters typed in another tab can arrive faster than React runs its effects: the second copy lands
+// after the first is on screen and before its effects ran. The tab took the first for a change of its
+// own, wrote it back, and could stay on that half-typed note.
+test("copies from another tab in quick succession are never written back", async ({ page }) => {
+  await page.goto("/timer");
+  await page.getByRole("button", { name: "Start", exact: true }).click();
+  const stored = () =>
+    page.evaluate(() => {
+      const key = Object.keys(localStorage).find((k) => k.startsWith("bosbooks:timer:v2"))!;
+      return JSON.parse(localStorage.getItem(key)!) as { syncedToServer?: boolean };
+    });
+  await expect.poll(async () => (await stored()).syncedToServer).toBe(true);
+
+  await page.evaluate(() => {
+    const w = window as unknown as { __timerWrites: string[] };
+    w.__timerWrites = [];
+    const key = Object.keys(localStorage).find((k) => k.startsWith("bosbooks:timer:v2"))!;
+    // The stamp (rev, tabId, sync) is the writer's, not part of the timer.
+    const {
+      rev,
+      sync: _sync,
+      ...timer
+    } = JSON.parse(localStorage.getItem(key)!) as {
+      rev: number;
+      sync?: true;
+    };
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k: string, value: string) {
+      if (k === key) w.__timerWrites.push(JSON.parse(value).note);
+      return setItem.call(this, k, value);
+    };
+    const receive = (note: string, step: number) => {
+      const oldValue = localStorage.getItem(key);
+      const newValue = JSON.stringify({ ...timer, note, rev: rev + step, tabId: "other" });
+      setItem.call(localStorage, key, newValue);
+      window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue }));
+    };
+    const note = document.querySelector("#timer-note")!;
+    // Runs as soon as the first copy is on screen, before React's effects for it.
+    new MutationObserver((_, observer) => {
+      observer.disconnect();
+      receive("Two tabs", 2);
+    }).observe(note, { childList: true, characterData: true, subtree: true });
+    receive("Two t", 1);
+  });
+  await expect(page.getByLabel("Note")).toHaveValue("Two tabs");
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 50))));
+  expect(
+    await page.evaluate(() => (window as unknown as { __timerWrites: string[] }).__timerWrites),
+  ).toEqual([]);
+});
+
+test("checking Billable as the second copy appears saves the whole note", async ({ page }) => {
+  await page.goto("/timer");
+  await page.getByLabel("Note").fill("Draft");
+  const saved = page.waitForRequest((r) => r.method() === "PUT" && r.url().endsWith("/api/timer"));
+  await page.getByLabel("Billable").evaluate((checkbox: HTMLInputElement) => {
+    const key = Object.keys(localStorage).find((k) => k.startsWith("bosbooks:timer:v2"))!;
+    const timer = JSON.parse(localStorage.getItem(key)!) as { rev: number };
+    const receive = (note: string) => {
+      const oldValue = localStorage.getItem(key);
+      const newValue = JSON.stringify({
+        ...timer,
+        elapsedSec: 60,
+        note,
+        rev: ++timer.rev,
+        tabId: "other",
+        sync: undefined,
+      });
+      localStorage.setItem(key, newValue);
+      window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue }));
+    };
+    const note = document.querySelector<HTMLTextAreaElement>("#timer-note")!;
+    // Deliver each action as soon as the previous note is visible, before its passive effects.
+    new MutationObserver((_, observer) => {
+      if (note.value === "Two t") return receive("Two tabs");
+      observer.disconnect();
+      checkbox.click();
+    }).observe(note, { childList: true, characterData: true, subtree: true });
+    receive("Two t");
+  });
+  expect((await saved).postDataJSON()).toMatchObject({ note: "Two tabs", billable: true });
+  await expect(page.getByLabel("Note")).toHaveValue("Two tabs");
+});
+
+test("queued timer writes keep the winning note in either order", async ({ page }) => {
+  await page.goto("/timer");
+  await page.getByLabel("Note").fill("Draft");
+  const saved = await page.evaluate(() => {
+    const key = Object.keys(localStorage).find((k) => k.startsWith("bosbooks:timer:v2"))!;
+    const timer = JSON.parse(localStorage.getItem(key)!) as { rev: number };
+    // Both writes happened before this tab got either event.
+    const write = (note: string, rev: number, tabId: string) => {
+      const oldValue = localStorage.getItem(key);
+      const newValue = JSON.stringify({ ...timer, note, rev, tabId, sync: undefined });
+      localStorage.setItem(key, newValue);
+      return new StorageEvent("storage", { key, oldValue, newValue });
+    };
+    const deliver = (first: StorageEvent, second: StorageEvent) => {
+      window.dispatchEvent(first);
+      window.dispatchEvent(second);
+      return JSON.parse(localStorage.getItem(key)!).note;
+    };
+    const rev = timer.rev;
+    return [
+      deliver(write("Old", 0, "a"), write("New", rev + 1, "0")),
+      deliver(write("Full note", rev + 4, "0"), write("Full n", rev + 3, "a")),
+      // Repairing the late write must leave the next revision free for the writer's next letter.
+      deliver(write("Full note!", rev + 5, "0"), write("Full n", rev + 3, "a")),
+      deliver(write("Last word", rev + 6, "z"), write("Last", rev + 6, "y")),
+    ];
+  });
+  expect(saved).toEqual(["New", "Full note", "Full note!", "Last word"]);
+  await expect(page.getByLabel("Note")).toHaveValue("Last word");
+});
+
 test("an older copy of the timer from another tab doesn't undo newer typing", async ({ page }) => {
   const note = uniq("Newer note");
   await page.goto("/timer");
@@ -914,7 +1102,13 @@ test("an older copy of the timer from another tab doesn't undo newer typing", as
     const key = Object.keys(localStorage).find((k) => k.startsWith("bosbooks:timer:v2"))!;
     const current = localStorage.getItem(key)!;
     const parsed = JSON.parse(current) as { note: string; rev: number };
-    const stale = JSON.stringify({ ...parsed, note: parsed.note.slice(0, 3), rev: 0, tabId: "z" });
+    const stale = JSON.stringify({
+      ...parsed,
+      note: parsed.note.slice(0, 3),
+      rev: 0,
+      tabId: "z",
+      sync: undefined,
+    });
     localStorage.setItem(key, stale);
     window.dispatchEvent(new StorageEvent("storage", { key, oldValue: current, newValue: stale }));
     return { key };
@@ -934,7 +1128,13 @@ test("an older copy of the timer from another tab doesn't undo newer typing", as
     ({ key, newer }) => {
       const current = localStorage.getItem(key)!;
       const parsed = JSON.parse(current) as { rev: number };
-      const next = JSON.stringify({ ...parsed, note: newer, rev: parsed.rev + 1, tabId: "z" });
+      const next = JSON.stringify({
+        ...parsed,
+        note: newer,
+        rev: parsed.rev + 1,
+        tabId: "z",
+        sync: undefined,
+      });
       localStorage.setItem(key, next);
       window.dispatchEvent(new StorageEvent("storage", { key, oldValue: current, newValue: next }));
     },

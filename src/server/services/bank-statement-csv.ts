@@ -113,6 +113,8 @@ export function detectDecimalComma(cells: Array<string | undefined>): boolean | 
   return convention;
 }
 
+const GROUPED_BY_COMMAS = /^(\d{1,3}(,\d{3})+|\d{1,2}(,\d{2})+,\d{3})$/;
+
 /**
  * Parses a money cell into a signed number. Handles "-45.00", "(45.00)", "45.00-", "45.00 DR",
  * "$1,234.56", "1.234,56" / "1 234,56" (decimal comma) and "+660", and what some banks write for the
@@ -134,6 +136,10 @@ export function parseMoneyCell(
       `Ambiguous ${currency} amount (${cell}). Use a decimal point or remove grouping commas.`,
     );
   }
+  // Thousands in threes, or lakhs ("12,34,567"). "12,34,56" is neither: it isn't read as 123456.
+  const whole = s.split(comma ? "," : ".")[0];
+  if (/[.,]/.test(whole) && !(comma ? /^\d{1,3}(\.\d{3})+$/ : GROUPED_BY_COMMAS).test(whole))
+    throw new Error(`Check the commas and dots in the amount ${cell}: they don't group thousands.`);
   const n = Number(comma ? s.replaceAll(".", "").replace(",", ".") : s.replaceAll(",", ""));
   if (!Number.isFinite(n)) return null;
   return negative ? -n : n;
@@ -256,7 +262,7 @@ function mapHeader(header: string[]): Columns {
 function guessHeaderless(first: string[]): Columns {
   const base = { merchant: -1, type: -1, currency: -1 };
   // Wells Fargo style: "date","-45.00","*","","DESCRIPTION"
-  if (first.length === 5 && parseMoneyCell(first[1]) !== null && first[2] === "*") {
+  if (first.length === 5 && first[2] === "*" && parseMoneyCell(first[1]) !== null) {
     return { ...base, date: 0, descriptions: [4], amounts: [1], debit: -1, credit: -1 };
   }
   // date, description, amount
@@ -428,6 +434,12 @@ export function parseCsvStatement(
         ? "positive-out"
         : "positive-in";
 
+  // Some banks (e.g. Monzo's Money Out) write every debit as negative; others write debits as
+  // positive and reversals as negative. When a column has positive values, a negative value in that
+  // column reverses its direction.
+  const debitHasPositive = pending.some((p) => p.debit !== null && p.debit > 0);
+  const creditHasPositive = pending.some((p) => p.credit !== null && p.credit > 0);
+
   const rows: CsvStatementRow[] = [];
   for (const p of pending) {
     let amount = 0;
@@ -448,10 +460,10 @@ export function parseCsvStatement(
       // Separate debit and credit columns (or just one of them): the column says which way.
       if (p.debit !== null && p.debit !== 0) {
         amount = Math.abs(p.debit);
-        direction = "out";
+        direction = p.debit < 0 && debitHasPositive ? "in" : "out";
       } else if (p.credit !== null && p.credit !== 0) {
         amount = Math.abs(p.credit);
-        direction = "in";
+        direction = p.credit < 0 && creditHasPositive ? "out" : "in";
       } else {
         continue;
       }

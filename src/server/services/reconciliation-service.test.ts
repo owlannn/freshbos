@@ -7,9 +7,14 @@ import { migrateDatabase } from "../../db/migrations";
 import * as schema from "../../db/schema";
 import { loadLedgerLines } from "../repositories/ledger";
 import { writeSettingsSection } from "../settings-store";
-import { deleteTypedResource, updateTypedResource } from "../repositories/resources";
+import {
+  createTypedResource,
+  deleteTypedResource,
+  updateTypedResource,
+} from "../repositories/resources";
 import {
   assertBankTransactionUnlocked,
+  assertRecordUpdatable,
   isRecordReconciled,
 } from "../repositories/reconciliation-lock";
 import {
@@ -161,12 +166,66 @@ describe("reconciliationMath", () => {
 
   it("parses balances exactly, per currency", () => {
     expect(parseBalanceMinor("1,234.56", 2, "x")).toBe(123_456);
+    expect(parseBalanceMinor("-1,234.56", 2, "x")).toBe(-123_456);
+    expect(parseBalanceMinor("1,234,567.89", 2, "x")).toBe(123_456_789);
+    expect(parseBalanceMinor("1,234.567", 3, "x")).toBe(1_234_567);
+    expect(parseBalanceMinor("1,500", 0, "x")).toBe(1_500);
     // More decimals than the currency keeps are refused, not rounded (#717).
     expectError(() => parseBalanceMinor("1.005", 2, "endingBalance"), 400, /2 decimal places/);
+    expectError(() => parseBalanceMinor("1,234.567", 2, "endingBalance"), 400, /2 decimal places/);
     expect(parseBalanceMinor(-20, 2, "x")).toBe(-2_000);
     expect(parseBalanceMinor("1500", 0, "x")).toBe(1_500);
     expectError(() => parseBalanceMinor("abc", 2, "endingBalance"), 400, /endingBalance/);
     expectError(() => parseBalanceMinor("", 2, "endingBalance"), 400, /required/);
+    expectError(() => parseBalanceMinor("   ", 2, "endingBalance"), 400, /required/);
+  });
+
+  it("refuses comma-decimal and misplaced-comma balances instead of reading them 100x too large", () => {
+    for (const bad of [
+      "12,50",
+      "-12,50",
+      "1,25",
+      "1234,567",
+      "1,2,3",
+      ",500",
+      "1,,000",
+      "1,234.56,7",
+      "0,500",
+      "-0,250",
+    ]) {
+      expectError(() => parseBalanceMinor(bad, 2, "endingBalance"), 400, /endingBalance.*comma/i);
+    }
+    expectError(
+      () =>
+        startReconciliation(
+          db,
+          {
+            bankConnectionSourceId: "acct-1",
+            statementEndDate: "2026-03-31",
+            openingBalance: "0.00",
+            endingBalance: "12,50",
+          },
+          actor,
+        ),
+      400,
+      /endingBalance.*period.*decimal|comma/i,
+    );
+    const started = startReconciliation(
+      db,
+      {
+        bankConnectionSourceId: "acct-1",
+        statementEndDate: "2026-03-31",
+        openingBalance: "1,000.00",
+        endingBalance: "1,234.50",
+      },
+      actor,
+    );
+    expect(started.summary.endingBalance).toBe("1234.50");
+    expectError(
+      () => updateReconciliation(db, started.reconciliation.sourceId, { endingBalance: "12,50" }),
+      400,
+      /endingBalance.*comma/i,
+    );
   });
 });
 
@@ -524,6 +583,85 @@ describe("reconciling a statement period", () => {
     expectError(() => completeReconciliation(db, id, actor), 409, /1 cleared transaction isn't/);
   });
 
+  it("locks the base currency of an imported expense without a currency code", () => {
+    const id = seedMarch().reconciliation.sourceId;
+    db.update(schema.expenses)
+      .set({ currencyCode: null })
+      .where(eq(schema.expenses.sourceId, "exp-1"))
+      .run();
+    setCleared(db, id, ["tx-1", "tx-2", "tx-3"], true);
+    completeReconciliation(db, id, actor);
+    expectError(
+      () => updateTypedResource(db, "expenses", "exp-1", { currencyCode: "EUR" }),
+      409,
+      /completed reconciliation/,
+    );
+    updateTypedResource(db, "expenses", "exp-1", { currencyCode: "USD", notes: "Paper" });
+  });
+
+  it("uses the business currency for a bank line with no code at clearing and completion", () => {
+    addAccount("yen", "checking", "JPY");
+    addTx("line", "2026-03-10", "100", "yen", "JPY");
+    matchBankTransaction(db, "line", { type: "transfer" });
+    const id = startReconciliation(
+      db,
+      {
+        bankConnectionSourceId: "yen",
+        statementEndDate: "2026-03-31",
+        openingBalance: "100",
+        endingBalance: "0",
+      },
+      actor,
+    ).reconciliation.sourceId;
+    setCleared(db, id, ["line"], true);
+    db.update(schema.bankTransactions).set({ currencyCode: null }).run();
+    expectError(() => completeReconciliation(db, id, actor), 409, /JPY/);
+    setCleared(db, id, ["line"], false);
+    expect(getReconciliation(db, id).transactions).toHaveLength(0);
+    expectError(() => setCleared(db, id, ["line"], true), 400);
+  });
+
+  it("won't finish when a cleared transaction moved outside the period or to another currency", () => {
+    const id = seedMarch().reconciliation.sourceId;
+    setCleared(db, id, ["tx-1", "tx-2", "tx-3"], true);
+
+    // Move tx-3 past the statement end date (March -> June).
+    db.update(schema.bankTransactions)
+      .set({ date: "2026-06-15" })
+      .where(eq(schema.bankTransactions.sourceId, "tx-3"))
+      .run();
+    expectError(() => completeReconciliation(db, id, actor), 409, /outside this statement period/i);
+
+    // Move tx-3 before the first reconciliation's statementStartDate (2026-03-01).
+    updateReconciliation(db, id, { statementStartDate: "2026-03-01" });
+    expectError(() => setCleared(db, id, ["tx-3"], true), 400);
+    db.update(schema.bankTransactions)
+      .set({ date: "2026-03-20" })
+      .where(eq(schema.bankTransactions.sourceId, "tx-3"))
+      .run();
+    setCleared(db, id, ["tx-3"], true);
+    db.update(schema.bankTransactions)
+      .set({ date: "2026-02-15" })
+      .where(eq(schema.bankTransactions.sourceId, "tx-3"))
+      .run();
+    expectError(() => completeReconciliation(db, id, actor), 409, /outside this statement period/i);
+
+    // Restore date, but change currency to JPY.
+    db.update(schema.bankTransactions)
+      .set({ date: "2026-03-20", currencyCode: "JPY" })
+      .where(eq(schema.bankTransactions.sourceId, "tx-3"))
+      .run();
+    expectError(() => completeReconciliation(db, id, actor), 409, /USD/);
+
+    // Once fixed back to March USD, finishing succeeds.
+    db.update(schema.bankTransactions)
+      .set({ currencyCode: "USD" })
+      .where(eq(schema.bankTransactions.sourceId, "tx-3"))
+      .run();
+    const done = completeReconciliation(db, id, actor);
+    expect(done.reconciliation.status).toBe("completed");
+  });
+
   it("locks the period on finish and unlocks it on undo", () => {
     const id = seedMarch().reconciliation.sourceId;
     setCleared(db, id, ["tx-1", "tx-2", "tx-3"], true);
@@ -554,6 +692,121 @@ describe("reconciling a statement period", () => {
     unmatchBankTransaction(db, "tx-3");
     expect(isRecordReconciled(db, "payments", "pay-1")).toBe(false);
     updateTypedResource(db, "expenses", "exp-1", { amount: "99.00" });
+  });
+
+  it("checks the saved amount on a reconciled expense when taxInclusive changes, and checks bill payment dates cleanly", () => {
+    const exp = createTypedResource(db, "expenses", {
+      vendor: "Supplies Co",
+      amount: "100.00",
+      currencyCode: "USD",
+      date: "2026-03-05",
+      taxName1: "GST",
+      taxPercent1: "10",
+      taxInclusive: true,
+    }) as { sourceId: string };
+    const vendor = createTypedResource(db, "billVendors", { name: "Vendor One" }) as {
+      sourceId: string;
+    };
+    const bill = createTypedResource(db, "bills", {
+      vendorSourceId: vendor.sourceId,
+      issueDate: "2026-03-01",
+      dueDate: "2026-03-31",
+      currencyCode: "USD",
+      lines: [{ description: "Goods", quantity: 1, unitCost: 50 }],
+    }) as { sourceId: string };
+    const bp = createTypedResource(db, "billPayments", {
+      billSourceId: bill.sourceId,
+      amount: "50.00",
+      date: "2026-03-06",
+      type: "Check",
+    }) as { sourceId: string };
+
+    addTx("tx-tax-exp", "2026-03-05", "100.00");
+    addTx("tx-tax-bp", "2026-03-06", "50.00");
+    matchBankTransaction(db, "tx-tax-exp", { type: "expense", sourceId: exp.sourceId });
+    matchBankTransaction(db, "tx-tax-bp", { type: "bill_payment", sourceId: bp.sourceId });
+
+    const rec = startReconciliation(
+      db,
+      {
+        bankConnectionSourceId: "acct-1",
+        statementStartDate: "2026-03-01",
+        statementEndDate: "2026-03-31",
+        openingBalance: "1000.00",
+        endingBalance: "850.00",
+      },
+      actor,
+    );
+    setCleared(db, rec.reconciliation.sourceId, ["tx-tax-exp", "tx-tax-bp"], true);
+    completeReconciliation(db, rec.reconciliation.sourceId, actor);
+
+    // Flipping taxInclusive to false changes the saved total from $100.00 to $110.00 -> refused.
+    expectError(
+      () =>
+        updateTypedResource(db, "expenses", exp.sourceId, {
+          amount: "100.00",
+          taxName1: "GST",
+          taxPercent1: "10",
+          taxInclusive: false,
+        }),
+      409,
+      /completed reconciliation/,
+    );
+    // Changing tax rate with taxInclusive: false and no amount also changes the saved total -> refused.
+    expectError(
+      () =>
+        updateTypedResource(db, "expenses", exp.sourceId, {
+          taxName1: "GST",
+          taxPercent1: "20",
+          taxInclusive: false,
+        }),
+      409,
+      /completed reconciliation/,
+    );
+    const savedExp = db
+      .select()
+      .from(schema.expenses)
+      .where(eq(schema.expenses.sourceId, exp.sourceId))
+      .get();
+    expect(savedExp?.amount).toBe("100.00");
+
+    // Re-entering as pre-tax $90.91 + 10% tax keeps the saved total at $100.00 -> allowed.
+    const kept = updateTypedResource(db, "expenses", exp.sourceId, {
+      amount: "90.91",
+      taxName1: "GST",
+      taxPercent1: "10",
+      taxInclusive: false,
+      notes: "Re-entered pre-tax",
+    }) as { amount: string; notes: string };
+    expect(kept.amount).toBe("100.00");
+    expect(kept.notes).toBe("Re-entered pre-tax");
+
+    // assertRecordUpdatable compares paidDate against existing.paidDate when present.
+    expect(() =>
+      assertRecordUpdatable(
+        db,
+        "billPayments",
+        bp.sourceId,
+        { amount: "50.00", paidDate: "2026-03-06", currencyCode: "USD" },
+        { amount: "50.00", paidDate: "2026-03-06", note: "Updated memo" },
+      ),
+    ).not.toThrow();
+    // Bill payments can't be edited in place (400), rather than failing with a false 409 lock error;
+    // deleting a reconciled bill payment via visibilityState: 1 stays refused with 409.
+    expectError(
+      () =>
+        updateTypedResource(db, "billPayments", bp.sourceId, {
+          paidDate: "2026-03-01",
+          note: "Updated memo",
+        }),
+      400,
+      /can't be edited/,
+    );
+    expectError(
+      () => updateTypedResource(db, "billPayments", bp.sourceId, { visibilityState: 1 }),
+      409,
+      /completed reconciliation/,
+    );
   });
 
   it("opens the next period with the last ending balance and undoes only the latest", () => {

@@ -1888,4 +1888,48 @@ describe("resending failed completion emails (#934)", () => {
       ).status,
     ).toBe(200);
   });
+
+  it("checks edited amounts against the agreement's stored currency when currencyCode is omitted", async () => {
+    const kwd = await as(owner).request("POST", "/api/agreements", {
+      title: "KWD SOW",
+      clientSourceId: clientId,
+      amount: "10.500",
+      currencyCode: "KWD",
+    });
+    expect(kwd.status, JSON.stringify(kwd.json)).toBe(201);
+    const kwdId = kwd.json.data.sourceId as string;
+
+    // Valid 3-decimal KWD update without resending currencyCode succeeds.
+    const kwdPut = await as(owner).request("PUT", `/api/agreements/${kwdId}`, {
+      amount: "12.345",
+    });
+    expect(kwdPut.status, JSON.stringify(kwdPut.json)).toBe(200);
+    expect(kwdPut.json.data.amount).toBe("12.345");
+
+    // Switching currency to USD or JPY without rounding the 3-decimal amount is refused.
+    expect(
+      (await as(owner).request("PUT", `/api/agreements/${kwdId}`, { currencyCode: "USD" })).status,
+    ).toBe(400);
+
+    // Whole-unit currency (JPY): fractional update without resending currencyCode is refused.
+    const jpy = await as(owner).request("POST", "/api/agreements", {
+      title: "JPY SOW",
+      clientSourceId: clientId,
+      amount: "1000",
+      currencyCode: "JPY",
+    });
+    expect(jpy.status, JSON.stringify(jpy.json)).toBe(201);
+    const jpyId = jpy.json.data.sourceId as string;
+
+    const jpyBad = await as(owner).request("PUT", `/api/agreements/${jpyId}`, {
+      amount: "1000.50",
+    });
+    expect(jpyBad.status).toBe(400);
+
+    const jpyOk = await as(owner).request("PUT", `/api/agreements/${jpyId}`, {
+      amount: "2500",
+    });
+    expect(jpyOk.status, JSON.stringify(jpyOk.json)).toBe(200);
+    expect(jpyOk.json.data.amount).toBe("2500.00");
+  });
 });

@@ -168,7 +168,7 @@ export function onlineTxFromPayment(
     status: str(order?.status),
     // A recorded payment means the money was received.
     normalizedStatus: normalizeOnlineStatus(order?.status, "Succeeded"),
-    refundedAmount: null,
+    refundedAmount: refundedAmountOf(raw),
     amount: p.amount ?? null,
     feeAmount: str(order?.fee) ?? str(raw?.fee),
     netAmount: null,
@@ -225,8 +225,14 @@ export type OnlineTxSummary = {
   statusCounts: Record<string, number>;
   currencies: string[];
   gateways: string[];
-  /** Collected per currency (succeeded transactions only), summed in minor units. */
-  totals: Array<{ currency: string; gross: number; fees: number; hasFees: boolean }>;
+  /** Collected per currency (succeeded and partially refunded transactions), summed in minor units. */
+  totals: Array<{
+    currency: string;
+    gross: number;
+    refunded: number;
+    fees: number;
+    hasFees: boolean;
+  }>;
 };
 
 /** The overview card and the status tabs' counts, over every transaction. */
@@ -234,16 +240,23 @@ export function onlineTxSummary(rows: OnlineTx[]): OnlineTxSummary {
   const statusCounts: Record<string, number> = { All: rows.length };
   const currencies = new Set<string>();
   const gateways = new Set<string>();
-  const sums = new Map<string, { gross: number; fees: number; hasFees: boolean }>();
+  const sums = new Map<
+    string,
+    { gross: number; refunded: number; fees: number; hasFees: boolean }
+  >();
   for (const tx of rows) {
     statusCounts[tx.normalizedStatus] = (statusCounts[tx.normalizedStatus] ?? 0) + 1;
     if (tx.currencyCode) currencies.add(tx.currencyCode);
     if (tx.gateway) gateways.add(tx.gateway);
-    if (tx.normalizedStatus !== "Succeeded") continue;
+    if (tx.normalizedStatus !== "Succeeded" && tx.normalizedStatus !== "Partially Refunded")
+      continue;
     const cur = tx.currencyCode ?? "";
     const d = moneyDecimals(cur);
-    const prev = sums.get(cur) ?? { gross: 0, fees: 0, hasFees: false };
+    const prev = sums.get(cur) ?? { gross: 0, refunded: 0, fees: 0, hasFees: false };
     prev.gross += toMinor(tx.amount, d);
+    if (tx.refundedAmount !== null && tx.refundedAmount !== undefined) {
+      prev.refunded += toMinor(tx.refundedAmount, d);
+    }
     if (tx.feeAmount !== null && tx.feeAmount !== undefined) {
       prev.fees += toMinor(tx.feeAmount, d);
       prev.hasFees = true;
@@ -260,6 +273,7 @@ export function onlineTxSummary(rows: OnlineTx[]): OnlineTxSummary {
       .map(([currency, t]) => ({
         currency,
         gross: fromMinor(t.gross, moneyDecimals(currency)),
+        refunded: fromMinor(t.refunded, moneyDecimals(currency)),
         fees: fromMinor(t.fees, moneyDecimals(currency)),
         hasFees: t.hasFees,
       })),

@@ -92,6 +92,47 @@ describe("recurringTimeline and statesAt", () => {
 });
 
 describe("Recurring Revenue by month", () => {
+  it.each(["retainers", "recurringProfiles", "invoiceProfiles"])(
+    "refuses a new %s schedule starting in a closed month",
+    async (resource) => {
+      t = createTestApp();
+      await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
+      const client = (
+        await t.request("POST", "/api/resources/clients", {
+          organization: "Finch Works",
+        })
+      ).json.data;
+      const start = "2025-01-01";
+      const end = "2025-01-31";
+      expect(
+        (await t.request("PUT", "/api/settings/accounting", { financialLockDate: end })).status,
+      ).toBe(200);
+      const revenue = () => runReport(t!.db, "recurring-revenue", { start, end, currency: "JPY" });
+      const before = revenue();
+      const res = await t.request("POST", `/api/resources/${resource}`, {
+        clientSourceId: client.sourceId,
+        currencyCode: "JPY",
+        frequency: "m",
+        ...(resource === "retainers"
+          ? { startDate: end, nextIssueDate: "2099-01-01", amount: 50000 }
+          : {
+              createDate: end,
+              nextDate: "2099-01-01",
+              lines: [{ name: "Hosting", qty: 1, unitCost: 50000 }],
+            }),
+      });
+      const after = revenue();
+      expect([res.status, after.mrrByMonth, after.rows]).toEqual([
+        409,
+        before.mrrByMonth,
+        before.rows,
+      ]);
+      expect(t.sqlite.prepare("SELECT count(*) AS n FROM recurring_profile_events").get()).toEqual({
+        n: 0,
+      });
+    },
+  );
+
   it("records a template's start, changes and stop, and charts MRR at each month end", async () => {
     t = createTestApp();
     await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
@@ -167,6 +208,7 @@ describe("Recurring Revenue by month", () => {
       `MRR May ${y}`,
     ]);
     const total = report.rows.find((r) => r.kind === "total")!;
+    expect(total.cells.slice(1, 3)).toEqual([120, 1440]);
     expect(total.cells.slice(-5)).toEqual([150, 150, 170, 120, 120]);
     // Today's figure is unchanged: only the active template.
     const now = runReport(t.db, "recurring-revenue", { start: today, end: today, currency: "USD" });
@@ -190,6 +232,103 @@ describe("Recurring Revenue by month", () => {
     const report = runReport(t.db, "recurring-revenue", { start: today, end: today });
     expect(report.columns).toHaveLength(4);
     expect(report.mrrByMonth).toHaveLength(1);
+  });
+
+  it("keeps past and closed-month retainer MRR when a retainer is edited, paused or deleted", async () => {
+    t = createTestApp();
+    await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
+    const client = (
+      await t.request("POST", "/api/resources/clients", {
+        organization: "Retainer Co",
+        currencyCode: "USD",
+      })
+    ).json.data as { sourceId: string };
+
+    const today = new Date().toISOString().slice(0, 10);
+    const y = Number(today.slice(0, 4)) - 1;
+    const createRetainer = async (title: string, amount: number) => {
+      const res = await t!.request("POST", "/api/resources/retainers", {
+        clientSourceId: client.sourceId,
+        title,
+        amount,
+        currencyCode: "USD",
+        hoursBudget: 10,
+        rateAmount: 150,
+        frequency: "m",
+        startDate: `${y}-01-01`,
+        nextIssueDate: "2099-01-01",
+        status: "active",
+      });
+      expect(res.status, JSON.stringify(res.json)).toBe(201);
+      return res.json.data as { sourceId: string };
+    };
+
+    const a = await createRetainer("Monthly Retainer", 1000);
+    const b = await createRetainer("Legacy Retainer", 400);
+    // Simulate a retainer that existed before retainer history was recorded.
+    t.sqlite
+      .prepare("DELETE FROM recurring_profile_events WHERE profile_source_id = ?")
+      .run(`retainer:${b.sourceId}`);
+
+    const pastMrr = () =>
+      runReport(t!.db, "recurring-revenue", {
+        start: `${y}-01-01`,
+        end: `${y}-03-31`,
+        currency: "USD",
+      }).mrrByMonth?.map((m) => m.mrr);
+
+    const januaryTotals = () =>
+      ["recurring-revenue", "recurring-revenue-details"].map((type) => {
+        const report = runReport(t!.db, type, {
+          start: `${y}-01-01`,
+          end: `${y}-01-31`,
+          currency: "USD",
+        });
+        const total = report.rows.find((r) => r.kind === "total")!;
+        const monthly = report.columns.findIndex((c) => c.key === "mrr") - 1;
+        return total.cells.slice(monthly, monthly + 2);
+      });
+    const original = januaryTotals();
+    expect(original).toEqual([
+      [1400, 16800],
+      [1400, 16800],
+    ]);
+    expect(pastMrr()).toEqual([1400, 1400, 1400]);
+
+    // Lock January, then raise A's fee from $1,000 to $2,500 and pause legacy retainer B.
+    expect(
+      (await t.request("PUT", "/api/settings/accounting", { financialLockDate: `${y}-01-31` }))
+        .status,
+    ).toBe(200);
+    expect(
+      (await t.request("PUT", `/api/resources/retainers/${a.sourceId}`, { amount: 2500 })).status,
+    ).toBe(200);
+    expect(
+      (await t.request("PUT", `/api/resources/retainers/${b.sourceId}`, { status: "paused" }))
+        .status,
+    ).toBe(200);
+
+    // Past and closed months keep $1,400 ($1,000 + $400); today reflects $2,500.
+    expect(januaryTotals()).toEqual(original);
+    expect(pastMrr()).toEqual([1400, 1400, 1400]);
+    const now = runReport(t.db, "recurring-revenue", { start: today, end: today, currency: "USD" });
+    expect(now.rows.find((r) => r.kind === "total")!.cells[1]).toBe(2500);
+
+    // Pausing and then deleting A still leaves past months at $1,400 and drops today to $0.
+    expect(
+      (await t.request("PUT", `/api/resources/retainers/${a.sourceId}`, { status: "paused" }))
+        .status,
+    ).toBe(200);
+    expect(pastMrr()).toEqual([1400, 1400, 1400]);
+    expect((await t.request("DELETE", `/api/resources/retainers/${a.sourceId}`)).status).toBe(200);
+    expect(januaryTotals()).toEqual(original);
+    expect(pastMrr()).toEqual([1400, 1400, 1400]);
+    const afterDelete = runReport(t.db, "recurring-revenue", {
+      start: today,
+      end: today,
+      currency: "USD",
+    });
+    expect(afterDelete.rows.find((r) => r.kind === "total")!.cells[1]).toBe(0);
   });
 });
 

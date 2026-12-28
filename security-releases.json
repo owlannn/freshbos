@@ -2,6 +2,26 @@
   "announcements": [],
   "advisories": [
     {
+      "ghsaId": "GHSA-823f-5mff-355w",
+      "severity": "low",
+      "fixedVersion": "0.8.51"
+    },
+    {
+      "ghsaId": "GHSA-rp49-83vg-mxj7",
+      "severity": "low",
+      "fixedVersion": "0.8.41"
+    },
+    {
+      "ghsaId": "GHSA-hr6w-f8x8-4h22",
+      "severity": "low",
+      "fixedVersion": "0.8.35"
+    },
+    {
+      "ghsaId": "GHSA-p67v-x589-f3h5",
+      "severity": "low",
+      "fixedVersion": "0.8.34"
+    },
+    {
       "ghsaId": "GHSA-8g4r-59ww-hxvf",
       "severity": "medium",
       "fixedVersion": "0.8.26"

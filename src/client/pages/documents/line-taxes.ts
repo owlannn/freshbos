@@ -1,6 +1,13 @@
 import { depositProgress, requestedDepositMinor } from "../../../shared/deposit";
-import { isLateFeeLine, normalizeLateFee, normalizeReminders } from "../../../shared/late-payments";
+import {
+  isBadDebtLine,
+  isDiscountableLine,
+  normalizeLateFee,
+  normalizeReminders,
+} from "../../../shared/late-payments";
 import { currencyMinor, formatCurrencyMinor } from "../../../shared/money";
+import { isTaxRoundedOnce } from "../../../shared/tax-rounding";
+import type { InvoiceRow } from "../../lib/api";
 
 // Per-line tax fields. Lines carry up to two taxes. The rate is a percent and is stored explicitly in
 // taxPercentN / taxRateN. taxAmountN follows the FreshBooks line convention (also a percent) and is only
@@ -11,6 +18,12 @@ function rate(v: unknown): number {
   if (v && typeof v === "object" && "amount" in (v as Raw)) return rate((v as Raw).amount);
   const n = Number(v);
   return Number.isFinite(n) ? n : 0;
+}
+
+/** A stored line's quantity: 1 when it has none. A quantity of 0 is kept, since it bills nothing. */
+export function lineQty(l: Raw): number {
+  const qty = l.qty ?? l.quantity;
+  return qty === undefined || qty === null || qty === "" ? 1 : rate(qty);
 }
 
 /** Tax percent for tax slot 1 or 2 of a stored line. */
@@ -109,40 +122,34 @@ export function documentStyle(raw: Raw): {
 /** A stored line, in the shape the create API accepts, for a duplicate: amounts, taxes and the saved item it sells. */
 export function copyLine(l: Raw): Raw {
   const item = l.itemSourceId ?? l.itemid;
+  const compoundedTax = l.compoundedTax ?? l.compounded_tax;
   return {
     name: l.name,
     description: l.description,
     qty: rate(l.qty ?? l.quantity ?? 1),
     unitCost: rate(l.unit_cost ?? l.unitCost ?? 0),
     ...copyLineTaxes(l),
+    ...(compoundedTax != null ? { compoundedTax } : {}),
     ...(item !== undefined && item !== null && item !== "" && item !== 0
       ? { itemSourceId: String(item) }
       : {}),
   };
 }
 
-/** A negative "Bad Debt" line, added by Mark as Bad Debt to write the unpaid amount off. */
-export function isBadDebtLine(l: Raw): boolean {
-  const name = String(l.name ?? "")
-    .trim()
-    .toLowerCase();
-  const amount = rate(l.qty ?? l.quantity ?? 1) * rate(l.unit_cost ?? l.unitCost ?? l.rate ?? 0);
-  return name === "bad debt" && amount < 0;
-}
-
 /**
  * A document's stored lines, for a duplicate. A late fee is left out: it was charged for the original
  * being paid late, and the copy gets its own if it is paid late. So are Bad Debt lines: they wrote
  * off what the original's client didn't pay, and a copy of them would make the new invoice's total
- * negative. The copy bills the work only.
+ * negative. So is an import difference, which only makes the original's total match its source. The
+ * copy bills the work only.
  */
-export function copyLines(lines: unknown, copy: (l: Raw) => Raw = copyLine): Raw[] {
+export function copyLines(lines: unknown): Raw[] {
   return (Array.isArray(lines) ? (lines as unknown[]) : [])
     .filter(
       (l): l is Raw =>
-        typeof l === "object" && l !== null && !isLateFeeLine(l) && !isBadDebtLine(l as Raw),
+        typeof l === "object" && l !== null && isDiscountableLine(l) && !isBadDebtLine(l),
     )
-    .map(copy);
+    .map(copyLine);
 }
 
 /**
@@ -178,13 +185,11 @@ export function copiedDocumentFields(
  * rather than picking up the client's or Settings' defaults). A setting the original never chose is left
  * out, so the copy takes the default as the original did.
  */
-export function copiedInvoiceSettings(
-  row: { lateRemindersJson?: unknown; lateFeeJson?: unknown },
-  raw: Raw,
-): Raw {
+export function copiedInvoiceSettings(row: Partial<InvoiceRow>, raw: Raw): Raw {
   const reminders = raw.late_reminders !== undefined ? raw.late_reminders : row.lateRemindersJson;
   const lateFee = raw.late_fee !== undefined ? raw.late_fee : row.lateFeeJson;
   return {
+    ...(isTaxRoundedOnce(row.lines, row.amount, row.currencyCode) ? { taxRoundedOnce: true } : {}),
     ...(typeof raw.onlinePaymentsEnabled === "boolean"
       ? { onlinePaymentsEnabled: raw.onlinePaymentsEnabled }
       : {}),

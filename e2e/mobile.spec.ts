@@ -105,6 +105,121 @@ test("the client's invoice page works at 390px wide", async ({ page, browser }) 
   await context.close();
 });
 
+test("every list shows its rows' amounts at 390px wide, without scrolling the table", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  await createInvoice(page, client.sourceId, 1234.5);
+  const item = await create(page, "items", { name: uniq("Phone Item"), unitCost: 41.25 });
+  const service = await create(page, "services", { name: uniq("Phone Service"), rate: 95 });
+  const project = await create(page, "projects", {
+    title: uniq("Phone Project"),
+    clientSourceId: client.sourceId,
+    billingMethod: "project_rate",
+    rateAmount: 80,
+  });
+  await create(page, "timeEntries", {
+    clientSourceId: client.sourceId,
+    projectSourceId: project.sourceId,
+    startedAt: `${today()}T09:00:00Z`,
+    duration: 7200,
+    billable: true,
+    isLogged: true,
+  });
+  const vendorName = uniq("Phone Vendor");
+  const vendor = await create(page, "billVendors", { name: vendorName });
+  await create(page, "bills", {
+    vendorSourceId: vendor.sourceId,
+    lines: [{ description: "Paper", qty: 1, unitCost: 62.4 }],
+  });
+  await create(page, "recurringProfiles", {
+    clientSourceId: client.sourceId,
+    frequency: "m",
+    nextDate: "2099-01-01",
+    lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+  });
+  const merchant = uniq("Phone Merchant");
+  await api(page, "POST", "/api/expenses/recurring", {
+    frequency: "m",
+    nextDate: "2099-01-15",
+    template: { vendor: merchant, amount: "18.75" },
+  });
+  const purpose = uniq("Phone Trip");
+  await api(page, "POST", "/api/expenses/mileage", {
+    date: "2026-03-02",
+    distance: 8,
+    rateId: "US",
+    purpose,
+  });
+  const accounts = await api(page, "GET", "/api/resources/journalEntryAccounts?limit=2");
+  const entry = await create(page, "manualJournalEntries", {
+    name: uniq("Phone Entry"),
+    userEnteredDate: today(),
+    lines: [
+      { accountSourceId: accounts.data[0].sourceId, debit: 25, credit: 0 },
+      { accountSourceId: accounts.data[1].sourceId, debit: 0, credit: 25 },
+    ],
+  });
+
+  for (const [path, name, amount] of [
+    ["/clients", client.organization, "$1,234.50 outstanding"],
+    ["/items", item.name ?? item.title, "$41.25"],
+    ["/items#services", service.name ?? service.title, "$95.00 / hr"],
+    ["/projects", project.title, "2h 00m"],
+    ["/bills", vendorName, "$62.40"],
+    ["/vendors", vendorName, "$62.40 outstanding"],
+    ["/recurring-templates", client.organization, "$100.00"],
+    ["/recurring-expenses", merchant, "$18.75"],
+    ["/mileage", purpose, "$5.80"],
+    ["/journal-entries", entry.name, "$25.00"],
+  ]) {
+    await page.goto(path);
+    if (path === "/items#services")
+      await page
+        .getByRole("tab", { name: "Services" })
+        .or(page.getByRole("button", { name: "Services", exact: true }))
+        .first()
+        .click();
+    const row = page.locator("tbody tr").filter({ hasText: name }).first();
+    const summary = row.locator(".list-narrow-summary").first();
+    await expect(summary, path).toBeVisible();
+    await expect(summary, path).toContainText(amount);
+    // The amount itself: a long name elsewhere in the list can stretch the column.
+    await expectOnScreen(page, summary.locator("> *").first());
+  }
+});
+
+test("a client sees what each invoice costs, and can pay it, at 390px wide", async ({
+  page,
+  browser,
+}) => {
+  const client = await createClient(page);
+  await createInvoice(page, client.sourceId, 1234.5);
+  const context = await browser.newContext({
+    storageState: { cookies: [], origins: [] },
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const clientPage = await context.newPage();
+  await signInToPortal(clientPage, client.email);
+  const row = clientPage.locator("tbody tr").first();
+  const summary = row.locator(".list-narrow-summary");
+  await expect(summary).toContainText("$1,234.50");
+  await expectOnScreen(clientPage, summary);
+  const pay = row.getByRole("link", { name: "View & pay" });
+  await expect(pay).toHaveCount(1);
+  await expectOnScreen(clientPage, pay);
+  // On a wide screen the same button sits in the last column.
+  await clientPage.setViewportSize({ width: 1200, height: 800 });
+  await expect(pay).toHaveCount(1);
+  await expect(summary).toBeHidden();
+  await clientPage.setViewportSize({ width: 390, height: 844 });
+  await pay.click();
+  await expect(clientPage).toHaveURL(/\/view\/invoice\//);
+  await context.close();
+});
+
 test("an invoice line of a million fits a 320px phone, for the owner and the client", async ({
   page,
   browser,

@@ -2224,6 +2224,76 @@ export const MIGRATIONS: Migration[] = [
         db.exec(`ALTER TABLE autobill_retries ADD COLUMN currency TEXT`);
     },
   },
+  {
+    id: 68,
+    name: "other_income_tax_compound",
+    // Other income saves whether each of its taxes was compound when it was charged (#1409), as an
+    // invoice line saves its rate: the Sales Tax Summary works out the taxable amount with it, so
+    // a later change to a tax's Compound setting doesn't move a locked period. Entries saved
+    // before get the tax's setting of today (one tax per name, active first, as the app picks it,
+    // src/server/repositories/account-mapping.ts uniqueTaxesByName). Only taxes without the flag
+    // are touched, so it is safe to re-run.
+    up(db) {
+      const compound = new Map<string, boolean>();
+      const taxRows = db
+        .prepare(
+          `SELECT name, compound FROM taxes
+            ORDER BY CASE WHEN COALESCE(visibility_state, 0) IN (1, 2) THEN 1 ELSE 0 END,
+              CASE WHEN COALESCE(visibility_state, 0) IN (1, 2) THEN -id ELSE id END`,
+        )
+        .all() as Array<{ name: string | null; compound: number | null }>;
+      for (const t of taxRows) {
+        const key = t.name?.trim().toLowerCase();
+        if (key && !compound.has(key)) compound.set(key, Boolean(t.compound));
+      }
+      const rows = db
+        .prepare(
+          `SELECT rowid AS id, taxes_json FROM other_incomes
+            WHERE taxes_json IS NOT NULL AND taxes_json NOT IN ('', '[]')`,
+        )
+        .all() as Array<{ id: number; taxes_json: string }>;
+      const update = db.prepare(`UPDATE other_incomes SET taxes_json = ? WHERE rowid = ?`);
+      for (const row of rows) {
+        let list: unknown;
+        try {
+          list = JSON.parse(row.taxes_json);
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(list)) continue;
+        let changed = false;
+        const next = list.map((t: unknown) => {
+          if (!t || typeof t !== "object" || Array.isArray(t)) return t;
+          const tax = t as Record<string, unknown>;
+          if (typeof tax.compound === "boolean") return tax;
+          changed = true;
+          const key = String(tax.name ?? tax.taxName ?? "")
+            .trim()
+            .toLowerCase();
+          return { ...tax, compound: compound.get(key) ?? false };
+        });
+        if (changed) update.run(JSON.stringify(next), row.id);
+      }
+    },
+  },
+  {
+    id: 69,
+    name: "request_receipts",
+    // Durable idempotency receipts for money saves (src/server/request-receipts.ts): written in
+    // the same transaction as the money record so a repeated create after a restart or double-click
+    // counts once and refuses a changed payload with 409. One table row (plus its primary-key
+    // index entry) per money save that carries a client request id; no secondary indexes.
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS request_receipts (
+          key TEXT PRIMARY KEY,
+          fingerprint TEXT NOT NULL,
+          result_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+      `);
+    },
+  },
 ];
 
 /** Migration 60's partial index (also in ./schema.ts). */

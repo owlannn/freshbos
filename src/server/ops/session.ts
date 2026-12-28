@@ -9,7 +9,9 @@ import { ROLE_DEFINITIONS, getPrimaryBusiness, listTeamMembers } from "../servic
 import type { TeamMemberRecord } from "../services/auth-service";
 import { demoExpiry } from "../demo/seed-state";
 import { getBusinessProfile } from "../settings-store";
+import { OpError } from "./types";
 import type { RequestMeta } from "./types";
+import type { SqlLike } from "../services/auth-store";
 
 /** Members with these statuses cannot sign in, and their sessions are ignored. */
 export const INACTIVE_STATUSES = new Set(["Suspended", "Archived", "Deleted"]);
@@ -59,19 +61,84 @@ export function toSessionUser(
   };
 }
 
-/** True when no owner account can sign in yet (fresh install, or an import without an owner password). */
+/**
+ * Answered by computeNeedsSetup when it can't tell yet whether an owner can sign in: the directory
+ * can't be reached, or this start's copy of sign-in data to it hasn't finished. A retryable 503,
+ * never "needs setup": an install that has an owner must not offer its setup wizard.
+ */
+export const SETUP_STATUS_UNKNOWN_MESSAGE =
+  "BosBooks is starting up or finishing an update. Try again in a few seconds.";
+export const SETUP_STATUS_RETRY_SECONDS = 5;
+
+function setupStatusUnknown(err: unknown): OpError {
+  console.warn(
+    "[setup] Couldn't check whether setup is done; answering 503.",
+    err instanceof Error ? err.message : err,
+  );
+  return new OpError(503, SETUP_STATUS_UNKNOWN_MESSAGE, {
+    retryAfterSeconds: SETUP_STATUS_RETRY_SECONDS,
+  });
+}
+
+function tableExists(sqlite: SqlLike, table: string): boolean {
+  return Boolean(
+    sqlite.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
+  );
+}
+
+/**
+ * Members with a password in the business database's own identity tables: where versions before
+ * the directory kept them (Better Auth's `auth_account`, and before that `auth_credentials`). They
+ * stay there after the copy to the directory, and a backup download refreshes them.
+ */
+export function legacyCredentialUsers(sqlite: SqlLike, userIds: string[]): Set<string> {
+  const wanted = new Set(userIds);
+  const found = new Set<string>();
+  if (!wanted.size) return found;
+  if (tableExists(sqlite, "auth_account")) {
+    const rows = sqlite
+      .prepare(
+        "SELECT user_id FROM auth_account WHERE provider_id = 'credential' AND password IS NOT NULL AND password <> ''",
+      )
+      .all() as Array<{ user_id: string }>;
+    for (const r of rows) if (wanted.has(r.user_id)) found.add(r.user_id);
+  }
+  if (tableExists(sqlite, "auth_credentials")) {
+    const rows = sqlite
+      .prepare(
+        "SELECT user_source_id FROM auth_credentials WHERE password_hash IS NOT NULL AND password_hash <> ''",
+      )
+      .all() as Array<{ user_source_id: string }>;
+    for (const r of rows) if (wanted.has(r.user_source_id)) found.add(r.user_source_id);
+  }
+  return found;
+}
+
+/**
+ * True when no owner account can sign in yet (fresh install, or an import without an owner
+ * password). An owner with a password in either place counts: the business database's own identity
+ * tables (versions before the directory, and the copy they keep) or the directory. Before asking
+ * the directory this waits for the business's registration, which copies an older install's sign-in
+ * data there on its first start. If that can't finish, or the directory can't be reached, it throws
+ * a retryable 503 (OpError) instead of answering true.
+ */
 export async function computeNeedsSetup(
-  services: Pick<AppServices, "db" | "identity"> & { env?: AppServices["env"] },
+  services: Pick<AppServices, "db" | "sqlite" | "identity"> & { env?: AppServices["env"] },
 ): Promise<boolean> {
   // Nobody sets up the public demo: visitors start one of their own (docs/demo.md).
   if (services.env?.demo) return false;
-  const owners = listTeamMembers(services.db).filter(
-    (m) => m.role === "owner" && !INACTIVE_STATUSES.has(m.status),
-  );
+  const owners = listTeamMembers(services.db)
+    .filter((m) => m.role === "owner" && !INACTIVE_STATUSES.has(m.status))
+    .map((m) => m.userSourceId);
   if (!owners.length) return true;
-  const withPassword = await services.identity.usersWithCredentials(
-    owners.map((m) => m.userSourceId),
-  );
+  if (legacyCredentialUsers(services.sqlite, owners).size) return false;
+  let withPassword: string[];
+  try {
+    await services.identity.registration();
+    withPassword = await services.identity.usersWithCredentials(owners);
+  } catch (err) {
+    throw setupStatusUnknown(err);
+  }
   return withPassword.length === 0;
 }
 

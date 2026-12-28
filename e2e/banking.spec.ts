@@ -157,6 +157,52 @@ test("a statement CSV is imported into a bank account, and importing it again sk
   expect(await lines()).toHaveLength(2);
 });
 
+test("a charge whose expense was deleted can be booked again on the Banking page", async ({
+  page,
+}) => {
+  const accountName = uniq("Released Checking");
+  const bank = await create(page, "bankConnections", {
+    institutionName: "Example Bank",
+    accountName,
+  });
+  const charge = uniq("Northwind Supplies");
+  const line = async () =>
+    (
+      (await api(page, "GET", "/api/resources/bankTransactions")).data as Array<Record<string, any>>
+    ).find((t) => t.bankConnectionSourceId === bank.sourceId);
+  // The import books the charge as an expense.
+  await api(page, "POST", "/api/banking/import-statement", {
+    bankConnectionSourceId: bank.sourceId,
+    filename: "statement.csv",
+    content: `Date,Description,Amount\n${today()},${charge},-105.25`,
+  });
+  const { sourceId, matchedExpenseSourceId: expenseSourceId } = (await line())!;
+  expect(expenseSourceId).toBeTruthy();
+  await page.goto("/banking");
+  const card = page.locator("section.card").filter({ hasText: accountName });
+  await card.getByRole("button", { name: "Show transactions" }).click();
+  const row = card.getByRole("row", { name: new RegExp(charge) });
+  await expect(row.getByRole("link", { name: "Matched" })).toBeVisible();
+
+  // Unmatch keeps the original expense. Offer to match it again before booking a second one.
+  await api(page, "POST", `/api/banking/transactions/${encodeURIComponent(sourceId)}/unmatch`);
+  await page.reload();
+  await card.getByRole("button", { name: "Show transactions" }).click();
+  await expect(row).toContainText("No longer matched");
+  await row.getByRole("button", { name: /^Create expense/ }).click();
+  await page.getByRole("button", { name: "Match to it" }).click();
+  await expect(row.getByRole("link", { name: "Matched" })).toBeVisible();
+  expect((await line())!.matchedExpenseSourceId).toBe(expenseSourceId);
+
+  await api(page, "DELETE", `/api/expenses/${expenseSourceId}`);
+  await page.reload();
+  await card.getByRole("button", { name: "Show transactions" }).click();
+  await expect(row.getByRole("button", { name: /^Create expense/ })).toBeVisible();
+  await expect(row.getByRole("link", { name: "Matched" })).toBeHidden();
+  await row.getByRole("button", { name: /^Create expense/ }).click();
+  await expect(page.getByRole("dialog", { name: "Create expense" })).toBeVisible();
+});
+
 test("a row that is there with day and month swapped is imported only when its switch is on", async ({
   page,
 }) => {

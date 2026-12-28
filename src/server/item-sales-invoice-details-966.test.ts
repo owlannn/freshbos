@@ -80,6 +80,20 @@ const row = (r: ReturnType<typeof runReport>, label: string) =>
   r.rows.find((x) => x.label === label);
 
 describe("Item Sales (#966)", () => {
+  it("rounds quantities and average prices without losing precision at a tie", async () => {
+    await add("invoices", {
+      createDate: "2026-03-05",
+      status: "sent",
+      lines: [
+        { name: "Labels", qty: 6, unitCost: 1.225 },
+        { name: "Hours", qty: 10.075, unitCost: 100 },
+      ],
+    });
+    const r = runReport(app.db, "item-sales", range);
+    expect(row(r, "Hours")?.cells[0]).toBe(10.08);
+    expect(row(r, "Labels")?.cells).toEqual([6, 1.23, 0, 0, 7.35]);
+  });
+
   it("shows each item's discount on its own, before Taxes and Total Revenue", async () => {
     await books();
     const r = runReport(app.db, "item-sales", range);
@@ -417,4 +431,20 @@ describe("Invoice Details (#966)", () => {
     ]);
     expect(r.summaryCards?.find((c) => c.label === "Clients Billed")?.value).toBe(2);
   });
+});
+
+it("Item Sales rounds the quantity and the average price once, half a cent up", async () => {
+  const client = await add("clients", { organization: "Acme Inc.", currencyCode: "USD" });
+  const third = { name: "Consulting", qty: 0.333333, unitCost: 100 };
+  await add("invoices", {
+    clientSourceId: client.sourceId,
+    currencyCode: "USD",
+    createDate: "2026-03-05",
+    status: "sent",
+    lines: [{ name: "Screws", qty: 2, unitCost: 0.145 }, third, third, third],
+  });
+  const { rows } = runReport(app.db, "item-sales", range);
+  const cells = (label: string) => rows.find((r) => r.label === label)!.cells;
+  expect(cells("Screws").slice(0, 2)).toEqual([2, 0.15]);
+  expect(cells("Consulting")[0]).toBe(1);
 });

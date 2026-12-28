@@ -55,6 +55,8 @@ export type StartBackend = {
   hold?: HoldStore | null;
   /** Counts `restart()` calls (the Durable Object's ctx.abort()). */
   restarts?: number;
+  /** The next this many `call()`s fail as workerd fails a call to an object a deploy just reset. */
+  resetCalls?: number;
   /** Counts `callStreamed()` calls (a list sent as a stream, #898). */
   streamedCalls?: number;
   /**
@@ -133,6 +135,12 @@ const databaseNamespace = {
     };
     return {
       call: async (op: string, input: unknown, meta: RequestMeta) => {
+        if (backend().resetCalls) {
+          backend().resetCalls! -= 1;
+          throw Object.assign(new Error("Durable Object reset because its code was updated."), {
+            retryable: true,
+          });
+        }
         const result = await run(op, input, meta);
         checkRpcSize(result);
         return rpcCopy(result);
@@ -202,6 +210,13 @@ vi.doMock("cloudflare:workers", () => ({
     return (requestBackend.getStore() ?? last)?.env ?? {};
   },
   exports: { FreshbosDatabaseDO: databaseNamespace, FreshbosDirectoryDO: directoryNamespace },
+  /** For a test that also starts the real object (its alarm) on the app's database. */
+  DurableObject: class {
+    constructor(
+      public ctx: unknown,
+      public env: unknown,
+    ) {}
+  },
 }));
 
 const API_DIR = fileURLToPath(new URL("../routes/api", import.meta.url));

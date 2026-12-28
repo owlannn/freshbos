@@ -5,6 +5,8 @@ import { setFormatDefaults } from "../../lib/format";
 import { countryDisplayName } from "../../../shared/countries";
 import { documentAddress } from "../../../shared/address";
 import type { PostalAddress } from "../../../shared/address";
+import { lineQty } from "./line-taxes";
+import { lineAmountIn } from "../../../shared/money";
 import type { DocumentStringKey, Translate } from "../../../shared/document-i18n";
 import type {
   PaperClientInfo,
@@ -211,9 +213,9 @@ export function documentLines(lines: unknown, doc: Raw): PaperLineItem[] {
         ? (raw.lines as Raw[])
         : [];
   return rows.map((l, i) => {
-    const qty = num(l.quantity ?? l.qty ?? 1) || 1;
+    const qty = lineQty({ qty: l.quantity ?? l.qty });
     const rate = num(l.unitCostAmount ?? l.unit_cost ?? l.unitCost ?? l.rate);
-    const amount = num(l.amount ?? l.lineTotal) || rate * qty;
+    const amount = num(l.amount ?? l.lineTotal) || lineAmountIn(qty, rate, str(doc.currencyCode));
     const pct1 = num(l.taxRate1 ?? l.taxPercent1 ?? l.taxAmount1);
     const pct2 = num(l.taxRate2 ?? l.taxPercent2 ?? l.taxAmount2);
     return {
@@ -285,7 +287,9 @@ const CLIENT_ERROR_KEYS: Record<string, DocumentStringKey> = {
   payment_recorded: "paymentJustRecorded",
   already_paid: "invoicePaidInFull",
   not_payable: "notPayableOnline",
-  invalid_amount: "invalidPayAmount",
+  // The pages check what is typed: an amount the server refuses is no longer the one due.
+  invalid_amount: "balanceChanged",
+  deposit_changed: "balanceChanged",
   invalid_tip: "enterValidTip",
   mixed_currency: "portalOneCurrency",
   payment_unavailable: "payError",

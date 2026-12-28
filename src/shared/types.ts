@@ -93,6 +93,6 @@ export type SnapshotManifest = {
 export type ValidationCheck = {
   id: string;
   label: string;
-  status: "pass" | "warn" | "fail";
+  status: "pass" | "warn" | "fail" | "not compared";
   details: string;
 };

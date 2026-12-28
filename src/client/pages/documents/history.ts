@@ -1,6 +1,7 @@
 // "History and Comments" timeline for invoices and estimates. Only real records are shown:
 // audit-log rows that belong to exactly this document, with the actor stored on the record.
 import { useQuery } from "@tanstack/react-query";
+import { AUDIT_ACTION_LABELS } from "../../../shared/audit-changes";
 import type { AuditAction, AuditFieldChange } from "../../../shared/audit-changes";
 import { todayISO } from "../../../shared/business";
 import { apiGet, ensureOk } from "../../lib/api";
@@ -15,7 +16,16 @@ type AuditRow = {
   rawJson?: unknown;
 } & Record<string, unknown>;
 
-export type HistoryEvent = { sortKey: string; date: string; actor: string; text: string };
+export type HistoryEvent = {
+  sortKey: string;
+  date: string;
+  actor: string;
+  text: string;
+  /** Written by a team member, not something that happened to the document. */
+  comment?: boolean;
+  /** An edit's changes, listed under its text. */
+  changes?: AuditFieldChange[];
+};
 
 /** Display name of the signed-in user (from GET /api/auth/session), or "" while unknown. */
 export function useCurrentUserName(): string {
@@ -71,6 +81,13 @@ export function documentAuditEvents(
         date: historyDate(when, timeZone),
         actor: String(r.actorName ?? r.userName ?? r.user_name ?? r.author ?? ""),
         text: String(r.description ?? a.title ?? ""),
+        // With its time, like an edit's.
+        ...(r.category === "comment"
+          ? {
+              comment: true,
+              date: `${historyDate(when, timeZone)} ${historySortKey(when, timeZone).slice(11, 16)}`,
+            }
+          : {}),
       };
     })
     .filter((e) => e.text);
@@ -233,14 +250,21 @@ export function createdAmount(changes: RecordChange[], current: number): number 
   return current;
 }
 
+/** When a change was made, to the minute in the business's timezone, so two on one day differ. */
+export function recordChangeDate(c: RecordChange): string {
+  return `${formatDate(c.localAt.slice(0, 10))} ${c.localAt.slice(11, 16)}`;
+}
+
 /** Audited edits, deletions and restores as history rows (the document shows its own creation). */
 export function recordChangeEvents(changes: RecordChange[]): HistoryEvent[] {
   return changes
     .filter((c) => c.action !== "create")
     .map((c) => ({
       sortKey: c.at,
-      date: formatDate(c.localAt.slice(0, 10)),
+      date: recordChangeDate(c),
       actor: c.actor,
-      text: c.summary,
+      ...(c.action === "update" && c.changes.length
+        ? { text: AUDIT_ACTION_LABELS.update, changes: c.changes }
+        : { text: c.summary }),
     }));
 }

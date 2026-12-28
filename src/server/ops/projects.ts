@@ -12,7 +12,15 @@
  */
 import { and, asc, eq, sql } from "drizzle-orm";
 import { clients, estimates, projects, projectServices, services } from "../../db/schema";
-import { createTypedResource, getResource, inTransaction } from "../repositories/resources";
+import {
+  assertClientOpen,
+  createTypedResource,
+  estimateSubtotal,
+  flatProjectMadeFrom,
+  getResource,
+  inTransaction,
+  linkFlatProjectToEstimate,
+} from "../repositories/resources";
 import { listTeamMembers } from "../services/auth-service";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
 import { JSON_LIST_SQL, jsonListParam } from "../../db/sql-lists";
@@ -25,7 +33,6 @@ import {
 import type { ProjectExpenseRow } from "../../shared/project-expenses";
 import { seesAllProjects } from "../../shared/roles";
 import { getBusinessProfile, readSettings } from "../settings-store";
-import { currencyMinor, formatCurrencyMinor } from "../../shared/money";
 import { quoteWording, usesQuotes } from "../../shared/document-i18n";
 import { asClientError, isRecord, mayRead, stringOrNull } from "./domain-shared";
 import {
@@ -118,19 +125,6 @@ type EstimateWithLines = typeof estimates.$inferSelect & {
   lines?: Array<{ name?: string | null; amount?: string | null }>;
   discountTotal?: string | null;
 };
-
-/**
- * The estimate's amount before taxes (lines less discount): what a flat-rate project is billed.
- * `discountTotal` is stored as a negative amount (-100.00), so take its absolute value off.
- */
-function estimateSubtotal(est: EstimateWithLines): string {
-  const lines = Array.isArray(est.lines) ? est.lines : [];
-  const minor =
-    lines.reduce((sum, l) => sum + currencyMinor(l.amount ?? 0, est.currencyCode), 0) -
-    Math.abs(currencyMinor(est.discountTotal, est.currencyCode));
-  // In the estimate's currency's minor units: a KWD estimate keeps its fils (#460).
-  return formatCurrencyMinor(Math.max(0, minor), est.currencyCode);
-}
 
 /** The business's services named on the estimate's lines (case and spacing ignored). */
 function estimateServices(ctx: OpContext, est: EstimateWithLines) {
@@ -322,7 +316,8 @@ export async function convertEstimateToProject(
       .from(projects)
       .where(eq(projects.sourceId, est.projectSourceId))
       .get();
-    if (linked && !projectIsDeleted(linked))
+    if (linked && !projectIsDeleted(linked)) {
+      assertVisible(ctx, "projects", linked);
       throw new OpError(
         409,
         `${w("Estimate")} ${number} is already part of project ${linked.title ?? ""}`.trim(),
@@ -331,11 +326,16 @@ export async function convertEstimateToProject(
           projectSourceId: linked.sourceId,
         },
       );
+    }
   }
 
   const found = estimateServices(ctx, est);
   const projectSourceId = await asClientError(() =>
     inTransaction(ctx.db, () => {
+      const origin = flatProjectMadeFrom(ctx.db, est);
+      // The estimate's new link would erase the only one to an older estimate's original project.
+      if (origin && !(isRecord(origin.rawJson) && origin.rawJson.estimate_source_id))
+        linkFlatProjectToEstimate(ctx.db, est, origin.sourceId);
       let id: string;
       if (targetId) {
         const existing = getResource(ctx.db, "projects", targetId) as
@@ -349,9 +349,21 @@ export async function convertEstimateToProject(
           throw new OpError(400, w("Choose a project for the estimate's client"));
         id = targetId;
       } else {
+        assertClientOpen(ctx.db, clientSourceId, "project");
         const flat = ["flat_rate", "fixed_price", "flat"].includes(
           String(body.projectType ?? "").toLowerCase(),
         );
+        // Two projects at the estimate's price would bill it twice, also once a deleted one is restored.
+        if (flat && origin) {
+          assertVisible(ctx, "projects", origin);
+          throw new OpError(
+            409,
+            `${w("Estimate")} ${number} was already made into project ${origin.title || origin.sourceId}. ${
+              projectIsDeleted(origin) ? "Restore" : "Use"
+            } that project instead of making another, so its price isn't billed twice.`,
+            { code: "already_converted", projectSourceId: origin.sourceId },
+          );
+        }
         const firstLine = String(est.description ?? "")
           .split("\n")[0]
           ?.trim()
@@ -372,11 +384,16 @@ export async function convertEstimateToProject(
           | undefined;
         if (!created?.sourceId) throw new OpError(500, "The project couldn't be created");
         id = created.sourceId;
+        if (flat) linkFlatProjectToEstimate(ctx.db, est, id);
       }
       addProjectServices(ctx, id, found);
+      const raw = isRecord(est.rawJson) ? est.rawJson : {};
       ctx.db
         .update(estimates)
-        .set({ projectSourceId: id })
+        .set({
+          projectSourceId: id,
+          ...(targetId ? { rawJson: { ...raw, assigned_project_id: id } } : {}),
+        })
         .where(eq(estimates.sourceId, estimateSourceId))
         .run();
       return id;
@@ -589,7 +606,7 @@ export type UnbilledClientSummary = {
   clientSourceId: string;
   /** The client's name, for clients the list doesn't show (archived). */
   clientName: string;
-  /** Archived (or deleted): not in the active client list, but its time can still be billed. */
+  /** Archived or deleted clients aren't in the active client list. */
   archived: boolean;
   currencyCode: string;
   seconds: number;

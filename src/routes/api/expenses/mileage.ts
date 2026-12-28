@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { queryValue } from "../../../server/ops/domain-http";
-import { TripWriteSchema } from "../../../server/ops/domain-mileage";
+import { TripCreateSchema } from "../../../server/ops/domain-mileage";
 import { apiHandlers, callDb, readJson } from "../../../server/rpc";
 
 /** GET /api/expenses/mileage?start=&end= (trips) and POST /api/expenses/mileage (log a trip and its expense). */
@@ -13,7 +13,7 @@ export const Route = createFileRoute("/api/expenses/mileage")({
           end: queryValue(request, "end"),
         }),
       POST: async ({ request }) =>
-        callDb(request, "expenses.mileage.create", await readJson(request, TripWriteSchema)),
+        callDb(request, "expenses.mileage.create", await readJson(request, TripCreateSchema)),
     }),
   },
 });

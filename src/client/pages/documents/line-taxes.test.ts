@@ -7,6 +7,7 @@ import {
   depositStillDue,
   documentDeposit,
   invoiceDeposit,
+  lineQty,
 } from "./line-taxes";
 
 describe("copiedDocumentFields", () => {
@@ -128,5 +129,14 @@ describe("#314", () => {
     expect(documentDeposit({ depositAmount: 1500 }, 1000)).toEqual({ depositAmount: 1000 });
     expect(documentDeposit({ depositAmount: 800 }, 500)).toEqual({ depositAmount: 500 });
     expect(invoiceDeposit({ depositAmount: 1500 }, 1000, 1000).depositStatus).toBe("paid");
+  });
+});
+
+describe("lineQty", () => {
+  it("keeps a quantity of 0, and reads a line without one as 1", () => {
+    expect(lineQty({ qty: 0 })).toBe(0);
+    expect(lineQty({ quantity: "0" })).toBe(0);
+    expect(lineQty({ quantity: "2.5" })).toBe(2.5);
+    for (const none of [{}, { qty: null }, { qty: "" }]) expect(lineQty(none)).toBe(1);
   });
 });

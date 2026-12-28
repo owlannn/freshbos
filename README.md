@@ -60,7 +60,7 @@ All screenshots use fictional demo data from `pnpm run seed:demo`.
 - **[Off-site backups](docs/offsite-backups.md)** with automatic, encrypted copies in Google Drive, R2 in another account, Backblaze B2 or AWS S3
 - **[Connect your AI assistant](docs/mcp.md)** (Claude, ChatGPT, Codex, Cursor and more) over MCP to ask about your books, run reports and draft invoices
 - **[Webhooks](docs/webhooks.md)** for Zapier, Make, n8n and your own apps
-- **[Import from FreshBooks](docs/importing-from-freshbooks.md)**. To move saved cards from FreshBooks Payments, [request a separate transfer through Stripe](docs/moving-saved-cards-from-freshbooks.md). See [how BosBooks compares feature by feature](docs/freshbooks-parity.md).
+- **[Import from FreshBooks](docs/importing-from-freshbooks.md)**. To move saved cards from FreshBooks Payments, [request a separate transfer through Stripe](docs/moving-saved-cards-from-freshbooks.md). To see whether the numbers came over right, [check your reports against FreshBooks](docs/importing-from-freshbooks.md#check-your-reports-against-freshbooks). See [how BosBooks compares feature by feature](docs/freshbooks-parity.md).
 - **[Import from other invoicing apps](docs/importing-from-other-apps.md)**: clients, invoices with their lines, and payments, from CSV exports
 
 Email, Stripe, PayPal and bank feeds stay off until you configure them.

@@ -86,6 +86,25 @@ describe("computeClientStatement", () => {
     });
   });
 
+  it("counts a payment as received when its method is only called Credit", () => {
+    const st = computeClientStatement({
+      currency: "USD",
+      invoices: [inv("0001", "100.00", "2026-02-01")],
+      payments: [
+        {
+          sourceId: "p1",
+          invoiceSourceId: "0001",
+          amount: "100.00",
+          date: "2026-02-05",
+          type: "Credit",
+          fromCredit: false,
+        },
+      ],
+      credits: [],
+    });
+    expect([st.paidMinor, st.closingMinor, st.creditBalanceMinor]).toEqual([10000, 0, 0]);
+  });
+
   it("brings earlier activity forward and leaves out later activity", () => {
     const st = computeClientStatement({
       currency: "USD",

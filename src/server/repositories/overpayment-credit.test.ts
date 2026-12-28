@@ -9,7 +9,11 @@
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { sql } from "drizzle-orm";
 import * as schema from "../../db/schema";
-import { createTestApp } from "../test-utils";
+import { importDomainRecord } from "../../importers";
+import { importRecordBatch, recordSourceExport, upsertSourceRecord } from "../../importers/records";
+import { freshBooksFixtures } from "../freshbooks/fake-freshbooks";
+import { loadClientStatement } from "../services/pdf-service";
+import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { writeSettingsSection } from "../settings-store";
 import { runReport } from "./reports";
 import type { Report } from "./reports";
@@ -19,6 +23,7 @@ import {
   executeResourceAction,
   getResource,
   listResources,
+  recomputeInvoiceBalances,
   updateTypedResource,
 } from "./resources";
 
@@ -32,7 +37,7 @@ const YEAR = { start: "2024-01-01", end: "2024-12-31" };
 const AS_OF = { asOf: "2024-12-31" };
 const any = (v: unknown) => v as Record<string, any>;
 
-function setup() {
+function setup(total = 259.05, currencyCode = "USD") {
   t = createTestApp();
   t.db
     .insert(schema.businessSettings)
@@ -54,7 +59,7 @@ function setup() {
       }),
     );
   // The acceptance-criteria invoice: 259.05 owed.
-  const inv = newInvoice(259.05);
+  const inv = newInvoice(total, { currencyCode });
   const pay = (
     invoiceSourceId: string,
     amount: number,
@@ -477,7 +482,11 @@ describe("the books", () => {
 
   it("payments collected and cash basis count the cash once, when it came in", async () => {
     const { db } = await books();
-    expect(card(runReport(db, "payments-collected", YEAR), "Total Collected")).toBe(300);
+    const collected = runReport(db, "payments-collected", YEAR);
+    // 300 received less 5 refunded from the overpayment credit = 295 net collected, matching Cash.
+    expect(card(collected, "Total Collected")).toBe(295);
+    expect(card(collected, "Refunded")).toBe(5);
+    expect(card(collected, "Payment Count")).toBe(1);
     const cashPl = runReport(db, "profit-loss", { ...YEAR, method: "cash" });
     // The 40.95 paid beyond invoice 1 is client credit, a liability, not income. It becomes
     // income as it pays invoice 2 (30), and refunding 5 of it only reduces the liability:
@@ -550,6 +559,486 @@ describe("currencies", () => {
 });
 
 describe("imported FreshBooks overpayment credits", () => {
+  const identity = {
+    userSourceId: "1",
+    businessSourceId: "b1",
+    accountSourceId: "1",
+    baseCurrency: "USD",
+    timezone: "UTC",
+  };
+  const importedAt = "2025-01-01T00:00:00Z";
+
+  function book(paid = "140.00", code = "USD", creditDate = "2024-03-10") {
+    const ctx = setup(100, code);
+    const source = { sqlite: t!.sqlite, importedAt, identity };
+    const meta = { exportId: "first", importedAt };
+    recordSourceExport(t!.sqlite, { id: meta.exportId, createdAt: importedAt });
+    const load = (endpointId: string, raw: Record<string, unknown>) => {
+      importDomainRecord(source, endpointId, raw);
+      upsertSourceRecord(t!.sqlite, meta, endpointId, raw);
+    };
+    upsertSourceRecord(t!.sqlite, meta, "invoices", {
+      id: ctx.inv.sourceId,
+      amount: { amount: "100.00", code },
+    });
+    load("payments", {
+      id: 800,
+      invoiceid: ctx.inv.sourceId,
+      clientid: ctx.client.sourceId,
+      amount: { amount: paid, code },
+      type: "Check",
+      date: "2024-03-10",
+      overpaymentid: 900,
+      vis_state: 0,
+    });
+    load("creditNotes", {
+      id: 900,
+      clientid: ctx.client.sourceId,
+      credit_number: "CR-900",
+      credit_type: "Overpayment",
+      amount: { amount: "40", code },
+      create_date: creditDate,
+      vis_state: 0,
+    });
+    recomputeInvoiceBalances(ctx.db, ctx.inv.sourceId);
+    return ctx;
+  }
+
+  it.each(["move", "delete payment", "add payment"])("%s matches a local overpayment", (step) => {
+    function result(fromImport: boolean) {
+      const { db, inv, client, pay } = fromImport ? book() : setup(100);
+      const other = any(createTypedResource(db, "clients", { organization: "Initech" }));
+      const id = fromImport ? "800" : pay(inv.sourceId, 140).sourceId;
+      if (step === "move")
+        updateTypedResource(db, "invoices", inv.sourceId, { clientSourceId: other.sourceId });
+      else if (step === "delete payment") deleteTypedResource(db, "payments", id);
+      else pay(inv.sourceId, 50, "2024-04-10");
+
+      const sheet = runReport(db, "balance-sheet", AS_OF);
+      const aging = runReport(db, "accounts-aging", AS_OF);
+      const clients = [client, other].map(({ sourceId }) => {
+        const { rows, ...totals } = loadClientStatement(db, sourceId, "USD", YEAR);
+        return {
+          credit: clientCredit(db, sourceId),
+          totals,
+          rows: rows.map(({ date, kind, chargeMinor, creditMinor, infoMinor, balanceMinor }) => [
+            date,
+            kind,
+            chargeMinor,
+            creditMinor,
+            infoMinor,
+            balanceMinor,
+          ]),
+        };
+      });
+      if (fromImport)
+        expect(overpaymentCredits(db, true).map((c) => c.creditNumber)).toEqual(["CR-900"]);
+      return {
+        sheet: sheet.rows.map((r) => [r.label, r.cells]),
+        aging: aging.rows.map((r) => [r.label, r.cells]),
+        outstanding: card(aging, "Total Outstanding"),
+        clients,
+      };
+    }
+    const local = result(false);
+    t!.close();
+    expect(result(true)).toEqual(local);
+  });
+
+  it("keeps a split receipt intact through reads, unrelated saves and recomputation", async () => {
+    const { db, inv, client } = book("100", "USD", "2024-03-09");
+    updateTypedResource(db, "invoices", inv.sourceId, { notes: "Updated" });
+    updateTypedResource(db, "payments", "800", { note: "Updated", amount: 100 });
+    recomputeInvoiceBalances(db, inv.sourceId);
+    expect(overpaymentCredits(db)).toMatchObject([
+      {
+        amount: "40",
+        date: "2024-03-09",
+        creditNumber: "CR-900",
+        clientSourceId: client.sourceId,
+      },
+    ]);
+    expect(bsLine(runReport(db, "balance-sheet", AS_OF), /^Cash/)).toBe(140);
+    await expectStatus(
+      () => deleteTypedResource(db, "creditNotes", "900"),
+      409,
+      /overpayment on invoice/,
+    );
+  });
+
+  // $140 received for a $100 invoice, stored by FreshBooks as a $100 payment and a $40 credit.
+  it.each([
+    ["move", { credit: [0, 40], cash: 140, receivable: 0 }],
+    ["add payment", { credit: [90, 0], cash: 190, receivable: 0 }],
+    ["raise the total", { credit: [40, 0], cash: 140, receivable: 10 }],
+    ["lower the total", { credit: [50, 0], cash: 140, receivable: 0 }],
+    ["delete payment", { credit: [0, 0], cash: 0, receivable: 100 }],
+    ["delete and restore payment", { credit: [40, 0], cash: 140, receivable: 0 }],
+  ])("%s keeps the money of a split receipt", async (step, expected) => {
+    const { db, inv, client, pay } = book("100");
+    const other = any(createTypedResource(db, "clients", { organization: "Initech" }));
+    const total = (unitCost: number) =>
+      updateTypedResource(db, "invoices", inv.sourceId, {
+        lines: [{ name: "Work", qty: 1, unitCost }],
+      });
+    if (step === "move")
+      updateTypedResource(db, "invoices", inv.sourceId, { clientSourceId: other.sourceId });
+    else if (step === "add payment") pay(inv.sourceId, 50, "2024-04-10");
+    else if (step === "raise the total") total(110);
+    else if (step === "lower the total") total(90);
+    else {
+      deleteTypedResource(db, "payments", "800");
+      if (step === "delete and restore payment")
+        await executeResourceAction(db, "payments", "800", "restore", {});
+    }
+    const sheet = runReport(db, "balance-sheet", AS_OF);
+    expect({
+      credit: [client, other].map((c) => Number.parseFloat(clientCredit(db, c.sourceId)[0])),
+      cash: bsLine(sheet, /^Cash/),
+      receivable: bsLine(sheet, /^Accounts Receivable/),
+    }).toEqual(expected);
+  });
+
+  it("a split receipt's credit is still there to spend, and to protect, after a change", async () => {
+    const { db, inv, newInvoice, pay } = book("100");
+    const other = newInvoice(60);
+    pay(inv.sourceId, 50, "2024-04-10");
+    const apply = (amount: number, date: string) =>
+      executeResourceAction(db, "invoices", other.sourceId, "apply_credit", { amount, date });
+    // $40 came in March, the other $50 in April.
+    await expectStatus(() => apply(41, "2024-03-20"), 409, /only 40.00 USD/);
+    await apply(40, "2024-03-20");
+    expect(credit(db, "900")).toMatchObject({ amount: "90.00", remainingAmount: "50.00" });
+    await expectStatus(() => deleteTypedResource(db, "payments", "800"), 409, /already applied/);
+    // A payment moved to another invoice takes nothing of the credit along.
+    const next = newInvoice(100);
+    updateTypedResource(db, "payments", "800", { invoiceSourceId: next.sourceId });
+    expect(credit(db, "900").amount).toBe("40.00");
+    expect(bsLine(runReport(db, "balance-sheet", AS_OF), /^Cash/)).toBe(190);
+  });
+
+  it("keeps the original cash date when another payment kept the credit open", async () => {
+    const { db, inv, pay } = book("100");
+    pay(inv.sourceId, 150, "2024-04-10");
+    deleteTypedResource(db, "payments", "800");
+    expect(credit(db, "900")).toMatchObject({ date: "2024-04-10", amount: "50.00" });
+    await executeResourceAction(db, "payments", "800", "restore", {});
+    expect(credit(db, "900")).toMatchObject({ date: "2024-03-10", amount: "190.00" });
+    const march = runReport(db, "balance-sheet", { asOf: "2024-03-31" });
+    expect(bsLine(march, /^Cash/)).toBe(140);
+    expect(bsLine(march, /^Client Credits/)).toBe(40);
+  });
+
+  it("deleting and restoring a moved payment also updates its original split credit", async () => {
+    const { db, newInvoice } = book("100");
+    updateTypedResource(db, "payments", "800", { invoiceSourceId: newInvoice(100).sourceId });
+    deleteTypedResource(db, "payments", "800");
+    expect(bsLine(runReport(db, "balance-sheet", AS_OF), /^Cash/)).toBe(0);
+    expect(overpaymentCredits(db)).toHaveLength(0);
+    await executeResourceAction(db, "payments", "800", "restore", {});
+    expect(overpaymentCredits(db)).toMatchObject([
+      { creditNumber: "CR-900", remainingAmount: "40.00" },
+    ]);
+    await executeResourceAction(db, "creditNotes", "900", "refund_credit", {
+      amount: 10,
+      date: "2024-03-15",
+    });
+    await expectStatus(() => deleteTypedResource(db, "payments", "800"), 409, /already refunded/);
+    expect(bsLine(runReport(db, "balance-sheet", AS_OF), /^Cash/)).toBe(130);
+  });
+
+  it("protects the locked cash part after a local edit", async () => {
+    const { db, inv, pay } = book("100", "USD", "2024-02-28");
+    pay(inv.sourceId, 50, "2024-04-10");
+    writeSettingsSection(db, "accounting", { financialLockDate: "2024-02-29" });
+    await expectStatus(() => deleteTypedResource(db, "payments", "800"), 409, /locked/i);
+    expect(bsLine(runReport(db, "balance-sheet", { asOf: "2024-02-29" }), /^Cash/)).toBe(40);
+  });
+
+  it("cannot restore split cash into a closed month", async () => {
+    const { db } = book("100", "USD", "2024-02-28");
+    deleteTypedResource(db, "payments", "800");
+    writeSettingsSection(db, "accounting", { financialLockDate: "2024-02-29" });
+    await expectStatus(
+      () => executeResourceAction(db, "payments", "800", "restore", {}),
+      409,
+      /locked/i,
+    );
+    expect(overpaymentCredits(db)).toHaveLength(0);
+  });
+
+  it("keeps a closed month's split cash with the original client", async () => {
+    const { db, inv } = book("100", "USD", "2024-02-28");
+    const other = any(createTypedResource(db, "clients", { organization: "Initech" }));
+    writeSettingsSection(db, "accounting", { financialLockDate: "2024-02-29" });
+    await expectStatus(
+      () =>
+        updateTypedResource(db, "invoices", inv.sourceId, {
+          clientSourceId: other.sourceId,
+        }),
+      409,
+      /locked/i,
+    );
+  });
+
+  it("allows new receipts when only part of the imported credit is locked", () => {
+    const { db, inv, pay } = book("120", "USD", "2024-02-28");
+    const feb = { asOf: "2024-02-29" };
+    const before = runReport(db, "balance-sheet", feb).rows;
+    writeSettingsSection(db, "accounting", { financialLockDate: feb.asOf });
+    pay(inv.sourceId, 50, "2024-04-10");
+    expect(runReport(db, "balance-sheet", feb).rows).toEqual(before);
+    expect(credit(db, "900").remainingAmount).toBe("90.00");
+  });
+
+  it("ignores imported payments with a text deletion flag when measuring the split", () => {
+    const { db, inv, pay } = book("100");
+    upsertSourceRecord(t!.sqlite, { exportId: "first", importedAt }, "payments", {
+      id: 801,
+      invoiceid: inv.sourceId,
+      amount: { amount: "30", code: "USD" },
+      vis_state: "1",
+    });
+    pay(inv.sourceId, 50, "2024-04-10");
+    expect(credit(db, "900").remainingAmount).toBe("90.00");
+  });
+
+  it("includes split cash in the client's credit limit", () => {
+    const { db, inv, pay, newInvoice } = book("100");
+    pay(newInvoice(100).sourceId, 999999999.99);
+    expect(() => pay(inv.sourceId, 60.01)).toThrow(/client's credit balance/);
+    expect(credit(db, "900").remainingAmount).toBe("40.00");
+    pay(inv.sourceId, 60);
+    expect(credit(db, "900").remainingAmount).toBe("100.00");
+  });
+
+  it("rolls back changes that would take back applied or refunded money", async () => {
+    const { db, inv, newInvoice } = book();
+    const other = newInvoice(60);
+    await executeResourceAction(db, "invoices", other.sourceId, "apply_credit", {
+      amount: 20,
+      date: "2024-03-15",
+    });
+    await executeResourceAction(db, "creditNotes", "900", "refund_credit", {
+      amount: 10,
+      date: "2024-03-16",
+    });
+    for (const change of [
+      () => deleteTypedResource(db, "payments", "800"),
+      () => updateTypedResource(db, "payments", "800", { amount: 129 }),
+      () =>
+        updateTypedResource(db, "invoices", inv.sourceId, {
+          lines: [{ name: "Work", qty: 1, unitCost: 111 }],
+        }),
+    ]) {
+      await expectStatus(change, 409, /already applied to invoice .* and refunded 10.00 USD/);
+      expect(invoice(db, inv.sourceId)).toMatchObject({ amount: "100.00", paidAmount: "140.00" });
+      expect(credit(db, "900").remainingAmount).toBe("10.00");
+    }
+    await expectStatus(
+      () => updateTypedResource(db, "payments", "800", { date: "2024-04-01" }),
+      409,
+      /first used/,
+    );
+    updateTypedResource(db, "payments", "800", { amount: 130 });
+    expect(credit(db, "900").remainingAmount).toBe("0.00");
+  });
+
+  it.each([
+    ["JPY", "141", "41.00"],
+    ["KWD", "140.001", "40.001"],
+  ])("restores and resizes the same credit in %s", async (code, paid, left) => {
+    const { db, inv } = book("140", code);
+    updateTypedResource(db, "payments", "800", { amount: paid });
+    expect(credit(db, "900").remainingAmount).toBe(left);
+    deleteTypedResource(db, "payments", "800");
+    expect(overpaymentCredits(db)).toHaveLength(0);
+    deleteTypedResource(db, "invoices", inv.sourceId);
+    await executeResourceAction(db, "invoices", inv.sourceId, "restore", {});
+    await executeResourceAction(db, "payments", "800", "restore", {});
+    expect(overpaymentCredits(db, true)).toMatchObject([
+      {
+        creditNumber: "CR-900",
+        remainingAmount: left,
+        visibilityState: 0,
+      },
+    ]);
+  });
+
+  it("does not rewrite a locked cash credit when changing an open payment", async () => {
+    const { db } = book("100", "USD", "2024-02-28");
+    writeSettingsSection(db, "accounting", { financialLockDate: "2024-02-29" });
+    await expectStatus(() => deleteTypedResource(db, "payments", "800"), 409, /locked/i);
+    expect(bsLine(runReport(db, "balance-sheet", { asOf: "2024-02-29" }), /^Cash/)).toBe(40);
+  });
+
+  it("can add a later overpayment without rewriting a locked month", () => {
+    const { db, inv, pay } = book();
+    const march = { asOf: "2024-03-31" };
+    const before = runReport(db, "balance-sheet", march).rows;
+    writeSettingsSection(db, "accounting", { financialLockDate: march.asOf });
+    pay(inv.sourceId, 50, "2024-04-01");
+    expect(runReport(db, "balance-sheet", march).rows).toEqual(before);
+    expect(credit(db, "900").remainingAmount).toBe("90.00");
+  });
+
+  it("reconciles a stale credit when the invoice total changes", () => {
+    const { db, inv } = book();
+    db.update(schema.payments).set({ amount: "160.00" }).run();
+    expect(credit(db, "900").remainingAmount).toBe("40.00");
+    updateTypedResource(db, "invoices", inv.sourceId, {
+      lines: [{ name: "Work", qty: 1, unitCost: 110 }],
+    });
+    expect(credit(db, "900").remainingAmount).toBe("50.00");
+  });
+
+  async function importedApp() {
+    t = createTestApp();
+    const app = t;
+    await app.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER });
+    const data = freshBooksFixtures();
+    const ctx = { db: app.db, sqlite: app.sqlite, importedAt, identity };
+    function run(exportId: string, mode: "merge" | "refresh") {
+      recordSourceExport(app.sqlite, { id: exportId, createdAt: importedAt });
+      for (const [key, id] of [
+        ["clients", 6102],
+        ["invoices", 73009],
+        ["payments", 81006],
+        ["creditNotes", 95002],
+      ] as const) {
+        const rows = data[key].filter((r) => Number(r.id) === id);
+        const result = importRecordBatch(ctx, { exportId, mode }, key, rows);
+        expect(result.imported + result.skipped).toBe(1);
+      }
+    }
+    run("first", "merge");
+    return { app, run };
+  }
+
+  it("updates an imported payment via the API, preserves edits on merge and replaces them on refresh", async () => {
+    const { app, run } = await importedApp();
+    expect(
+      (await app.request("PUT", "/api/resources/payments/81006", { amount: 170 })).status,
+    ).toBe(200);
+    run("again", "merge");
+    expect(credit(app.db, "95002").amount).toBe("70.00");
+    run("overwrite", "refresh");
+    expect(overpaymentCredits(app.db, true)).toMatchObject([
+      { creditNumber: "CR-0002", amount: "50.00" },
+    ]);
+    expect(any(getResource(app.db, "payments", "81006")).amount).toBe("150.00");
+  });
+
+  it("counts a retried MCP payment once and only makes it available on its date", async () => {
+    const { app } = await importedApp();
+    const args = {
+      clientRequestId: "second-receipt",
+      data: { invoiceSourceId: "73009", amount: 50, date: "2025-04-02", type: "Check" },
+    };
+    for (const id of [1, 2]) {
+      const res = await app.request(
+        "POST",
+        "/api/mcp",
+        {
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: { name: "create_payment", arguments: args },
+        },
+        { Accept: "application/json, text/event-stream" },
+      );
+      expect(res.json.result.isError, JSON.stringify(res.json.result.content)).toBeUndefined();
+    }
+    expect(credit(app.db, "95002").remainingAmount).toBe("100.00");
+    await expectStatus(
+      () =>
+        executeResourceAction(app.db, "creditNotes", "95002", "refund_credit", {
+          amount: 51,
+          date: "2025-04-01",
+        }),
+      409,
+      /only 50.00 USD/,
+    );
+    expect(credit(app.db, "95002").remainingAmount).toBe("100.00");
+  });
+
+  it("bulk restore reconciles a deleted imported invoice with a live payment", async () => {
+    const { app } = await importedApp();
+    app.db.update(schema.invoices).set({ visibilityState: 1 }).run();
+    app.db.update(schema.creditNotes).set({ visibilityState: 1 }).run();
+    const res = await app.request("POST", "/api/invoices/bulk", {
+      action: "restore",
+      sourceIds: ["73009"],
+    });
+    expect(res.json).toMatchObject({ done: 1, failed: [] });
+    expect(overpaymentCredits(app.db)).toMatchObject([
+      { creditNumber: "CR-0002", amount: "50.00" },
+    ]);
+  });
+
+  it("a member limited to the old client cannot spend the moved credit", async () => {
+    const { app } = await importedApp();
+    const other = any(createTypedResource(app.db, "clients", { organization: "Initech" }));
+    const invite = await app.request("POST", "/api/team-members", {
+      firstName: "Jules",
+      lastName: "Vale",
+      email: "jules@example.com",
+      role: "admin",
+    });
+    const owner = app.getCookie();
+    app.setCookie("");
+    const login = await app.request("POST", "/api/auth/reset-password", {
+      token: new URL(invite.json.inviteUrl).searchParams.get("reset"),
+      password: `pw-${crypto.randomUUID()}`,
+    });
+    expect(login.status).toBe(200);
+    const member = app.getCookie();
+    app.setCookie(owner);
+    const access = await app.request("PUT", `/api/team-members/${invite.json.data.sourceId}`, {
+      clientAccess: { mode: "specific", clientIds: ["6102"] },
+    });
+    expect(access.status).toBe(200);
+    expect(
+      (
+        await app.request("PUT", "/api/resources/invoices/73009", {
+          clientSourceId: other.sourceId,
+        })
+      ).status,
+    ).toBe(200);
+    app.setCookie(member);
+    expect((await app.request("GET", "/api/resources/creditNotes/95002")).status).toBe(404);
+    const refund = await app.request(
+      "POST",
+      "/api/resources/creditNotes/95002/actions/refund_credit",
+      {
+        amount: 10,
+        date: "2025-04-02",
+      },
+    );
+    expect(refund.status).toBe(404);
+  });
+
+  it("deleting an invoice retires a linked credit left by a previously deleted payment", () => {
+    const { db, inv } = book();
+    db.update(schema.payments).set({ visibilityState: 1 }).run();
+    deleteTypedResource(db, "invoices", inv.sourceId);
+    expect(overpaymentCredits(db)).toHaveLength(0);
+  });
+
+  it("keeps an unlinked import deletable", () => {
+    const { db, client } = setup();
+    importDomainRecord({ sqlite: t!.sqlite, importedAt, identity }, "creditNotes", {
+      id: 900,
+      clientid: client.sourceId,
+      credit_type: "Overpayment",
+      amount: { amount: "40", code: "USD" },
+      create_date: "2024-03-10",
+    });
+    expect(overpaymentCredits(db)).toHaveLength(1);
+    deleteTypedResource(db, "creditNotes", "900");
+    expect(overpaymentCredits(db)).toHaveLength(0);
+  });
+
   function imported(db: Ctx["db"], clientId: string, invoiceSourceId: string, amount: string) {
     db.insert(schema.creditNotes)
       .values({

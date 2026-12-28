@@ -16,7 +16,7 @@ import {
   formatCurrencyMinor,
   normalizeUnitCost,
   parseLocalizedAmount,
-  roundMinorToCurrency,
+  roundedCurrencyMinor,
 } from "../../shared/money";
 import type { ClientRow } from "./api";
 
@@ -385,7 +385,7 @@ export function planInvoiceImport(rows: CsvRow[], opts: InvoiceImportOptions): P
       const lineMinor = () => computeDocumentMath([{ qty, unitCost }], mathOpts).lineMinor[0] ?? 0;
       const exact = !rate || unitCost === Number(rate);
       if (amount && known) {
-        const minor = roundMinorToCurrency(currencyMinor(amount, currency), currency);
+        const minor = roundedCurrencyMinor(amount, currency);
         if (!rate && qty) unitCost = normalizeUnitCost(String(Number(amount) / qty));
         if (lineMinor() !== minor) {
           if (rate && exact)

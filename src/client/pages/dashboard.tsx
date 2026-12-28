@@ -1985,12 +1985,12 @@ function SpendingCard({
   const periodDates = resolvePeriod(period, today, fiscalStart);
 
   const breakdown = useMemo(() => {
-    const totalMinor = toMinor(spending?.total ?? 0);
+    const totalMinor = toMinor(spending?.total ?? 0, 3);
     const list = (spending?.categories ?? [])
       .map((c) => ({
         name: c.name,
         amount: c.amount,
-        pct: totalMinor > 0 ? (toMinor(c.amount) / totalMinor) * 100 : 0,
+        pct: totalMinor > 0 ? (toMinor(c.amount, 3) / totalMinor) * 100 : 0,
         color: "",
       }))
       .sort((a, b) => b.amount - a.amount);

@@ -88,6 +88,44 @@ it("keeps a credit's discount and tax when the saved lines come back unchanged",
   expect(changed.amount).toBe("214.00");
 });
 
+it("keeps the same credit lines across detail, list and older responses", async () => {
+  const clientSourceId = await client("Elm Studio");
+  const note = await add("creditNotes", {
+    clientSourceId,
+    discountPercent: 5,
+    lines: [{ name: "Work", qty: 1, unitCost: 200, taxName1: "GST", taxPercent1: 5 }],
+  });
+  const path = "resources/creditNotes/" + note.sourceId;
+  const [listed] = await api("GET", "resources/creditNotes");
+  const { rows } = await api("GET", "credit-notes/list?all=1");
+  const { lines } = await api("GET", path);
+  expect(listed.lines).toEqual(lines);
+  expect(rows[0].lines).toEqual(lines);
+  expect((await api("PUT", path, { ...listed, notes: "Updated" })).amount).toBe("199.50");
+  const legacy = { ...lines[0] };
+  delete legacy.compoundedTax;
+  expect((await api("PUT", path, { lines: [legacy] })).amount).toBe("199.50");
+  delete legacy.taxRate1;
+  delete legacy.taxRate2;
+  const edited = await api("PUT", path, { lines: [legacy], notes: "Earlier response" });
+  expect(edited.amount).toBe("199.50");
+  const changed = await api("PUT", path, { lines: [{ ...lines[0], taxRate1: 7 }] });
+  expect(changed.amount).toBe("214.00");
+});
+
+it("keeps a credit's tax rates when one of the returned lines is changed", async () => {
+  const clientSourceId = await client("Example Co");
+  const taxes = { taxName1: "GST", taxPercent1: 5, taxName2: "PST", taxPercent2: 7 };
+  const note = await add("creditNotes", {
+    clientSourceId,
+    lines: [{ name: "Work", qty: 1, unitCost: 40, ...taxes }],
+  });
+  const path = "resources/creditNotes/" + note.sourceId;
+  const { lines } = await api("GET", path);
+  const edited = await api("PUT", path, { lines: [{ ...lines[0], qty: 2 }] });
+  expect(edited.amount).toBe("89.60");
+});
+
 const apply = async (owner: string, creditId: string, amount: number, unitCost = 100) => {
   const inv = await sale(owner, unitCost);
   return add("payments", {

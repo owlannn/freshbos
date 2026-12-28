@@ -26,7 +26,7 @@
  *   (Retry payment). See ./autobill-retries.ts.
  */
 import { stripeCurrencyProblem } from "./stripe-currencies";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import {
   autobillRetries,
@@ -639,7 +639,7 @@ export function clearCardChargeFor(
   const ours =
     state.status !== "pending" ||
     state.paymentIntentId === paymentIntentId ||
-    (state.paymentIntentId === null && Boolean(requestId) && state.requestId === requestId);
+    (!state.paymentIntentId && Boolean(requestId) && state.requestId === requestId);
   if (ours) setCardChargeState(db, invoiceSourceId, null);
 }
 
@@ -691,6 +691,15 @@ export function setAutoBillState(
   const raw = isRecord(inv.rawJson) ? inv.rawJson : {};
   const prev = isRecord(raw.autobill) ? (raw.autobill as AutoBillState) : null;
   if (prev?.status === "paid" && next.status !== "paid") return;
+  if (next.status === "paid" || next.status === "failed")
+    db.delete(autobillRetries)
+      .where(
+        and(
+          eq(autobillRetries.invoiceSourceId, invoiceSourceId),
+          eq(autobillRetries.status, "pending"),
+        ),
+      )
+      .run();
   const autobill: AutoBillState = { ...(prev ?? {}), ...next, at: new Date().toISOString() };
   if (next.status !== "retrying") autobill.retryAt = null;
   db.update(invoices)
@@ -746,12 +755,13 @@ export function recordAutoBillFailure(
   const now = failure.now ?? new Date();
   const retryable =
     failure.attempt < AUTOBILL_MAX_AUTOMATIC_ATTEMPTS && !NOT_RETRYABLE.has(failure.code ?? "");
+  const method = failure.method ?? autoBillStateOf(inv)?.method ?? "card";
   const base = {
     invoiceSourceId,
     invoiceNumber: inv.invoiceNumber,
     organization: inv.organization,
     card: failure.card,
-    method: failure.method ?? "card",
+    method,
     attempt: failure.attempt,
     attempted: true,
     // Stripe's decline code: the client's email words some of them for the client.
@@ -762,22 +772,91 @@ export function recordAutoBillFailure(
   if (retryable) {
     const retryAt = new Date(now.getTime() + AUTOBILL_RETRY_DELAY_MS).toISOString();
     const nowIso = now.toISOString();
-    const inserted = db
-      .insert(autobillRetries)
-      .values({
-        invoiceSourceId,
-        attempt: failure.attempt + 1,
-        dueAt: retryAt,
-        status: "scheduled",
-        trigger: "schedule",
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        clientSourceId: failure.declined?.clientSourceId ?? null,
-        amountMinor: failure.declined?.amountMinor ?? null,
-        currency: failure.declined?.currency ?? null,
-      })
-      .onConflictDoNothing()
-      .run();
+    // A bank debit can be declined days later, when part or all was paid another way meanwhile.
+    const currency = (inv.currencyCode || loadReportBusinessInfo(db).baseCurrency).toUpperCase();
+    const owed = currencyMinor(
+      inv.outstanding !== null && inv.outstanding !== "" ? inv.outstanding : (inv.amount ?? 0),
+      currency,
+    );
+    const schedule = { dueAt: retryAt, status: "scheduled", createdAt: nowIso, updatedAt: nowIso };
+    const attempt = failure.attempt + 1;
+    const amountMinor = Math.min(failure.declined?.amountMinor ?? owed, owed);
+    const bank = method === "bank";
+    const scheduled = bank
+      ? db
+          .update(autobillRetries)
+          .set({
+            ...schedule,
+            amountMinor: sql`min(${autobillRetries.amountMinor}, ${amountMinor})`,
+          })
+          .where(
+            and(
+              eq(autobillRetries.invoiceSourceId, invoiceSourceId),
+              eq(autobillRetries.attempt, attempt),
+              eq(autobillRetries.status, "pending"),
+            ),
+          )
+          .returning()
+          .get()
+      : db
+          .insert(autobillRetries)
+          .values({
+            ...schedule,
+            invoiceSourceId,
+            attempt,
+            trigger: "schedule",
+            clientSourceId: failure.declined?.clientSourceId ?? null,
+            amountMinor,
+            currency: failure.declined?.amountMinor == null ? null : failure.declined.currency,
+          })
+          .onConflictDoNothing()
+          .returning()
+          .get();
+    if (bank && !scheduled) {
+      const existing = db
+        .select({ status: autobillRetries.status, dueAt: autobillRetries.dueAt })
+        .from(autobillRetries)
+        .where(
+          and(
+            eq(autobillRetries.invoiceSourceId, invoiceSourceId),
+            eq(autobillRetries.attempt, attempt),
+          ),
+        )
+        .get();
+      if (existing) {
+        if (existing.status === "scheduled") {
+          setAutoBillState(db, invoiceSourceId, {
+            status: "retrying",
+            card: failure.card ?? undefined,
+            paymentIntentId: failure.paymentIntentId ?? autoBillStateOf(inv)?.paymentIntentId,
+            message: failure.message,
+            attempt: failure.attempt,
+            retryAt: existing.dueAt,
+          });
+          return "retrying";
+        }
+        return autoBillStateOf(inv)?.status === "retrying" ? "retrying" : "failed";
+      }
+      // A debit already pending at upgrade has no record of money paid and returned.
+      const message =
+        owed <= 0
+          ? "The invoice was already paid, so the failed bank debit wasn't retried."
+          : "BosBooks couldn't confirm how much stayed unpaid while the bank debit was pending. Check the invoice, then use Retry payment to charge what's due.";
+      setAutoBillState(db, invoiceSourceId, {
+        status: "failed",
+        message,
+        attempt: failure.attempt,
+        paymentIntentId: failure.paymentIntentId,
+      });
+      if (owed > 0)
+        failure.recordEvent?.("invoice.autobill_failed", "autobill", {
+          ...base,
+          attempted: false,
+          message,
+          reason: message,
+        });
+      return "failed";
+    }
     setAutoBillState(db, invoiceSourceId, {
       status: "retrying",
       card: failure.card ?? undefined,
@@ -786,7 +865,14 @@ export function recordAutoBillFailure(
       attempt: failure.attempt,
       retryAt,
     });
-    if (inserted.changes > 0)
+    // Don't promise another debit (or email a different client) when the retry will skip it.
+    if (
+      scheduled &&
+      (!bank ||
+        (scheduled.amountMinor !== 0 &&
+          scheduled.clientSourceId === inv.clientSourceId &&
+          scheduled.currency === currency))
+    )
       failure.recordEvent?.("invoice.autobill_retrying", "autobill", {
         ...base,
         message: failure.message,
@@ -820,14 +906,14 @@ export function isDraftInvoice(inv: {
   return is(inv.v3Status) || is(inv.displayStatus) || String(inv.status ?? "") === "1";
 }
 
-/** Stops the retries still scheduled for an invoice (it was paid). */
+/** Stops any retry when the charge was recorded as a payment or client credit. */
 export function cancelScheduledRetries(db: DatabaseClient, invoiceSourceId: string): void {
   db.update(autobillRetries)
     .set({ status: "canceled", updatedAt: new Date().toISOString() })
     .where(
       and(
         eq(autobillRetries.invoiceSourceId, invoiceSourceId),
-        eq(autobillRetries.status, "scheduled"),
+        inArray(autobillRetries.status, ["pending", "scheduled"]),
       ),
     )
     .run();
@@ -853,6 +939,12 @@ export function autoBillIdempotencyKey(invoiceSourceId: string, attempt: number)
   return attempt <= 1
     ? `freshbos-autobill-${invoiceSourceId}`
     : `freshbos-autobill-${invoiceSourceId}-attempt-${attempt}`;
+}
+
+/** A partial retry must fit under the cap. Keep a sub-step amount for the minimum check. */
+export function partialRetryAmount(maxMinor: number, currency: string): string {
+  const { wholeMinor } = splitCardStep(maxMinor, currency);
+  return formatCurrencyMinor(wholeMinor || maxMinor, currency);
 }
 
 /** Charges the client's saved card or bank account for what's due on an invoice. Never throws. */
@@ -926,7 +1018,7 @@ export async function autoBillInvoice(
   const balanceMinorFull = currencyMinor(balance ?? 0, currency);
   const outstanding =
     opts.maxMinor !== undefined && opts.maxMinor < balanceMinorFull
-      ? formatCurrencyMinor(Math.max(0, opts.maxMinor), currency)
+      ? partialRetryAmount(Math.max(0, opts.maxMinor), currency)
       : balance;
   // The Stripe account can't charge this currency (#461): don't try, and tell the owner why.
   const currencyProblem = stripeCurrencyProblem(db, stripe, currency);
@@ -959,6 +1051,25 @@ export async function autoBillInvoice(
     currency,
   );
   // Pending before the charge: Stripe's webhook can arrive before its answer to this request.
+  // Only a failed debit schedules this row. Until then it tracks payments and client merges.
+  if (method === "bank" && attempt < AUTOBILL_MAX_AUTOMATIC_ATTEMPTS) {
+    const now = new Date().toISOString();
+    db.insert(autobillRetries)
+      .values({
+        invoiceSourceId,
+        attempt: attempt + 1,
+        status: "pending",
+        trigger: "schedule",
+        createdAt: now,
+        updatedAt: now,
+        dueAt: now,
+        clientSourceId: card.clientSourceId,
+        amountMinor: currencyMinor(amount, currency),
+        currency,
+      })
+      .onConflictDoNothing()
+      .run();
+  }
   setAutoBillState(db, invoiceSourceId, {
     status: "pending",
     card: label,
@@ -996,6 +1107,24 @@ export async function autoBillInvoice(
   // Stripe may have charged the card even when its answer didn't arrive. Asking again with the same
   // idempotency key returns that charge (or makes it once), so a lost answer isn't taken for a decline.
   const result = await charge();
+  // A webhook may have already settled the debit before Stripe answered this request.
+  if (method === "bank") {
+    const current = db.select().from(invoices).where(eq(invoices.sourceId, invoiceSourceId)).get();
+    const state = current && autoBillStateOf(current);
+    if (state?.status === "paid")
+      return {
+        status: "charging",
+        paymentIntentId: state.paymentIntentId ?? result.paymentIntentId ?? "",
+        card: label,
+      };
+    if (state?.attempt === attempt && (state.status === "retrying" || state.status === "failed"))
+      return {
+        status: "failed",
+        message: state.message ?? "The payment failed",
+        card: label,
+        retrying: state.status === "retrying",
+      };
+  }
   if (result.outcome === "failed" && result.code === "network_error") {
     // Still no answer: the charge may have gone through. Keep the pay link off and let the owner check
     // Stripe; payment_intent.succeeded or payment_failed settles it when it arrives. Never retried

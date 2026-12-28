@@ -586,3 +586,41 @@ export function duplicateHeadline(
   const date = existing.date ? ` from ${format.date(existing.date)}` : "";
   return `This looks like the ${amount}${vendor ? ` ${vendor}` : ""} expense${date}.`;
 }
+
+/**
+ * The New Expense body for Duplicate (#276): a copy of every field the expense has (category,
+ * taxes, client, project, billable, personal and markup), dated `date`. Accepts either snake_case
+ * rows from GET /api/expenses/:id or camelCase rows from getResource. The amount is the total paid
+ * and the taxes keep their amounts, so the copy books exactly what the original does.
+ */
+export function duplicateExpenseBody(
+  expense: Record<string, unknown>,
+  taxes: ReadonlyArray<Record<string, unknown>>,
+  date: string,
+): Record<string, unknown> {
+  const text = (v: unknown) => (v === null || v === undefined || v === "" ? null : String(v));
+  const ordered = [...taxes].sort((a, b) => Number(a.slot ?? 0) - Number(b.slot ?? 0)).slice(0, 2);
+  const body: Record<string, unknown> = {
+    vendor: text(expense.vendor),
+    categorySourceId: text(expense.category_source_id ?? expense.categorySourceId),
+    date,
+    notes: text(expense.notes) ?? "",
+    amount: String(expense.amount ?? "0"),
+    taxInclusive: true,
+    currencyCode: text(expense.currency_code ?? expense.currencyCode) ?? undefined,
+    clientSourceId: text(expense.client_source_id ?? expense.clientSourceId),
+    projectSourceId: text(expense.project_source_id ?? expense.projectSourceId),
+    billable: Boolean(Number(expense.billable ?? 0)),
+    isPersonal: Boolean(Number(expense.is_personal ?? expense.isPersonal ?? 0)),
+    markupPercent: Number(expense.markup_percent ?? expense.markupPercent ?? 0) || 0,
+  };
+  ordered.forEach((t, i) => {
+    body[`taxName${i + 1}`] = text(t.tax_name ?? t.taxName);
+    body[`taxPercent${i + 1}`] = text(t.tax_percent ?? t.taxPercent);
+    body[`taxAmount${i + 1}`] = text(t.tax_amount ?? t.taxAmount);
+  });
+  const compounded = expense.compounded_tax ?? expense.compoundedTax;
+  if (ordered.length === 2 && compounded !== undefined && compounded !== null)
+    body.compoundedTax = Boolean(Number(compounded));
+  return body;
+}
