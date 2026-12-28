@@ -81,6 +81,24 @@ const primaryTarget = (): BusinessTarget => ({ businessId: null, doName: PRIMARY
 /** How to call the object: `call` (one result) or `callStreamed` (a list as a stream, #898). */
 type CallMethod = "call" | "callStreamed";
 
+/**
+ * A Durable Object error that says the call may work if tried again: the object was reset by a
+ * deploy (its code was updated), its connection broke, or it is overloaded. Cloudflare marks them
+ * `retryable` or `overloaded`.
+ */
+export function isTransientObjectError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { retryable?: unknown; overloaded?: unknown; message?: unknown };
+  if (e.retryable === true || e.overloaded === true) return true;
+  return (
+    typeof e.message === "string" &&
+    e.message.includes("Durable Object reset because its code was updated")
+  );
+}
+
+/** How long a client should wait before trying a call the object couldn't take (deploys, restarts). */
+const TRANSIENT_RETRY_AFTER_SECONDS = 5;
+
 async function callAt<K extends OpName>(
   request: Request,
   target: BusinessTarget,
@@ -89,11 +107,24 @@ async function callAt<K extends OpName>(
   method: CallMethod = "call",
 ): Promise<StreamedOpResult<OpOutput<K>>> {
   const meta = { ...requestMeta(request), businessId: target.businessId, doName: target.doName };
-  const stub = databaseStub(target.doName);
-  const result =
-    method === "callStreamed"
-      ? await stub.callStreamed(op, input, meta)
-      : await stub.call(op, input, meta);
+  const once = () => {
+    const stub = databaseStub(target.doName);
+    return method === "callStreamed"
+      ? stub.callStreamed(op, input, meta)
+      : stub.call(op, input, meta);
+  };
+  let result: unknown;
+  try {
+    result = await once();
+  } catch (err) {
+    // A deploy resets the object mid-call: a read is tried once more on a new stub, as Cloudflare
+    // advises for retryable errors. A change isn't (it may have run), nor a call to an overloaded
+    // object.
+    const read = request.method === "GET" || request.method === "HEAD";
+    const overloaded = (err as { overloaded?: unknown } | null)?.overloaded === true;
+    if (!read || overloaded || !isTransientObjectError(err)) throw err;
+    result = await once();
+  }
   return result as StreamedOpResult<OpOutput<K>>;
 }
 
@@ -578,6 +609,16 @@ export function apiHandlers(handlers: Partial<Record<Method, Handler>>) {
       } catch (err) {
         if (err instanceof ApiError || err instanceof BodyTooLargeError)
           return finalize(errorResponse(err.status, err.message), request, policy);
+        if (isTransientObjectError(err)) {
+          // A deploy or restart in progress: a retryable 503, not an unexplained 500.
+          console.warn("Durable Object call failed for a moment:", (err as Error).message);
+          const res = errorResponse(
+            503,
+            "BosBooks is restarting or finishing an update. Try again in a few seconds.",
+          );
+          res.headers.set("Retry-After", String(TRANSIENT_RETRY_AFTER_SECONDS));
+          return finalize(res, request, policy);
+        }
         console.error(err);
         return finalize(
           errorResponse(

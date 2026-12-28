@@ -9,6 +9,7 @@ import {
   paypalReconcilePendingAt,
   runPayPalReconcileStep,
 } from "../ops/paypal";
+import { refundsPendingAt, runRefundStep } from "../ops/payment-refunds";
 import { getPayPalConfig } from "../ops/public-shared";
 import { paymentInProgress } from "./saved-cards";
 import { createTypedResource } from "../repositories/resources";
@@ -405,6 +406,9 @@ describe("PayPal", () => {
     const tips = s.t.db.select().from(schema.otherIncomes).all();
     expect(tips).toHaveLength(1);
     expect(tips[0]).toMatchObject({ amount: "15.00" });
+    const removed = await s.t.request("DELETE", `/api/resources/otherIncomes/${tips[0].sourceId}`);
+    expect(removed.status).toBe(409);
+    expect(removed.json.error).toMatch(/PayPal.*refund/i);
     // The audit trail (#171): the tip, the payment and the invoice's new balance, made by PayPal.
     const audits = s.t.db
       .select()
@@ -421,6 +425,40 @@ describe("PayPal", () => {
       String(r.cells[5]).startsWith("audit."),
     );
     expect(report.map((r) => r.cells[3])).toEqual(["PayPal", "PayPal", "PayPal"]);
+  });
+
+  it("a refund in PayPal doesn't let a planned AutoPay retry charge that money again", async () => {
+    const s = await setup();
+    fakePayPal();
+    const inv = s.sentInvoice(100);
+    s.t.db
+      .insert(schema.autobillRetries)
+      .values({
+        invoiceSourceId: inv,
+        attempt: 2,
+        dueAt: "2027-01-06T10:00:00.000Z",
+        status: "scheduled",
+        trigger: "schedule",
+        createdAt: "2027-01-05T10:00:00.000Z",
+        updatedAt: "2027-01-05T10:00:00.000Z",
+        clientSourceId: s.client.sourceId,
+        amountMinor: 10000,
+        currency: "USD",
+      })
+      .run();
+    const p = s.portal(inv);
+    expect((await p.pay()).status).toBe(200);
+    expect((await p.capture("ORDER1")).status).toBe(200);
+    const refund = await s.t.request(
+      "POST",
+      `/api/payments/${s.payments(inv)[0].sourceId}/refund`,
+      {
+        amount: "100.00",
+      },
+    );
+    expect(refund.status, JSON.stringify(refund.json)).toBe(200);
+    expect(Number(s.invoice(inv).outstanding)).toBe(100);
+    expect(s.t.db.select().from(schema.autobillRetries).get()!.amountMinor).toBe(0);
   });
 
   it("gives the tip back on a full refund, after the payment (#548)", async () => {
@@ -1031,6 +1069,46 @@ describe("PayPal", () => {
     const rest = await s.t.request("POST", path, { requestId: "req-next-paypal-2" });
     expect(rest.json).toMatchObject({ replayed: false, refund: { amount: "60.00" } });
     expect(s.payments(inv)[0].amount).toBe("0.00");
+  });
+
+  it("records a refund whose answer was lost from the alarm, when no webhook comes", async () => {
+    const s = await setup();
+    const paypal = fakePayPal({ loseFirstRefundResponse: true });
+    const inv = s.sentInvoice(100);
+    await s.portal(inv).pay();
+    await s.portal(inv).capture("ORDER1");
+    const lost = await s.t.request("POST", `/api/payments/${s.payments(inv)[0].sourceId}/refund`, {
+      amount: "40.00",
+      requestId: "req-lost-paypal-3",
+    });
+    expect(lost.status).toBe(502);
+    const deps = { db: s.t.db, env: s.t.services.env, services: s.t.services };
+    // Not before it's due; then once, and nothing is left to look at.
+    expect(await runRefundStep(deps)).toBeGreaterThan(Date.now() + 14 * 60_000);
+    expect(s.payments(inv)[0].amount).toBe("100.00");
+    expect(await runRefundStep(deps, { now: refundsPendingAt(s.t.db)! })).toBeNull();
+    expect(s.payments(inv)[0].amount).toBe("60.00");
+    expect(paypal.orders.get("ORDER1")!.refunds).toHaveLength(1);
+  });
+
+  it("isn't left waiting for a payment it has when PayPal fails during a late webhook", async () => {
+    const s = await setup();
+    fakePayPal();
+    const inv = s.sentInvoice(100);
+    await s.portal(inv).pay();
+    await s.portal(inv).capture("ORDER1");
+    const answer = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      if (String(url).includes("/v2/checkout/orders/")) throw new TypeError("fetch failed");
+      return answer(url, init);
+    });
+    await s.webhook({
+      id: "WH-EVT-LATE-2",
+      event_type: "CHECKOUT.ORDER.APPROVED",
+      resource: { id: "ORDER1", purchase_units: [{ custom_id: inv }] },
+    });
+    expect(JSON.stringify(s.invoice(inv).rawJson)).not.toContain('"capturing":true');
+    expect(s.payments(inv)).toHaveLength(1);
   });
 
   it("won't refund a PayPal payment in a finished bank reconciliation", async () => {

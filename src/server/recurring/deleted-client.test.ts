@@ -5,6 +5,7 @@
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
+import { runReport } from "../repositories/reports";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { addDays, addMonths, dueProfiles, generateNow } from "./recurring";
 import { dueRetainers, generateRetainerInvoice, runRetainersStep } from "./retainers";
@@ -87,6 +88,19 @@ describe("a deleted client is no longer invoiced (#342)", () => {
     const res = await generateRetainerInvoice(deps, r.sourceId, { early: true }, today);
     expect(res).toMatchObject({ ok: false });
     expect(res.error).toMatch(/client was deleted/);
+  });
+
+  it("stops templates and retainers saved for a client that doesn't exist", async () => {
+    const { t, today, template, retainer } = await setup();
+    const tpl = await template();
+    const r = await retainer();
+    for (const table of ["recurring_profiles", "retainers"])
+      t.sqlite.prepare(`UPDATE ${table} SET client_source_id = '999999'`).run();
+    expect(dueProfiles(t.db, today).map((p) => p.sourceId)).not.toContain(tpl.sourceId);
+    expect(dueRetainers(t.db, today).map((x) => x.sourceId)).not.toContain(r.sourceId);
+    // They leave Recurring Revenue too.
+    const range = { start: today, end: today, currency: "USD" };
+    expect(runReport(t.db, "recurring-revenue", range).mrrByMonth?.at(-1)?.mrr).toBe(0);
   });
 
   it("keeps billing an archived client's templates and retainers", async () => {

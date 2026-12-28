@@ -54,6 +54,8 @@ const FIELDS: Array<[path: string, field: string]> = [
   ),
   ["resources/invoices", "depositPercent"],
   ["resources/estimates", "depositPercent"],
+  ["resources/invoices", "depositPercentage"],
+  ["resources/estimates", "depositPercentage"],
   ["resources/expenses", "markupPercent"],
   ["resources/expenses", "markup_percent"],
   ["expenses", "markupPercent"],
@@ -90,6 +92,55 @@ const LINE_FIELDS: Array<[path: string, field: string]> = [
   ].map((field): [string, string] => ["resources/bills", field]),
 ];
 const UNREADABLE = ["12,5", "5%", "abc"];
+
+describe("an amount that can't be kept as sent", () => {
+  it("is refused as an item's rate, on create and on edit", async () => {
+    const item = await made("resources/items", { name: "Logo", unitCost: "12.5055" });
+    expect(item.unitCostAmount).toBe("12.5055");
+    for (const field of ["unitCostAmount", "unitCost", "rate"])
+      for (const value of ["12,50", "abc", "1000000000", { amount: "12,50" }, { value: "12.50" }]) {
+        const why = `${field} ${JSON.stringify(value)}`;
+        expect((await post("resources/items", { name: "Logo", [field]: value })).status, why).toBe(
+          400,
+        );
+        expect(
+          (await put(`resources/items/${item.sourceId}`, { [field]: value })).status,
+          why,
+        ).toBe(400);
+      }
+    // No rate is still no charge.
+    expect((await made("resources/items", { name: "Free", unitCost: "" })).unitCostAmount).toBe(
+      "0.00",
+    );
+  });
+
+  it("is refused as a bank line's amount, on create as on edit", async () => {
+    const bank = await made("resources/bankConnections", {
+      institutionName: "Example Bank",
+      currencyCode: "USD",
+    });
+    const row = { bankConnectionSourceId: bank.sourceId, date: "2026-06-02", merchant: "Shop" };
+    const kept = await made("resources/bankTransactions", { ...row, amount: "-12.50" });
+    expect(kept.amount).toBe("-12.50");
+    for (const [amount, currencyCode] of [
+      ["1.005", "USD"],
+      ["1.250", "JPY"],
+      ["1.2345", "KWD"],
+      ["", "USD"],
+      ["1,250", "USD"],
+      [null, "USD"],
+    ]) {
+      const why = `${amount} ${currencyCode}`;
+      const res = await post("resources/bankTransactions", { ...row, amount, currencyCode });
+      expect(res.status, why).toBe(400);
+      const edit = await put(`resources/bankTransactions/${kept.sourceId}`, {
+        amount,
+        currencyCode,
+      });
+      expect(edit.status, why).toBe(400);
+    }
+  });
+});
 
 describe("a percent that can't be read", () => {
   it.each(FIELDS)("%s refuses %s", async (path, field) => {

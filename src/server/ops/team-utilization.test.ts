@@ -9,7 +9,7 @@ import { runReport } from "../repositories/reports";
 import type { Report } from "../repositories/reports";
 import { createSecondBusiness, createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { eq } from "drizzle-orm";
-import { users } from "../../db/schema";
+import { timeEntries, users } from "../../db/schema";
 import { createTeamMemberRecord } from "../services/auth-service";
 import { reportCsvRows, sortReportRows } from "../../shared/report-export";
 import { generateReportPdfBuffer, pdfWithFonts } from "../services/pdf-service";
@@ -494,4 +494,16 @@ describe("Team Utilization join-date proration (#1013)", () => {
       app.close();
     }
   });
+});
+
+it("counts time with no billable flag as billable, as Time Entry Details does", async () => {
+  const id = await invite("Kim", "kim@example.com");
+  await logTime({ identitySourceId: id, duration: 3 * 3600, billable: true });
+  t.db
+    .update(timeEntries)
+    .set({ billable: null })
+    .where(eq(timeEntries.identitySourceId, id))
+    .run();
+  const r = runReport(t.db, "team-utilization", RANGE);
+  expect(row(r, "Kim Example").cells[col(r, "billable")]).toBe(3);
 });

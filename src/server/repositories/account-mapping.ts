@@ -36,7 +36,10 @@ import {
   periodCloses,
   taxes,
 } from "../../db/schema";
+import { activeFirstTaxes, taxKey } from "../../shared/tax-settings";
 import { financialLockDate } from "./lock-date";
+
+export { activeFirstTaxes, isActiveTax, uniqueTaxesByName } from "../../shared/tax-settings";
 
 export type AccountType = "asset" | "liability" | "equity" | "income" | "expense";
 
@@ -304,8 +307,6 @@ export function accountRoleSummary(db: DatabaseClient): AccountRoleSummary[] {
   });
 }
 
-const taxKey = (name: string | null | undefined) => (name ?? "").trim().toLowerCase();
-
 export type TaxRule = {
   /** The configured tax this name refers to, if any. */
   taxSourceId: string | null;
@@ -321,6 +322,9 @@ export type TaxSetting = {
   name: string | null;
   accountSourceId: string | null;
   recoverable: boolean | null;
+  /** What the Sales Tax Summary prints beside the name; missing in a close from an older version. */
+  number?: string | null;
+  amount?: string | null;
 };
 
 /** An expense category's settings that decide how and where its expenses post and report. */
@@ -354,48 +358,16 @@ export type PostingSettings = {
    * its numbers don't move.
    */
   prepaymentsAsCash?: boolean;
+  /**
+   * True when the period was closed after imported FreshBooks prepayments started matching
+   * unlinked credit uses and treating their funding payments as credit receipts rather than
+   * uninvoiced cash income. A period closed before that keeps the numbers it was closed with.
+   */
+  importedPrepaymentsMatched?: boolean;
 };
 
 /** A locked range of dates (after the previous close, up to `through`) and its settings. */
 export type PeriodClose = { through: string; settings: PostingSettings };
-
-/** True for a tax that hasn't been deleted or archived (visibilityState 0 or null). */
-export function isActiveTax(t: { visibilityState?: number | null }): boolean {
-  return (t.visibilityState ?? 0) !== 1 && (t.visibilityState ?? 0) !== 2;
-}
-
-/**
- * Orders taxes so active rows come first (oldest first, as before), followed by archived/deleted
- * rows (newest first). Lookups by tax name then prefer an active tax while still finding a deleted
- * tax's number, rate, compound flag and account mapping for historical transactions (#998).
- */
-export function activeFirstTaxes<T extends { id?: number | null; visibilityState?: number | null }>(
-  rows: readonly T[],
-): T[] {
-  return [...rows].sort((a, b) => {
-    const aa = isActiveTax(a) ? 0 : 1;
-    const ba = isActiveTax(b) ? 0 : 1;
-    if (aa !== ba) return aa - ba;
-    const ai = a.id ?? 0;
-    const bi = b.id ?? 0;
-    return aa === 0 ? ai - bi : bi - ai;
-  });
-}
-
-/** One tax per case-insensitive name, preferring active rows over archived/deleted ones (#998). */
-export function uniqueTaxesByName<
-  T extends { id?: number | null; name?: string | null; visibilityState?: number | null },
->(rows: readonly T[]): T[] {
-  const seen = new Set<string>();
-  const out: T[] = [];
-  for (const t of activeFirstTaxes(rows)) {
-    const key = taxKey(t.name);
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(t);
-  }
-  return out;
-}
 
 export function loadTaxSettings(db: DatabaseClient): TaxSetting[] {
   return activeFirstTaxes(db.select().from(taxes).orderBy(asc(taxes.id)).all()).map((t) => ({
@@ -403,6 +375,8 @@ export function loadTaxSettings(db: DatabaseClient): TaxSetting[] {
     name: t.name,
     accountSourceId: t.accountSourceId || null,
     recoverable: t.recoverable === null || t.recoverable === undefined ? null : !!t.recoverable,
+    number: t.number,
+    amount: t.amount,
   }));
 }
 
@@ -480,6 +454,23 @@ export function loadPrepaymentRule(
 ): (date: string | null | undefined) => boolean {
   const closes = loadPeriodCloses(db);
   return (date) => prepaymentsAsCashAt(closeFor(closes, date));
+}
+
+/**
+ * Whether imported FreshBooks prepayments dated `date` use the credit-matching rule (funding
+ * payments aren't uninvoiced income, and unlinked `from_credit` applications match the client's
+ * oldest available credit). A period closed before that keeps the figures it was closed with.
+ */
+export function importedPrepaymentsMatchedAt(close: PeriodClose | null): boolean {
+  return !close || close.settings.importedPrepaymentsMatched === true;
+}
+
+/** `importedPrepaymentsMatchedAt` for each date, from the closed periods. */
+export function loadImportedPrepaymentRule(
+  db: DatabaseClient,
+): (date: string | null | undefined) => boolean {
+  const closes = loadPeriodCloses(db);
+  return (date) => importedPrepaymentsMatchedAt(closeFor(closes, date));
 }
 
 export type TaxRules = {

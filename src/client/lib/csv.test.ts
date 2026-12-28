@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import { csvCell, parseCsv, toCsv } from "./csv";
+import { csvCell, parseCsv, parseCsvRecords, toCsv } from "./csv";
 
 describe("csvCell", () => {
   it("neutralises spreadsheet formulas", () => {
@@ -29,6 +29,16 @@ describe("toCsv", () => {
 });
 
 describe("parseCsv", () => {
+  it("can refuse an extra column instead of truncating an unquoted amount", () => {
+    const read = (value: string) =>
+      parseCsvRecords(`date,source,amount\n2026-02-01,Example Shop,${value}`, {
+        rejectExtraColumns: true,
+      });
+    expect(() => read("12,50")).toThrow(/Line 2.*decimal point/);
+    expect(read('"1,250.00"').rows[0].amount).toBe("1,250.00");
+    // Some exports end each row with a comma: nothing is lost there.
+    expect(read("12.50,").rows[0].amount).toBe("12.50");
+  });
   it(String.raw`reads a line break inside a quoted field as \n, even in a \r\n file (#704)`, () => {
     expect(parseCsv('Name,Notes\r\nAcme,"line one\r\nline two\rthree"\r\n')).toEqual([
       { Name: "Acme", Notes: "line one\nline two\nthree" },

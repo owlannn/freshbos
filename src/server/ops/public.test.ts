@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { documentLines } from "../../client/pages/documents/portal-data";
 import { createTestDirectory } from "../directory/test-directory";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -8,6 +9,7 @@ import {
   clients,
   estimates,
   files,
+  invoiceLines,
   invoices,
   otherIncomes,
   payments,
@@ -15,7 +17,11 @@ import {
 import { createServices } from "../app-context";
 import type { RuntimeEnv } from "../app-context";
 import { paymentInProgress } from "../payments/saved-cards";
-import { createTypedResource, executeResourceAction } from "../repositories/resources";
+import {
+  createTypedResource,
+  executeResourceAction,
+  linkFlatProjectToEstimate,
+} from "../repositories/resources";
 import { writeSettingsSection } from "../settings-store";
 import { createTeamMemberRecord } from "../services/auth-service";
 import {
@@ -26,7 +32,7 @@ import {
 } from "../services/auth-store";
 import { createMemoryStorage, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { executeOp } from "./execute";
-import { appBaseUrl, checkoutLinkPricing, totalsFor } from "./public-shared";
+import { appBaseUrl, checkoutLinkPricing, lineDto, totalsFor } from "./public-shared";
 import type { RequestMeta } from "./types";
 
 const closers: Array<() => void> = [];
@@ -112,6 +118,19 @@ function data<T = any>(res: { ok: boolean } & Record<string, any>): T {
 }
 
 describe("share links", () => {
+  it("distinguishes a missing quantity from zero on a shared document", async () => {
+    const t = await setup();
+    const rows = t.db
+      .insert(invoiceLines)
+      .values([
+        { invoiceSourceId: "1", quantity: null, unitCostAmount: "50", amount: "50", rawJson: {} },
+        { invoiceSourceId: "1", quantity: "0", unitCostAmount: "50", amount: "0", rawJson: {} },
+      ])
+      .returning()
+      .all();
+    expect(documentLines(rows.map(lineDto), {}).map((line) => line.qty)).toEqual([1, 0]);
+  });
+
   it("need a session, and build URLs from APP_URL", async () => {
     const t = await setup();
     t.db
@@ -1791,6 +1810,51 @@ describe("Stripe Checkout for an invoice", () => {
     ).toMatchObject({ payable: false, contactToPay: true, invoiceUrl: null });
   });
 
+  it("sends the client to the business once the estimate's project was invoiced", async () => {
+    const t = await setup({ stripeSecretKey: "sk_test_x", stripeWebhookSecret: "whsec_test" });
+    writeSettingsSection(t.db, "payments", { stripe: true, stripeWebhookSecret: "whsec_test" });
+    t.db
+      .insert(clients)
+      .values({ sourceId: "c-acme", organization: "Acme Inc.", currencyCode: "USD", rawJson: {} })
+      .run();
+    const est = createTypedResource(t.db, "estimates", {
+      clientSourceId: "c-acme",
+      currencyCode: "USD",
+      depositAmount: 30,
+      lines: [{ name: "Design", qty: 1, unitCost: "100.00" }],
+    }) as Record<string, any>;
+    const estId = String(est.sourceId);
+    await executeResourceAction(t.db, "estimates", estId, "mark_sent");
+    await executeResourceAction(t.db, "estimates", estId, "accept");
+    const made = createTypedResource(t.db, "projects", {
+      title: "Internal name",
+      clientSourceId: "c-acme",
+      projectType: "fixed_price",
+      fixedPriceAmount: "100.00",
+    }) as { sourceId: string };
+    linkFlatProjectToEstimate(t.db, { sourceId: estId }, made.sourceId);
+    expect(
+      await executeResourceAction(t.db, "projects", made.sourceId, "generate_invoice"),
+    ).toMatchObject({ ok: true });
+    const token = getOrCreatePublicToken(t.sqlite, "estimate", estId);
+    t.signOut();
+    const stripe = fakeStripe();
+
+    expect(
+      data(await t.run("public.estimate", { token }, "GET", `/api/public/estimates/${token}`)).data
+        .deposit,
+    ).toMatchObject({ payable: false, contactToPay: true, invoiceUrl: null });
+    const paid = await t.run(
+      "public.estimateCheckout",
+      { token, pay: "deposit" },
+      "POST",
+      `/api/public/estimates/${token}/checkout`,
+    );
+    expect(paid).toMatchObject({ ok: false, status: 409, details: { code: "contact_business" } });
+    expect(JSON.stringify(paid)).not.toMatch(/Internal name|Generate Invoice/);
+    expect(stripe.created).toEqual([]);
+  });
+
   it("gives the estimate's client no link to its invoice once staff move it to another client", async () => {
     const t = await setup({ stripeSecretKey: "sk_test_x", stripeWebhookSecret: "whsec_test" });
     writeSettingsSection(t.db, "payments", { stripe: true, stripeWebhookSecret: "whsec_test" });
@@ -1874,6 +1938,94 @@ describe("Stripe Checkout for an invoice", () => {
       await t.run("public.estimate", { token: limited }, "GET", `/api/public/estimates/${limited}`),
     ).data;
     expect(typeOf(page.deposit.invoiceUrl)).toBe("invoice_limited");
+  });
+
+  it("charges an estimate's client what the page shows, or nothing", async () => {
+    const t = await setup({ stripeSecretKey: "sk_test_x", stripeWebhookSecret: "whsec_test" });
+    const paypal = { paypalClientId: "id", paypalClientSecret: "secret", paypalWebhookId: "hook" };
+    writeSettingsSection(t.db, "payments", {
+      stripe: true,
+      stripeWebhookSecret: "whsec_test",
+      paypal: true,
+      ...paypal,
+    });
+    const est = createTypedResource(t.db, "estimates", {
+      currencyCode: "HUF",
+      depositPercent: 50,
+      lines: [{ name: "Design", qty: 1, unitCost: "1234.56" }],
+    }) as Record<string, any>;
+    const estId = String(est.sourceId);
+    await executeResourceAction(t.db, "estimates", estId, "mark_sent");
+    await executeResourceAction(t.db, "estimates", estId, "accept");
+    const token = getOrCreatePublicToken(t.sqlite, "estimate", estId);
+    t.signOut();
+    const stripe = fakeStripe();
+    const path = `/api/public/estimates/${token}`;
+    const deposit = async () =>
+      data(await t.run("public.estimate", { token }, "GET", path)).data.deposit;
+    const pay = (which: "deposit" | "full", amount: string, currencyCode = "HUF") =>
+      t.run(
+        "public.estimateCheckout",
+        { token, pay: which, amount, currencyCode },
+        "POST",
+        `${path}/checkout`,
+      );
+    const refused = { ok: false, status: 409, details: { code: "deposit_changed" } };
+
+    // PayPal takes whole forints, but only a card pays an estimate in full.
+    expect(await deposit()).toMatchObject({ due: "618.00", full: "1234.56", currencyCode: "HUF" });
+    expect(await pay("full", "1000.00")).toMatchObject(refused);
+    const invoice = () =>
+      t.db.select().from(invoices).where(eq(invoices.estimateSourceId, estId)).get();
+    expect(invoice()).toBeUndefined();
+    expect(data(await pay("full", "1234.56")).url).toBeTruthy();
+    expect(stripe.created).toEqual([123456]);
+
+    // Staff raise the invoice and change its currency while the client still has the estimate open.
+    t.db
+      .update(invoices)
+      .set({ amount: "1500.00", outstanding: "1500.00", currencyCode: "USD" })
+      .where(eq(invoices.estimateSourceId, estId))
+      .run();
+    expect(await pay("full", "1234.56")).toMatchObject(refused);
+    expect(await pay("deposit", "618.00")).toMatchObject(refused);
+    expect(stripe.created).toEqual([123456]);
+    expect(await deposit()).toMatchObject({ due: "617.28", full: "1500.00", currencyCode: "USD" });
+    // The same digits, but the page still says forints.
+    expect(await pay("full", "1500.00")).toMatchObject(refused);
+    expect(data(await pay("full", "1500.00", "USD")).url).toBeTruthy();
+    expect(stripe.created).toEqual([123456, 150000]);
+  });
+
+  it("doesn't start a checkout link's payment at another price than its page shows", async () => {
+    const t = await setup({ stripeSecretKey: "sk_test_x", stripeWebhookSecret: "whsec_test" });
+    writeSettingsSection(t.db, "payments", { stripe: true, stripeWebhookSecret: "whsec_test" });
+    const link = createTypedResource(t.db, "checkoutLinks", {
+      name: "Consultation",
+      amount: "100",
+      currencyCode: "USD",
+    }) as Record<string, any>;
+    const slug = getOrCreatePublicToken(t.sqlite, "checkout_link", String(link.sourceId));
+    const change = (values: Partial<typeof checkoutLinks.$inferInsert>) =>
+      t.db.update(checkoutLinks).set(values).run();
+    t.signOut();
+    const stripe = fakeStripe();
+    const pay = (total: string, currencyCode: string) =>
+      t.run(
+        "public.checkoutLinkCheckout",
+        { slug, total, currencyCode },
+        "POST",
+        `/api/public/checkout-links/${slug}/checkout`,
+      );
+    const refused = { ok: false, status: 400, details: { code: "invalid_amount" } };
+
+    change({ amount: "124.00" });
+    expect(await pay("100.00", "USD")).toMatchObject(refused);
+    change({ currencyCode: "GBP" });
+    expect(await pay("124.00", "USD")).toMatchObject(refused);
+    expect(stripe.created).toEqual([]);
+    expect(data(await pay("124.00", "GBP")).url).toBeTruthy();
+    expect(stripe.created).toEqual([12400]);
   });
 
   it("pays an accepted estimate's deposit on the invoice it becomes", async () => {

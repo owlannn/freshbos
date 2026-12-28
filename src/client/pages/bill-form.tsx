@@ -34,6 +34,7 @@ import { fromMinor, toMinor } from "../../shared/business";
 import { RECEIPT_ACCEPT, currencyOptions, useBaseCurrency } from "./ops/shared";
 import {
   applyVendorTaxesToBillLines,
+  billEditorTaxes,
   billLinesBody,
   billLineAmountMinor,
   billLinesFromRaw,
@@ -42,7 +43,8 @@ import {
   blankBillLine,
   vendorDefaultTaxes,
 } from "./bill-lines";
-import type { BillLineDraft, BillTaxOption, VendorTaxDefaults } from "./bill-lines";
+import type { BillLineDraft, VendorTaxDefaults } from "./bill-lines";
+import type { TaxRow } from "../../shared/tax-settings";
 import {
   CREATE_TAX,
   CreateTaxModal,
@@ -50,6 +52,7 @@ import {
 } from "../components/kit/paper-editor-modals";
 import { documentRef, OriginalDocument } from "./document-inbox";
 import type { InboxItem } from "./document-inbox";
+import { RecordChangeHistory } from "./documents/record-change-history";
 import { DecimalInput } from "../components/decimal-input";
 import {
   moneyScale,
@@ -65,7 +68,6 @@ import type { Option } from "../components/inputs";
 
 type Json = Record<string, unknown>;
 
-/** Not deleted (taxes are listed with their deleted ones). */
 const visible = (row: unknown) => (row as Json).visibilityState !== 1;
 
 function rawOf(row: unknown): Json {
@@ -223,9 +225,9 @@ export function useBillForm({
   const today = useToday();
   const baseCurrency = useBaseCurrency();
   const vendorsQuery = useResourceList<GenericRow>("billVendors");
-  const taxesQuery = useResourceList<GenericRow & { name?: string | null; amount?: string | null }>(
-    "taxes",
-  );
+  const taxesQuery = useResourceList<TaxRow>("taxes", undefined, {
+    list: { includeArchived: true },
+  });
   const categoriesQuery = useResourceList<RawExpenseCategoryRow>("expenseCategories");
   // A new bill form makes one bill however often Save is clicked.
   const createBill = useCreateResource("bills", { idempotent: !bill });
@@ -240,16 +242,8 @@ export function useBillForm({
   } | null>(null);
   const lastVendorTaxesRef = useRef<VendorTaxDefaults>({ taxName: "", taxName2: "" });
 
-  const taxes: BillTaxOption[] = useMemo(
-    () =>
-      (taxesQuery.data ?? [])
-        .filter(visible)
-        .map((t) => ({
-          name: String(t.name ?? t.title ?? "").trim(),
-          percent: t.amount === null || t.amount === undefined ? null : String(t.amount),
-          compound: Boolean((t as Json).compound ?? rawOf(t).compound),
-        }))
-        .filter((t) => t.name),
+  const { active: taxes, rates } = useMemo(
+    () => billEditorTaxes(taxesQuery.data ?? []),
     [taxesQuery.data],
   );
   const normalizedCategories = useMemo(
@@ -340,7 +334,7 @@ export function useBillForm({
   const cur = currency || baseCurrency;
   // In the bill currency's minor units: fils for KWD and the other three-decimal currencies (#601).
   const scale = moneyScale(cur);
-  const totals = billTotalsMinor(lines, taxes, cur);
+  const totals = billTotalsMinor(lines, rates, cur);
   // Untouched lines aren't sent, so a bill keeps its amounts when only its notes or dates change.
   const keepsLines = editing && !linesState && cur === (savedCurrency || baseCurrency);
   // Until the taxes load, a named tax has no known rate: its amount is only known if typed.
@@ -708,8 +702,8 @@ export function useBillForm({
           const n = lines.length > 1 ? ` (line ${i + 1})` : "";
           // What each tax comes to at its rate (shown as the placeholder when none is typed).
           const autoTax = [
-            billLineTaxesMinor({ ...l, taxAmount: "" }, taxes, cur)[0],
-            billLineTaxesMinor({ ...l, taxAmount2: "" }, taxes, cur)[1],
+            billLineTaxesMinor({ ...l, taxAmount: "" }, rates, cur)[0],
+            billLineTaxesMinor({ ...l, taxAmount2: "" }, rates, cur)[1],
           ];
           const choicesWith = (name: string) =>
             name && !taxes.some((t) => t.name === name)
@@ -749,8 +743,9 @@ export function useBillForm({
               </div>
               <div className="bill-line-taxes">
                 <PhoneLabel>Description</PhoneLabel>
-                <input
-                  className="input"
+                <textarea
+                  className="input note-input"
+                  rows={1}
                   aria-label={`Description${n}`}
                   placeholder="Description"
                   value={l.description}
@@ -938,6 +933,9 @@ export function useBillForm({
           onChange={(e) => setNotes(e.target.value)}
         />
       </div>
+      {bill ? (
+        <RecordChangeHistory resource="bills" sourceId={bill.sourceId} version={bill} />
+      ) : null}
       {creatingTaxFor && canCreateTax ? (
         <CreateTaxModal
           description="The tax is added to Settings → Taxes and to this line."

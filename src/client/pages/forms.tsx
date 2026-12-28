@@ -19,6 +19,7 @@ import {
   useSaveChanges,
   useOpenedVersion,
   useUpdateResource,
+  newRequestId,
 } from "../lib/api";
 import type { ClientRow, EstimateRow, ExpenseRow, GenericRow, InvoiceRow, Raw } from "../lib/api";
 import { useClientsByIds } from "../lib/client-picker";
@@ -39,7 +40,6 @@ import type {
   PaperTaxBreakdown,
   SaveOutcome,
   SendEmailPayload,
-  TaxOption,
 } from "../components/kit";
 import {
   DecimalField,
@@ -78,15 +78,19 @@ import {
   moneyWithCode,
 } from "../lib/format";
 import { computeDocumentTotals } from "./documents/totals";
+import { useEditorTaxes } from "./documents/editor-taxes";
 import { useDuplicateExpenseCheck } from "../components/duplicate-expense-check";
 import {
   formatUnitCost,
+  lineAmountIn,
   moneyText,
   normalizeUnitCost,
   UNIT_COST_DECIMALS,
 } from "../../shared/money";
 import { expenseBilledAmount } from "../../shared/project-expenses";
 import { compoundTaxLookup } from "../../shared/document-math";
+import { booleanFlag } from "../../shared/freshbooks-flags";
+import { isTaxRoundedOnce } from "../../shared/tax-rounding";
 import { useBusinessProfile, useToday } from "../lib/business";
 import { currencyOptions, languageOptions } from "./documents/locale";
 import { shippingSameAsBilling } from "../lib/client-address";
@@ -97,9 +101,9 @@ import { creditRemainingThousandths, thousandthsToAmount } from "./ops/clients";
 import { fileContentUrl, safeReceiptUrl, uploadReceipt } from "./documents/receipt";
 import {
   copiedDocumentFields,
-  copyLine,
   copyLines,
   documentStyle,
+  lineQty,
   lineTaxPercent,
 } from "./documents/line-taxes";
 import { catalogItemTax } from "./documents/catalog-tax";
@@ -138,6 +142,7 @@ import {
 } from "../../shared/money";
 import {
   defaultLateFee,
+  isImportAdjustmentLine,
   isLateFeeLine,
   normalizeLateFee,
   normalizeReminders,
@@ -189,6 +194,7 @@ import {
   isAcceptedNotInvoiced,
   REOFFER_CONFIRM,
 } from "./documents/estimate-status";
+import { RecordChangeHistory } from "./documents/record-change-history";
 
 /** An amount as typed in the business locale ("1,250.50") as a number, or null when it isn't one. */
 function typedAmount(value: string | number | null | undefined): number | null {
@@ -208,6 +214,12 @@ class FieldProblem extends FormProblem {}
 
 /** Every ISO 4217 currency the runtime knows ("EUR — Euro"). */
 export const CURRENCIES: Option[] = currencyOptions();
+
+/** An item's stored rate. Its raw copy comes second: an earlier version rounded that on every edit. */
+function itemRate(item: GenericRow): number {
+  const raw = (item.rawJson ?? {}) as Raw;
+  return amt((item as { unitCostAmount?: unknown }).unitCostAmount ?? raw.unit_cost ?? item.amount);
+}
 
 /** The currency an item's rate is stored in (its unit_cost code), when it has one (#688). */
 function itemCurrency(raw: Raw, item: GenericRow): string | undefined {
@@ -383,8 +395,10 @@ export function mapRawLinesToPaperLines(raw?: Raw): PaperLineItem[] {
   return arr.map((l, idx) => {
     // At most UNIT_COST_DECIMALS, as stored: a 33.335 rate never shows as 33.334999084472656.
     const rate = normalizeUnitCost(amt(l.rate ?? l.unitCost ?? l.unit_cost ?? 0));
-    const qty = amt(l.qty ?? l.quantity ?? 1);
-    const lineTotal = amt(l.lineTotal ?? l.amount) || rate * qty;
+    const qty = lineQty(l);
+    const lineTotal =
+      amt(l.lineTotal ?? l.amount) ||
+      lineAmountIn(qty, rate, String(raw?.currencyCode ?? raw?.currency_code ?? ""));
     const taxName1 = l.taxName1 ? String(l.taxName1) : undefined;
     const taxPercent1 = lineTaxPercent(l, 1) || undefined;
     const taxName2 = l.taxName2 ? String(l.taxName2) : undefined;
@@ -394,12 +408,12 @@ export function mapRawLinesToPaperLines(raw?: Raw): PaperLineItem[] {
       name: String(l.name ?? ""),
       description: l.description ? String(l.description) : "",
       rate,
-      qty: qty || 1,
+      qty,
       taxName1,
       taxPercent1,
       taxName2,
       taxPercent2,
-      ...((l.compoundedTax ?? l.compounded_tax) ? { compoundedTax: true } : {}),
+      ...(booleanFlag(l.compoundedTax ?? l.compounded_tax) ? { compoundedTax: true } : {}),
       lineTotal,
       modernTimeEntries: Array.isArray(l.modern_time_entries)
         ? (l.modern_time_entries as unknown[]).map(String)
@@ -408,23 +422,10 @@ export function mapRawLinesToPaperLines(raw?: Raw): PaperLineItem[] {
         l.project_id != null && l.project_id !== "" ? String(l.project_id) : undefined,
       ...(lineExpenseId(l) ? { expenseSourceId: lineExpenseId(l) } : {}),
       ...(isLateFeeLine(l) ? { lateFee: true } : {}),
+      ...(isImportAdjustmentLine(l) ? { importAdjustment: true } : {}),
       ...((l.itemSourceId ?? l.itemid) ? { itemSourceId: String(l.itemSourceId ?? l.itemid) } : {}),
     };
   });
-}
-
-export function computeTaxesFromPaperLines(
-  lines: PaperLineItem[],
-  explicitTaxes?: PaperTaxBreakdown[],
-  includeZeroTaxFallback = false,
-  discountPercent?: number,
-): PaperTaxBreakdown[] {
-  if (explicitTaxes && explicitTaxes.length > 0) return explicitTaxes;
-  const list = computeDocumentTotals(lines, { discountPercent }).taxes;
-  if (list.length === 0 && includeZeroTaxFallback) {
-    return [{ name: "Tax", amount: 0 }];
-  }
-  return list;
 }
 
 /** The editor's client picker: clients matching `q`, searched on the server (#492). */
@@ -446,9 +447,8 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
   const clientsQuery = useClientsByIds(clientIds);
   const itemsQuery = useResourceList<GenericRow>("items");
   const servicesQuery = useResourceList<GenericRow>("services");
-  const taxesQuery = useResourceList<GenericRow>("taxes");
-
-  const taxRowsForCatalog = taxesQuery.data;
+  const { taxesQuery, taxes } = useEditorTaxes();
+  const taxRowsForCatalog = taxes?.active;
 
   const paperClients = useMemo<PaperClientInfo[]>(() => {
     return (clientsQuery.data ?? [])
@@ -476,7 +476,7 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
             : null,
         name,
         description: raw.description ? String(raw.description) : undefined,
-        rate: amt(raw.unit_cost ?? item.amount ?? 0),
+        rate: itemRate(item),
         currencyCode: itemCurrency(raw, item),
         ...catalogItemTax(raw, taxRowsForCatalog, item as unknown as Raw),
       });
@@ -495,30 +495,6 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
     }
     return list;
   }, [itemsQuery.data, servicesQuery.data, taxRowsForCatalog, awaitingTaxes]);
-
-  const availableTaxes = useMemo<TaxOption[] | undefined>(() => {
-    const rows = taxesQuery.data;
-    if (!rows) return undefined;
-    // No built-in defaults: taxes come only from the user's configured tax records.
-    const seen = new Set<string>();
-    const out: TaxOption[] = [];
-    for (const t of rows) {
-      const raw = (t.rawJson ?? {}) as Raw;
-      const name = String(raw.name ?? t.title ?? "Tax").trim();
-      const percent = amt(raw.amount ?? t.amount ?? 0);
-      const key = `${name}:${percent}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        id: t.sourceId,
-        name,
-        percent,
-        number: raw.number ? String(raw.number) : undefined,
-        compound: Boolean((t as { compound?: unknown }).compound ?? raw.compound),
-      });
-    }
-    return out;
-  }, [taxesQuery.data]);
 
   const loading =
     clientsQuery.isLoading ||
@@ -566,8 +542,9 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
   const { canCreateTax, createTax } = useInlineCreateTax();
   const editorActions: Pick<
     PaperDocumentEditorProps,
-    "linesNotice" | "onUpdateClient" | "onCreateTax"
+    "linesNotice" | "onUpdateClient" | "onCreateTax" | "isCompound"
   > = {
+    isCompound: taxes?.isCompound,
     linesNotice,
     onUpdateClient: async (c, changed) => {
       if (!c.id) throw new Error("This client hasn't been saved yet.");
@@ -596,7 +573,7 @@ function usePaperEditorResources(clientIds: Array<string | null | undefined> = [
     editorActions,
     paperClients,
     catalogItems,
-    availableTaxes,
+    availableTaxes: taxes?.options,
     clientsList: (clientsQuery.data ?? []) as ClientRow[],
     /** The document's client is still loading (wait before opening the editor on it). */
     clientLoading: clientsQuery.isLoading,
@@ -633,7 +610,8 @@ export function paperDocToApiBody(
   const currencyCode = doc.currencyCode || defaultCurrency();
   const isProposal = doc.type === "proposal";
   const mappedLines = doc.lines.map((l) => {
-    const qty = Number(l.qty) || 1;
+    // As the editor shows it: 0 bills nothing.
+    const qty = Number(l.qty) || 0;
     const unitCost = Number(l.rate) || 0;
     // In the document's currency: a KWD line keeps its fils (#460).
     const lineTotals = computeDocumentTotals([{ ...l, qty }], { currency: currencyCode });
@@ -669,6 +647,7 @@ export function paperDocToApiBody(
       ...(l.itemSourceId ? { itemSourceId: l.itemSourceId } : {}),
       // Kept on save, so the line stays a late fee whatever its name says.
       ...(l.lateFee ? { lateFee: true } : {}),
+      ...(l.importAdjustment ? { importAdjustment: true } : {}),
     };
   });
 
@@ -868,7 +847,10 @@ export function InvoiceFormPage() {
   // FreshBooks' "Make Recurring": saving makes a recurring template from this invoice instead.
   const [makeRecurring, setMakeRecurring] = useState(false);
   const [client, setClient] = useState<PaperClientInfo | undefined>();
-  const [recurring, setRecurring] = useTemplateSettings(null, client ?? preselectedClient);
+  const [recurring, setRecurring, recurringClientChanged] = useTemplateSettings(
+    null,
+    client ?? preselectedClient,
+  );
   const saveRecurring = useSaveRecurringTemplate();
   const [recurringOnlinePayments, setRecurringOnlinePayments] = useState(true);
 
@@ -970,6 +952,7 @@ export function InvoiceFormPage() {
             onToggle={setMakeRecurring}
             onlinePaymentsEnabled={recurringOnlinePayments}
             clientSourceId={client?.id}
+            clientChanged={recurringClientChanged}
           />
         }
         settingsValue={[makeRecurring, recurring]}
@@ -1111,6 +1094,7 @@ export function InvoiceEditPage() {
     discountPercent: amt(raw.discountPercent ?? raw.discount_value ?? 0),
     // A flat discount: the stored discount, used when there is no percent.
     discountAmount: Math.abs(amt(inv.discountTotal ?? 0)) || undefined,
+    taxRoundedOnce: isTaxRoundedOnce(inv.lines, inv.amount, inv.currencyCode),
     paymentScheduleInput: invoicePaymentSchedule(raw),
     depositPercent: amt(raw.depositPercent ?? raw.deposit_percentage ?? raw.deposit_percent ?? 0),
     depositAmount: amt(raw.depositAmount ?? raw.deposit_amount ?? 0),
@@ -1389,6 +1373,8 @@ export type RecurringTemplateRow = {
   discountTotal?: string | null;
   linesJson?: unknown;
   rawJson?: Raw | null;
+  /** Its own To and Cc addresses that aren't its client's (#1499). */
+  recipientsNotOnClient?: string[];
 };
 
 /** What the template editor starts from for a stored template (tested in template-save.test.ts). */
@@ -1424,7 +1410,7 @@ export function templateEditorData(
 function useTemplateSettings(
   tpl: RecurringTemplateRow | null | undefined,
   client: PaperClientInfo | undefined,
-): [TemplateSettingsValues, (next: TemplateSettingsValues) => void] {
+): [TemplateSettingsValues, (next: TemplateSettingsValues) => void, boolean] {
   const today = useToday();
   const businessTermsDays = useBusinessProfile().paymentTermsDays;
   const termsDays = client?.paymentTermsDays ?? businessTermsDays;
@@ -1436,7 +1422,23 @@ function useTemplateSettings(
     if (next.dueOffsetDays !== value.dueOffsetDays) setDueTyped(true);
     setEdited(next);
   };
-  return [value, onChange];
+  // Another client (removed, or a different one picked): the template's own To and Cc were the
+  // previous client's, so they're cleared (the server drops them too), and the editor asks to
+  // check the subject and message.
+  const clientId = client?.id;
+  const previousClientId = useRef(clientId);
+  const [clientChanged, setClientChanged] = useState(false);
+  useEffect(() => {
+    const previous = previousClientId.current;
+    previousClientId.current = clientId;
+    if (!previous || previous === clientId) return;
+    const e = settings.email;
+    if (e.to || e.cc) setEdited({ ...settings, email: { ...e, to: "", cc: "" } });
+    if (e.to || e.cc || e.subject || e.message) setClientChanged(true);
+    // Only when the client changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clientId]);
+  return [value, onChange, clientChanged];
 }
 
 /**
@@ -1475,7 +1477,7 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
   // `paperClients`), else the one the template starts with.
   const [client, setClient] = useState<PaperClientInfo | undefined>();
   const startClientId = fromInvoice.data?.data?.clientSourceId ?? preselectedClientId;
-  const [effectiveSettings, setSettings] = useTemplateSettings(
+  const [effectiveSettings, setSettings, clientChanged] = useTemplateSettings(
     tpl,
     client ?? paperClients.find((c) => c.id === startClientId),
   );
@@ -1507,9 +1509,9 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
     const inv = fromInvoice.data.data;
     const raw = (inv.rawJson ?? {}) as Raw;
     const clientRow = clientsList.find((c) => c.sourceId === inv.clientSourceId);
-    // Late fee lines belong to that invoice, not to the ones the template will make.
+    // Late fee and import difference lines belong to that invoice, not to the ones the template will make.
     const lines = mapRawLinesToPaperLines(raw)
-      .filter((l) => !l.lateFee)
+      .filter((l) => !l.lateFee && !l.importAdjustment)
       .map((l) => ({ ...l, modernTimeEntries: [], expenseSourceId: undefined }));
     initialData = {
       type: "invoice",
@@ -1580,7 +1582,9 @@ function RecurringTemplateEditor({ templateId }: { templateId?: string }) {
           onlinePaymentsEnabled={onlinePayments}
           showStatus={Boolean(tpl)}
           clientSourceId={client?.id}
+          clientChanged={clientChanged}
           templateSourceId={tpl?.sourceId}
+          recipientsNotOnClient={tpl?.recipientsNotOnClient}
         />
       }
       settingsValue={effectiveSettings}
@@ -1624,12 +1628,7 @@ export function estimateCopyEditorData(
   const raw = (est.rawJson ?? {}) as Raw;
   const copied = copiedDocumentFields(est, raw);
   // The editor's total needs the compound flag until the taxes load (it's not sent to the server).
-  const lines = mapRawLinesToPaperLines({
-    lines: copyLines(raw.lines, (l) => ({
-      ...copyLine(l),
-      compoundedTax: l.compoundedTax ?? l.compounded_tax,
-    })),
-  });
+  const lines = mapRawLinesToPaperLines({ lines: copyLines(raw.lines) });
   const proposal =
     raw.documentType === "proposal" ||
     Boolean(raw.rich_proposal) ||
@@ -3253,6 +3252,7 @@ function ExpenseForm({
               onChange={(v) => set("description", v)}
               placeholder="What was this expense for?"
               full
+              multiline
             />
           </div>
 
@@ -4347,7 +4347,13 @@ export function ItemFormPage() {
             error={nameError}
           />
           <TextField label="SKU" value={f.sku} onChange={set("sku")} />
-          <TextField label="Description" value={f.description} onChange={set("description")} full />
+          <TextField
+            label="Description"
+            value={f.description}
+            onChange={set("description")}
+            full
+            multiline
+          />
           <Field label="Rate / Unit Cost">
             <MoneyInput
               currency={defaultCurrency()}
@@ -5376,7 +5382,7 @@ function itemFormValues(row: GenericRow): { f: typeof EMPTY_ITEM; stock: StockVa
       name: String(r.name ?? row.title ?? ""),
       description: String(r.description ?? ""),
       sku: String(r.sku ?? ""),
-      unit_cost: String(amt(r.unit_cost ?? row.amount)),
+      unit_cost: String(itemRate(row)),
       taxSourceId: tax1 && tax1 !== "0" ? tax1 : "",
       tax2SourceId: tax2 && tax2 !== "0" ? tax2 : "",
     },
@@ -5493,7 +5499,13 @@ export function ItemEditPage() {
             error={nameError}
           />
           <TextField label="SKU" value={f.sku} onChange={set("sku")} />
-          <TextField label="Description" value={f.description} onChange={set("description")} full />
+          <TextField
+            label="Description"
+            value={f.description}
+            onChange={set("description")}
+            full
+            multiline
+          />
           <Field label="Rate / Unit Cost">
             <MoneyInput
               currency={defaultCurrency()}
@@ -5830,6 +5842,7 @@ export function AddPaymentPickerModal({ onClose }: { onClose: () => void }) {
         value={notes}
         onChange={setNotes}
         placeholder="Optional reference or check number"
+        multiline
       />
       <PaymentNotificationCheckbox checked={notifyClient} onChange={setNotifyClient} />
     </Modal>
@@ -6073,9 +6086,9 @@ export function PaymentModal({
   // In thousandths: exact for KWD's fils as well as cents.
   const excessCents = toThousandths(amount) - toThousandths(Math.max(0, outstanding));
   // The client's credit in this currency can pay the invoice instead, in one click.
-  // Only this client's credits (#492).
+  // Only this client's credits (#492), archived included: archiving only tidies the list.
   const creditsQuery = useResourceList<GenericRow>("creditNotes", undefined, {
-    list: { clientSourceId: clientSourceId ?? undefined },
+    list: { clientSourceId: clientSourceId ?? undefined, includeArchived: true },
     enabled: Boolean(clientSourceId),
   });
   const credits = availableCredits(creditsQuery.data ?? [], clientSourceId, currency);
@@ -6085,12 +6098,18 @@ export function PaymentModal({
   const [applying, setApplying] = useState(false);
   // Set before the requests go out (state lags a render): a double click applies the credit once.
   const applyingRef = useRef(false);
+  const [creditRequestId] = useState(newRequestId);
   const applyCredit = async () => {
     if (applyingRef.current) return;
     applyingRef.current = true;
     setApplying(true);
     try {
-      const applied = await applyCreditsToInvoice(invoiceSourceId, credits, outstandingCents);
+      const applied = await applyCreditsToInvoice(
+        invoiceSourceId,
+        credits,
+        outstandingCents,
+        creditRequestId,
+      );
       qc.invalidateQueries({ queryKey: ["resource", "invoices", invoiceSourceId] });
       qc.invalidateQueries({ queryKey: ["resources", "invoices"] });
       qc.invalidateQueries({ queryKey: ["resources", "payments"] });
@@ -6269,8 +6288,11 @@ export function PaymentModal({
         value={notes}
         onChange={setNotes}
         placeholder="e.g. Wire confirmation #"
+        multiline
       />
-      {editing ? null : (
+      {payment ? (
+        <RecordChangeHistory resource="payments" sourceId={payment.sourceId} version={payment} />
+      ) : (
         <PaymentNotificationCheckbox checked={notifyClient} onChange={setNotifyClient} />
       )}
     </Modal>

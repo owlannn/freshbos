@@ -58,7 +58,7 @@ FreshBooks help: [estimates](https://support.freshbooks.com/hc/en-us/articles/11
 | E-signature on accept                      | ✅ Yes | Records the signer's name, IP address and browser.                                                                                                |
 | Comment threads with the client            | ✅ Yes |                                                                                                                                                   |
 | Convert to an invoice                      | ✅ Yes |                                                                                                                                                   |
-| Convert to a project                       | ✅ Yes | Or assign to an existing project of the client. The estimate's services carry over.                                                               |
+| Convert to a project                       | ✅ Yes | Or assign to an existing project of the client. The estimate's services carry over. A flat-rate price is billed once, by either one's invoice.    |
 | Proposals                                  | ✅ Yes | Overview, scope, timeline and custom sections in rich text (headings, bold, lists, links) with images. Shown on the client's page and in the PDF. |
 
 ## Recurring and AutoPay

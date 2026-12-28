@@ -12,6 +12,7 @@ import {
   listSavedCards,
   storeSavedCard,
 } from "../payments/saved-cards";
+import { runRecurringExpense } from "../recurring/recurring-expenses";
 import { resolveMemberPermissions } from "../services/auth-service";
 import type { RoleName } from "../services/auth-service";
 import { CLIENT_LINKED_TABLES } from "./client-merge";
@@ -272,6 +273,163 @@ describe("merging clients", () => {
       duplicateSourceId: "c-globex",
     });
     expect(again.status).toBe(404);
+  });
+
+  it("moves recurring expenses, receipt drafts, client files and agreements onto the kept client", async () => {
+    const { t, staffCookie } = await setup();
+    const now = "2026-11-05T00:00:00.000Z";
+
+    // Recurring expense template (billable to Globex) + imported raw_json clientid.
+    t.db
+      .insert(schema.recurringExpenses)
+      .values({
+        sourceId: "rexp-g1",
+        status: "active",
+        frequency: "m",
+        startDate: "2026-11-01",
+        nextDate: "2026-11-01",
+        vendor: "Cloud Host",
+        amount: "150.00",
+        currencyCode: "USD",
+        templateJson: {
+          vendor: "Cloud Host",
+          amount: "150.00",
+          currencyCode: "USD",
+          clientSourceId: "c-globex",
+          billable: true,
+        },
+        rawJson: { clientid: "c-globex", vendor: "Cloud Host" },
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+
+    // Pending emailed receipt draft assigned to Globex.
+    t.db
+      .insert(schema.expenseDrafts)
+      .values({
+        sourceId: "draft-g1",
+        staffSourceId: "1",
+        fieldsJson: {
+          vendor: "Courier Co",
+          amount: "22.50",
+          currencyCode: "USD",
+          clientSourceId: "c-globex",
+          billable: true,
+        },
+        reviewJson: {},
+        createdAt: now,
+      })
+      .run();
+
+    // Files linked directly to Globex (one unique, one already linked to Acme).
+    t.db
+      .insert(schema.files)
+      .values([
+        { sourceId: "file-g1", storageStatus: "stored", rawJson: {} },
+        { sourceId: "file-shared", storageStatus: "stored", rawJson: {} },
+      ])
+      .run();
+    t.db
+      .insert(schema.fileLinks)
+      .values([
+        {
+          fileSourceId: "file-g1",
+          entityType: "client",
+          entitySourceId: "c-globex",
+          relation: "attachment",
+        },
+        {
+          fileSourceId: "file-shared",
+          entityType: "client",
+          entitySourceId: "c-acme",
+          relation: "attachment",
+        },
+        {
+          fileSourceId: "file-shared",
+          entityType: "client",
+          entitySourceId: "c-globex",
+          relation: "attachment",
+        },
+      ])
+      .run();
+
+    // Agreement belonging to Globex.
+    t.db
+      .insert(schema.agreements)
+      .values({
+        sourceId: "agr-g1",
+        agreementNumber: "AGR-1",
+        title: "MSA",
+        bodyHtml: "<p>Terms</p>",
+        status: "draft",
+        clientSourceId: "c-globex",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .run();
+
+    t.setCookie(staffCookie);
+    const res = await t.request("POST", "/api/clients/c-acme/merge", {
+      duplicateSourceId: "c-globex",
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(res.json.data.moved).toMatchObject({
+      recurringExpenses: 1,
+      expenseDrafts: 1,
+      files: 1,
+      agreements: 1,
+    });
+
+    // Recurring expense template and its next generated expense belong to Acme.
+    const rec = t.db
+      .select()
+      .from(schema.recurringExpenses)
+      .where(eq(schema.recurringExpenses.sourceId, "rexp-g1"))
+      .get()!;
+    expect((rec.templateJson as Record<string, unknown>).clientSourceId).toBe("c-acme");
+    expect((rec.rawJson as Record<string, unknown>).clientid).toBe("c-acme");
+    const runs = runRecurringExpense({ db: t.db, sqlite: t.sqlite }, rec, { today: "2026-11-05" });
+    expect(runs).toHaveLength(1);
+    const createdExp = t.db
+      .select()
+      .from(schema.expenses)
+      .where(eq(schema.expenses.sourceId, runs[0]!.expenseSourceId!))
+      .get()!;
+    expect(createdExp.clientSourceId).toBe("c-acme");
+
+    // Receipt draft moved to Acme.
+    const draft = t.db
+      .select()
+      .from(schema.expenseDrafts)
+      .where(eq(schema.expenseDrafts.sourceId, "draft-g1"))
+      .get()!;
+    expect((draft.fieldsJson as Record<string, unknown>).clientSourceId).toBe("c-acme");
+
+    // Client files moved without duplicating the shared link.
+    expect(
+      count(
+        t,
+        "SELECT count(*) AS n FROM file_links WHERE entity_type = 'client' AND entity_source_id = ?",
+        "c-globex",
+      ),
+    ).toBe(0);
+    const acmeFiles = t.db
+      .select()
+      .from(schema.fileLinks)
+      .where(eq(schema.fileLinks.entitySourceId, "c-acme"))
+      .all()
+      .map((l) => l.fileSourceId)
+      .sort();
+    expect(acmeFiles).toEqual(["file-g1", "file-shared"]);
+
+    // Agreement moved to Acme.
+    const agr = t.db
+      .select()
+      .from(schema.agreements)
+      .where(eq(schema.agreements.sourceId, "agr-g1"))
+      .get()!;
+    expect(agr.clientSourceId).toBe("c-acme");
   });
 
   it("readdresses the duplicate's drafts to the kept client; sent documents keep what they were issued with", async () => {
@@ -669,5 +827,270 @@ describe("dismiss possible duplicates", () => {
     const ok = await t.request("POST", "/api/clients/c-globex/dismiss-duplicates");
     expect(ok.status, JSON.stringify(ok.json)).toBe(200);
     expect(ok.json.data.dismissed).toEqual(["c-acme"]);
+  });
+});
+
+describe("client merge respects the financial lock date", () => {
+  it("refuses merging when the duplicate has a record in a locked period and leaves everything untouched", async () => {
+    const { t, staffCookie } = await setup();
+    t.setCookie(staffCookie);
+
+    // Put Globex's invoice in February 2026 and add a payment on it, plus an unlocked March expense.
+    t.db
+      .update(schema.invoices)
+      .set({ createDate: "2026-02-10", invoiceNumber: "INV-2026-02" })
+      .where(eq(schema.invoices.sourceId, "inv-g1"))
+      .run();
+    t.db
+      .insert(schema.payments)
+      .values({
+        sourceId: "pay-g-feb",
+        clientSourceId: "c-globex",
+        invoiceSourceId: "inv-g1",
+        date: "2026-02-15",
+        amount: "50.00",
+        currencyCode: "USD",
+        visibilityState: 0,
+        rawJson: {},
+      })
+      .run();
+    t.db
+      .insert(schema.expenses)
+      .values({
+        sourceId: "exp-g-march",
+        clientSourceId: "c-globex",
+        vendor: "March Co",
+        date: "2026-03-10",
+        amount: "25.00",
+        currencyCode: "USD",
+        visibilityState: 0,
+        rawJson: {},
+      })
+      .run();
+
+    // Lock books through February 28, 2026.
+    expect(
+      (await t.request("PUT", "/api/settings/accounting", { financialLockDate: "2026-02-28" }))
+        .status,
+    ).toBe(200);
+
+    const res = await t.request("POST", "/api/clients/c-acme/merge", {
+      duplicateSourceId: "c-globex",
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(409);
+    expect(res.json.error).toMatch(/INV-2026-02/);
+    expect(res.json.error).toMatch(/2026-02-10|02\/10\/2026|10\/02\/2026/);
+    expect(res.json.error).toMatch(/Settings → Accounting/);
+    expect(res.json.error).toMatch(/set the lock date again/i);
+
+    // Nothing moved: Globex is still active, and its invoice, payment, and March expense stayed on Globex.
+    expect(
+      t.db.select().from(schema.clients).where(eq(schema.clients.sourceId, "c-globex")).get()
+        ?.visibilityState,
+    ).not.toBe(1);
+    expect(
+      t.db.select().from(schema.invoices).where(eq(schema.invoices.sourceId, "inv-g1")).get()
+        ?.clientSourceId,
+    ).toBe("c-globex");
+    expect(
+      t.db.select().from(schema.payments).where(eq(schema.payments.sourceId, "pay-g-feb")).get()
+        ?.clientSourceId,
+    ).toBe("c-globex");
+    expect(
+      t.db.select().from(schema.expenses).where(eq(schema.expenses.sourceId, "exp-g-march")).get()
+        ?.clientSourceId,
+    ).toBe("c-globex");
+
+    // Moving the lock date back before February lets the merge go through.
+    expect(
+      (await t.request("PUT", "/api/settings/accounting", { financialLockDate: "2026-01-31" }))
+        .status,
+    ).toBe(200);
+    const ok = await t.request("POST", "/api/clients/c-acme/merge", {
+      duplicateSourceId: "c-globex",
+    });
+    expect(ok.status, JSON.stringify(ok.json)).toBe(200);
+    expect(
+      t.db.select().from(schema.invoices).where(eq(schema.invoices.sourceId, "inv-g1")).get()
+        ?.clientSourceId,
+    ).toBe("c-acme");
+  });
+
+  it("refuses merging when the duplicate has a locked expense, payment, credit, other income, or journal entry", async () => {
+    const cases: Array<{
+      name: string;
+      seed: (db: Awaited<ReturnType<typeof setup>>["t"]["db"]) => void;
+      match: RegExp;
+    }> = [
+      {
+        name: "payment",
+        seed: (db) =>
+          db
+            .insert(schema.payments)
+            .values({
+              sourceId: "pay-lock",
+              clientSourceId: "c-globex",
+              date: "2026-02-05",
+              amount: "40.00",
+              currencyCode: "USD",
+              visibilityState: 0,
+              rawJson: {},
+            })
+            .run(),
+        match: /payment/i,
+      },
+      {
+        name: "imported payment whose client comes from the later invoice",
+        seed: (db) =>
+          db
+            .insert(schema.payments)
+            .values({
+              sourceId: "pay-early",
+              invoiceSourceId: "inv-g1",
+              date: "2026-02-28",
+              amount: "8.12",
+              currencyCode: "USD",
+              rawJson: {},
+            })
+            .run(),
+        match: /payment/i,
+      },
+      {
+        name: "credit note",
+        seed: (db) =>
+          db
+            .insert(schema.creditNotes)
+            .values({
+              sourceId: "cn-lock",
+              clientSourceId: "c-globex",
+              creditNumber: "CN-42",
+              date: "2026-02-06",
+              amount: "30.00",
+              currencyCode: "USD",
+              visibilityState: 0,
+              rawJson: {},
+            })
+            .run(),
+        match: /CN-42/,
+      },
+      {
+        name: "expense",
+        seed: (db) =>
+          db
+            .insert(schema.expenses)
+            .values({
+              sourceId: "exp-lock",
+              clientSourceId: "c-globex",
+              vendor: "Locked Vendor",
+              date: "2026-02-07",
+              amount: "20.00",
+              currencyCode: "USD",
+              visibilityState: 0,
+              rawJson: {},
+            })
+            .run(),
+        match: /Locked Vendor/,
+      },
+      {
+        name: "other income",
+        seed: (db) =>
+          db
+            .insert(schema.otherIncomes)
+            .values({
+              sourceId: "oi-lock",
+              clientSourceId: "c-globex",
+              date: "2026-02-08",
+              amount: "15.00",
+              currencyCode: "USD",
+              visibilityState: 0,
+              rawJson: {},
+            })
+            .run(),
+        match: /other income/i,
+      },
+      {
+        name: "journal entry",
+        seed: (db) =>
+          db
+            .insert(schema.journalEntryDetails)
+            .values({
+              sourceId: "je-lock",
+              clientSourceId: "c-globex",
+              userEnteredDate: "2026-02-09",
+              debitAmount: "10.00",
+              creditAmount: "0.00",
+              currencyCode: "USD",
+              rawJson: {},
+            })
+            .run(),
+        match: /journal entry/i,
+      },
+    ];
+
+    for (const c of cases) {
+      const { t, staffCookie } = await setup();
+      t.setCookie(staffCookie);
+      // Move Globex's fixture invoice to March so only the seeded record is in the locked period.
+      t.db
+        .update(schema.invoices)
+        .set({ createDate: "2026-03-15" })
+        .where(eq(schema.invoices.sourceId, "inv-g1"))
+        .run();
+      c.seed(t.db);
+      expect(
+        (await t.request("PUT", "/api/settings/accounting", { financialLockDate: "2026-02-28" }))
+          .status,
+      ).toBe(200);
+      const res = await t.request("POST", "/api/clients/c-acme/merge", {
+        duplicateSourceId: "c-globex",
+      });
+      expect(res.status, c.name).toBe(409);
+      expect(res.json.error, c.name).toMatch(c.match);
+      t.close();
+    }
+  });
+
+  it("allows merging when all of the duplicate's live records are after the lock date", async () => {
+    const { t, staffCookie } = await setup();
+    t.setCookie(staffCookie);
+
+    // Acme (kept) has a locked Feb invoice; Globex (duplicate) only has a March invoice and a deleted Feb invoice.
+    t.db
+      .update(schema.invoices)
+      .set({ createDate: "2026-02-05" })
+      .where(eq(schema.invoices.clientSourceId, "c-acme"))
+      .run();
+    t.db
+      .update(schema.invoices)
+      .set({ createDate: "2026-03-12" })
+      .where(eq(schema.invoices.sourceId, "inv-g1"))
+      .run();
+    t.db
+      .insert(schema.invoices)
+      .values({
+        sourceId: "inv-g-deleted-feb",
+        clientSourceId: "c-globex",
+        invoiceNumber: "INV-DEL",
+        createDate: "2026-02-10",
+        amount: "99.00",
+        currencyCode: "USD",
+        visibilityState: 1,
+        rawJson: {},
+      })
+      .run();
+
+    expect(
+      (await t.request("PUT", "/api/settings/accounting", { financialLockDate: "2026-02-28" }))
+        .status,
+    ).toBe(200);
+
+    const res = await t.request("POST", "/api/clients/c-acme/merge", {
+      duplicateSourceId: "c-globex",
+    });
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    expect(
+      t.db.select().from(schema.invoices).where(eq(schema.invoices.sourceId, "inv-g1")).get()
+        ?.clientSourceId,
+    ).toBe("c-acme");
   });
 });

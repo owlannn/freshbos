@@ -25,7 +25,7 @@ export function parseCsv(
  */
 export function parseCsvRecords(
   input: string,
-  opts: { maxChars?: number } = {},
+  opts: { maxChars?: number; rejectExtraColumns?: boolean } = {},
 ): { rows: Array<Record<string, string>>; lines: number[] } {
   const maxChars = opts.maxChars ?? MAX_CSV_CHARS;
   if (input.length > maxChars) {
@@ -86,7 +86,11 @@ export function parseCsvRecords(
   if (rows.length === 0) return { rows: [], lines: [] };
   const header = rows[0].map((h) => h.trim());
   return {
-    rows: rows.slice(1).map((r) => {
+    rows: rows.slice(1).map((r, index) => {
+      if (opts.rejectExtraColumns && r.slice(header.length).some((c) => c.trim()))
+        throw new Error(
+          `Line ${starts[index + 1]} has more columns than the header. Use a decimal point for amounts and quote fields containing commas.`,
+        );
       const obj: Record<string, string> = {};
       header.forEach((h, i) => {
         obj[h] = (r[i] ?? "").trim();

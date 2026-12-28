@@ -110,6 +110,18 @@ describe("AutoPay retry notice", () => {
   it("says the retry charges only the amount that was declined", () => {
     expect(
       autoPayRetryingText({ ...declined, retryAmount: "100.00" }, "Visa ending 4242", null, "USD"),
-    ).toMatch(/will be tried again within 24 hours for .*100\.00, the amount that was declined\./);
+    ).toMatch(
+      /will be tried again within 24 hours for .*100\.00, the amount that stayed unpaid since AutoPay started\./,
+    );
+  });
+
+  it("doesn't promise a charge once the invoice was paid another way", () => {
+    const text = autoPayRetryingText(
+      { ...declined, retryWontCharge: "paid" },
+      "Visa ending 4242",
+      null,
+    );
+    expect(text).not.toMatch(/will be tried again/);
+    expect(text).toMatch(/was paid another way, so it won't be charged again automatically/);
   });
 });

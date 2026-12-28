@@ -76,7 +76,7 @@ export function percentDepositMinor(
   currencyCode?: string | null,
   saved?: { percent?: number; amount?: number },
 ): number {
-  const before = roundMinorToCurrency(percentOfMinor(totalMinor, percent), currencyCode);
+  const before = roundMinorToCurrency(percentOfMinor(totalMinor, percent, null), currencyCode);
   if (saved?.percent === percent && currencyMinor(saved.amount, currencyCode) === before)
     return before;
   return requestedDepositMinor({ depositPercent: percent }, totalMinor, { currencyCode })
@@ -195,6 +195,13 @@ export function installmentSumsMinor(
     sums.push(Math.min(sum, choices.outstandingMinor));
   }
   return sums;
+}
+
+/** The client's page showed the amount in another currency: the same digits there are another price. */
+export function shownCurrencyError(shown: string | undefined, currency: string): string | null {
+  return shown && shown.toUpperCase() !== currency.toUpperCase()
+    ? "The currency has changed. Reload the page to see the amount due."
+    : null;
 }
 
 /**

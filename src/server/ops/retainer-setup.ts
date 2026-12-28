@@ -69,7 +69,16 @@ export function clientsToSetUp(ctx: OpContext): RetainerSetupClient[] {
     .from(clients)
     .where(inJsonArray(clients.sourceId, ids))
     .all()
-    .filter((c) => Number(c.visibilityState ?? 0) !== 1 && !done.has(c.sourceId));
+    .filter(
+      (c) =>
+        Number(c.visibilityState ?? 0) !== 1 &&
+        !(
+          Number(c.visibilityState ?? 0) === 2 &&
+          isRecord(c.rawJson) &&
+          c.rawJson.deleted_in_freshbooks === true
+        ) &&
+        !done.has(c.sourceId),
+    );
   return filterVisible(ctx, "clients", rows)
     .map((c) => ({ sourceId: c.sourceId, name: clientDisplayName(c) }))
     .sort((a, b) => a.name.localeCompare(b.name));

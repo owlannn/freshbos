@@ -130,6 +130,28 @@ describe("#362 Other Income edits", () => {
     expect(salesTax()).toEqual({ taxable: 200, tax: 20 });
   });
 
+  it("2b. duplicating other income from a closed month dates the copy today", async () => {
+    const tax = [{ name: "Sales Tax", percent: "10", amount: "10.00" }];
+    const { sourceId } = await add({
+      date: "2026-01-15",
+      amount: "110.00",
+      taxes: tax,
+      note: "January royalties",
+    });
+    await api("PUT", "settings/accounting", { financialLockDate: "2026-01-31" });
+    const res = await call("POST", `resources/otherIncomes/${sourceId}/actions/duplicate`, {});
+    expect(res.status, JSON.stringify(res.json)).toBe(200);
+    const copy = res.json.data as Record<string, unknown>;
+    expect(copy.sourceId).not.toBe(sourceId);
+    expect(copy.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(copy.date).not.toBe("2026-01-15");
+    expect(copy.amount).toBe("110.00");
+    expect(copy.note).toBe("January royalties");
+    expect(copy.taxesJson).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: "Sales Tax" })]),
+    );
+  });
+
   it("3. a save that doesn't name a category keeps it, and the list row has the category", async () => {
     const { sourceId } = await add({ categoryName: "In-Person Sales" });
     const list = (await api("GET", "resources/otherIncomes")) as Array<Record<string, unknown>>;

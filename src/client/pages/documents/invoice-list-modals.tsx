@@ -1,6 +1,7 @@
 // Dialogs for the invoice list (src/client/pages/invoices.tsx): Export Invoices, bulk Mark as Paid
 // and bulk Add Payments.
 import { useState } from "react";
+import { newRequestId } from "../../lib/api";
 import { Field, Modal } from "../../components/form-bits";
 import { DatePicker, MoneyInput, Select } from "../../components/inputs";
 import { money } from "../../lib/format";
@@ -143,9 +144,11 @@ export function BulkAddPaymentsModal({
   onConfirm: (opts: {
     entries: Array<RowFields & { sourceId: string }>;
     sendClientNotification: boolean;
+    batchId: string;
   }) => void | Promise<void>;
   onClose: () => void;
 }) {
+  const [batchId] = useState(newRequestId);
   const [all, setAll] = useState({ date: today, type: "Bank Transfer", note: "" });
   const [fields, setFields] = useState<Record<string, RowFields>>(() =>
     Object.fromEntries(
@@ -208,6 +211,7 @@ export function BulkAddPaymentsModal({
       await onConfirm({
         entries: rows.map((r) => ({ sourceId: r.sourceId, ...fields[r.sourceId] })),
         sendClientNotification: notify,
+        batchId,
       });
     } finally {
       setBusy(false);
@@ -333,9 +337,10 @@ export function BulkMarkPaidModal({
   today: string;
   /** The invoices' issue dates: a payment dated before one of them is pointed out. */
   issueDates?: Array<string | null | undefined>;
-  onConfirm: (opts: { date: string; method: string }) => void | Promise<void>;
+  onConfirm: (opts: { date: string; method: string; batchId: string }) => void | Promise<void>;
   onClose: () => void;
 }) {
+  const [batchId] = useState(newRequestId);
   const [date, setDate] = useState(today);
   const [method, setMethod] = useState("Bank Transfer");
   const [busy, setBusy] = useState(false);
@@ -362,7 +367,7 @@ export function BulkMarkPaidModal({
                 return;
               setBusy(true);
               try {
-                await onConfirm({ date, method });
+                await onConfirm({ date, method, batchId });
               } finally {
                 setBusy(false);
               }

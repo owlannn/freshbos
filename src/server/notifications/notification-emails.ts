@@ -760,7 +760,7 @@ function buildMessages(
     const charging = text(p.charging);
     const push = {
       path,
-      summary: `Invoice ${number} for ${who} couldn't be emailed. ${charging ? `${charging} is being charged for it.` : "It's saved as a draft."}`,
+      summary: `Invoice ${number} for ${who} ${p.interrupted ? "may not have been emailed" : "couldn't be emailed"}. ${charging ? `${charging} is being charged for it.` : "It's saved as a draft."}`,
     };
     return toOwners(
       ctx,
@@ -772,16 +772,18 @@ function buildMessages(
         entityType: "notification",
         entitySourceId: inv.sourceId,
         clientSourceId: inv.clientSourceId,
-        subject: `Invoice ${number} delivery was unsuccessful`,
+        subject: p.interrupted
+          ? `Invoice ${number} may not have been emailed`
+          : `Invoice ${number} delivery was unsuccessful`,
         body: ownerBody(
           ctx,
           owner,
           [
-            `Invoice ${number} for ${who} was created ${origin}, but it couldn't be emailed to them.`,
+            `Invoice ${number} for ${who} was created ${origin}, but ${p.interrupted ? "it may not have been emailed to them" : "it couldn't be emailed to them"}.`,
             "",
             text(p.message) || "The email couldn't be delivered.",
             "",
-            `${charging ? `${charging} is being charged for it, so it's marked as sent.` : "The invoice is saved as a draft."} Check the client's email address and send it again.`,
+            `${charging ? `${charging} is being charged for it, so it's marked as sent.` : "The invoice is saved as a draft."} ${p.interrupted ? `Ask ${who} whether they got it, and send it if they didn't.` : "Check the client's email address and send it again."}`,
             ...(link ? ["", `View the invoice: ${link}`] : []),
           ],
           "An invoice couldn't be delivered",
@@ -1935,39 +1937,43 @@ function projectCommentMessages(
  */
 function recurringErrorMessages(ctx: Context, p: Record<string, unknown>): QueuedEmail[] {
   const { db } = ctx.deps;
-  const id = text(p.profileSourceId);
+  const retainerId = text(p.retainerSourceId);
+  const id = retainerId || text(p.profileSourceId);
   if (!id) return [];
-  const profile = db
-    .select()
-    .from(recurringProfiles)
-    .where(eq(recurringProfiles.sourceId, id))
-    .get();
+  const profile = retainerId
+    ? undefined
+    : db.select().from(recurringProfiles).where(eq(recurringProfiles.sourceId, id)).get();
+  const retainer = retainerId
+    ? db.select().from(retainers).where(eq(retainers.sourceId, id)).get()
+    : undefined;
+  const nextDate = profile?.nextDate ?? retainer?.nextIssueDate;
+  const [kind, source] = retainerId ? ["retainer", "retainer"] : ["recurring", "template"];
   const label = text(p.label) || text(profile?.profileNumber) || "a client";
-  const path = `/recurring-templates/${id}/edit`;
+  const path = retainerId ? "/retainers" : `/recurring-templates/${id}/edit`;
   const link = ctx.appLink(path);
   const reason = text(p.message) || "The invoice couldn't be created.";
   const push = { path, summary: reason.slice(0, 160) };
   return toOwners(
     ctx,
     "invoiceDeliveryFailed",
-    `recurring_error:${id}:${text(profile?.nextDate) || "unknown"}`,
+    `${kind}_error:${id}:${text(nextDate) || "unknown"}`,
     push,
     (owner) => ({
       kind: "recurring_error",
       entityType: "notification",
       entitySourceId: id,
-      clientSourceId: profile?.clientSourceId ?? null,
-      subject: `A recurring invoice for ${label} couldn't be created`,
+      clientSourceId: profile?.clientSourceId ?? retainer?.clientSourceId ?? null,
+      subject: `A ${kind} invoice for ${label} couldn't be created`,
       body: ownerBody(
         ctx,
         owner,
         [
-          `The recurring template for ${label} couldn't create its invoice${profile?.nextDate ? ` dated ${profile.nextDate}` : ""}.`,
+          `The ${retainerId ? "retainer" : "recurring template"} for ${label} couldn't create its invoice${nextDate ? ` dated ${nextDate}` : ""}.`,
           "",
           reason,
           "",
-          "It will be tried again tomorrow, or as soon as the template is saved.",
-          ...(link ? ["", `Open the template: ${link}`] : []),
+          `It will be tried again tomorrow, or as soon as the ${source} is saved.`,
+          ...(link ? ["", `Open the ${source}: ${link}`] : []),
         ],
         "An invoice couldn't be delivered",
       ),

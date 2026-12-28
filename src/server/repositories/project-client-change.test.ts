@@ -12,6 +12,7 @@ import {
   deleteTypedResource,
   executeResourceAction,
   getResource,
+  listResources,
   updateTypedResource,
 } from "./resources";
 
@@ -54,6 +55,89 @@ function twoClients(db: Db) {
   const globex = create(db, "clients", { organization: "Globex" });
   return { acme, globex };
 }
+
+it("saves a project read back unchanged without turning an absent price or rate into zero", () => {
+  const db = setup();
+  const p = create(db, "projects", { title: "Layout", rate: 100 });
+  updateTypedResource(db, "projects", p.sourceId, proj(db, p.sourceId));
+  expect(proj(db, p.sourceId)).toMatchObject({
+    amount: "100.00",
+    fixedPriceAmount: null,
+    flatRate: null,
+    rawJson: { fixed_price: null },
+  });
+  const flat = create(db, "projects", { title: "Poster", fixedPrice: 500, rate: null });
+  updateTypedResource(db, "projects", flat.sourceId, proj(db, flat.sourceId));
+  expect(proj(db, flat.sourceId)).toMatchObject({ amount: "500.00", rateAmount: null });
+});
+
+it("takes a price, rate or date added to a project read back whole, and clears one emptied in it", () => {
+  const db = setup();
+  const p = create(db, "projects", { title: "Layout" });
+  const save = (change: Record<string, unknown>) => {
+    updateTypedResource(db, "projects", p.sourceId, { ...proj(db, p.sourceId), ...change });
+    return proj(db, p.sourceId);
+  };
+  // Read back, these are null under rateAmount, dueDate and fixedPriceAmount.
+  expect(save({ rate: 90, due_date: "2027-03-01" })).toMatchObject({
+    amount: "90.00",
+    rateAmount: "90.00",
+    dueDate: "2027-03-01",
+  });
+  expect(save({ projectType: "fixed_price", fixedPrice: 500 }).fixedPriceAmount).toBe("500.00");
+  // The price is read back as flatRate too.
+  expect(save({ fixedPriceAmount: null })).toMatchObject({
+    fixedPriceAmount: null,
+    flatRate: null,
+  });
+  expect(save({ rateAmount: null, dueDate: null })).toMatchObject({
+    rateAmount: null,
+    dueDate: null,
+  });
+});
+
+it("clears a price or rate by name and keeps omitted values and numeric zero", () => {
+  const db = setup();
+  const p = create(db, "projects", { title: "Layout", rate: 100 });
+  updateTypedResource(db, "projects", p.sourceId, { projectType: "fixed_price", fixedPrice: 500 });
+  updateTypedResource(db, "projects", p.sourceId, {
+    projectType: "hourly_rate",
+    fixedPriceAmount: null,
+  });
+  expect(proj(db, p.sourceId)).toMatchObject({
+    amount: "100.00",
+    fixedPriceAmount: null,
+    flatRate: null,
+    rawJson: { fixed_price: null },
+  });
+  updateTypedResource(db, "projects", p.sourceId, { rateAmount: null });
+  expect(proj(db, p.sourceId).rateAmount).toBeNull();
+  updateTypedResource(db, "projects", p.sourceId, { rate: 0, fixed_price: "" });
+  expect(proj(db, p.sourceId)).toMatchObject({ rateAmount: "0.00", fixedPriceAmount: null });
+});
+
+it("uses the hourly amount for a project that still has a flat price", () => {
+  const db = setup();
+  const p = create(db, "projects", { title: "Lettering", fixedPrice: 500 });
+  updateTypedResource(db, "projects", p.sourceId, { projectType: "hourly_rate", rate: 100 });
+  expect(proj(db, p.sourceId).amount).toBe("100.00");
+  expect(listResources(db, "projects")).toMatchObject([{ amount: "100.00" }]);
+});
+
+it("keeps an imported flat_rate when editing an unrelated field", () => {
+  const db = setup();
+  db.insert(schema.projects)
+    .values({
+      sourceId: "p1",
+      title: "Cover",
+      projectType: "flat_rate",
+      flatRate: "80.00",
+      rawJson: {},
+    })
+    .run();
+  updateTypedResource(db, "projects", "p1", { title: "Book cover" });
+  expect(proj(db, "p1").amount).toBe("80.00");
+});
 
 describe("changing a project's client (#343)", () => {
   it("moves the unbilled time and expenses to the new client; invoiced time stays", async () => {

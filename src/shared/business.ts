@@ -4,6 +4,7 @@
  * Never put real business data here: defaults must be neutral/empty.
  */
 import { DEFAULT_DOCUMENT_BRAND } from "./document-style";
+import { parseMinor } from "./money";
 import type { DocumentBrand } from "./document-style";
 import type { DateFormatChoice } from "./field-date-format";
 
@@ -122,15 +123,13 @@ export function localDateTimeISO(at: string | Date, timeZone: string = "UTC"): s
   }
 }
 
-/** Convert a decimal amount to integer minor units (cents) safely. */
-export function toMinor(amount: number | string | null | undefined, decimals = 2): number {
-  const n = typeof amount === "string" ? Number(amount) : (amount ?? 0);
-  if (!Number.isFinite(n)) return 0;
-  return Math.round(n * 10 ** decimals);
+/** Convert a decimal amount to integer minor units (cents), rounded half away from zero. */
+export function toMinor(amount: number | string | null | undefined, decimals: number): number {
+  return parseMinor(amount, decimals);
 }
 
 /** Convert integer minor units back to a decimal number. */
-export function fromMinor(minor: number, decimals = 2): number {
+export function fromMinor(minor: number, decimals: number): number {
   return minor / 10 ** decimals;
 }
 

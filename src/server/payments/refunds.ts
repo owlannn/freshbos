@@ -32,10 +32,18 @@
  * before the payments (#909). A refund's split, once recorded, is kept: later refunds and repeated
  * webhooks never move it.
  */
+import { EXTRA_KINDS, loadChargeIncome } from "./charge-income";
+import type { ExtraKind } from "./charge-income";
 import { trackAutomaticChanges } from "../audit/record-changes";
 import { and, eq } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { invoices, onlinePaymentOrders, otherIncomes, payments } from "../../db/schema";
+import {
+  checkoutLinks,
+  invoices,
+  onlinePaymentOrders,
+  otherIncomes,
+  payments,
+} from "../../db/schema";
 import { todayISO } from "../../shared/business";
 import {
   currencyMinor,
@@ -57,12 +65,7 @@ import {
   assertPaymentAmountChangeable,
   isRecordReconciled,
 } from "../repositories/reconciliation-lock";
-import {
-  CARD_ROUNDING_CATEGORY,
-  keptCreditsOf,
-  refundUnappliedPaymentCredit,
-  TIPS_CATEGORY,
-} from "./unapplied-payment";
+import { keptCreditsOf, refundUnappliedPaymentCredit } from "./unapplied-payment";
 import type { RefundSplit } from "./unapplied-payment";
 import type { StripeRefund } from "../stripe";
 
@@ -193,52 +196,14 @@ export function stripeOrderForPaymentIntent(
 
 type IncomeRow = typeof otherIncomes.$inferSelect;
 
-/** The income a charge booked beside its payment, and the raw_json key that names the charge. */
-const EXTRA_KINDS = [
-  { category: CARD_ROUNDING_CATEGORY, key: "card_rounding", label: "Card Rounding" },
-  { category: TIPS_CATEGORY, key: "tip", label: "Tips" },
-] as const;
-type ExtraKind = (typeof EXTRA_KINDS)[number];
-
-/**
- * The income of one kind booked with a payment's charge, found by the charge it names
- * (`card_rounding.transaction_id` / `tip.transaction_id`, or the note `(Stripe pi_…)` of one booked
- * before that was kept); null if none.
- */
-function extraIncomeFor(db: DatabaseClient, order: OrderRow, kind: ExtraKind): IncomeRow | null {
-  // The PaymentIntent or PayPal capture: what the payment and its extras were recorded under.
-  const tx = order.chargeId;
-  if (!tx) return null;
-  const rows = db
-    .select()
-    .from(otherIncomes)
-    .where(eq(otherIncomes.categoryName, kind.category))
-    .all();
-  return (
-    rows.find((r) => {
-      if ((r.visibilityState ?? 0) === 1) return false;
-      const meta = isRecord(r.rawJson) ? r.rawJson[kind.key] : null;
-      // One charge can pay several invoices (the portal): the income is the invoice's own.
-      if (isRecord(meta))
-        return (
-          meta.transaction_id === tx &&
-          (!order.invoiceSourceId ||
-            !meta.invoice_source_id ||
-            meta.invoice_source_id === order.invoiceSourceId)
-        );
-      return (r.note ?? "").endsWith(` ${tx})`);
-    }) ?? null
-  );
-}
-
 /** The Card Rounding income booked with a payment's charge (#523, #535); null if none. */
 export function cardRoundingIncomeFor(db: DatabaseClient, order: OrderRow): IncomeRow | null {
-  return extraIncomeFor(db, order, EXTRA_KINDS[0]);
+  return loadChargeIncome(db)(order, EXTRA_KINDS[0]);
 }
 
 /** The Tips income booked with a payment's charge (#548); null if none. */
 export function tipIncomeFor(db: DatabaseClient, order: OrderRow): IncomeRow | null {
-  return extraIncomeFor(db, order, EXTRA_KINDS[1]);
+  return loadChargeIncome(db)(order, EXTRA_KINDS[1]);
 }
 
 /**
@@ -252,8 +217,9 @@ export function chargeExtrasFor(
   const order =
     stripeOrderForPayment(db, paymentSourceId) ?? paypalOrderForPayment(db, paymentSourceId);
   if (!order) return { tipMinor: 0, roundingMinor: 0 };
+  const extraIncomeFor = loadChargeIncome(db);
   const booked = (kind: ExtraKind) => {
-    const income = extraIncomeFor(db, order, kind);
+    const income = extraIncomeFor(order, kind);
     if (!income) return 0;
     const meta = isRecord(income.rawJson) ? income.rawJson[kind.key] : null;
     const original = isRecord(meta) ? (meta.original_amount as string | undefined) : undefined;
@@ -390,8 +356,9 @@ export function applyStripeRefunds(
     // once the refunds pass the invoice part: the charge is laid out payment, rounding, tip, and a
     // refund comes off it in that order. Worked out from the full list every time, so a webhook
     // delivered again changes nothing.
+    const extraIncomeFor = loadChargeIncome(db);
     const booked = EXTRA_KINDS.flatMap((kind) => {
-      const income = extraIncomeFor(db, order, kind);
+      const income = extraIncomeFor(order, kind);
       if (!income) return [];
       const meta =
         isRecord(income.rawJson) && isRecord(income.rawJson[kind.key])
@@ -484,6 +451,9 @@ export function applyStripeRefunds(
             ...incomeRaw,
             amount: { amount: incomeAmount, code: incomeCurrency },
             [e.kind.key]: {
+              gateway: order.gateway,
+              transaction_id: order.chargeId,
+              invoice_source_id: order.invoiceSourceId,
               ...e.meta,
               original_amount: fromThousandths(e.bookedMinor),
               refunded_amount: fromThousandths(e.nowMinor),
@@ -505,9 +475,38 @@ export function applyStripeRefunds(
       .where(eq(onlinePaymentOrders.sourceId, order.sourceId))
       .run();
 
+    const appliedDeltaMinor = appliedMinor - prevAppliedMinor;
+    const checkoutLinkSourceId =
+      typeof raw.checkout_link_source_id === "string" && raw.checkout_link_source_id.trim()
+        ? raw.checkout_link_source_id.trim()
+        : null;
+    if (appliedDeltaMinor !== 0 && checkoutLinkSourceId) {
+      const link = db
+        .select()
+        .from(checkoutLinks)
+        .where(eq(checkoutLinks.sourceId, checkoutLinkSourceId))
+        .get();
+      if (link) {
+        const linkCurrency = (currency || link.currencyCode || "").toUpperCase();
+        const nextCollectedMinor = Math.max(
+          0,
+          toThousandths(link.totalCollected) - appliedDeltaMinor,
+        );
+        const nextCollected = storedMoney(fromThousandths(nextCollectedMinor), linkCurrency);
+        const linkRaw = isRecord(link.rawJson) ? link.rawJson : {};
+        db.update(checkoutLinks)
+          .set({
+            totalCollected: nextCollected,
+            rawJson: { ...linkRaw, total_collected: nextCollected },
+          })
+          .where(eq(checkoutLinks.sourceId, link.sourceId))
+          .run();
+      }
+    }
+
     if (deltaMinor !== 0) {
       // Recompute even for a deleted payment's invoice: it simply no longer counts.
-      if (payment.invoiceSourceId) recomputeInvoiceBalances(db, payment.invoiceSourceId);
+      if (payment.invoiceSourceId) recomputeInvoiceBalances(db, payment.invoiceSourceId, true);
       else if (payment.clientSourceId) recomputeClientBalances(db, payment.clientSourceId);
     }
     const inv = payment.invoiceSourceId
@@ -599,6 +598,7 @@ export function applySharedChargeRefunds(
       ...credit,
       incoming: [] as StripeRefund[],
     }));
+    const extraIncomeFor = loadChargeIncome(db);
     const slots = input.orders.flatMap((order) => {
       const payment = db
         .select()
@@ -610,7 +610,7 @@ export function applySharedChargeRefunds(
       const raw = isRecord(payment.rawJson) ? payment.rawJson : {};
       // Lowered by hand before #698: what was taken off the invoice part.
       const extras = EXTRA_KINDS.reduce((sum, kind) => {
-        const income = extraIncomeFor(db, order, kind);
+        const income = extraIncomeFor(order, kind);
         if (!income) return sum;
         const meta = isRecord(income.rawJson) ? income.rawJson[kind.key] : null;
         return (

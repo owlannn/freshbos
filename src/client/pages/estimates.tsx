@@ -68,7 +68,7 @@ import {
   documentDeposit,
   documentStyle,
 } from "./documents/line-taxes";
-import { storedDocumentTotals } from "./documents/totals";
+import { storedDocumentTotals } from "../../shared/stored-totals";
 import {
   documentAuditEvents,
   historyDate,
@@ -78,6 +78,7 @@ import {
   useCurrentUserName,
   useRecordChanges,
 } from "./documents/history";
+import { DocumentHistory } from "./documents/document-history";
 import { NotFoundState, errorMessage, useRunAction } from "./documents/states";
 import {
   isProposalDocument,
@@ -616,6 +617,7 @@ export function EstimatesPage() {
             onQuickAdd={() => navigate({ to: "/estimates/new" })}
             rows={pageData?.rows ?? []}
             columns={columns}
+            defaultSortKey="date"
             rowKey={(e) => e.sourceId}
             loading={tableQuery === null || estimatesPage.isLoading}
             loadError={estimatesPage.data ? undefined : estimatesPage.error}
@@ -881,7 +883,10 @@ export function EstimateDetailPage() {
   const lifecycle = useDocumentLifecycle("estimates");
   const update = useUpdateResource("estimates");
   const createEstimate = useCreateResource<EstimateRow>("estimates");
-  const attachments = useDocumentAttachments("estimate", estimateId);
+  // A deleted estimate has none: asking for them only shows an error.
+  const isOpenable =
+    data?.data !== undefined && Number((data.data as unknown as Raw).visibilityState ?? 0) !== 1;
+  const attachments = useDocumentAttachments("estimate", isOpenable ? estimateId : undefined);
 
   const [showEmail, setShowEmail] = useState(false);
   // A notification's "Follow-up" (#570) opens the email dialog.
@@ -891,7 +896,6 @@ export function EstimateDetailPage() {
   }, [emailRequest]);
   const [showProject, setShowProject] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(true);
-  const [commentText, setCommentText] = useState("");
   const currentUserName = useCurrentUserName();
   const { timezone } = useBusinessProfile();
 
@@ -943,7 +947,11 @@ export function EstimateDetailPage() {
     "—";
 
   // Show the totals the server stored (same figures as the PDF and the client portal), never a recomputation.
-  const stored = storedDocumentTotals(est.lines ?? rawLines, est, taxNumbers);
+  const stored = storedDocumentTotals(
+    est.lines ?? rawLines,
+    { ...est, currencyCode: currency },
+    taxNumbers,
+  );
   const totalAmount = stored.total;
 
   const statusLabel = displayEstimateStatus(est);
@@ -1085,15 +1093,13 @@ export function EstimateDetailPage() {
     timezone,
   );
 
-  const handleAddComment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!commentText.trim()) return;
+  const addComment = async (text: string) => {
     const ok = await run(
       () =>
         createAuditLog.mutateAsync({
           category: "estimate_comment",
-          title: commentText.trim(),
-          description: commentText.trim(),
+          title: text,
+          description: text,
           createdAt: new Date().toISOString(),
           actorName: currentUserName || undefined,
           entityType: "estimate",
@@ -1102,10 +1108,10 @@ export function EstimateDetailPage() {
         }),
       "Couldn't add the comment",
     );
-    if (!ok) return;
-    setCommentText("");
+    if (!ok) return false;
     refresh();
     toast(w("Comment added to estimate history"), "success");
+    return true;
   };
 
   return (
@@ -1488,81 +1494,21 @@ export function EstimateDetailPage() {
           filter={{ estimateSourceId: est.sourceId }}
           style={{ marginBottom: 24 }}
         />
-        <DocumentAttachments kind="estimate" sourceId={est.sourceId} />
-        <DocumentComments kind="estimate" sourceId={est.sourceId} />
+        {!isDeleted && (
+          <>
+            <DocumentAttachments kind="estimate" sourceId={est.sourceId} />
+            <DocumentComments kind="estimate" sourceId={est.sourceId} />
+          </>
+        )}
 
-        {/* Collapsible History and Comments Section showing all imported audit_logs */}
-        <section id="estimate-history-section" className="card" style={{ marginBottom: 40 }}>
-          {/* A real button (WCAG 4.1.2): it says whether the section is open. */}
-          <h2 className="card-head" style={{ margin: 0, fontSize: 18 }}>
-            <button
-              type="button"
-              className="section-toggle"
-              aria-expanded={historyOpen}
-              aria-controls="estimate-history-body"
-              onClick={() => setHistoryOpen((v) => !v)}
-            >
-              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                {historyOpen ? (
-                  <ChevronDown size={18} aria-hidden="true" />
-                ) : (
-                  <ChevronRight size={18} aria-hidden="true" />
-                )}
-                History and Comments ({historyItems.length})
-              </span>
-              <span className="muted" style={{ fontSize: 12, fontWeight: 400 }} aria-hidden="true">
-                {historyOpen ? "Hide" : "Show"}
-              </span>
-            </button>
-          </h2>
-
-          {historyOpen && (
-            <div id="estimate-history-body" style={{ padding: "16px 24px 24px" }}>
-              <form onSubmit={handleAddComment} style={{ marginBottom: 20 }}>
-                <textarea
-                  className="textarea"
-                  aria-label="Comment"
-                  rows={3}
-                  placeholder="Write a comment..."
-                  value={commentText}
-                  onChange={(e) => setCommentText(e.target.value)}
-                />
-                <button
-                  type="submit"
-                  className="btn primary sm"
-                  style={{ marginTop: 8 }}
-                  disabled={!commentText.trim() || createAuditLog.isPending}
-                >
-                  Add Comment
-                </button>
-              </form>
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {historyItems.map((ev, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      display: "grid",
-                      // Shrinks on a phone instead of pushing the text past the card.
-                      gridTemplateColumns:
-                        "minmax(min-content, 120px) minmax(0, max-content) minmax(0, 1fr)",
-                      overflowWrap: "anywhere",
-                      gap: 12,
-                      fontSize: 13,
-                      paddingBottom: 10,
-                      borderBottom:
-                        idx < historyItems.length - 1 ? "1px solid var(--border-subtle)" : "none",
-                    }}
-                  >
-                    <span style={{ color: "var(--text-muted)" }}>{ev.date}</span>
-                    <span style={{ fontWeight: 600, color: "var(--text)" }}>{ev.actor}</span>
-                    <span style={{ color: "var(--text)", whiteSpace: "pre-wrap" }}>{ev.text}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
+        <DocumentHistory
+          kind="estimate"
+          events={historyItems}
+          open={historyOpen}
+          onToggle={() => setHistoryOpen((v) => !v)}
+          saving={createAuditLog.isPending}
+          onAddComment={addComment}
+        />
       </div>
 
       <FbSendEmailModal

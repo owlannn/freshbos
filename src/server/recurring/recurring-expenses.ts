@@ -153,7 +153,7 @@ function createOne(
         deps.db,
         "expenses",
         { ...template, date },
-        { actor: actorFor(deps.db, r.staffSourceId) },
+        { actor: actorFor(deps.db, r.staffSourceId), keepsClient: true },
       ),
     ) as Record<string, unknown> | undefined;
     const expenseSourceId = created ? String(created.sourceId) : null;

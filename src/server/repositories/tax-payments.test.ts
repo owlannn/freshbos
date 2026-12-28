@@ -116,12 +116,26 @@ describe("amounts", () => {
   it("parses into minor units of the currency and refuses zero", () => {
     expect(parseTaxPaymentAmount("104.00", "USD")).toBe(10400);
     expect(parseTaxPaymentAmount("-12.34", "USD")).toBe(-1234);
+    expect(parseTaxPaymentAmount("1,234.50", "USD")).toBe(123450);
+    expect(parseTaxPaymentAmount("-1,234.50", "USD")).toBe(-123450);
+    expect(parseTaxPaymentAmount("1,234,567.89", "USD")).toBe(123456789);
+    expect(parseTaxPaymentAmount("1,234.567", "KWD")).toBe(1234567);
     // More decimals than the currency keeps are refused, not rounded (#717).
     expectStatus(() => parseTaxPaymentAmount("-12.345", "USD"), 400, /2 decimal places/);
+    expectStatus(() => parseTaxPaymentAmount("1,234.567", "USD"), 400, /2 decimal places/);
     expectStatus(() => parseTaxPaymentAmount("1500.5", "JPY"), 400, /whole numbers/);
+    expectStatus(() => parseTaxPaymentAmount("1,500.5", "JPY"), 400, /whole numbers/);
     expect(parseTaxPaymentAmount("1,500", "JPY")).toBe(1500);
     expectStatus(() => parseTaxPaymentAmount("0", "USD"), 400, /zero/);
     expectStatus(() => parseTaxPaymentAmount("abc", "USD"), 400);
+  });
+
+  // A comma is a thousands separator only, as on every other amount the API takes (#1404).
+  it("refuses a decimal comma instead of reading 12,50 as 1,250.00", () => {
+    expect(parseTaxPaymentAmount("1,234.50", "USD")).toBe(123450);
+    expect(parseTaxPaymentAmount("-1,234,567", "USD")).toBe(-123456700);
+    for (const text of ["12,50", "0,500", "1,2345.00", "1,23", ",500", "1,,234", "1.234,50"])
+      expectStatus(() => parseTaxPaymentAmount(text, "USD"), 400, /as a number/);
   });
 
   // Intl reports no decimals for HUF and IQD; invoices keep 2 and 3 (src/shared/currencies.ts).
@@ -184,6 +198,12 @@ describe("recording tax payments", () => {
     expect(getTaxPayment(db, p.sourceId).reference).toBe("CONF-1");
 
     expectStatus(() => createTaxPayment(db, { taxName: "", date: "2026-04-01", amount: 5 }), 400);
+    // #1404: "12,50" was saved as 1,250.00.
+    expectStatus(
+      () => createTaxPayment(db, { taxName: "GST", date: "2026-04-01", amount: "12,50" }),
+      400,
+    );
+    expectStatus(() => updateTaxPayment(db, p.sourceId, { amount: "12,50" }), 400);
     expectStatus(
       () => createTaxPayment(db, { taxName: "GST", date: "2026-02-30", amount: 5 }),
       400,
@@ -204,6 +224,69 @@ describe("recording tax payments", () => {
     deleteTaxPayment(db, p.sourceId);
     expect(listTaxPayments(db)).toHaveLength(0);
     expectStatus(() => getTaxPayment(db, p.sourceId), 404);
+  });
+
+  it("keeps the visible amount when changing currencyCode and refuses extra decimals", () => {
+    const db = books();
+    const whole = createTaxPayment(db, {
+      taxName: "GST",
+      date: "2026-04-20",
+      amount: "75.00",
+      currencyCode: "USD",
+    });
+    const toJpy = updateTaxPayment(db, whole.sourceId, { currencyCode: "JPY" });
+    expect(toJpy).toMatchObject({ currencyCode: "JPY", amount: "75", amountMinor: 75 });
+    const backToUsd = updateTaxPayment(db, whole.sourceId, { currencyCode: "USD" });
+    expect(backToUsd).toMatchObject({ currencyCode: "USD", amount: "75.00", amountMinor: 7500 });
+
+    const withCents = createTaxPayment(db, {
+      taxName: "GST",
+      date: "2026-04-20",
+      amount: "75.50",
+      currencyCode: "USD",
+    });
+    expectStatus(
+      () => updateTaxPayment(db, withCents.sourceId, { currencyCode: "JPY" }),
+      400,
+      /JPY amounts are whole numbers, with no decimals/,
+    );
+
+    const kwd = createTaxPayment(db, {
+      taxName: "GST",
+      date: "2026-04-20",
+      amount: "75.125",
+      currencyCode: "KWD",
+    });
+    expectStatus(
+      () => updateTaxPayment(db, kwd.sourceId, { currencyCode: "USD" }),
+      400,
+      /USD amounts have at most 2 decimal places/,
+    );
+    expectStatus(
+      () => updateTaxPayment(db, kwd.sourceId, { currencyCode: "JPY" }),
+      400,
+      /JPY amounts are whole numbers, with no decimals/,
+    );
+
+    // Refunds (negative amounts) follow the same rule.
+    const refundWhole = createTaxPayment(db, {
+      taxName: "GST",
+      date: "2026-04-20",
+      amount: "-75.00",
+      currencyCode: "USD",
+    });
+    expect(updateTaxPayment(db, refundWhole.sourceId, { currencyCode: "JPY" })).toMatchObject({
+      currencyCode: "JPY",
+      amount: "-75",
+      amountMinor: -75,
+    });
+    const refundCents = createTaxPayment(db, {
+      taxName: "GST",
+      date: "2026-04-20",
+      amount: "-75.50",
+      currencyCode: "USD",
+    });
+    expectStatus(() => updateTaxPayment(db, refundCents.sourceId, { currencyCode: "JPY" }), 400);
   });
 
   it("posts Dr Sales Taxes Payable / Cr Cash, and a refund the reverse", () => {

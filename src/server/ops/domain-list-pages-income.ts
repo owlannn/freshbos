@@ -8,6 +8,7 @@ import { desc, sql } from "drizzle-orm";
 import { z } from "zod";
 import { clients, creditNoteLines, creditNotes, otherIncomes } from "../../db/schema";
 import { inJsonArray } from "../../db/sql-lists";
+import { creditLineWithRates } from "../repositories/resources";
 import { parseIds } from "./domain-pickers";
 import { filterVisible } from "./record-scope";
 import { defineOp } from "./types";
@@ -105,7 +106,7 @@ function creditNoteRows(ctx: OpContext, ids: string[]) {
         sourceNumber: r.creditNumber,
         issueDate: r.date,
         balance: r.remainingAmount,
-        lines: linesBy.get(r.sourceId) ?? [],
+        lines: (linesBy.get(r.sourceId) ?? []).map(creditLineWithRates),
         clientName: name(r.clientSourceId),
       },
     ];

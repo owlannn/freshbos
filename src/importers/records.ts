@@ -77,6 +77,7 @@ export type BatchResult = {
   conflicts: string[];
   locked?: string[];
   issuedHere?: string[];
+  matchedHere?: string[];
   failed?: Array<{ id: string; message: string }>;
 };
 
@@ -250,6 +251,7 @@ export function importRecordBatch(
     ? sqlite.prepare(`SELECT 1 FROM "${localTable}" WHERE source_id = ? LIMIT 1`)
     : null;
   const pointsAtLocalRecord = localReferenceCheck(sqlite, endpointId);
+  const grouped = groupedBankRecord(ctx, endpointId);
   const issuedHere =
     endpointId === "invoiceProfiles"
       ? sqlite.prepare(
@@ -280,6 +282,9 @@ export function importRecordBatch(
 
   const importOne = (raw: unknown, result: BatchResult) => {
     if (!isRecord(raw)) return;
+    // Deleted FreshBooks clients (vis_state 1) stay out unless a live record references them,
+    // which importNeededDeletedClients handles after all records are imported.
+    if (endpointId === "clients" && numberOrNull(raw.vis_state) === 1) return;
     const id = sourceId(raw);
     const prev = previous.get(endpointId, id) as
       | { raw: string | null; exportId: string | null }
@@ -304,6 +309,10 @@ export function importRecordBatch(
     // FreshBooks' own: that's someone else's, so the record isn't imported either.
     if (pointsAtLocalRecord(raw)) {
       result.conflicts.push(id);
+      return;
+    }
+    if (grouped(id, raw)) {
+      (result.matchedHere ??= []).push(id);
       return;
     }
     if (issuedHere?.get(id)) {
@@ -425,6 +434,7 @@ function mergeBatchResult(into: BatchResult, from: BatchResult) {
   into.conflicts.push(...from.conflicts);
   if (from.locked?.length) (into.locked ??= []).push(...from.locked);
   if (from.issuedHere?.length) (into.issuedHere ??= []).push(...from.issuedHere);
+  if (from.matchedHere?.length) (into.matchedHere ??= []).push(...from.matchedHere);
   if (from.failed?.length) (into.failed ??= []).push(...from.failed);
 }
 
@@ -442,6 +452,209 @@ export const DELETION_ENDPOINTS = [
   "bills",
   "billPayments",
 ] as const;
+
+/** FreshBooks endpoints whose records can carry a reference to a client. */
+export const CLIENT_REFERENCE_ENDPOINTS = [
+  "invoices",
+  "estimates",
+  "payments",
+  "creditNotes",
+  "projects",
+  "timeEntries",
+  "expenses",
+  "invoiceProfiles",
+  "expenseProfiles",
+  "otherIncomes",
+  "journalEntryDetails",
+] as const;
+
+const CLIENT_REFERENCE_ENDPOINT_SET = new Set<string>(CLIENT_REFERENCE_ENDPOINTS);
+
+/** Whether a raw FreshBooks record is live (active or archived, not deleted). */
+export function isLiveFreshBooksRecord(endpointId: string, raw: JsonRecord): boolean {
+  if (numberOrNull(raw.vis_state) === 1) return false;
+  if (endpointId === "timeEntries" && raw.active === false) return false;
+  return true;
+}
+
+/** Client ids referenced by live FreshBooks records across exported endpoints. */
+export function liveReferencedClientIds(
+  recordsByEndpoint: Iterable<[string, unknown[]]>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const [endpointId, records] of recordsByEndpoint) {
+    if (!CLIENT_REFERENCE_ENDPOINT_SET.has(endpointId)) continue;
+    for (const raw of records) {
+      if (!isRecord(raw) || !isLiveFreshBooksRecord(endpointId, raw)) continue;
+      for (const candidate of referencedParents(endpointId, raw).clients) {
+        const id = refOrNull(candidate);
+        if (id) ids.add(id);
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Client ids referenced by live records in an exported snapshot that aren't in its active/archived
+ * `clients` list (e.g. clients deleted in FreshBooks whose invoices or projects stay live).
+ */
+export function missingClientIdsFromRecords(
+  recordsByEndpoint: Map<string, unknown[]>,
+): Set<string> {
+  const existing = new Set<string>();
+  for (const raw of recordsByEndpoint.get("clients") ?? []) {
+    if (isRecord(raw) && numberOrNull(raw.vis_state) !== 1) existing.add(sourceId(raw));
+  }
+  const missing = new Set<string>();
+  for (const id of liveReferencedClientIds(recordsByEndpoint)) {
+    if (!existing.has(id)) missing.add(id);
+  }
+  return missing;
+}
+
+/** The client of every live row that can carry one, a table at a time. */
+const LIVE_CLIENT_REFERENCES = [
+  ...[
+    "invoices",
+    "estimates",
+    "payments",
+    "credit_notes",
+    "expenses",
+    "recurring_profiles",
+    "other_incomes",
+  ].map(
+    (table) =>
+      `SELECT client_source_id AS cid FROM ${table} WHERE COALESCE(visibility_state, 0) != 1`,
+  ),
+  `SELECT COALESCE(
+     NULLIF(client_source_id, ''),
+     CASE WHEN json_valid(raw_json) THEN CAST(json_extract(raw_json, '$.client_id') AS TEXT) END
+   ) AS cid FROM projects
+   WHERE COALESCE(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.vis_state') END, 0) != 1`,
+  `SELECT COALESCE(
+     NULLIF(client_source_id, ''),
+     CASE WHEN json_valid(raw_json) THEN CAST(json_extract(raw_json, '$.client_id') AS TEXT) END
+   ) AS cid FROM time_entries
+   WHERE COALESCE(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.vis_state') END, 0) != 1
+     AND COALESCE(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.active') END, 1) != 0`,
+  `SELECT CASE WHEN json_valid(template_json) THEN CAST(json_extract(template_json, '$.clientSourceId') AS TEXT) END AS cid
+   FROM recurring_expenses
+   WHERE COALESCE(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.vis_state') END, 0) != 1`,
+  "SELECT client_source_id AS cid FROM journal_entry_details",
+];
+
+/**
+ * Client ids referenced by live rows in SQLite that have no row in `clients` (active, archived or
+ * deleted). Shared by the in-app import, CLI import and `freshbooks:validate`. One statement per
+ * table: Durable Object SQLite refuses a UNION of more than 5 SELECTs.
+ */
+export function missingReferencedClientIds(sqlite: SqliteDatabase): Set<string> {
+  const missing = new Set<string>();
+  for (const references of LIVE_CLIENT_REFERENCES) {
+    const rows = sqlite
+      .prepare(
+        `SELECT DISTINCT cid FROM (${references}) refs
+         WHERE cid IS NOT NULL AND cid != '' AND cid != '0'
+           AND NOT EXISTS (SELECT 1 FROM clients c WHERE c.source_id = refs.cid)`,
+      )
+      .all() as Array<{ cid: string }>;
+    for (const { cid } of rows) missing.add(cid);
+  }
+  return missing;
+}
+
+export type ArchivedDeletedClientsResult = {
+  imported: number;
+  ids: string[];
+  conflicts: string[];
+  failed: Array<{ id: string; message: string }>;
+};
+
+/**
+ * Imports clients deleted in FreshBooks (vis_state 1) as archived when live records in the database
+ * still point to them. Shared by the in-app import and CLI import.
+ *
+ * - Unused deleted clients stay out.
+ * - Clients already in `clients` (including restored ones or local BosBooks clients) are untouched.
+ * - Lock date does not apply: a client posts nothing.
+ */
+export function importNeededDeletedClients(
+  context: ImportContext,
+  options: { exportId: string; mode: ImportMode },
+  records: unknown[],
+  needed?: Set<string>,
+): ArchivedDeletedClientsResult {
+  const result: ArchivedDeletedClientsResult = { imported: 0, ids: [], conflicts: [], failed: [] };
+  const wanted = needed ?? missingReferencedClientIds(context.sqlite);
+  if (wanted.size === 0 || records.length === 0) return result;
+
+  const candidates = records.filter(
+    (raw): raw is JsonRecord =>
+      isRecord(raw) && numberOrNull(raw.vis_state) === 1 && wanted.has(sourceId(raw)),
+  );
+  if (candidates.length === 0) return result;
+
+  const ctx = { ...context, overwrites: options.mode === "refresh", runId: options.exportId };
+  const { sqlite } = ctx;
+  const previous = sqlite.prepare(
+    "SELECT 1 FROM source_records WHERE endpoint_id = 'clients' AND source_id = ? LIMIT 1",
+  );
+  const existingClient = sqlite.prepare("SELECT 1 FROM clients WHERE source_id = ? LIMIT 1");
+  const meta = { exportId: options.exportId, importedAt: ctx.importedAt };
+
+  const importOne = (raw: JsonRecord, out: ArchivedDeletedClientsResult) => {
+    const id = sourceId(raw);
+    const hasRow = Boolean(existingClient.get(id));
+    if (hasRow) {
+      if (!previous.get(id)) out.conflicts.push(id);
+      return;
+    }
+    upsertSourceRecord(sqlite, meta, "clients", raw);
+    importDomainRecord(ctx, "clients", raw);
+    upsertBusinessResource(sqlite, "clients", raw);
+    out.imported += 1;
+    out.ids.push(id);
+  };
+
+  try {
+    sqlite.transaction((batch: JsonRecord[]) => {
+      for (const raw of batch) importOne(raw, result);
+    })(candidates);
+    return result;
+  } catch {
+    const fallback: ArchivedDeletedClientsResult = {
+      imported: 0,
+      ids: [],
+      conflicts: [],
+      failed: [],
+    };
+    for (const raw of candidates) {
+      const id = sourceId(raw);
+      const one: ArchivedDeletedClientsResult = {
+        imported: 0,
+        ids: [],
+        conflicts: [],
+        failed: [],
+      };
+      try {
+        sqlite.transaction(() => importOne(raw, one))();
+        fallback.imported += one.imported;
+        fallback.ids.push(...one.ids);
+        fallback.conflicts.push(...one.conflicts);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        fallback.failed.push({ id, message: message.split("\n")[0]!.slice(0, 200) });
+      }
+    }
+    return fallback;
+  }
+}
+
+/** One plain line for the import summary when deleted FreshBooks clients were brought in archived. */
+export function formatArchivedDeletedClientsLine(count: number): string {
+  return `${count} ${count === 1 ? "client" : "clients"} deleted in FreshBooks ${count === 1 ? "was" : "were"} imported as archived because live records still point to ${count === 1 ? "it" : "them"}.`;
+}
 
 /** What a page of deleted FreshBooks records did in BosBooks. */
 export type DeletedBatchResult = {
@@ -462,6 +675,33 @@ const BANK_MATCH_TYPE: Record<string, string> = {
   otherIncomes: "other_income",
   billPayments: "bill_payment",
 };
+
+/** Refreshing one part of a local match could change the total, even in a finished statement. */
+function groupedBankRecord({ sqlite }: ImportContext, endpoint: string) {
+  const type = BANK_MATCH_TYPE[endpoint];
+  if (!type && endpoint !== "creditNotes") return () => false;
+  const record = sqlite.prepare(
+    endpoint === "expenses"
+      ? "SELECT 1 FROM bank_transactions WHERE matched_expense_source_id = ? LIMIT 1 OFFSET 1"
+      : endpoint === "creditNotes"
+        ? `SELECT 1 FROM bank_transaction_matches WHERE match_type = 'credit_refund'
+           AND instr(match_source_id, ? || ':') = 1 GROUP BY match_source_id HAVING count(*) > 1`
+        : `SELECT 1 FROM bank_transaction_matches WHERE match_type = '${type}' AND match_source_id = ? LIMIT 1 OFFSET 1`,
+  );
+  const line =
+    endpoint === "expenses" &&
+    sqlite.prepare(
+      `SELECT 1 FROM bank_transactions t LEFT JOIN bank_transaction_matches m ON m.bank_transaction_source_id = t.source_id
+     WHERE t.source_id = ? AND (
+       EXISTS (SELECT 1 FROM bank_transactions WHERE matched_expense_source_id = t.matched_expense_source_id LIMIT 1 OFFSET 1)
+       OR (m.match_type IN ('payment','other_income','bill_payment','tax_payment','credit_refund')
+         AND EXISTS (SELECT 1 FROM bank_transaction_matches WHERE match_type = m.match_type AND match_source_id = m.match_source_id LIMIT 1 OFFSET 1)))`,
+    );
+  return (id: string, raw: JsonRecord) =>
+    Boolean(
+      record.get(id) || (line && line.get(stringOrNull(raw.transactionid) ?? `exp-tx-${id}`)),
+    );
+}
 
 /**
  * Whether any record of `endpointId` imported before this run might have been deleted since: one
@@ -535,6 +775,7 @@ export function importDeletedRecords(
       why: "a bill payment recorded in BosBooks",
     });
   const matchType = BANK_MATCH_TYPE[endpointId];
+  const grouped = groupedBankRecord(ctx, endpointId);
   if (matchType)
     usedBy.push({
       check: sqlite.prepare(
@@ -578,8 +819,8 @@ export function importDeletedRecords(
       continue;
     }
     const use = usedBy.find((u) => u.check.get(id));
-    if (use) {
-      result.inUse.push({ id, why: use.why });
+    if (use || grouped(id, raw)) {
+      result.inUse.push({ id, why: use?.why ?? "bank transactions matched in BosBooks" });
       continue;
     }
     // FreshBooks' dates can differ from this copy's (a date corrected here): check the books too.
@@ -640,13 +881,15 @@ export function recordSourceExport(
     });
 }
 
+/** Links imported time to the invoice that bills it. A deleted invoice bills nothing. */
 export function linkTimeEntriesToInvoices(sqlite: SqliteDatabase): void {
   const rows = sqlite
     .prepare(
-      `SELECT invoice_source_id, modern_time_entries_json
-       FROM invoice_lines
-       WHERE modern_time_entries_json IS NOT NULL
-         AND modern_time_entries_json != '[]'`,
+      `SELECT l.invoice_source_id, l.modern_time_entries_json
+       FROM invoice_lines l
+       JOIN invoices i ON i.source_id = l.invoice_source_id AND i.visibility_state IS NOT 1
+       WHERE l.modern_time_entries_json IS NOT NULL
+         AND l.modern_time_entries_json != '[]'`,
     )
     .all() as Array<{ invoice_source_id: string; modern_time_entries_json: string }>;
 

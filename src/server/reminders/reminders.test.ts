@@ -385,6 +385,65 @@ describe("where an invoice's settings come from", () => {
     expect(normalizeLateFee(s.inv(a.sourceId).lateFeeJson)).toMatchObject({ value: "15" });
     expect(normalizeLateFee(s.invoice().lateFeeJson)).toMatchObject({ enabled: true, value: "15" });
   });
+
+  it("keeps the destination client's default late fee when moving an invoice to another client", () => {
+    const s = setup();
+    const other = any(
+      createTypedResource(s.t.db, "clients", {
+        organization: "Client B",
+        email: "b@example.com",
+        currencyCode: "USD",
+        lateFee: { enabled: true, type: "flat", value: "25", days: 10 },
+      }),
+    );
+    const inv = s.invoice({
+      lateFee: { enabled: true, type: "percent", value: "10", days: 30 },
+    });
+
+    // Moving Client A's invoice to Client B with the invoice editor's existing lateFee payload
+    // must not overwrite Client B's saved default late fee.
+    updateTypedResource(s.t.db, "invoices", inv.sourceId, {
+      clientSourceId: other.sourceId,
+      lateFee: inv.lateFeeJson,
+    });
+    const clientB = any(getResource(s.t.db, "clients", other.sourceId));
+    expect(normalizeLateFee(clientB.lateFeeJson)).toMatchObject({
+      enabled: true,
+      type: "flat",
+      value: "25",
+      days: 10,
+    });
+    const nextForB = s.invoice({ clientSourceId: other.sourceId });
+    expect(normalizeLateFee(nextForB.lateFeeJson)).toMatchObject({
+      enabled: true,
+      type: "flat",
+      value: "25",
+      days: 10,
+    });
+  });
+
+  it("leaves a client's newer default late fee alone when saving an older invoice whose fee wasn't changed", () => {
+    const s = setup();
+    const oldInv = s.invoice({
+      lateFee: { enabled: true, type: "percent", value: "10", days: 30 },
+    });
+    updateTypedResource(s.t.db, "clients", s.client.sourceId, {
+      lateFee: { enabled: true, type: "flat", value: "25", days: 10 },
+    });
+
+    // Re-sending the old invoice's unchanged lateFee on an unrelated edit does not clobber the client.
+    updateTypedResource(s.t.db, "invoices", oldInv.sourceId, {
+      notes: "Fixed typo",
+      lateFee: oldInv.lateFeeJson,
+    });
+    const clientAfter = any(getResource(s.t.db, "clients", s.client.sourceId));
+    expect(normalizeLateFee(clientAfter.lateFeeJson)).toMatchObject({
+      enabled: true,
+      type: "flat",
+      value: "25",
+      days: 10,
+    });
+  });
 });
 
 describe("issue #252 (reported by tommyent)", () => {
@@ -419,6 +478,22 @@ describe("issue #252 (reported by tommyent)", () => {
     const client = any(getResource(s.t.db, "clients", s.client.sourceId));
     expect(normalizeLateFee(client.lateFeeJson)).toMatchObject({ enabled: true, value: "15" });
     expect(normalizeLateFee(s.invoice().lateFeeJson)).toMatchObject({ enabled: true, value: "15" });
+  });
+
+  it("a paused template doesn't cancel an existing invoice's late fee when the client is missing", async () => {
+    const s = setup();
+    const i = s.invoice({
+      dueDate: addIsoDays(s.today, -3),
+      lateFee: { enabled: true, type: "flat", value: "25", days: 3 },
+    });
+    s.t.sqlite.prepare("UPDATE invoices SET client_source_id = '999999'").run();
+    expect(remindersPendingAt(s.t.db, s.t.sqlite)).not.toBeNull();
+    s.t.db
+      .insert(schema.recurringProfiles)
+      .values({ sourceId: "imported", clientSourceId: "999999", status: "Paused", rawJson: {} })
+      .run();
+    await s.step(s.today);
+    expect(s.inv(i.sourceId).lines).toHaveLength(2);
   });
 
   it("sends no reminders and adds no late fees on a deleted client's invoices (#342)", async () => {

@@ -4,7 +4,7 @@
  */
 import { useNavigate } from "@tanstack/react-router";
 import { Pause, Play, Plus } from "lucide-react";
-import { FolderSubTabs, ListTable as DataTable } from "../components/kit";
+import { FolderSubTabs, ListTable as DataTable, NarrowRowSummary } from "../components/kit";
 import type { BulkAction, ListColumn } from "../components/kit";
 import { PageHeader, StatusBadge } from "../components/ui";
 import { useToast } from "../components/toast";
@@ -96,6 +96,10 @@ export function RecurringExpensesPage() {
           <div className="ui-cell-primary">{r.vendor || "—"}</div>
           <div className="ui-cell-sub">{r.categoryName || "Uncategorized Expenses"}</div>
           {r.staffName ? <div className="ui-cell-sub">{r.staffName}</div> : null}
+          <NarrowRowSummary>
+            <span>{money(r.amount ?? 0, r.currencyCode ?? defaultCurrency())}</span>
+            <StatusBadge status={STATUS_LABELS[r.status] ?? r.status} />
+          </NarrowRowSummary>
         </div>
       ),
     },

@@ -118,8 +118,9 @@ export function findExpenseDuplicates(
     excludeSourceId?: string | null;
     excludeDraftSourceId?: string | null;
     sensitivity?: DuplicateSensitivity;
-    /** Only expenses entered by hand and not matched to a bank line (what a bank line can match). */
+    /** Unmatched expenses entered by hand or made from this bank line. */
     onlyUnmatchedManual?: boolean;
+    bankTransactionSourceId?: string;
   } = {},
 ): DuplicateHit[] {
   const sensitivity = opts.sensitivity ?? duplicateSettings(deps.db).sensitivity;
@@ -163,7 +164,9 @@ export function findExpenseDuplicates(
     if (r.source_id === opts.excludeSourceId) continue;
     const fromBank = Boolean(r.transaction_source_id);
     const bankMatched = Boolean(r.bank_matched);
-    if (opts.onlyUnmatchedManual && (fromBank || bankMatched)) continue;
+    // Unmatch keeps the expense and its origin. Offer it again only on its own bank line.
+    const fromAnotherLine = fromBank && r.transaction_source_id !== opts.bankTransactionSourceId;
+    if (opts.onlyUnmatchedManual && (bankMatched || fromAnotherLine)) continue;
     const currencyCode = String(r.currency_code ?? base).toUpperCase();
     pool.push({
       sourceId: r.source_id,

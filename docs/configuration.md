@@ -179,7 +179,8 @@ these events:
 | `payment_method.detached`                  | A saved card removed in Stripe, so BosBooks stops charging it                                                                   |
 | `mandate.updated`                          | A client revoked a bank debit mandate, so BosBooks stops debiting the account                                                   |
 | `charge.refunded`                          | Refunds, including ones made in the Stripe dashboard                                                                            |
-| `refund.updated`                           | A refund that finishes, or fails, after it was started                                                                          |
+| `refund.updated`                           | A refund that finishes after it was started                                                                                     |
+| `refund.failed`                            | A refund the bank couldn't pay out: the money is back in Stripe, so the payment counts again                                    |
 | `charge.updated`                           | Stripe's processing fee on a payment, for Fee and Net in Online Payments                                                        |
 | `account.updated`                          | Optional: re-reads the currencies your Stripe account can charge (otherwise read once a day)                                    |
 
@@ -196,7 +197,7 @@ more `stripe listen` for it (see [multiple-businesses.md](multiple-businesses.md
 
 ```sh
 stripe listen --forward-to localhost:5173/api/webhooks/stripe --events \
-  checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,payment_intent.succeeded,payment_intent.payment_failed,payment_method.detached,mandate.updated,setup_intent.succeeded,setup_intent.setup_failed,charge.refunded,refund.updated,charge.updated,account.updated
+  checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,payment_intent.succeeded,payment_intent.payment_failed,payment_method.detached,mandate.updated,setup_intent.succeeded,setup_intent.setup_failed,charge.refunded,refund.updated,refund.failed,charge.updated,account.updated
 ```
 
 To try payments without a Stripe account, run the fake Stripe the end-to-end tests use,
@@ -215,6 +216,13 @@ tries to pay the invoice, and in the background an hour after the Checkout
 started and again when Stripe expires it (24 hours). A paid session is recorded
 then, once; a late webhook for it is ignored as a duplicate. An expired session
 no longer holds the invoice. Only a bank debit that is still clearing does.
+
+The same background check covers the other ways money moves. A checkout link's
+sale is looked at like an invoice's. A card typed into **Charge Card** is looked
+at 15 minutes after the form was opened, then hourly, and a form left open for
+a day is canceled in Stripe. A refund made in BosBooks, through Stripe or PayPal,
+is looked at after 15 minutes when its answer was lost, and daily while the bank
+is still paying it out.
 
 A standard secret key (`sk_live_…`) can do everything. With a restricted key
 (`rk_live_…`), give it **Write** on Checkout Sessions, Customers,
@@ -282,7 +290,8 @@ file before any invoice, for AutoPay (and Retry payment) to charge:
   translated into the client's language; the link is left out of the copy kept in
   Sent Emails. When the client already has a card or bank account on file the
   button reads **Request another card**, and the built-in text asks them to
-  update it rather than add one. A customised template is sent as written for
+  add another card or bank account: the one on file stays saved, and they choose
+  which one is the default. A customised template is sent as written for
   both: use `{{saved_method}}` ("Visa ending 4242") for the method on file; a line
   with it is left out on a first request. Each new link replaces the one before, so at most one request is
   emailed per client a minute: clicking again sooner doesn't send another.

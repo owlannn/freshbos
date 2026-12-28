@@ -217,6 +217,7 @@ const PERCENT_FIELDS = [
   "discountPercent",
   "discount_percent",
   "depositPercent",
+  "depositPercentage",
   "markupPercent",
   "markup_percent",
   "taxPercent",

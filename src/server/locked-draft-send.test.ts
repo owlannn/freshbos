@@ -82,6 +82,26 @@ function january() {
   };
 }
 
+// Imported drafts can already have a payment, unlike a draft made here.
+async function prepaidDraft() {
+  const id = await draft("2026-02-01");
+  t.sqlite
+    .prepare(
+      "INSERT INTO payments (source_id, invoice_source_id, client_source_id, date, amount, currency_code, raw_json) VALUES ('advance', ?, ?, '2026-01-15', '55.00', 'USD', '{}')",
+    )
+    .run(id, client);
+  return id;
+}
+
+it("refuses a draft with a locked payment before sending the email", async () => {
+  const id = await prepaidDraft();
+  await lockJanuary();
+  const res = await act(id, "send_by_email");
+  expect(res.status).toBe(409);
+  expect(mails).toEqual([]);
+  expect(await statusOf(id)).toBe("draft");
+});
+
 describe("sending an invoice dated in a locked period", () => {
   it.each(["mark_sent", "send_by_email", "share_link"])(
     "refuses a draft, and leaves January as it was: %s",
@@ -132,41 +152,48 @@ describe("sending an invoice dated in a locked period", () => {
     expect(await statusOf(id)).toBe("draft");
   });
 
-  it("refuses to send or post a locked draft when its linked agreement is signed", async () => {
-    const id = await draft();
-    const ag = await t.request("POST", "/api/agreements", {
-      title: "Services agreement",
-      bodyHtml: "<p>Please sign.</p>",
-      clientSourceId: client,
-      signers: [{ name: "Sam Client", email: "sam@example.com" }],
-      invoiceSourceId: id,
-      onSignedSendInvoice: true,
-    });
-    expect(ag.status, JSON.stringify(ag.json)).toBe(201);
-    const agId = String(ag.json.data.sourceId);
-    const ownerCookie = t.getCookie();
-    expect((await t.request("POST", `/api/agreements/${agId}/send`, {})).status).toBe(200);
-    const token = /\/sign\/([A-Za-z0-9_-]+)/.exec(mailTexts.join("\n"))?.[1];
-    expect(token).toBeTruthy();
-    const mailsBeforeSign = mails.length;
+  it.each(["invoice", "payment"])(
+    "refuses a locked %s before sending a draft when its linked agreement is signed",
+    async (locked) => {
+      const id = locked === "invoice" ? await draft() : await prepaidDraft();
+      const ag = await t.request("POST", "/api/agreements", {
+        title: "Services agreement",
+        bodyHtml: "<p>Please sign.</p>",
+        clientSourceId: client,
+        signers: [{ name: "Sam Client", email: "sam@example.com" }],
+        invoiceSourceId: id,
+        onSignedSendInvoice: true,
+      });
+      expect(ag.status, JSON.stringify(ag.json)).toBe(201);
+      const agId = String(ag.json.data.sourceId);
+      const ownerCookie = t.getCookie();
+      expect((await t.request("POST", `/api/agreements/${agId}/send`, {})).status).toBe(200);
+      const token = /\/sign\/([A-Za-z0-9_-]+)/.exec(mailTexts.join("\n"))?.[1];
+      expect(token).toBeTruthy();
+      const mailsBeforeSign = mails.length;
 
-    await lockJanuary();
-    t.setCookie("");
-    const signed = await t.request("POST", `/api/public/agreements/${token}/sign`, {
-      signature: { type: "typed", text: "Sam Client" },
-      consent: true,
-    });
-    expect(signed.status).toBe(200);
-    t.setCookie(ownerCookie);
-    const after = (await t.request("GET", `/api/agreements/${agId}`)).json.data;
-    expect(after.onSignedResult?.invoice).toMatchObject({
-      ok: false,
-      error: expect.stringMatching(/^Your books are locked through .*, so this invoice can't be/),
-    });
-    // The signed-agreement copy goes out; no invoice email does.
-    expect(after.status).toBe("completed");
-    expect(mails.slice(mailsBeforeSign)).toEqual(["Signed: Services agreement"]);
-    expect(await statusOf(id)).toBe("draft");
-    expect(january()).toEqual({ profit: 0, tax: 0 });
-  });
+      await lockJanuary();
+      t.setCookie("");
+      const signed = await t.request("POST", `/api/public/agreements/${token}/sign`, {
+        signature: { type: "typed", text: "Sam Client" },
+        consent: true,
+      });
+      expect(signed.status).toBe(200);
+      t.setCookie(ownerCookie);
+      const after = (await t.request("GET", `/api/agreements/${agId}`)).json.data;
+      expect(after.onSignedResult?.invoice).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(
+          locked === "invoice"
+            ? /^Your books are locked through .*, so this invoice can't be/
+            : /payment.*locked period/,
+        ),
+      });
+      // The signed-agreement copy goes out; no invoice email does.
+      expect(after.status).toBe("completed");
+      expect(mails.slice(mailsBeforeSign)).toEqual(["Signed: Services agreement"]);
+      expect(await statusOf(id)).toBe("draft");
+      expect(january()).toEqual({ profit: 0, tax: 0 });
+    },
+  );
 });

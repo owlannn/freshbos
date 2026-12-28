@@ -60,7 +60,7 @@ async function setup(options: FakeFreshBooksOptions = {}) {
         fetch: fb.fetch,
         now: () => clock.now,
         // What the Durable Object runs (database-do.ts).
-        onRecordsDeleted: (endpointId, records) =>
+        refreshBalances: (endpointId, records) =>
           refreshAfterFreshBooksDeletions(app.db, endpointId, records),
         db: app.db,
       });
@@ -195,14 +195,14 @@ describe("FreshBooks import end to end", () => {
     const resource = (id: string) => done.progress.resources.find((r) => r.id === id)!;
     const expected: Record<string, number> = {
       clients: 12,
-      invoices: 17,
+      invoices: 19,
       estimates: 7,
-      payments: 11,
+      payments: 14,
       expenses: 9,
       expenseCategories: 6,
       items: 3,
       taxes: 3,
-      projects: 3,
+      projects: 4,
       services: 3,
       serviceRates: 2,
       tasks: 2,
@@ -210,7 +210,7 @@ describe("FreshBooks import end to end", () => {
       bills: 4,
       billPayments: 3,
       billVendors: 3,
-      creditNotes: 4,
+      creditNotes: 5,
       otherIncomes: 3,
       invoiceProfiles: 3,
       expenseProfiles: 1,
@@ -219,7 +219,7 @@ describe("FreshBooks import end to end", () => {
       expect(resource(id).fetched, id).toBe(fetched);
       expect(resource(id).status, id).toBe("done");
     }
-    expect(resource("invoices")).toMatchObject({ pages: 6, totalPages: 6, failed: 1 });
+    expect(resource("invoices")).toMatchObject({ pages: 7, totalPages: 7, failed: 1 });
     expect(resource("invoices").notImported).toEqual([
       {
         reason: "failed",
@@ -245,20 +245,22 @@ describe("FreshBooks import end to end", () => {
     const resumed = await run();
     expect(resumed.status).toBe("completed");
     expect(resumed.progress.resources.find((r) => r.id === "invoices")).toMatchObject({
-      fetched: 17,
+      fetched: 19,
       imported: 1,
-      skipped: 16,
+      skipped: 18,
     });
 
-    // Rows, with nothing doubled.
+    // Rows, with nothing doubled. 6112 (unused deleted client) stays out; 6113 (used) comes in archived.
     expect(count("clients")).toBe(12);
-    expect(count("invoices")).toBe(17);
-    expect(count("payments")).toBe(11);
+    expect(count("clients", "source_id = '6112'")).toBe(0);
+    expect(count("clients", "source_id = '6113' AND visibility_state = 2")).toBe(1);
+    expect(count("invoices")).toBe(19);
+    expect(count("payments")).toBe(14);
     expect(count("bills")).toBe(4);
     expect(count("bill_payments")).toBe(3);
     expect(count("bill_vendors")).toBe(3);
     expect(count("other_incomes")).toBe(3);
-    expect(count("credit_notes")).toBe(4);
+    expect(count("credit_notes")).toBe(5);
     expect(count("time_entries")).toBe(5);
     expect(count("recurring_profiles")).toBe(3);
 
@@ -359,16 +361,59 @@ describe("FreshBooks import end to end", () => {
     // The books.
     const usd = expectReconciled(app, "USD");
     const eur = expectReconciled(app, "EUR");
-    // Open invoices: 472.50 + 620 + 472.50 + 200 + 250 (archived) + 149.99 + 450 + 105 + 950.
-    expect(usd.ar).toBe(366999);
+    // Open invoices: 472.50 + 620 + 472.50 + 200 + 250 (archived) + 149.99 + 450 + 105 + 950 + 200 (deleted client 6113).
+    expect(usd.ar).toBe(386999);
     expect(usd.ap).toBe(20000); // 2102's 300 less 100 paid; 2101 paid in full
     expect(eur.ar).toBe(60000);
     expect(eur.ap).toBe(40000);
-    // Overpayment 50 + prepayment 75 still unused.
+    // Overpayment 50 + prepayment 75 still unused (prepayment 210 on 6108 was applied to 73019).
     expect(usd.clientCredits).toBe(12500);
-    // Tax on the discounted lines, compound QST on GST, and the other income's GST.
-    expect(usd.taxCollected).toEqual({ GST: 18600, PST: 7840, QST: 2095 });
+    // Tax on the discounted lines, compound QST on GST, the other income's GST, and 73019's GST.
+    expect(usd.taxCollected).toEqual({ GST: 19600, PST: 7840, QST: 2095 });
     expect(usd.taxPaid).toEqual({ GST: 4028, PST: 0, QST: 5638 });
+
+    // Imported prepayment (client 6108: 210 prepaid by Bank Transfer in Apr, applied to 200 + 10 GST
+    // invoice 73019 in May without creditid): cash revenue and tax land in May, not April; Payments
+    // Collected shows the Bank Transfer in April and 0 in May.
+    const revApr6108 = runReport(app.db, "revenue-by-client", {
+      start: "2025-04-01",
+      end: "2025-04-30",
+      currency: "USD",
+      method: "cash",
+      clients: "6108",
+    });
+    expect(row(revApr6108, "Total")).toBe(0);
+    const revMay6108 = runReport(app.db, "revenue-by-client", {
+      start: "2025-05-01",
+      end: "2025-05-31",
+      currency: "USD",
+      method: "cash",
+      clients: "6108",
+    });
+    expect(row(revMay6108, "Total")).toBe(20000);
+    const cashTaxMay = runReport(app.db, "tax-summary", {
+      start: "2025-05-01",
+      end: "2025-05-31",
+      currency: "USD",
+      method: "cash",
+    });
+    // May cash GST: 73017 (6.00 GST on 120) + 73019 (10.00 GST on 200 paid from prepayment) = 16.00.
+    expect(cents(cashTaxMay.rows.find((x) => /^GST/.test(x.label))?.cells[2])).toBe(1600);
+    const pcApr6108 = runReport(app.db, "payments-collected", {
+      start: "2025-04-01",
+      end: "2025-04-30",
+      currency: "USD",
+      clients: "6108",
+      paymentMethod: "Bank Transfer",
+    });
+    expect(card(pcApr6108, "Total Collected")).toBe(21000);
+    const pcMay6108 = runReport(app.db, "payments-collected", {
+      start: "2025-05-01",
+      end: "2025-05-31",
+      currency: "USD",
+      clients: "6108",
+    });
+    expect(card(pcMay6108, "Total Collected")).toBe(0);
 
     // A merge re-run changes nothing, and neither does a refresh.
     const tables = [
@@ -400,7 +445,7 @@ describe("FreshBooks import end to end", () => {
     clock.now += 60_000;
     const refreshed = await run("refresh");
     expect(refreshed.status).toBe("completed");
-    expect(refreshed.progress.resources.find((r) => r.id === "invoices")?.imported).toBe(17);
+    expect(refreshed.progress.resources.find((r) => r.id === "invoices")?.imported).toBe(19);
     expect({ rows: snapshot(), usd: books(app, "USD"), eur: books(app, "EUR") }).toEqual(before);
   });
 
@@ -583,6 +628,36 @@ describe("FreshBooks import end to end", () => {
     expectReconciled(app, "USD");
   });
 
+  it("keeps both bank lines of an expense on refresh and on a deletion in FreshBooks", async () => {
+    const { app, fb, run } = await setup({ perPage: 50 });
+    expect((await run()).status).toBe("completed");
+    app.sqlite.exec(`UPDATE bank_transactions SET amount = '10.00' WHERE source_id = '88001';
+      INSERT INTO bank_transactions (source_id, amount, matched_expense_source_id, raw_json)
+      SELECT 'second', printf('%.2f', amount - 10), source_id, '{}' FROM expenses WHERE source_id = '91008'`);
+    const lines = () =>
+      app.sqlite
+        .prepare(
+          "SELECT source_id, amount FROM bank_transactions WHERE matched_expense_source_id = '91008' ORDER BY source_id",
+        )
+        .all();
+    const before = lines();
+    expect(before).toHaveLength(2);
+    const refreshed = await run("refresh");
+    expect(refreshed.status).toBe("completed");
+    expect(
+      refreshed.progress.resources.find((r) => r.id === "expenses")?.notImported,
+    ).toContainEqual(expect.objectContaining({ reason: "in_use", ids: ["91008"] }));
+    expect(lines()).toEqual(before);
+    fb.deleteRecord("expenses", 91008);
+    expect((await run("refresh")).status).toBe("completed");
+    expect(lines()).toEqual(before);
+    expect(
+      app.sqlite
+        .prepare("SELECT visibility_state AS v FROM expenses WHERE source_id = '91008'")
+        .get(),
+    ).toEqual({ v: 0 });
+  });
+
   it("leaves an expense with the bank transaction it was matched to here with others", async () => {
     const { app, run } = await setup({ perPage: 50 });
     expect((await run()).status).toBe("completed");
@@ -697,6 +772,69 @@ describe("FreshBooks import end to end", () => {
     // Running again finds nothing new to delete.
     const again = await run("merge");
     expect(again.progress.resources.find((r) => r.id === "payments")?.deleted).toBeUndefined();
+  });
+
+  it("counts a payment made since the last import, and one recorded here, in both modes", async () => {
+    const { app, fb, run } = await setup({ perPage: 50 });
+    expect((await run()).status).toBe("completed");
+    const usd = (amount: string) => ({ amount, code: "USD" });
+    const owed = (id: string) =>
+      app.sqlite
+        .prepare("SELECT paid_amount AS paid, outstanding FROM invoices WHERE source_id = ?")
+        .get(id);
+    // Unpaid in the first import; the client pays 40 in FreshBooks.
+    expect(owed("73002")).toEqual({ paid: "0.00", outstanding: "472.50" });
+    const invoice = fb.state.data.invoices.find((i) => i.id === 73002)!;
+    Object.assign(invoice, {
+      paid: usd("40.00"),
+      outstanding: usd("432.50"),
+      payment_status: "partial",
+    });
+    fb.state.data.payments.push({
+      ...fb.state.data.payments[0]!,
+      id: 81099,
+      logid: 81099,
+      invoiceid: 73002,
+      clientid: 6102,
+      date: "2025-06-10",
+      amount: usd("40.00"),
+    });
+    expect((await run("merge")).status).toBe("completed");
+    expect(owed("73002")).toEqual({ paid: "40.00", outstanding: "432.50" });
+    expectReconciled(app, "USD");
+
+    // Another 50 is recorded in BosBooks. FreshBooks' copy of the invoice doesn't know it.
+    const local = await app.request("POST", "/api/resources/payments", {
+      invoiceSourceId: "73002",
+      amount: 50,
+      date: "2025-06-20",
+      type: "Check",
+    });
+    expect(local.status, JSON.stringify(local.json)).toBeLessThan(300);
+    for (const mode of ["merge", "refresh"] as const) {
+      expect((await run(mode)).status).toBe("completed");
+      expect(owed("73002"), mode).toEqual({ paid: "90.00", outstanding: "382.50" });
+      expectReconciled(app, "USD");
+    }
+  });
+
+  it("keeps what a bill had paid when its payment comes with a later import", async () => {
+    const { app, fb, run } = await setup({ perPage: 50 });
+    const { billPayments } = fb.state.data;
+    const [missing] = billPayments.splice(
+      billPayments.findIndex((p) => p.billid === 2102),
+      1,
+    );
+    expect((await run()).status).toBe("completed");
+    const paid = () =>
+      app.sqlite.prepare("SELECT paid_amount AS paid FROM bills WHERE source_id = '2102'").get();
+    expect(paid()).toEqual({ paid: "100.00" });
+    billPayments.push({ ...missing!, id: 2299, amount: { amount: "40.00", code: "USD" } });
+    expect((await run("merge")).status).toBe("completed");
+    expect(paid()).toEqual({ paid: "100.00" });
+    billPayments.push(missing!);
+    expect((await run("merge")).status).toBe("completed");
+    expect(paid()).toEqual({ paid: "140.00" });
   });
 
   it("lists the clients whose FreshBooks retainer still has to be set up, until each is done or dismissed (#435)", async () => {

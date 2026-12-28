@@ -4,6 +4,7 @@
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
+import { runReport } from "../repositories/reports";
 
 let t: ReturnType<typeof createTestApp> | undefined;
 afterEach(() => {
@@ -20,6 +21,47 @@ async function owner() {
 }
 
 describe("dashboard widgets", () => {
+  it("uses the Profit and Loss name across a rename even if the later expense was entered first", async () => {
+    const app = await owner();
+    const id = (
+      await app.request("POST", "/api/resources/expenseCategories", { category: "Equipment" })
+    ).json.data.sourceId;
+    for (const date of ["2026-03-15", "2026-02-15"]) {
+      expect(
+        (
+          await app.request("POST", "/api/resources/expenses", {
+            vendor: "Example Shop",
+            amount: "10.00",
+            date,
+            categorySourceId: id,
+          })
+        ).status,
+      ).toBe(201);
+    }
+    expect(
+      (await app.request("PUT", "/api/settings/accounting", { financialLockDate: "2026-02-28" }))
+        .status,
+    ).toBe(200);
+    expect(
+      (await app.request("PUT", "/api/resources/expenseCategories/" + id, { category: "Tools" }))
+        .status,
+    ).toBe(200);
+    for (const method of ["cash", "accrual"]) {
+      const result = runReport(app.db, "profit-loss", {
+        currency: "USD",
+        start: "2026-01-01",
+        end: "2026-12-31",
+        method,
+      });
+      expect(result.rows.find((r) => r.label === "Equipment")?.cells.at(-1)).toBe(20);
+    }
+    const widgets = (await app.request("GET", "/api/dashboard/widgets?spendingPeriod=2026")).json
+      .data.spending;
+    const summary = (await app.request("GET", "/api/dashboard?year=2026")).json.spendingByCategory;
+    expect.soft(widgets.categories).toEqual([{ id, name: "Equipment", amount: 20 }]);
+    expect(summary).toMatchObject([{ categoryId: id, categoryName: "Equipment", amount: 20 }]);
+  });
+
   it("says an empty business is empty, then sums what clients owe and what was spent", async () => {
     const app = await owner();
     const empty = await app.request("GET", "/api/dashboard/widgets");
@@ -129,5 +171,163 @@ describe("dashboard widgets", () => {
     expect(
       (await app.request("GET", "/api/dashboard/unbilled-time")).json.unbilledTime.totalSeconds,
     ).toBe(10_800);
+  });
+
+  it("excludes personal expenses from Spending so it matches Profit and Loss", async () => {
+    const app = await owner();
+    const supplies = (
+      await app.request("POST", "/api/resources/expenseCategories", {
+        category: "Example Supplies",
+      })
+    ).json.data;
+    const groceries = (
+      await app.request("POST", "/api/resources/expenseCategories", {
+        category: "Example Personal",
+      })
+    ).json.data;
+
+    expect(
+      (
+        await app.request("POST", "/api/expenses", {
+          vendor: "Example Paper Co.",
+          amount: "100.00",
+          date: "2026-02-10",
+          categorySourceId: supplies.sourceId,
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await app.request("POST", "/api/expenses", {
+          vendor: "Example Market",
+          amount: "250.00",
+          date: "2026-02-12",
+          categorySourceId: groceries.sourceId,
+          isPersonal: true,
+        })
+      ).status,
+    ).toBe(201);
+
+    const widgets = (
+      await app.request(
+        "GET",
+        "/api/dashboard/widgets?spendingStart=2026-02-01&spendingEnd=2026-02-28",
+      )
+    ).json.data;
+    expect(widgets.empty).toBe(false);
+    expect(widgets.spending.total).toBe(100);
+    expect(widgets.spending.categories).toEqual([
+      { id: supplies.sourceId, name: "Example Supplies", amount: 100 },
+    ]);
+
+    const pl = (
+      await app.request("GET", "/api/reports/profit-loss?start=2026-02-01&end=2026-02-28")
+    ).json;
+    const plExpenses = pl.summaryCards?.find(
+      (c: { label: string; value: number }) => c.label === "Total Expenses",
+    )?.value;
+    expect(widgets.spending.total).toBe(plExpenses);
+  });
+
+  it("uses closed-period category names and parents for Spending, matching Profit and Loss", async () => {
+    const app = await owner();
+    const operations = (
+      await app.request("POST", "/api/resources/expenseCategories", { category: "Operations" })
+    ).json.data.sourceId as string;
+    const marketing = (
+      await app.request("POST", "/api/resources/expenseCategories", { category: "Marketing" })
+    ).json.data.sourceId as string;
+    const hosting = (
+      await app.request("POST", "/api/resources/expenseCategories", {
+        category: "Hosting",
+        parentSourceId: operations,
+      })
+    ).json.data.sourceId as string;
+
+    expect(
+      (
+        await app.request("POST", "/api/resources/expenses", {
+          vendor: "Example Cloud",
+          amount: "100.00",
+          date: "2026-02-15",
+          categorySourceId: hosting,
+        })
+      ).status,
+    ).toBe(201);
+
+    expect(
+      (await app.request("PUT", "/api/settings/accounting", { financialLockDate: "2026-02-28" }))
+        .status,
+    ).toBe(200);
+
+    const febWidgetsBefore = (
+      await app.request(
+        "GET",
+        "/api/dashboard/widgets?spendingStart=2026-02-01&spendingEnd=2026-02-28",
+      )
+    ).json.data.spending;
+    const summaryBefore = (await app.request("GET", "/api/dashboard?year=2026")).json
+      .spendingByCategory;
+
+    expect(
+      (
+        await app.request("PUT", `/api/resources/expenseCategories/${hosting}`, {
+          parentSourceId: marketing,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await app.request("PUT", `/api/resources/expenseCategories/${operations}`, {
+          category: "Ops Renamed",
+        })
+      ).status,
+    ).toBe(200);
+
+    const febWidgetsAfter = (
+      await app.request(
+        "GET",
+        "/api/dashboard/widgets?spendingStart=2026-02-01&spendingEnd=2026-02-28",
+      )
+    ).json.data.spending;
+    expect(febWidgetsAfter).toEqual(febWidgetsBefore);
+    expect(febWidgetsAfter.categories).toEqual([
+      { id: operations, name: "Operations", amount: 100 },
+    ]);
+
+    const summaryAfter = (await app.request("GET", "/api/dashboard?year=2026")).json
+      .spendingByCategory;
+    expect(summaryAfter).toEqual(summaryBefore);
+
+    // An expense in an open month uses today's parent and name.
+    expect(
+      (
+        await app.request("POST", "/api/resources/expenses", {
+          vendor: "Example Cloud",
+          amount: "40.00",
+          date: "2026-03-15",
+          categorySourceId: hosting,
+        })
+      ).status,
+    ).toBe(201);
+    const marWidgets = (
+      await app.request(
+        "GET",
+        "/api/dashboard/widgets?spendingStart=2026-03-01&spendingEnd=2026-03-31",
+      )
+    ).json.data.spending;
+    expect(marWidgets.categories).toEqual([{ id: marketing, name: "Marketing", amount: 40 }]);
+
+    // Unlocking reopens February so it uses today's categories again.
+    expect(
+      (await app.request("PUT", "/api/settings/accounting", { financialLockDate: null })).status,
+    ).toBe(200);
+    const febReopened = (
+      await app.request(
+        "GET",
+        "/api/dashboard/widgets?spendingStart=2026-02-01&spendingEnd=2026-02-28",
+      )
+    ).json.data.spending;
+    expect(febReopened.categories).toEqual([{ id: marketing, name: "Marketing", amount: 100 }]);
   });
 });

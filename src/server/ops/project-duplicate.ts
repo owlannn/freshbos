@@ -67,6 +67,7 @@ export function copyProjectTeam(ctx: OpContext, fromId: string, toId: string): v
         userSourceId: r.userSourceId,
         billableRate,
         costRate,
+        currencyCode: billableRate !== null ? r.currencyCode : null,
         updatedAt: now,
       })
       .onConflictDoNothing()

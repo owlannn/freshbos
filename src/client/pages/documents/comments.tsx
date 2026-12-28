@@ -40,7 +40,7 @@ type Comment = {
   parentId?: string | null;
 };
 
-const MAX_LENGTH = 2000;
+export const MAX_LENGTH = 2000;
 
 /** In the business's date format (#692). */
 function when(iso: string): string {

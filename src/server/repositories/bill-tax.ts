@@ -9,6 +9,7 @@
  * the ledger and the Sales Tax Summary share, come from src/server/repositories/tax-lines.ts.
  */
 import { billLineCategory } from "../../shared/bill-category";
+import { booleanFlag } from "../../shared/freshbooks-flags";
 import type { BillLineCategory } from "../../shared/bill-category";
 import type { DatabaseClient } from "../../db/client";
 import { billPayments, bills } from "../../db/schema";
@@ -24,7 +25,13 @@ import { allocateCash } from "./cash-allocation";
 import type { CashDocument, CashEntry, CashStep } from "./cash-allocation";
 
 export type { BillLineCategory };
-export type BillTax = { name: string; percent: string | null; amountMinor: number };
+export type BillTax = {
+  name: string;
+  percent: string | null;
+  /** Every rate its lines were taxed at: one tax can have two on a bill. */
+  percents: string[];
+  amountMinor: number;
+};
 
 type JsonRecord = Record<string, unknown>;
 
@@ -55,7 +62,7 @@ export function isTaxAtRate(
   if (taxMinor === percentOfMinor(baseMinor, rate, currency)) return true;
   // Recognize both older storage conventions without changing recorded tax.
   if (minorStep(currency) === 1) return false;
-  const due = percentOfMinor(baseMinor, rate);
+  const due = percentOfMinor(baseMinor, rate, null);
   return taxMinor === due || taxMinor === roundMinorToCurrency(due, currency);
 }
 
@@ -100,9 +107,11 @@ export function billTaxes(rawJson: unknown, currency?: string | null): BillTax[]
     const minor = moneyMinor(amount, cur);
     if (minor === 0) return;
     const key = text(name) ?? "Tax";
-    const prev = byName.get(key);
-    if (prev) prev.amountMinor += minor;
-    else byName.set(key, { name: key, percent: text(percent), amountMinor: minor });
+    const rate = text(percent);
+    const tax = byName.get(key) ?? { name: key, percent: rate, percents: [], amountMinor: 0 };
+    tax.amountMinor += minor;
+    if (rate) tax.percents.push(rate);
+    byName.set(key, tax);
   };
   const lines = Array.isArray(raw.lines) ? raw.lines.filter(isRecord) : [];
   for (const l of lines) {
@@ -136,7 +145,7 @@ export function billTaxBases(
   for (const l of lines.filter(isRecord)) {
     const net = moneyMinorIn(l.amount ?? l.subtotal);
     const seen = new Set<string>();
-    const compounded = Boolean(l.compounded_tax ?? l.compoundedTax);
+    const compounded = booleanFlag(l.compounded_tax ?? l.compoundedTax) === true;
     for (const i of [1, 2]) {
       const name = text(l[`tax_name${i}`] ?? l[`taxName${i}`]);
       if (!name) continue;

@@ -156,6 +156,79 @@ describe("deleting an expense by updating it", () => {
     expect(hidden.status).toBe(404);
   });
 
+  it("refuses deleting or making personal a billed expense for owners too (API, bulk-update, MCP)", async () => {
+    const { app, owner } = await setup();
+    const token = await newToken(owner);
+    const billed = await addExpense(owner);
+    const plain = await addExpense(owner);
+    putOnInvoice(app, billed);
+
+    // Single delete via /api/expenses, /api/resources/expenses, and visibilityState: 1
+    expect((await owner("DELETE", `/api/expenses/${billed}`)).status).toBe(409);
+    expect((await owner("DELETE", `/api/resources/expenses/${billed}`)).status).toBe(409);
+    expect((await owner("PUT", `/api/expenses/${billed}`, { visibilityState: 1 })).status).toBe(
+      409,
+    );
+    expect(
+      (await owner("PUT", `/api/resources/expenses/${billed}`, { visibilityState: 1 })).status,
+    ).toBe(409);
+
+    // Making personal via /api/expenses, /api/resources/expenses, and bulk-update (all-or-nothing)
+    expect((await owner("PUT", `/api/expenses/${billed}`, { isPersonal: true })).status).toBe(409);
+    expect(
+      (await owner("PUT", `/api/resources/expenses/${billed}`, { isPersonal: true })).status,
+    ).toBe(409);
+    const bulk = await owner("POST", "/api/expenses/bulk-update", {
+      sourceIds: [plain, billed],
+      changes: { isPersonal: true },
+    });
+    expect(bulk.status).toBe(409);
+    expect(bulk.json.error).toContain("Remove it from the invoice first.");
+    // All-or-nothing: the unbilled expense wasn't flipped either.
+    expect((await owner("GET", `/api/resources/expenses/${plain}`)).json.data.isPersonal).toBe(
+      false,
+    );
+
+    // MCP tools: delete_resource, update_expense (delete & personal), update_resource (personal)
+    const mcpCall = async (name: string, args: Record<string, unknown>) =>
+      (
+        await app.request(
+          "POST",
+          "/api/mcp",
+          { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+          { Authorization: `Bearer ${token}` },
+        )
+      ).json.result as { isError?: boolean; content: Array<{ text: string }> };
+
+    const delMcp = await mcpCall("delete_resource", { resource: "expenses", sourceId: billed });
+    expect(delMcp.isError).toBe(true);
+    expect(delMcp.content[0].text).toMatch(/on an invoice/i);
+
+    const updDelMcp = await updateExpenseOverMcp(app, token, billed);
+    expect(updDelMcp.isError).toBe(true);
+    expect(updDelMcp.content[0].text).toMatch(/on an invoice/i);
+
+    const updPersMcp = await mcpCall("update_expense", {
+      sourceId: billed,
+      data: { isPersonal: true },
+    });
+    expect(updPersMcp.isError).toBe(true);
+    expect(updPersMcp.content[0].text).toMatch(/on an invoice/i);
+
+    const resPersMcp = await mcpCall("update_resource", {
+      resource: "expenses",
+      sourceId: billed,
+      data: { isPersonal: true },
+    });
+    expect(resPersMcp.isError).toBe(true);
+    expect(resPersMcp.content[0].text).toMatch(/on an invoice/i);
+
+    expect(visibilityOf(app, billed)).toBe(0);
+    expect((await owner("GET", `/api/resources/expenses/${billed}`)).json.data.isPersonal).toBe(
+      false,
+    );
+  });
+
   it("ends as DELETE does: logged as a delete, its bank transaction free to match again", async () => {
     const { app, owner } = await setup();
     const token = await newToken(owner);

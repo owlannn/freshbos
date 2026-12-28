@@ -9,21 +9,24 @@
  */
 import { recordAudit } from "../audit/record-changes";
 import { z } from "zod";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import {
   createTypedResource,
+  getSavedResource,
   inTransaction,
   previewExpenseTotal,
-  withStoredAmounts,
 } from "../repositories/resources";
+import { normalizeRequestId, withMoneySaveReceipt } from "../request-receipts";
 import { fileHash, findExpenseDuplicates } from "../repositories/expense-duplicates";
 import { toMinor } from "../../shared/business";
 import { assertTransactionUnlocked } from "../repositories/lock-date";
 import { asClientError, PathId } from "./domain-shared";
-import { ExpenseWriteSchema } from "./domain-expenses";
+import { ExpenseCreateSchema, ExpenseWriteSchema } from "./domain-expenses";
 import { assertReceiptAllowed } from "./domain-files";
 import {
   assertClientRefsVisible,
   assertExpenseProjectAssigned,
+  assertVisible,
   ownExpensesSql,
   scopedExpensesSql,
 } from "./record-scope";
@@ -127,7 +130,7 @@ export const list = defineOp({
 
 export const DraftRefInput = z.object({ sourceId: PathId });
 
-export const SaveDraftInput = z.object({ sourceId: PathId, body: ExpenseWriteSchema });
+export const SaveDraftInput = z.object({ sourceId: PathId, body: ExpenseCreateSchema });
 
 /**
  * POST /api/expenses/drafts/:sourceId: the reviewed details (the form's fields over what was read
@@ -137,43 +140,74 @@ export const SaveDraftInput = z.object({ sourceId: PathId, body: ExpenseWriteSch
 export const save = defineOp({
   access: "session",
   input: SaveDraftInput,
-  run: async (ctx, { sourceId, body }) => {
-    const draft = findDraft(ctx, sourceId);
-    const read = ExpenseWriteSchema.safeParse(parseJson(draft.fields_json));
-    const fields = {
-      ...(read.success ? read.data : {}),
-      ...body,
-      ...(draft.file_source_id && body.receiptFileSourceId === undefined
-        ? { receiptFileSourceId: draft.file_source_id }
-        : {}),
-    };
-    assertClientRefsVisible(ctx, fields);
-    assertExpenseProjectAssigned(ctx, fields);
-    // The draft's own receipt came with it; one picked instead must be the member's to use.
-    assertReceiptAllowed(ctx, body);
-    const actor = {
-      userSourceId: draft.staff_source_id,
-      name: draft.staff_name || draft.staff_source_id,
-    };
-    const created = (await asClientError(() =>
-      inTransaction(ctx.db, () => {
-        const row = withStoredAmounts(() =>
-          createTypedResource(ctx.db, "expenses", fields, { actor }),
-        ) as Record<string, unknown> | undefined;
-        // Settings → Accounting → Lock Date applies when the receipt is saved, not when it arrived.
-        assertTransactionUnlocked(ctx.db, "expenses", row ? String(row.sourceId) : null);
-        ctx.sqlite.prepare("DELETE FROM expense_drafts WHERE source_id = ?").run(sourceId);
-        return row;
-      }),
-    )) as Record<string, unknown> | undefined;
-    ctx.services.recordEvent("expenses.create", "domain-api", {
-      userSourceId: ctx.session?.userSourceId ?? null,
-      sourceId: created?.sourceId ?? null,
-      fromReceiptDraft: sourceId,
-      ...recordAudit(ctx.db, "expenses", created?.sourceId ? String(created.sourceId) : null, null),
-    });
-    ctx.setStatus(201);
-    return { ok: true as const, data: created };
+  run: async (ctx, { sourceId, body: rawBody }) => {
+    const { [CLIENT_REQUEST_ID_KEY]: rawId, ...body } = rawBody;
+    const requestId = normalizeRequestId(rawId);
+    const scope = [ctx.session?.userSourceId ?? "", "create", "expenseDraftSave"];
+    return withMoneySaveReceipt(
+      ctx.db,
+      scope,
+      requestId,
+      { sourceId, body },
+      {
+        replay: (stored) => {
+          const { expenseSourceId } = stored as { expenseSourceId: string };
+          const row = getSavedResource(ctx.db, "expenses", expenseSourceId);
+          if (!row)
+            throw new OpError(
+              409,
+              "This receipt was already saved, and the created expense was deleted.",
+            );
+          assertVisible(ctx, "expenses", row);
+          ctx.setStatus(201);
+          return { ok: true as const, data: row, replayed: true };
+        },
+        create: async (saveReceipt) => {
+          const draft = findDraft(ctx, sourceId);
+          const read = ExpenseWriteSchema.safeParse(parseJson(draft.fields_json));
+          const fields = {
+            ...(read.success ? read.data : {}),
+            ...body,
+            ...(draft.file_source_id && body.receiptFileSourceId === undefined
+              ? { receiptFileSourceId: draft.file_source_id }
+              : {}),
+          };
+          assertClientRefsVisible(ctx, fields);
+          assertExpenseProjectAssigned(ctx, fields);
+          // The draft's own receipt came with it; one picked instead must be the member's to use.
+          assertReceiptAllowed(ctx, body);
+          const actor = {
+            userSourceId: draft.staff_source_id,
+            name: draft.staff_name || draft.staff_source_id,
+          };
+          const created = (await asClientError(() =>
+            inTransaction(ctx.db, () => {
+              const row = createTypedResource(ctx.db, "expenses", fields, { actor }) as
+                | Record<string, unknown>
+                | undefined;
+              // Settings → Accounting → Lock Date applies when the receipt is saved, not when it arrived.
+              assertTransactionUnlocked(ctx.db, "expenses", row ? String(row.sourceId) : null);
+              ctx.sqlite.prepare("DELETE FROM expense_drafts WHERE source_id = ?").run(sourceId);
+              if (row?.sourceId) saveReceipt({ expenseSourceId: String(row.sourceId) });
+              return row;
+            }),
+          )) as Record<string, unknown> | undefined;
+          ctx.services.recordEvent("expenses.create", "domain-api", {
+            userSourceId: ctx.session?.userSourceId ?? null,
+            sourceId: created?.sourceId ?? null,
+            fromReceiptDraft: sourceId,
+            ...recordAudit(
+              ctx.db,
+              "expenses",
+              created?.sourceId ? String(created.sourceId) : null,
+              null,
+            ),
+          });
+          ctx.setStatus(201);
+          return { ok: true as const, data: created };
+        },
+      },
+    );
   },
 });
 

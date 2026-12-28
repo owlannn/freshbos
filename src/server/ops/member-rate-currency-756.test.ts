@@ -157,4 +157,98 @@ describe("team member rates and currencies (#756)", () => {
     const lines = (res.json.preview?.lines ?? []) as Array<Record<string, unknown>>;
     expect(lines.map((l) => Number(l.unitCost ?? l.rate))).not.toContain(75);
   });
+
+  it("keeps member rate currency when duplicating a project", async () => {
+    const src = (
+      await api("POST", "/api/resources/projects", {
+        title: "Tokyo Work",
+        clientSourceId: jpyClient,
+        billingMethod: "staff_rate",
+      })
+    ).json.data.sourceId as string;
+    const member = (await api("GET", `/api/team-members/${memberId}`)).json.data;
+    expect(
+      (
+        await api("PUT", `/api/team-members/${memberId}`, {
+          assignedProjectIds: [...member.assignedProjectIds, src],
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await api("PUT", `/api/projects/${src}/team-rates`, {
+          rates: [{ userSourceId: memberId, billableRate: 15000, costRate: 50 }],
+        })
+      ).status,
+    ).toBe(200);
+
+    // Copy for the same JPY client: keeps ¥15,000 JPY.
+    const jpyCopy = (
+      await api("POST", "/api/resources/projects", {
+        title: "Tokyo Work 2",
+        clientSourceId: jpyClient,
+        billingMethod: "staff_rate",
+        duplicateOf: src,
+      })
+    ).json.data.sourceId as string;
+    expect((await teamRates(jpyCopy)).row).toMatchObject({
+      billableRate: 15000,
+      costRate: 50,
+      billableCurrency: "JPY",
+      billableCurrencyMismatch: false,
+    });
+    expect(
+      (
+        await api("POST", "/api/resources/timeEntries", {
+          clientSourceId: jpyClient,
+          projectSourceId: jpyCopy,
+          identitySourceId: memberId,
+          startedAt: "2026-05-05T09:00:00Z",
+          duration: 3600,
+          billable: true,
+        })
+      ).status,
+    ).toBe(201);
+    expect((await preview(jpyClient, jpyCopy)).rates).toEqual([15000]);
+    const profJpy = await api(
+      "GET",
+      "/api/reports/project-profitability?start=2026-05-01&end=2026-05-31&currency=JPY",
+    );
+    const jpyRow = profJpy.json.rows.find((r: any) => r.label === "Tokyo Work 2");
+    expect(Number(jpyRow?.cells?.[7] ?? 0)).toBe(15000);
+
+    // Copy for a USD client: keeps JPY on the rate so ¥15,000 is never billed as $15,000 USD.
+    const usdCopy = (
+      await api("POST", "/api/resources/projects", {
+        title: "US Copy",
+        clientSourceId: usdClient,
+        billingMethod: "staff_rate",
+        duplicateOf: src,
+      })
+    ).json.data.sourceId as string;
+    expect((await teamRates(usdCopy)).row).toMatchObject({
+      billableRate: 15000,
+      costRate: 50,
+      billableCurrency: "JPY",
+      billableCurrencyMismatch: true,
+    });
+    expect(
+      (
+        await api("POST", "/api/resources/timeEntries", {
+          clientSourceId: usdClient,
+          projectSourceId: usdCopy,
+          identitySourceId: memberId,
+          startedAt: "2026-05-05T11:00:00Z",
+          duration: 3600,
+          billable: true,
+        })
+      ).status,
+    ).toBe(201);
+    const profUsd = await api(
+      "GET",
+      "/api/reports/project-profitability?start=2026-05-01&end=2026-05-31&currency=USD",
+    );
+    const usdRow = profUsd.json.rows.find((r: any) => r.label === "US Copy");
+    expect(Number(usdRow?.cells?.[7] ?? 0)).toBe(0);
+  });
 });

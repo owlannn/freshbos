@@ -18,6 +18,7 @@
 import { eq, ne, or, isNull } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { estimateLines, invoiceLines, items, services, taxes } from "../../db/schema";
+import { isImportAdjustmentLine } from "../../shared/late-payments";
 import { isActiveTax } from "./account-mapping";
 import { createTypedResource, withStoredAmounts } from "./resources";
 
@@ -51,7 +52,7 @@ function isGenerated(line: SavedLine): boolean {
   if (Array.isArray(line.modernTimeEntriesJson) && line.modernTimeEntriesJson.length) return true;
   if (Array.isArray(raw.modern_time_entries) && raw.modern_time_entries.length) return true;
   if (raw.project_id) return true;
-  if (raw.late_fee || raw.lateFee) return true;
+  if (raw.late_fee || raw.lateFee || isImportAdjustmentLine(line)) return true;
   return false;
 }
 

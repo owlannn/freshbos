@@ -89,8 +89,9 @@ function UnbilledImportModal({
         (preview?.lines ?? []) as UnbilledPreviewLine[],
         (preview?.extraLines ?? []) as UnbilledPreviewLine[],
         lines,
+        currencyCode,
       ),
-    [preview, lines],
+    [preview, lines, currencyCode],
   );
   const [unpicked, setUnpicked] = useState<Set<string>>(new Set());
   const picked = candidates.filter((c) => !unpicked.has(c.key));

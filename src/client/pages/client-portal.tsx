@@ -20,6 +20,7 @@ import {
   usesQuotes,
 } from "../../shared/document-i18n";
 import type { DocumentStringKey, Translate } from "../../shared/document-i18n";
+import { NarrowRowSummary } from "../components/kit/NarrowRowSummary";
 import { Loading, onTabListKeyDown } from "../components/ui";
 import { formatDate, money } from "../lib/format";
 import {
@@ -615,7 +616,7 @@ function Dashboard({
               t={t}
               locale={locale}
               onComments={openComments}
-              onPaid={() => void loadDocs()}
+              onChanged={() => void loadDocs()}
             />
           ) : null}
           {tab === "estimates" ? (
@@ -778,7 +779,7 @@ function InvoiceTable({
   t,
   locale,
   onComments,
-  onPaid,
+  onChanged,
 }: {
   rows: PortalInvoice[];
   onlinePayment: boolean;
@@ -787,8 +788,8 @@ function InvoiceTable({
   t: Translate;
   locale?: string;
   onComments: (target: CommentTarget) => void;
-  /** A payment with the saved method went through: the list is read again. */
-  onPaid: () => void;
+  /** A payment with the saved method went through, or one was refused: the list is read again. */
+  onChanged: () => void;
 }) {
   const today = todayISO(timezone || "UTC");
   const payableRows = onlinePayment ? rows.filter((r) => r.payable) : [];
@@ -846,8 +847,7 @@ function InvoiceTable({
       token in prev ? { ...prev, [token]: { ...prev[token], amount } } : prev,
     );
 
-  const amountProblem = (inv: PortalInvoice) => {
-    const value = selected[inv.token].amount;
+  const amountProblem = (inv: PortalInvoice, value = selected[inv.token].amount) => {
     const amount = toMinor(value);
     const outstanding = toMinor(inv.outstanding);
     if (amount === outstanding && amount > 0) return null;
@@ -866,19 +866,38 @@ function InvoiceTable({
     )?.message;
   };
   const invalid = chosen.some((inv) => selected[inv.token].refused || amountProblem(inv));
+  /** What a payment sends: refused when the invoice has changed since. */
+  const shownAmount = (inv: PortalInvoice) => ({
+    token: inv.token,
+    amount: selected[inv.token].amount,
+    currencyCode: inv.currencyCode,
+  });
+
+  // The list was read again: an amount that can't be paid any more becomes the balance due now.
+  useEffect(() => {
+    const stale = rows.filter((r) => r.token in selected && amountProblem(r));
+    if (stale.length === 0) return;
+    setSelected((prev) => ({
+      ...prev,
+      ...Object.fromEntries(stale.map((r) => [r.token, { amount: fullAmount(r) }])),
+    }));
+    setAmountVersion((v) => v + 1);
+  }, [rows]);
 
   const pay = async () => {
     if (!payment.begin("checkout")) return;
     setError(null);
     try {
       const res = await publicPost<{ url?: string }>("/api/portal/checkout", {
-        invoices: chosen.map((r) => ({ token: r.token, amount: selected[r.token].amount })),
+        invoices: chosen.map(shownAmount),
       });
       if (res.ok && res.data.url) {
         window.location.assign(res.data.url);
         return;
       }
       setError(clientPayError(t, res));
+      // An invoice can have changed: show what is due now.
+      onChanged();
     } catch {
       setError(t("payError"));
     }
@@ -895,7 +914,7 @@ function InvoiceTable({
     setError(null);
     setNotice(null);
     const outcome = await payWithSavedMethod(t, method, {
-      invoices: chosen.map((r) => ({ token: r.token, amount: selected[r.token].amount })),
+      invoices: chosen.map(shownAmount),
       formatAmount: (amount) => money(amount, savedTarget.currencyCode, locale),
     });
     payment.finish();
@@ -907,12 +926,13 @@ function InvoiceTable({
     if (outcome.kind === "error") {
       setError(outcome.message);
       setSavedVersion((v) => v + 1);
+      onChanged();
       return;
     }
     setNotice(outcome.message);
     setSelected({});
     setSavedVersion((v) => v + 1);
-    onPaid();
+    onChanged();
   };
 
   const amountControl = (inv: PortalInvoice) => {
@@ -1093,7 +1113,18 @@ function InvoiceTable({
                     ) : null}
                   </td>
                 ) : null}
-                <td>{inv.invoiceNumber || "—"}</td>
+                <td>
+                  {inv.invoiceNumber || "—"}
+                  <NarrowRowSummary>
+                    <span>
+                      {money(badge.paid ? inv.amount : inv.outstanding, inv.currencyCode, locale)}
+                    </span>
+                    <span className={`badge ${badge.tone}`}>{badge.label}</span>
+                  </NarrowRowSummary>
+                  <a className="btn list-narrow-action" href={inv.url}>
+                    {badge.paid ? t("view") : t("viewAndPay")}
+                  </a>
+                </td>
                 <td>{formatDate(inv.createDate, locale)}</td>
                 <td>{formatDate(inv.dueDate, locale)}</td>
                 <td>
@@ -1113,7 +1144,7 @@ function InvoiceTable({
                       onComments({ kind: "invoice", token: inv.token, number: inv.invoiceNumber })
                     }
                   />
-                  <a className="btn" href={inv.url}>
+                  <a className="btn list-wide-action" href={inv.url}>
                     {badge.paid ? t("view") : t("viewAndPay")}
                   </a>
                 </td>
@@ -1501,6 +1532,12 @@ function AgreementTable({
                 <div className="muted" style={{ fontSize: 12.5 }}>
                   {a.number}
                 </div>
+                <a
+                  className={`btn list-narrow-action${a.awaitingYou ? " primary" : ""}`}
+                  href={href}
+                >
+                  {a.awaitingYou ? t("agreementReviewAndSign") : t("view")}
+                </a>
               </td>
               <td>{a.sentAt ? formatDate(a.sentAt.slice(0, 10), locale) : "—"}</td>
               <td>
@@ -1517,7 +1554,7 @@ function AgreementTable({
                     {t("agreementSignedPdf")}
                   </a>
                 ) : null}{" "}
-                <a className={`btn${a.awaitingYou ? " primary" : ""}`} href={href}>
+                <a className={`btn list-wide-action${a.awaitingYou ? " primary" : ""}`} href={href}>
                   {a.awaitingYou ? t("agreementReviewAndSign") : t("view")}
                 </a>
               </td>
@@ -1603,6 +1640,15 @@ function EstimateTable({
                 <td>
                   {est.estimateNumber || "—"}
                   {est.isProposal ? <span className="muted"> ({t("proposal")})</span> : null}
+                  <NarrowRowSummary>
+                    <span>{money(est.amount, est.currencyCode, locale)}</span>
+                    <span className="badge gray">
+                      {statusKey ? t(statusKey) : cap(est.status) || t("statusSent")}
+                    </span>
+                  </NarrowRowSummary>
+                  <a className="btn list-narrow-action" href={est.url}>
+                    {t("view")}
+                  </a>
                 </td>
                 <td>{formatDate(est.createDate, locale)}</td>
                 <td>
@@ -1620,7 +1666,7 @@ function EstimateTable({
                       onComments({ kind: "estimate", token: est.token, number: est.estimateNumber })
                     }
                   />
-                  <a className="btn" href={est.url}>
+                  <a className="btn list-wide-action" href={est.url}>
                     {t("view")}
                   </a>
                 </td>

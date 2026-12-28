@@ -24,6 +24,9 @@ export type DocumentMathLine = {
   taxRate1?: number | null;
   taxRate2?: number | null;
   compoundedTax?: boolean | null;
+  /** The taxes' names, only needed for `taxRoundedOnce`. */
+  taxName1?: string | null;
+  taxName2?: string | null;
   /** False for a line the invoice discount doesn't apply to (a late fee). Default true. */
   discountable?: boolean | null;
 };
@@ -48,7 +51,7 @@ function finite(v: unknown): number {
 
 /** Tax on a base in minor units at a percent rate, rounded half away from zero. */
 export function lineTaxMinor(baseMinor: number, ratePercent: number): number {
-  return percentOfMinor(baseMinor, ratePercent);
+  return percentOfMinor(baseMinor, ratePercent, null);
 }
 
 /**
@@ -124,6 +127,45 @@ export function documentLineBasesMinor(
   ).map((m) => m * step);
 }
 
+/**
+ * Each line's taxes when every tax (by name and rate) is rounded once on the document, a compound one
+ * last. A tax is spread over its lines: each keeps its own rounded tax, and the units left over go to
+ * the lines whose rounding was furthest off.
+ */
+export function taxesRoundedOnce(
+  lines: ReadonlyArray<Omit<DocumentMathLine, "qty" | "unitCost">>,
+  /** What each line's tax is on, in the currency's smallest amounts. */
+  bases: readonly number[],
+): Array<{ tax1: number; tax2: number }> {
+  const out = lines.map(() => ({ tax1: 0, tax2: 0 }));
+  for (const compound of [false, true]) {
+    const taxes = new Map<string, Array<{ i: number; slot: "tax1" | "tax2"; rate: number }>>();
+    lines.forEach((l, i) => {
+      for (const [slot, name, rate] of [
+        ["tax1", l.taxName1, finite(l.taxRate1)],
+        ["tax2", l.taxName2, finite(l.taxRate2)],
+      ] as const) {
+        if (rate === 0 || (slot === "tax2" && Boolean(l.compoundedTax)) !== compound) continue;
+        const key = `${(name ?? "").trim().toLowerCase()}|${rate}`;
+        taxes.set(key, [...(taxes.get(key) ?? []), { i, slot, rate }]);
+      }
+    });
+    for (const list of taxes.values()) {
+      const { rate } = list[0];
+      const on = list.map(({ i }) => bases[i] + (compound ? out[i].tax1 : 0));
+      const shares = on.map((base) => lineTaxMinor(base, rate));
+      const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
+      const left = lineTaxMinor(sum(on), rate) - sum(shares);
+      const unit = Math.sign(left);
+      const off = (n: number) => ((on[n] * rate) / 100 - shares[n]) * unit;
+      const order = on.map((_, n) => n).sort((a, b) => off(b) - off(a));
+      for (const n of order.slice(0, Math.abs(left))) shares[n] += unit;
+      list.forEach(({ i, slot }, n) => (out[i][slot] = shares[n]));
+    }
+  }
+  return out;
+}
+
 export function computeDocumentMath(
   lines: DocumentMathLine[],
   opts: {
@@ -131,6 +173,8 @@ export function computeDocumentMath(
     discountAmount?: MoneyInput;
     /** The document's currency: a whole-unit one (JPY) rounds every amount to whole units. */
     currency?: string | null;
+    /** Round each tax once on the document instead of per line (isTaxRoundedOnce). */
+    taxRoundedOnce?: boolean;
   } = {},
 ): DocumentMath {
   // Work in the currency's smallest amount (`step` cents: 1, or 100 for JPY), then back to cents.
@@ -150,7 +194,7 @@ export function computeDocumentMath(
   );
   const discountUnits = Math.min(
     Math.max(0, discountableUnits),
-    discountRate > 0 ? percentOfMinor(discountableUnits, discountRate) : explicitUnits,
+    discountRate > 0 ? percentOfMinor(discountableUnits, discountRate, null) : explicitUnits,
   );
   const discountMinor = discountUnits * step;
 
@@ -161,7 +205,18 @@ export function computeDocumentMath(
 
   const tax1Minor: number[] = [];
   const tax2Minor: number[] = [];
+  const once = opts.taxRoundedOnce
+    ? taxesRoundedOnce(
+        lines,
+        lineBaseMinor.map((m) => m / step),
+      )
+    : null;
   lines.forEach((l, i) => {
+    if (once) {
+      tax1Minor.push(once[i].tax1 * step);
+      tax2Minor.push(once[i].tax2 * step);
+      return;
+    }
     const taxable = lineBaseMinor[i] / step;
     const t1 = lineTaxMinor(taxable, finite(l.taxRate1));
     const t2 = lineTaxMinor(l.compoundedTax ? taxable + t1 : taxable, finite(l.taxRate2));

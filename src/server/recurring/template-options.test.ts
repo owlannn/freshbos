@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
 import {
   createTypedResource,
+  getResource,
   listResources,
   updateTypedResource,
   deleteTypedResource,
@@ -286,6 +287,24 @@ describe("unbilled line and flat-rate projects (#313, reported by tommyent)", ()
     expect(te("te-web").billed).toBeTruthy();
     expect(te("te-logo").billed).toBeFalsy();
   });
+
+  it("bills a template's own flat-rate project line on every issue date", async () => {
+    const { t, deps, template, profile, invoice } = setup();
+    flatProject(t, "p-care", "Site care", "300");
+    const tpl = template({
+      lines: [{ name: "Site care", qty: 1, unitCost: 300, projectSourceId: "p-care" }],
+    });
+    for (const today of ["2027-01-31", "2027-02-28"]) {
+      const [run] = await runProfile(deps, profile(tpl.sourceId), { today });
+      expect(Number(invoice(run.invoiceSourceId!).amount)).toBe(300);
+    }
+    const project = t.db
+      .select()
+      .from(schema.projects)
+      .where(eq(schema.projects.sourceId, "p-care"))
+      .get()!;
+    expect(Number(project.billedAmount)).toBe(600);
+  });
 });
 
 describe("a template whose lines bill time that's already billed (#313)", () => {
@@ -383,6 +402,155 @@ describe("the template's own recipients and email", () => {
       ccEmail: undefined,
       subject: undefined,
       body: undefined,
+    });
+  });
+
+  describe("when the template moves to another client", () => {
+    const own = {
+      to: "billing@example.com",
+      cc: "accounts@example.com",
+      subject: "Hosting for ::month::",
+      message: "Hi, here is your ::month:: invoice.",
+    };
+    const withSecondClient = () => {
+      const s = setup();
+      s.t.db
+        .insert(schema.clients)
+        .values({
+          sourceId: "c-initech",
+          organization: "Initech",
+          email: "jane@example.com",
+          currencyCode: "USD",
+          rawJson: {},
+        })
+        .run();
+      const tpl = s.template({
+        sendEmail: true,
+        lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+        email: own,
+      });
+      const update = (body: Rec) =>
+        updateTypedResource(s.t.db, "recurringProfiles", tpl.sourceId, body);
+      const email = () => any(s.profile(tpl.sourceId).rawJson).email;
+      return { ...s, tpl, update, email };
+    };
+
+    it("drops its own To and Cc and keeps the subject and message", async () => {
+      const { deps, tpl, update, email, profile, sends } = withSecondClient();
+      update({ clientSourceId: "c-initech" });
+      expect(email()).toEqual({ ...own, to: "", cc: "" });
+      await runProfile(deps, profile(tpl.sourceId), { today: "2027-01-31" });
+      expect(sends).toHaveLength(1);
+      expect(sends[0].to).toEqual(["jane@example.com"]);
+      expect(sends[0].cc ?? []).toEqual([]);
+      expect(sends[0].subject).toBe("Hosting for January");
+      expect(sends[0].text).toContain("Hi, here is your January invoice.");
+    });
+
+    it("drops them when the form sends them again with the new client", () => {
+      const { update, email } = withSecondClient();
+      update({ clientSourceId: "c-initech", email: own });
+      expect(email()).toEqual({ ...own, to: "", cc: "" });
+    });
+
+    it("keeps addresses chosen for the new client", async () => {
+      const { deps, tpl, update, email, profile, sends } = withSecondClient();
+      update({
+        clientSourceId: "c-initech",
+        email: {
+          ...own,
+          to: "billing@example.com, jane@example.com",
+          cc: "accounts@example.com; payables@example.com",
+        },
+      });
+      expect(email()).toEqual({ ...own, to: "jane@example.com", cc: "payables@example.com" });
+      await runProfile(deps, profile(tpl.sourceId), { today: "2027-01-31" });
+      expect(sends[0].to).toEqual(["jane@example.com"]);
+      expect(sends[0].cc).toEqual(["payables@example.com"]);
+    });
+
+    it("keeps its own To and Cc while the client stays the same", () => {
+      const { update, email } = withSecondClient();
+      update({ clientSourceId: "c-acme", description: "Hosting" });
+      expect(email()).toEqual(own);
+      update({ clientSourceId: "c-acme", email: own });
+      expect(email()).toEqual(own);
+    });
+  });
+
+  describe("addresses that aren't the client's (#1499)", () => {
+    const notOnClient = (s: ReturnType<typeof setup>, sourceId: string) => ({
+      one: any(getResource(s.t.db, "recurringProfiles", sourceId)).recipientsNotOnClient,
+      list: any(
+        listResources(s.t.db, "recurringProfiles").find((r: Rec) => r.sourceId === sourceId),
+      ).recipientsNotOnClient,
+    });
+
+    it("lists the template's own To and Cc that are neither the client's email nor a contact's", () => {
+      const s = setup();
+      s.t.db
+        .insert(schema.clientContacts)
+        .values({
+          clientSourceId: "c-acme",
+          sourceId: "ct-1",
+          email: "Payables@Example.com",
+          rawJson: {},
+        })
+        .run();
+      const tpl = s.template({
+        sendEmail: true,
+        lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+        email: {
+          to: "AP@example.com, old@example.org",
+          cc: "payables@example.com; jane@example.org",
+        },
+      });
+      const expected = ["old@example.org", "jane@example.org"];
+      expect(notOnClient(s, tpl.sourceId)).toEqual({ one: expected, list: expected });
+    });
+
+    it("is empty when the template uses the client's addresses or none of its own", () => {
+      const s = setup();
+      const own = s.template({
+        sendEmail: true,
+        lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+        email: { to: "ap@example.com" },
+      });
+      const none = s.template({
+        sendEmail: true,
+        lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+      });
+      expect(notOnClient(s, own.sourceId)).toEqual({ one: [], list: [] });
+      expect(notOnClient(s, none.sourceId)).toEqual({ one: [], list: [] });
+    });
+
+    it("points out a previous client's addresses kept on an older template", () => {
+      const s = setup();
+      const tpl = s.template({
+        sendEmail: true,
+        lines: [{ name: "Hosting", qty: 1, unitCost: 100 }],
+        email: { to: "ap@example.com" },
+      });
+      // Moved to another client before v0.8.51, which kept the To.
+      s.t.db
+        .insert(schema.clients)
+        .values({
+          sourceId: "c-initech",
+          organization: "Initech",
+          email: "jane@example.com",
+          currencyCode: "USD",
+          rawJson: {},
+        })
+        .run();
+      s.t.db
+        .update(schema.recurringProfiles)
+        .set({ clientSourceId: "c-initech" })
+        .where(eq(schema.recurringProfiles.sourceId, tpl.sourceId))
+        .run();
+      expect(notOnClient(s, tpl.sourceId)).toEqual({
+        one: ["ap@example.com"],
+        list: ["ap@example.com"],
+      });
     });
   });
 

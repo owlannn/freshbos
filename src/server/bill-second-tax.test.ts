@@ -11,6 +11,12 @@ import { importDomainRecord } from "../importers";
 import { billTaxBases, billTaxes } from "./repositories/bill-tax";
 import { runReport } from "./repositories/reports";
 import { createTestApp, TEST_OWNER } from "./test-utils";
+import {
+  billEditorTaxes,
+  billLinesBody,
+  billLinesFromRaw,
+  billTotalsMinor,
+} from "../client/pages/bill-lines";
 
 let app: ReturnType<typeof createTestApp>;
 
@@ -86,6 +92,25 @@ const newBill = (number: string, lines: unknown[], date = "2026-01-10") =>
     status: "unpaid",
     lines,
   });
+
+it("shows what clearing a deleted tax's typed amount will save on a bill", async () => {
+  const bill = await newBill("TX-3", [
+    { category: "Supplies", amount: "100", taxName: "GST", taxName2: "QST" },
+  ]);
+  const qst = (await api("GET", "resources/taxes")).find((t: { name: string }) => t.name === "QST");
+  await api("DELETE", `resources/taxes/${qst.sourceId}`);
+  const { active, rates } = billEditorTaxes(
+    await api("GET", "resources/taxes?includeArchived=true"),
+  );
+  expect(active.map((t) => t.name)).toEqual(["GST", "PST"]);
+  const lines = billLinesFromRaw({ lines: rawLines(bill.sourceId) }, bill.amount, active);
+  expect(lines[0].taxAmount2).toBe("10.47");
+  lines[0].taxAmount2 = "";
+  const total = billTotalsMinor(lines, rates).total;
+  await api("PUT", `resources/bills/${bill.sourceId}`, { lines: billLinesBody(lines, true) });
+  expect(storedBill(bill.sourceId).amount).toBe("115.47");
+  expect(total).toBe(cents(storedBill(bill.sourceId).amount));
+});
 
 it("posts GST (recoverable) and PST (cost) on one line, accrual", async () => {
   // $200 + GST 5% ($10) + PST 7% ($14) = $224.
@@ -270,7 +295,7 @@ it("keeps a JPY bill in whole yen: the line, its taxes and the total", async () 
   expect(rawLines(bill.sourceId)[0]).toMatchObject(inYen);
 });
 
-it("imports a FreshBooks bill with two taxes on a line", () => {
+it("imports a FreshBooks bill with two taxes on a line", async () => {
   const money = (amount: string) => ({ amount, code: "CAD" });
   importDomainRecord(
     {
@@ -310,6 +335,7 @@ it("imports a FreshBooks bill with two taxes on a line", () => {
           tax_name2: "PST",
           tax_percent2: "7",
           tax_amount2: money("21.00"),
+          compounded_tax: "false",
         },
       ],
     },
@@ -320,4 +346,14 @@ it("imports a FreshBooks bill with two taxes on a line", () => {
   expect(taxesPaid("2026-01-01", "2026-01-31")).toBe(1500);
   const pl = report("profit-loss", "2026-01-01", "2026-01-31");
   expect(cents(pl.summaryCards?.find((c) => c.label === "Total Expenses")?.value)).toBe(32100);
+
+  const { active, rates } = billEditorTaxes(
+    await api("GET", "resources/taxes?includeArchived=true"),
+  );
+  const lines = billLinesFromRaw({ lines: rawLines("9001") }, "336", active);
+  lines[0].rate = "200";
+  expect(billTotalsMinor(lines, rates).total).toBe(67200);
+  const copy = await api("POST", "resources/bills/9001/actions/duplicate", {});
+  expect(billTaxBases(storedBill("9001").rawJson).get("PST")).toBe(30000);
+  expect(billTaxBases(storedBill(copy.sourceId).rawJson).get("PST")).toBe(30000);
 });

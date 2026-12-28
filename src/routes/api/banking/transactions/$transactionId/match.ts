@@ -5,7 +5,7 @@ import { apiHandlers, callDb, readJson } from "../../../../../server/rpc";
 
 /**
  * GET /api/banking/transactions/:transactionId/match: records it could match. With ?several=1,
- * records of any amount, to match more than one of them (…/match-several), and &q= searches them.
+ * records of any amount and other unmatched bank transactions. &q= searches records only.
  * POST { type, sourceId? }: match it to a record, or mark it as a transfer, owner's equity or loan.
  */
 export const Route = createFileRoute("/api/banking/transactions/$transactionId/match")({

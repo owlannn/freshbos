@@ -201,7 +201,7 @@ describe("Personal expenses (#1008)", () => {
       expect(card(pl, "Net Profit (USD)"), method).toBe(800);
     }
 
-    // 2. Dashboard Spending excludes personal expenses
+    // 2. Dashboard Spending excludes personal expenses (both /api/dashboard and /api/dashboard/widgets)
     const dash = summarizeDashboard(app.db, "USD", { year: 2026 });
     expect(dash.expenses).toEqual({ count: 1, total: 200 });
     expect(dash.byCurrency.USD.expensesTotal).toBe(200);
@@ -211,6 +211,15 @@ describe("Personal expenses (#1008)", () => {
         categoryName: "Example Supplies",
         amount: 200,
         percentage: 100,
+      },
+    ]);
+    const widgets = await api("GET", "dashboard/widgets?spendingPeriod=2026&spendingCurrency=USD");
+    expect(widgets.spending.total).toBe(200);
+    expect(widgets.spending.categories).toEqual([
+      {
+        id: supplies.sourceId,
+        name: "Example Supplies",
+        amount: 200,
       },
     ]);
 
@@ -405,5 +414,139 @@ describe("Personal expenses (#1008)", () => {
     expect(
       row(JSON.parse(mcpReportExcluded.json.result.content[0].text), "Total Expenses (USD)")?.cells,
     ).toEqual([100, 0, 100]);
+  });
+
+  it("refuses making a personal expense billable and excludes legacy personal+billable rows from unbilled billing", async () => {
+    const client = await api("POST", "resources/clients", {
+      organization: "Acme Client",
+      currencyCode: "USD",
+    });
+    const project = await api("POST", "resources/projects", {
+      title: "Client Project",
+      clientSourceId: client.sourceId,
+    });
+
+    // Creating personal + billable together is refused on both expense routes.
+    const createExp = await app.request("POST", "/api/expenses", {
+      vendor: "Personal Groceries",
+      amount: 120,
+      date: "2026-05-01",
+      currencyCode: "USD",
+      clientSourceId: client.sourceId,
+      projectSourceId: project.sourceId,
+      billable: true,
+      isPersonal: true,
+    });
+    expect(createExp.status).toBe(400);
+    expect(createExp.json.error).toMatch(/personal.*billable/i);
+
+    const createRes = await app.request("POST", "/api/resources/expenses", {
+      vendor: "Personal Groceries",
+      amount: 120,
+      date: "2026-05-01",
+      currencyCode: "USD",
+      clientSourceId: client.sourceId,
+      billable: true,
+      isPersonal: true,
+    });
+    expect(createRes.status).toBe(400);
+    expect(createRes.json.error).toMatch(/personal.*billable/i);
+
+    // Turning an existing personal expense billable is refused.
+    const personal = await api("POST", "expenses", {
+      vendor: "Personal Coffee",
+      amount: 15,
+      date: "2026-05-02",
+      currencyCode: "USD",
+      isPersonal: true,
+    });
+    const makeBillable = await app.request("PUT", `/api/expenses/${personal.sourceId}`, {
+      billable: true,
+    });
+    expect(makeBillable.status).toBe(400);
+    expect(makeBillable.json.error).toMatch(/personal.*billable/i);
+
+    // Turning an existing unbilled billable expense personal without clearing billable is refused
+    // (single and bulk), while clearing billable at the same time works.
+    const billableExp = await api("POST", "expenses", {
+      vendor: "Hosting",
+      amount: 50,
+      date: "2026-05-03",
+      currencyCode: "USD",
+      clientSourceId: client.sourceId,
+      projectSourceId: project.sourceId,
+      billable: true,
+    });
+    const makePersonal = await app.request("PUT", `/api/expenses/${billableExp.sourceId}`, {
+      isPersonal: true,
+    });
+    expect(makePersonal.status).toBe(400);
+    const bulkPersonal = await app.request("POST", "/api/expenses/bulk-update", {
+      sourceIds: [billableExp.sourceId],
+      changes: { isPersonal: true },
+    });
+    expect(bulkPersonal.status).toBe(400);
+    const switched = await app.request("PUT", `/api/expenses/${billableExp.sourceId}`, {
+      isPersonal: true,
+      billable: false,
+    });
+    expect(switched.status).toBe(200);
+    expect(switched.json.data).toMatchObject({ isPersonal: true, billable: false });
+
+    // Legacy row already saved with both billable=1 and is_personal=1: excluded from unbilled
+    // billing everywhere and refused if attached directly to an invoice line.
+    const legacy = await api("POST", "expenses", {
+      vendor: "Legacy Personal Groceries",
+      amount: 120,
+      date: "2026-05-04",
+      currencyCode: "USD",
+      clientSourceId: client.sourceId,
+      projectSourceId: project.sourceId,
+      billable: true,
+    });
+    app.sqlite
+      .prepare("UPDATE expenses SET is_personal = 1 WHERE source_id = ?")
+      .run(legacy.sourceId);
+    const noted = await app.request("PUT", `/api/expenses/${legacy.sourceId}`, {
+      notes: "Receipt",
+    });
+    expect(noted.status).toBe(200);
+
+    const unbilled = await app.request(
+      "POST",
+      "/api/resources/timeEntries/all/actions/unbilled_summary",
+      {},
+    );
+    expect(unbilled.status).toBe(200);
+    expect(unbilled.json.clients).toEqual([]);
+
+    const genProject = await app.request(
+      "POST",
+      `/api/resources/projects/${project.sourceId}/actions/generate_invoice`,
+      { includeTime: false, includeExpenses: true },
+    );
+    expect(genProject.status).not.toBe(200);
+
+    const genClient = await app.request(
+      "POST",
+      "/api/resources/timeEntries/all/actions/generate_invoice",
+      { clientSourceId: client.sourceId, includeExpenses: "all" },
+    );
+    expect(genClient.status).not.toBe(200);
+
+    const directInv = await app.request("POST", "/api/resources/invoices", {
+      clientSourceId: client.sourceId,
+      status: "draft",
+      lines: [
+        {
+          name: "Legacy Personal Groceries",
+          qty: 1,
+          unitCost: 120,
+          expenseSourceId: legacy.sourceId,
+        },
+      ],
+    });
+    expect(directInv.status).toBe(400);
+    expect(directInv.json.error).toMatch(/personal/i);
   });
 });

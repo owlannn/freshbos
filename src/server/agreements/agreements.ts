@@ -80,6 +80,7 @@ import { syncInlineImageLinks } from "../repositories/files";
 import { assertTransactionUnlocked } from "../repositories/lock-date";
 import {
   assertInvoiceNotArchived,
+  assertNoLockedInvoiceSettlement,
   executeResourceAction,
   inTransaction,
   updateTypedResource,
@@ -634,7 +635,11 @@ function nextAgreementNumber(db: DatabaseClient): string {
 }
 
 /** The fields of a draft from the request, checked. Only the keys given change. */
-function draftValues(db: DatabaseClient, input: AgreementInput): Partial<AgreementRow> {
+function draftValues(
+  db: DatabaseClient,
+  input: AgreementInput,
+  existing?: Pick<AgreementRow, "amount" | "currencyCode">,
+): Partial<AgreementRow> {
   const out: Partial<AgreementRow> = {};
   if ("title" in input) {
     const title = cleanTitle(input.title);
@@ -662,25 +667,27 @@ function draftValues(db: DatabaseClient, input: AgreementInput): Partial<Agreeme
   if ("onSignedSendInvoice" in input) out.onSignedSendInvoice = input.onSignedSendInvoice === true;
   if ("onSignedActivateRecurring" in input)
     out.onSignedActivateRecurring = input.onSignedActivateRecurring === true;
+  if ("currencyCode" in input)
+    out.currencyCode =
+      typeof input.currencyCode === "string" && /^[A-Za-z]{3}$/.test(input.currencyCode.trim())
+        ? input.currencyCode.trim().toUpperCase()
+        : null;
+  const effectiveCurrency =
+    "currencyCode" in input ? out.currencyCode : (existing?.currencyCode ?? null);
   if ("amount" in input) {
     const raw = input.amount === null || input.amount === undefined ? "" : String(input.amount);
     if (raw.trim()) {
-      const problem = moneyAmountProblem(
-        raw.trim(),
-        typeof input.currencyCode === "string" ? input.currencyCode : null,
-      );
+      const problem = moneyAmountProblem(raw.trim(), effectiveCurrency);
       if (problem) throw new AgreementError(400, `Amount: ${problem}`);
       // Checked above for the currency's decimals; kept to the fils for KWD (#460).
       const minor = parseMinor(raw.trim(), 3);
       if (minor < 0) throw new AgreementError(400, "Amount can't be negative");
       out.amount = fromThousandths(minor);
     } else out.amount = null;
+  } else if ("currencyCode" in input && existing?.amount) {
+    const problem = moneyAmountProblem(existing.amount, effectiveCurrency);
+    if (problem) throw new AgreementError(400, `Amount: ${problem}`);
   }
-  if ("currencyCode" in input)
-    out.currencyCode =
-      typeof input.currencyCode === "string" && /^[A-Za-z]{3}$/.test(input.currencyCode.trim())
-        ? input.currencyCode.trim().toUpperCase()
-        : null;
   if ("effectiveDate" in input) out.effectiveDate = optDate(input.effectiveDate, "Effective date");
   if ("expiresOn" in input) out.expiresOn = optDate(input.expiresOn, "Sign-by date");
   if ("signingOrder" in input) out.signingOrder = input.signingOrder === true;
@@ -818,7 +825,7 @@ export function updateAgreement(
       409,
       "A sent agreement can't be changed. Void it and send a new one instead.",
     );
-  const values = draftValues(db, input);
+  const values = draftValues(db, input, row);
   assertLinksMatchClient(db, { ...row, ...values });
   return inTransaction(db, () => {
     setAgreement(db, sourceId, values);
@@ -2100,6 +2107,11 @@ async function runOnSignedActions(deps: AgreementDeps, row: AgreementRow) {
       try {
         assertTransactionUnlocked(deps.db, "invoices", inv.sourceId);
         assertInvoiceNotArchived(deps.db, inv.sourceId);
+        assertNoLockedInvoiceSettlement(
+          deps.db,
+          inv.sourceId,
+          loadReportBusinessInfo(deps.db).baseCurrency,
+        );
         await sendEmail(deps.db, {
           entityType: "invoice",
           entitySourceId: inv.sourceId,

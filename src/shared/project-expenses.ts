@@ -10,6 +10,8 @@ export type ProjectExpenseRow = {
   project_source_id?: string | null;
   invoice_source_id?: string | null;
   billable?: boolean | number | null;
+  is_personal?: boolean | number | null;
+  isPersonal?: boolean | number | null;
   visibility_state?: number | null;
   status?: number | null;
   currency_code?: string | null;
@@ -21,10 +23,12 @@ export type ProjectExpenseRow = {
   notes?: string | null;
 };
 
-/** True for an expense that can still be billed: billable, not deleted, not on an invoice. */
+/** True for an expense that can still be billed: billable, not personal, not deleted, not on an invoice. */
 export function isUnbilledBillableExpense(e: ProjectExpenseRow): boolean {
   return (
     Boolean(e.billable) &&
+    !e.is_personal &&
+    !e.isPersonal &&
     Number(e.visibility_state ?? 0) === 0 &&
     Number(e.status ?? 0) < 2 &&
     !e.invoice_source_id

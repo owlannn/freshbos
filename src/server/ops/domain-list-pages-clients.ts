@@ -131,7 +131,7 @@ function clientListRows(ctx: OpContext, base: string, today: string) {
             visibilityState: creditNotes.visibilityState,
           })
           .from(creditNotes)
-          .where(sql`coalesce(${creditNotes.visibilityState}, 0) = 0`)
+          .where(sql`coalesce(${creditNotes.visibilityState}, 0) <> 1`)
           .all(),
       );
   const balances = computeClientBalances(

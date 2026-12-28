@@ -69,6 +69,34 @@ async function setup() {
 }
 
 describe("Payments Collected filters (#969)", () => {
+  it("keeps an overpayment refund with the payment that went over the total on a split day", async () => {
+    const { db, acme, invoice, pay } = await setup();
+    const inv = invoice(acme.sourceId, 100);
+    pay(inv, 60, "Cash", "2024-07-02");
+    pay(inv, 50, "Check", "2024-07-02");
+    const credit = db
+      .select()
+      .from(schema.creditNotes)
+      .all()
+      .find((c) => c.creditType === "overpayment")!;
+    await executeResourceAction(db, "creditNotes", credit.sourceId, "refund_credit", {
+      amount: "10.00",
+      date: "2024-07-03",
+      method: "Bank Transfer",
+    });
+    const total = (paymentMethod: string) =>
+      card(
+        runReport(db, "payments-collected", {
+          start: "2024-07-01",
+          end: "2024-07-31",
+          paymentMethod,
+        }),
+        "Total Collected",
+      );
+    expect(total("Cash")).toBe(60);
+    expect(total("Check")).toBe(40);
+  });
+
   it("Clients: only the chosen clients' payments", async () => {
     const { db, acme } = await setup();
     const all = runReport(db, "payments-collected", YEAR);
@@ -142,6 +170,154 @@ describe("Payments Collected filters (#969)", () => {
     expect(lines(credit).map((r) => r.cells[1])).toEqual(["Credit"]);
     const inv = runReport(db, "payments-collected", { ...YEAR, paymentFor: "invoice" });
     expect(card(inv, "Total Collected")).toBe(300);
+  });
+
+  it("lists credit refunds on their own day and filters them together with the credit they refund", async () => {
+    const { db, acme } = await setup();
+    // 1. Prepayment $100 on Apr 1, refunded $100 on Apr 10 (with method "Bank Transfer").
+    const prepay = any(
+      createTypedResource(db, "creditNotes", {
+        clientSourceId: acme.sourceId,
+        amount: 100,
+        currencyCode: "USD",
+        date: "2024-04-01",
+        description: "Retainer deposit",
+        credit_type: "prepayment",
+      }),
+    );
+    await executeResourceAction(db, "creditNotes", prepay.sourceId, "refund_credit", {
+      amount: "100.00",
+      date: "2024-04-10",
+      method: "Bank Transfer",
+    });
+
+    // Only Apr 1: +100 collected, no refund.
+    const dayIn = runReport(db, "payments-collected", { start: "2024-04-01", end: "2024-04-01" });
+    expect(card(dayIn, "Total Collected")).toBe(100);
+    // Only Apr 10: -100 refund line.
+    const dayOut = runReport(db, "payments-collected", { start: "2024-04-10", end: "2024-04-10" });
+    expect(card(dayOut, "Total Collected")).toBe(-100);
+    expect(card(dayOut, "Refunded")).toBe(100);
+    expect(card(dayOut, "Payment Count")).toBe(0);
+    expect(lines(dayOut)[0].cells[3]).toBe("Refund");
+    // Full April: nets to 0, matching Cash change for April.
+    const apr = runReport(db, "payments-collected", { start: "2024-04-01", end: "2024-04-30" });
+    expect(card(apr, "Total Collected")).toBe(0);
+    expect(card(apr, "Payment Count")).toBe(1);
+    expect(card(apr, "Refunded")).toBe(100);
+    // Payment For filter keeps or leaves out both together.
+    expect(
+      card(
+        runReport(db, "payments-collected", {
+          start: "2024-04-01",
+          end: "2024-04-30",
+          paymentFor: "credit",
+        }),
+        "Total Collected",
+      ),
+    ).toBe(0);
+    expect(
+      lines(
+        runReport(db, "payments-collected", {
+          start: "2024-04-01",
+          end: "2024-04-30",
+          paymentFor: "invoice",
+        }),
+      ),
+    ).toHaveLength(0);
+    // Payment Method filter keeps or leaves out both together ("Unspecified" for prepayment).
+    const unspec = runReport(db, "payments-collected", {
+      start: "2024-04-01",
+      end: "2024-04-30",
+      paymentMethod: "Unspecified",
+    });
+    expect(card(unspec, "Total Collected")).toBe(0);
+    expect(lines(unspec)).toHaveLength(2);
+    const bt = runReport(db, "payments-collected", {
+      start: "2024-04-01",
+      end: "2024-04-30",
+      paymentMethod: "Bank Transfer",
+    });
+    expect(lines(bt)).toHaveLength(0);
+
+    // 2. Invoice overpayment ($150 Check on $100 invoice -> $50 overpayment credit) refunded $50:
+    // follows the invoice payment under paymentFor: "invoice" and paymentMethod: "Check".
+    const inv = any(
+      createTypedResource(db, "invoices", {
+        clientSourceId: acme.sourceId,
+        status: "sent",
+        currencyCode: "USD",
+        createDate: "2024-06-01",
+        dueDate: "2024-06-30",
+        lines: [{ name: "Work", qty: 1, unitCost: 100 }],
+      }),
+    );
+    createTypedResource(db, "payments", {
+      invoiceSourceId: inv.sourceId,
+      clientSourceId: acme.sourceId,
+      amount: 150,
+      date: "2024-06-02",
+      type: "Check",
+      currencyCode: "USD",
+    });
+    const overCredit = db
+      .select()
+      .from(schema.creditNotes)
+      .all()
+      .find((c) => c.creditType === "overpayment")!;
+    await executeResourceAction(db, "creditNotes", overCredit.sourceId, "refund_credit", {
+      amount: "50.00",
+      date: "2024-06-15",
+      method: "Bank Transfer",
+    });
+    const jun = { start: "2024-06-01", end: "2024-06-30" };
+    expect(card(runReport(db, "payments-collected", jun), "Total Collected")).toBe(100);
+    expect(
+      card(
+        runReport(db, "payments-collected", { ...jun, paymentFor: "invoice" }),
+        "Total Collected",
+      ),
+    ).toBe(100);
+    expect(
+      lines(runReport(db, "payments-collected", { ...jun, paymentFor: "credit" })),
+    ).toHaveLength(0);
+    expect(
+      card(
+        runReport(db, "payments-collected", { ...jun, paymentMethod: "Check" }),
+        "Total Collected",
+      ),
+    ).toBe(100);
+    expect(
+      lines(runReport(db, "payments-collected", { ...jun, paymentMethod: "Bank Transfer" })),
+    ).toHaveLength(0);
+  });
+
+  it("includes refunds of plain sales credit notes so Total Collected matches net cash", async () => {
+    const { db, acme, invoice, pay } = await setup();
+    const inv = invoice(acme.sourceId, 100);
+    pay(inv, 100, "Bank Transfer", "2024-05-02");
+    const cn = any(
+      createTypedResource(db, "creditNotes", {
+        clientSourceId: acme.sourceId,
+        currencyCode: "USD",
+        date: "2024-05-05",
+        lines: [{ name: "Return", qty: 1, unitCost: 100 }],
+      }),
+    );
+    await executeResourceAction(db, "creditNotes", cn.sourceId, "refund_credit", {
+      amount: "100.00",
+      date: "2024-05-10",
+      method: "Bank Transfer",
+    });
+    const may = runReport(db, "payments-collected", { start: "2024-05-01", end: "2024-05-31" });
+    expect(card(may, "Total Collected")).toBe(0);
+    expect(card(may, "Refunded")).toBe(100);
+    const mayBt = runReport(db, "payments-collected", {
+      start: "2024-05-01",
+      end: "2024-05-31",
+      paymentMethod: "Bank Transfer",
+    });
+    expect(card(mayBt, "Total Collected")).toBe(0);
   });
 
   it("a credit applied to an invoice is listed with a *, but not totaled", async () => {

@@ -5,6 +5,7 @@ import {
   createTypedResource,
   deleteTypedResource,
   getResource,
+  getSavedResource,
   inTransaction,
   previewExpenseTotal,
   updateTypedResource,
@@ -18,7 +19,9 @@ import {
 } from "../repositories/expense-duplicates";
 import { toMinor } from "../../shared/business";
 import { fromThousandths, toThousandths } from "../../shared/money";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import { auditSnapshot, recordAudit } from "../audit/record-changes";
+import { normalizeRequestId, withMoneySaveReceipt } from "../request-receipts";
 import { REVIEW_FLAG } from "../receipts/types";
 import { assertTransactionUnlocked } from "../repositories/lock-date";
 import {
@@ -34,6 +37,7 @@ import {
   assertClientRefsVisible,
   assertExpenseProjectAssigned,
   assertMayDelete,
+  assertVisible,
   ownExpensesSql,
   scopedExpensesSql,
 } from "./record-scope";
@@ -71,6 +75,8 @@ export const ExpenseWriteSchema = z.object({
   taxName2: textField(100),
   taxAmount2: moneyField.nullable().optional(),
   taxPercent2: moneyField.nullable().optional(),
+  /** On a new expense sent with both tax amounts: whether one of them was charged on top of the other. */
+  compoundedTax: FlagField.optional(),
   markupPercent: moneyField.nullable().optional(),
   billable: FlagField.optional(),
   /** true (default): `amount` is the total paid, tax included; false: `amount` is the pre-tax subtotal. */
@@ -82,6 +88,11 @@ export const ExpenseWriteSchema = z.object({
   isPersonal: FlagField.optional(),
   status: z.number().int().optional(),
   visibilityState: z.number().int().min(0).max(2).optional(),
+});
+
+/** Create payload: ExpenseWriteSchema plus an optional clientRequestId for idempotent creates. */
+export const ExpenseCreateSchema = ExpenseWriteSchema.extend({
+  [CLIENT_REQUEST_ID_KEY]: z.unknown().optional(),
 });
 
 /**
@@ -125,6 +136,8 @@ export const DuplicateCheckInput = ExpenseWriteSchema.extend({
    * line yet (those are what the line can be matched to instead).
    */
   onlyUnmatchedManual: FlagField.optional(),
+  /** Also check an expense originally made from this line and since unmatched. */
+  bankTransactionSourceId: PathId.optional(),
 });
 
 /**
@@ -135,7 +148,10 @@ export const DuplicateCheckInput = ExpenseWriteSchema.extend({
 export const duplicateCheck = defineOp({
   access: "session",
   input: DuplicateCheckInput,
-  run: (ctx, { excludeSourceId, draftSourceId, onlyUnmatchedManual, ...body }) => {
+  run: (
+    ctx,
+    { excludeSourceId, draftSourceId, onlyUnmatchedManual, bankTransactionSourceId, ...body },
+  ) => {
     const preview = previewExpenseTotal(ctx.db, body);
     const draftFile = draftSourceId
       ? (
@@ -161,6 +177,7 @@ export const duplicateCheck = defineOp({
         excludeSourceId: excludeSourceId ?? null,
         excludeDraftSourceId: draftSourceId ?? null,
         onlyUnmatchedManual: Boolean(onlyUnmatchedManual),
+        bankTransactionSourceId,
       },
     );
     return { data: matches.slice(0, 5), sensitivity: duplicateSettings(ctx.db).sensitivity };
@@ -330,29 +347,49 @@ export const list = defineOp({
 
 export const create = defineOp({
   access: "session",
-  input: ExpenseWriteSchema,
-  run: async (ctx, body) => {
-    assertClientRefsVisible(ctx, body);
-    assertExpenseProjectAssigned(ctx, body);
-    assertReceiptAllowed(ctx, body);
-    const created = await asClientError(() =>
-      // Settings → Accounting → Lock Date: an expense dated in the locked period is rolled back.
-      inTransaction(ctx.db, () => {
-        const row = createTypedResource(ctx.db, "expenses", body, { actor: actorOf(ctx) }) as
-          | Record<string, unknown>
-          | undefined;
-        assertTransactionUnlocked(ctx.db, "expenses", row ? String(row.sourceId) : null);
-        return row;
-      }),
-    );
-    const createdId = (created as Record<string, unknown> | undefined)?.sourceId;
-    ctx.services.recordEvent("expenses.create", "domain-api", {
-      userSourceId: ctx.session?.userSourceId ?? null,
-      sourceId: createdId ?? null,
-      ...recordAudit(ctx.db, "expenses", createdId ? String(createdId) : null, null),
+  input: ExpenseCreateSchema,
+  run: async (ctx, input) => {
+    const { [CLIENT_REQUEST_ID_KEY]: rawBodyId, ...body } = input;
+    const requestId = normalizeRequestId(rawBodyId);
+    const scope = [ctx.session?.userSourceId ?? "", "create", "expenses"];
+    return withMoneySaveReceipt(ctx.db, scope, requestId, body, {
+      replay: (stored) => {
+        const { sourceId } = stored as { sourceId: string };
+        const row = getSavedResource(ctx.db, "expenses", sourceId);
+        if (!row)
+          throw new OpError(
+            409,
+            "This request was already saved, and the original expense was deleted.",
+          );
+        assertVisible(ctx, "expenses", row);
+        ctx.setStatus(201);
+        return { ok: true as const, data: row, replayed: true };
+      },
+      create: async (save) => {
+        assertClientRefsVisible(ctx, body);
+        assertExpenseProjectAssigned(ctx, body);
+        assertReceiptAllowed(ctx, body);
+        const created = await asClientError(() =>
+          // Settings → Accounting → Lock Date: an expense dated in the locked period is rolled back.
+          inTransaction(ctx.db, () => {
+            const row = createTypedResource(ctx.db, "expenses", body, { actor: actorOf(ctx) }) as
+              | Record<string, unknown>
+              | undefined;
+            assertTransactionUnlocked(ctx.db, "expenses", row ? String(row.sourceId) : null);
+            if (row?.sourceId) save({ sourceId: String(row.sourceId) });
+            return row;
+          }),
+        );
+        const createdId = (created as Record<string, unknown> | undefined)?.sourceId;
+        ctx.services.recordEvent("expenses.create", "domain-api", {
+          userSourceId: ctx.session?.userSourceId ?? null,
+          sourceId: createdId ?? null,
+          ...recordAudit(ctx.db, "expenses", createdId ? String(createdId) : null, null),
+        });
+        ctx.setStatus(201);
+        return { ok: true as const, data: created };
+      },
     });
-    ctx.setStatus(201);
-    return { ok: true as const, data: created };
   },
 });
 
@@ -363,6 +400,8 @@ const STAFF_NAME_SQL = `COALESCE(NULLIF(TRIM(COALESCE(u.first_name, '') || ' ' |
 const EXPENSE_LIST_SELECT = `SELECT
           e.*,
           c.category AS category_name,
+          (SELECT sum(round(cast(t.tax_amount AS real) * 1000)) / 1000 FROM expense_taxes t
+            WHERE t.expense_source_id = e.source_id) AS tax_total,
           ea.source_id AS attachment_source_id,
           ea.file_source_id AS file_source_id,
           f.original_filename,
@@ -556,10 +595,16 @@ export const bulkUpdate = defineOp({
       assertExpenseProjectAssigned(ctx, body, stringOrNull(row.project_source_id));
     for (const row of rows) {
       const invoiced = Boolean(row.invoice_source_id) || Number(row.status ?? 0) >= 2;
-      if (invoiced && (touchesTax || body.clientSourceId !== undefined || body.billable === false))
+      if (
+        invoiced &&
+        (touchesTax ||
+          body.clientSourceId !== undefined ||
+          body.billable === false ||
+          body.isPersonal === true)
+      )
         throw new OpError(
           409,
-          `${row.vendor || "An expense"} (${row.date}) is on an invoice, so its client, taxes and billable status can't change`,
+          `${row.vendor || "An expense"} (${row.date}) is on an invoice, so its client, taxes, billable and personal status can't change. Remove it from the invoice first.`,
         );
       assertTransactionUnlocked(ctx.db, "expenses", String(row.source_id));
     }

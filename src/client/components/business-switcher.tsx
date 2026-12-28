@@ -59,7 +59,7 @@ export function BusinessSwitcher({
   };
 
   return (
-    <div ref={ref} style={{ position: "relative", width: "calc(100% - 24px)" }}>
+    <div ref={ref} style={{ position: "relative" }}>
       <button
         ref={buttonRef}
         type="button"
@@ -304,8 +304,9 @@ export function CreateBusinessDialog({ onClose }: { onClose: () => void }) {
 const menuStyle: React.CSSProperties = {
   position: "absolute",
   top: "calc(100% + 4px)",
-  left: 0,
-  right: 0,
+  // As far from the sidebar's edges as its pages.
+  left: 8,
+  right: 8,
   zIndex: 30,
   padding: "6px 0",
   display: "grid",

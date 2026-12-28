@@ -51,3 +51,51 @@ for (const kind of ["invoice", "estimate"] as const) {
     await expect(qty).toHaveValue("0.016667");
   });
 }
+
+for (const kind of ["invoice", "estimate"] as const) {
+  test(`a quantity of 0 on the ${kind} bills nothing, in the editor, once saved and for the client`, async ({
+    page,
+    browser,
+  }) => {
+    const client = await createClient(page);
+    const doc = await create(page, `${kind}s`, {
+      clientSourceId: client.sourceId,
+      ...(kind === "invoice" ? { status: "sent" } : {}),
+      lines: [
+        { name: "Design", qty: 1, unitCost: 100 },
+        { name: "Optional extra", qty: 1, unitCost: 50 },
+      ],
+    });
+    const saved = async () =>
+      (await api(page, "GET", `/api/resources/${kind}s/${doc.sourceId}`)).data.amount;
+    const save = async () => {
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await expect(page).toHaveURL(new RegExp(`/${kind}s/${doc.sourceId}$`));
+    };
+
+    await page.goto(`/${kind}s/${doc.sourceId}/edit`);
+    await page.getByRole("textbox", { name: "Qty" }).nth(1).fill("0");
+    await save();
+    expect(await saved()).toBe("100.00");
+    const extra = [/^Optional extra/, "$50.00", "0", "$0.00"];
+    const rows = page.locator(".ui-paper-lines-table tbody tr");
+    await expect(rows.nth(1).getByRole("cell")).toHaveText(extra);
+
+    const { url } = await api(page, "GET", `/api/${kind}s/${doc.sourceId}/share-link`);
+    const context = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+    const clientPage = await context.newPage();
+    await clientPage.goto(url);
+    await expect(
+      clientPage.locator(".ui-paper-lines-table tbody tr").nth(1).getByRole("cell"),
+    ).toHaveText(extra);
+    await context.close();
+
+    // Another edit leaves the 0 alone.
+    await page.goto(`/${kind}s/${doc.sourceId}/edit`);
+    await expect(page.getByRole("textbox", { name: "Qty" }).nth(1)).toHaveValue("0");
+    await page.getByPlaceholder("Optional line item description...").first().fill("Logo");
+    await save();
+    await expect(rows.nth(0)).toContainText("Logo");
+    expect(await saved()).toBe("100.00");
+  });
+}

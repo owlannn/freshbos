@@ -15,6 +15,7 @@ export type BillLike = {
   balance?: unknown;
   currencyCode?: string | null;
   dueDate?: string | null;
+  issueDate?: string | null;
   rawJson?: unknown;
 };
 
@@ -72,8 +73,9 @@ export function billListTotals(
     if (due <= 0) continue;
     const cur = billListCurrency(b, defaultCurrency);
     outstanding[cur] = (outstanding[cur] ?? 0) + due;
-    const dueDt = String(b.dueDate ?? rawOf(b).due_date ?? "");
-    if (dueDt && dueDt < today) overdue[cur] = (overdue[cur] ?? 0) + due;
+    const dueDate = String(b.dueDate || rawOf(b).due_date || "");
+    if (billDaysOverdue({ dueDate, issueDate: b.issueDate }, today) > 0)
+      overdue[cur] = (overdue[cur] ?? 0) + due;
   }
   return { outstanding, overdue };
 }

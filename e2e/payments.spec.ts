@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { enableStripe, MOCK_STRIPE, NO_MOCK_STRIPE, payOnline } from "./stripe-helpers";
-import { api, create, createClient, createInvoice, expect, test } from "./helpers";
+import { api, create, createClient, createInvoice, expect, test, today, uniq } from "./helpers";
 
 async function invoiceRow(page: Page, id: string) {
   return (await api(page, "GET", `/api/resources/invoices/${id}`)).data;
@@ -99,6 +99,7 @@ test("credit note applied to an invoice", async ({ page }) => {
   await page.getByText("Credits", { exact: true }).first().click();
   await page.getByRole("button", { name: "+ New Credit" }).click();
   const newCredit = page.getByRole("dialog", { name: /^New Credit for / });
+  await newCredit.getByLabel("Credit Type").selectOption("Credit Note");
   await newCredit.getByLabel("Amount", { exact: true }).fill("50");
   await newCredit.getByRole("button", { name: "Save Credit" }).click();
   await expect(newCredit).toBeHidden();
@@ -114,6 +115,45 @@ test("credit note applied to an invoice", async ({ page }) => {
   await expect
     .poll(async () => (await invoiceRow(page, invoice.sourceId)).outstanding)
     .toBe("30.00");
+});
+
+test("a new credit on the client's page counts as money received only as a prepayment", async ({
+  page,
+}) => {
+  const client = await createClient(page);
+  const received = async () =>
+    (
+      await api(
+        page,
+        "GET",
+        `/api/reports/payments-collected?start=${today()}&end=${today()}&currency=USD&clients=${client.sourceId}`,
+      )
+    ).summaryCards[0].value;
+  const dialog = page.getByRole("dialog", { name: /^New Credit for / });
+  const open = async () => {
+    await page.goto(`/clients/${client.sourceId}`);
+    await page.getByText("Credits", { exact: true }).first().click();
+    await page.getByRole("button", { name: "+ New Credit" }).click();
+  };
+
+  await open();
+  await dialog.getByLabel("Amount", { exact: true }).fill("135");
+  await dialog.getByRole("button", { name: "Save Credit" }).click();
+  await expect(dialog.getByLabel("Credit Type")).toBeFocused();
+  await dialog.getByLabel("Credit Type").selectOption("Credit Note");
+  await dialog.getByLabel("Description / Notes").fill("Goodwill for late delivery");
+  await dialog.getByRole("button", { name: "Save Credit" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("main")).toContainText("$135.00");
+  expect(await received()).toBe(0);
+
+  await open();
+  await dialog.getByLabel("Credit Type").selectOption("Prepayment");
+  await dialog.getByLabel("Amount", { exact: true }).fill("50");
+  await dialog.getByRole("button", { name: "Save Credit" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("main")).toContainText("$185.00");
+  expect(await received()).toBe(50);
 });
 
 test("editing a credit note shows a saved tax missing from Settings", async ({ page }) => {
@@ -266,4 +306,84 @@ test("the refund form says when its amounts may be old, and why a refund was ref
   await expect(page.locator(".toast-wrap")).toContainText(inProgress);
   await expect(dialog.getByText("Full Refund ($125.00)")).toBeVisible();
   await expect(notice).toBeHidden();
+});
+
+test("an other income entry's tax follows a new amount, unless it was typed by hand", async ({
+  page,
+}) => {
+  const tax = uniq("Sales Tax");
+  await create(page, "taxes", { name: tax, amount: "10" });
+  for (const [recorded, saved] of [
+    ["10.00", "20.00"],
+    ["7.25", "7.25"],
+  ]) {
+    const source = uniq("Example Shop");
+    const entry = await create(page, "otherIncomes", {
+      sourceName: source,
+      amount: "110.00",
+      currencyCode: "USD",
+      date: today(),
+      taxes: [{ name: tax, percent: "10", amount: recorded }],
+    });
+    await page.goto("/payments");
+    await page.getByRole("tab", { name: "Other Income" }).click();
+    const row = page.getByRole("row", { name: new RegExp(source) });
+    await row.hover();
+    await row.getByRole("button", { name: "Edit" }).click();
+    const form = page.locator(".card", { hasText: "Edit Other Income" }).last();
+    await form.getByRole("textbox", { name: "Amount (USD)", exact: true }).fill("220");
+    await form.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(form).toBeHidden();
+    const { data } = await api(page, "GET", `/api/resources/otherIncomes/${entry.sourceId}`);
+    expect(data.amount).toBe("220.00");
+    expect(data.taxesJson[0].amount).toBe(saved);
+  }
+});
+
+test("every Payments list opens sorted by date, newest first (#1382)", async ({ page }) => {
+  const main = page.getByRole("main");
+  const sortedBy = (name: string) =>
+    expect(main.getByRole("columnheader", { name })).toHaveAttribute("aria-sort", "descending");
+
+  const invoiceList = page.waitForRequest(
+    (r) =>
+      r.url().includes("/api/payments/list") &&
+      r.url().includes("sort=") &&
+      !r.url().includes("checkout=1"),
+  );
+  await page.goto("/payments");
+  const invoiceUrl = new URL((await invoiceList).url());
+  await sortedBy("Payment Date");
+  expect(invoiceUrl.searchParams.get("sort")).toBe("date");
+  expect(invoiceUrl.searchParams.get("dir")).toBe("desc");
+
+  const checkoutList = page.waitForRequest(
+    (r) =>
+      r.url().includes("/api/payments/list") &&
+      r.url().includes("sort=") &&
+      r.url().includes("checkout=1"),
+  );
+  await page.getByRole("tab", { name: "Checkout Link Payments" }).click();
+  const checkoutUrl = new URL((await checkoutList).url());
+  await sortedBy("Payment Date");
+  expect(checkoutUrl.searchParams.get("sort")).toBe("date");
+  expect(checkoutUrl.searchParams.get("dir")).toBe("desc");
+
+  const otherList = page.waitForRequest(
+    (r) => r.url().includes("/api/other-income/list") && r.url().includes("sort="),
+  );
+  await page.getByRole("tab", { name: "Other Income" }).click();
+  const otherUrl = new URL((await otherList).url());
+  await sortedBy("Date");
+  expect(otherUrl.searchParams.get("sort")).toBe("date");
+  expect(otherUrl.searchParams.get("dir")).toBe("desc");
+
+  const creditList = page.waitForRequest(
+    (r) => r.url().includes("/api/credit-notes/list") && r.url().includes("sort="),
+  );
+  await page.getByRole("tab", { name: /^Credit Notes/ }).click();
+  const creditUrl = new URL((await creditList).url());
+  await sortedBy("Issued Date / Type");
+  expect(creditUrl.searchParams.get("sort")).toBe("date_type");
+  expect(creditUrl.searchParams.get("dir")).toBe("desc");
 });

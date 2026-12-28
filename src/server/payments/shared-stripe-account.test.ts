@@ -12,6 +12,8 @@ import { getOrCreatePublicToken } from "../services/auth-store";
 import { writeSettingsSection } from "../settings-store";
 import { createSecondBusiness, createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
 import { parsePayPalCustomId, paypalCustomId } from "../paypal";
+import { replayStripeCharge } from "../stripe";
+import { autoBillInvoice } from "./saved-cards";
 
 type App = ReturnType<typeof createTestApp>;
 const apps: App[] = [];
@@ -203,6 +205,48 @@ describe("two businesses sharing a Stripe account (#826)", () => {
     };
     expect((await s.webhook(s.acme, "/api/webhooks/stripe", own)).status).toBe(200);
     expect(s.paymentsOf(s.acme).map((p) => p.amount)).toEqual(["87.65"]);
+  });
+
+  it("charges the same invoice number under different idempotency keys", async () => {
+    const s = await sharedAccount();
+    const keys: Array<string | null> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        if (new URL(String(url)).pathname === "/v1/payment_intents" && init?.method === "POST")
+          keys.push(new Headers(init.headers).get("Idempotency-Key"));
+        return Response.json({ id: `pi_${keys.length}`, status: "succeeded", data: [] });
+      }),
+    );
+    const stripe = { secretKey: "sk_test_shared", webhookSecret: SECRET };
+    for (const [app, client, business] of [
+      [s.acme, "c-a", "primary"],
+      [s.globex, "c-g", "business:biz_globex"],
+    ] as const) {
+      app.db
+        .insert(schema.clientPaymentMethods)
+        .values({
+          clientSourceId: client,
+          provider: "stripe",
+          customerId: `cus_${client}`,
+          paymentMethodId: "pm_card",
+          methodType: "card",
+          brand: "visa",
+          last4: "4242",
+          createdAt: "2026-11-01T00:00:00.000Z",
+          updatedAt: "2026-11-01T00:00:00.000Z",
+        })
+        .run();
+      await autoBillInvoice(app.db, { ...stripe, business }, "2", {});
+    }
+    // Business #1's stay as they were, so a charge under way across an update isn't made twice.
+    expect(keys).toEqual(["freshbos-autobill-2", "freshbos-autobill-2-business:biz_globex"]);
+    // An unanswered charge is asked about under the key it was sent with.
+    await replayStripeCharge(
+      { ...stripe, business: "business:biz_globex" },
+      { key: "freshbos-autobill-2", body: "amount=8765" },
+    );
+    expect(keys[2]).toBe("freshbos-autobill-2");
   });
 
   it("PayPal orders name their business too", () => {

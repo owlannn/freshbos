@@ -21,6 +21,7 @@ import type { ReceivableInvoiceFields } from "../../shared/receivables";
 import { inJsonArray } from "../../db/sql-lists";
 import { UNCATEGORIZED_LABEL, isUncategorizedName } from "../../shared/uncategorized";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
+import { loadCategoriesAt } from "../repositories/account-mapping";
 import { expenseCost, loadRecoverableExpenseTaxMinor } from "../repositories/income";
 import { mayRead } from "./domain-shared";
 import { filterVisible, scopedExpensesSql } from "./record-scope";
@@ -112,23 +113,22 @@ export const dashboardWidgets = defineOp({
     // Loss, #352), the ones the member may see, with their parent category (FreshBooks' Spending is
     // "broken down by expense parent category", as the Profit and Loss report rolls them up, #566).
     const own = scopedExpensesSql(ctx, "e");
+    // Across a rename the first expense supplies the category label, as in Profit and Loss.
     const expenseRows = ctx.sqlite
       .prepare(
-        `SELECT e.source_id, e.amount, e.currency_code, e.date,
-           coalesce(p.source_id, c.source_id) AS category_id,
-           coalesce(p.category, c.category) AS category_name
+        `SELECT e.source_id, e.amount, e.currency_code, e.date, e.is_personal,
+           e.category_source_id
          FROM expenses e
-         LEFT JOIN expense_categories c ON c.source_id = e.category_source_id
-         LEFT JOIN expense_categories p ON p.source_id = c.parent_source_id
-         WHERE coalesce(e.visibility_state, 0) <> 1${own ? ` AND ${own.clause}` : ""}`,
+         WHERE coalesce(e.visibility_state, 0) <> 1${own ? ` AND ${own.clause}` : ""}
+         ORDER BY e.date`,
       )
       .all(...(own?.params ?? [])) as Array<{
       source_id: string;
       amount: string | null;
       currency_code: string | null;
       date: string | null;
-      category_id: string | null;
-      category_name: string | null;
+      is_personal: number | null;
+      category_source_id: string | null;
     }>;
 
     const activeClients = filterVisible(
@@ -166,8 +166,12 @@ export const dashboardWidgets = defineOp({
 
     // Outstanding Invoices and Spending only for members who can open invoices and expenses
     // (Team Members → their modules); the getting-started check above still counts everything.
+    // Personal expenses tracked on a mixed card or account are excluded from Spending, matching
+    // Profit and Loss and summarizeDashboard (#1008).
     const owedRows = mayRead(ctx, "/api/resources/invoices") ? invoiceRows : [];
-    const spentRows = mayRead(ctx, "/api/expenses") ? expenseRows : [];
+    const spentRows = mayRead(ctx, "/api/expenses")
+      ? expenseRows.filter((e) => !e.is_personal)
+      : [];
     const outstandingCurrency = (input.outstandingCurrency || base).toUpperCase();
     const owed = summarizeReceivables(owedRows, {
       currency: outstandingCurrency,
@@ -189,7 +193,10 @@ export const dashboardWidgets = defineOp({
     let totalMinor = 0;
     // Each expense at its cost, as the Profit and Loss report counts it: less the tax on it that is
     // recoverable (claimed back), so Spending and the Profit and Loss widget agree (#660).
+    // Categories follow the expense's date so a locked period keeps the names and parents saved
+    // when it was closed (#170).
     const recoverableTaxMinor = loadRecoverableExpenseTaxMinor(db, info.expenseTaxRecoverable);
+    const categoriesAt = loadCategoriesAt(db);
     for (const e of spentRows) {
       if ((e.currency_code || base).toUpperCase() !== spendingCurrency) continue;
       const date = (e.date ?? "").slice(0, 10);
@@ -197,10 +204,16 @@ export const dashboardWidgets = defineOp({
       const paid = Number(e.amount ?? 0);
       if (!Number.isFinite(paid) || paid <= 0) continue;
       const amount = expenseCost(paid, recoverableTaxMinor.get(e.source_id) ?? 0, spendingCurrency);
-      const named = e.category_name || "";
+      const catById = e.category_source_id ? categoriesAt(date) : null;
+      const cat = catById && e.category_source_id ? catById.get(e.category_source_id) : undefined;
+      const parent =
+        cat?.parentSourceId && catById?.has(cat.parentSourceId)
+          ? catById.get(cat.parentSourceId)!
+          : cat;
+      const named = parent?.category || "";
       // Every kind of uncategorized expense is one slice (#430), as in reports.
       const uncategorized = !named || isUncategorizedName(named);
-      const id = uncategorized ? "" : (e.category_id ?? "");
+      const id = uncategorized ? "" : (parent?.sourceId ?? "");
       const slice = byCategory.get(id) ?? {
         name: uncategorized ? UNCATEGORIZED_LABEL : named,
         minor: 0,

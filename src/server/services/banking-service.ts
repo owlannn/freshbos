@@ -19,6 +19,7 @@ import {
   formatCurrencyMinor,
   formatMinor,
   inclusiveTaxMinor,
+  moneyAmountProblem,
   normalizeMoney,
   parseMinor,
   storedMoney,
@@ -1503,7 +1504,15 @@ function parseStatement(
         (line) => !line.moneyIn === isCharge && (!line.currency || line.currency === currency),
       );
 
+  const matchedWithOthers = new Set(multipleMatchIds(db, "expense"));
+  const seenExpenses = new Set<string>();
   for (const tx of existingBankTxs) {
+    // No individual part of a grouped expense has to equal its full amount.
+    if (tx.matchedExpenseSourceId) {
+      if (seenExpenses.has(tx.matchedExpenseSourceId))
+        matchedWithOthers.add(tx.matchedExpenseSourceId);
+      seenExpenses.add(tx.matchedExpenseSourceId);
+    }
     const raw = isRecord(tx.rawJson) ? tx.rawJson : {};
     const imported =
       typeof raw.expenseSourceId === "string" && !raw.fit_id ? raw.expenseSourceId : null;
@@ -1537,8 +1546,6 @@ function parseStatement(
     const sig = statementSignature(date, -amount, name, currency);
     return Boolean(existingBySig.get(sig)?.[0]?.txId);
   };
-  // One of several records of another transaction: it is accounted for already.
-  const matchedWithOthers = new Set(multipleMatchIds(db, "expense"));
   for (const exp of existingExpenses) {
     if (
       exp.visibilityState === 1 ||
@@ -1645,6 +1652,8 @@ function parseStatement(
       const trnType = (extractOfxTag(rawBlock, "TRNTYPE") || "DEBIT").toUpperCase();
       const dtPosted = statementDate(extractOfxTag(rawBlock, "DTPOSTED") ?? "", idx + 1);
       const trnAmtRaw = parsedAmounts[idx];
+      const amountProblem = moneyAmountProblem(Math.abs(trnAmtRaw), currencyCode);
+      if (amountProblem) throw new Error(`Row ${idx + 1}: ${amountProblem}`);
       // A made-up id when the bank gives none: the amount in the currency's decimals, so two lines
       // that differ by a fils differ (#601). The id older imports made, at 2 decimals, still
       // matches the line they stored.
@@ -1735,6 +1744,8 @@ function parseStatement(
     const description = row.description || row.merchant || "Bank Transaction";
     const merchant = cleanMerchantDisplayName(row.merchant || description);
     const rowCurrency = (row.currency || currencyCode).toUpperCase();
+    const amountProblem = moneyAmountProblem(row.amount, rowCurrency);
+    if (amountProblem) throw new Error(`Row ${row.line}: ${amountProblem}`);
     const isCharge = row.direction === "out";
     // Stored amounts are positive for money out and negative for money in.
     const amount = isCharge ? row.amount : -row.amount;

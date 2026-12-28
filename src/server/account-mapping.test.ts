@@ -128,6 +128,30 @@ it("without a mapping, posts to the first fitting account and flags the ambiguit
   expect(byId.get("acc-2200")?.alsoFits).toEqual([]);
 });
 
+it("refuses to change a sub-account's parent without saving the other edits", async () => {
+  seedCustomChart();
+  const parentAccountSourceId = "acc-5100";
+  const sub = await api("POST", "resources/journalEntrySubAccounts", {
+    parentAccountSourceId,
+    name: "Fuel",
+  });
+  const path = `resources/journalEntrySubAccounts/${sub.sourceId}`;
+  for (const change of [
+    { parentAccountSourceId: "acc-5200" },
+    { parentAccountSourceId: "missing" },
+    { parentid: "acc-5200" },
+    { accountSourceId: "acc-5200" },
+  ]) {
+    const res = await app.request("PUT", "/api/" + path, { ...change, name: "Other" });
+    expect(res.status).toBe(400);
+    expect(res.json.error).toContain("Create a new sub-account");
+  }
+  expect(await api("GET", path)).toMatchObject({ parentAccountSourceId, name: "Fuel" });
+  expect(await api("PUT", path, { parentAccountSourceId, name: "Gas" })).toMatchObject({
+    name: "Gas",
+  });
+});
+
 it("refuses a mapping to an account of the wrong type", async () => {
   seedCustomChart();
   const { status } = await app.request("PUT", `/api/resources/taxes/${await gstSourceId()}`, {

@@ -25,7 +25,13 @@ import {
   importedFromFreshBooks,
   mergeUncategorizedCategories,
 } from "../../db/merge-uncategorized";
-import { isRecord, resolveImportIdentity, sourceId, stringOrNull } from "../../importers/context";
+import {
+  isRecord,
+  numberOrNull,
+  resolveImportIdentity,
+  sourceId,
+  stringOrNull,
+} from "../../importers/context";
 import type {
   ImportContext,
   ImportIdentity,
@@ -42,9 +48,11 @@ import {
   importBusinessSettings,
   importDeletedRecords,
   importLogoFile,
+  importNeededDeletedClients,
   importRecordBatch,
   linkTimeEntriesToInvoices,
   logoFileSourceId,
+  missingReferencedClientIds,
   recordSourceExport,
 } from "../../importers/records";
 import type { BatchResult, DeletedBatchResult, ImportMode } from "../../importers/records";
@@ -91,6 +99,7 @@ type Step =
       parentEndpointId: string;
       pathTemplate: string;
     }
+  | { kind: "missingClients"; id: "missingClients"; label: string }
   | { kind: "finalize"; id: "finalize"; label: string }
   | { kind: "files"; id: "files"; label: string };
 
@@ -117,6 +126,7 @@ export const IMPORT_STEPS: Step[] = [
         ? { kind: "dependent", id: endpoint.id, label: endpoint.label, endpoint, ...dependent }
         : { kind: "list", id: endpoint.id, label: endpoint.label, endpoint };
     }),
+  { kind: "missingClients", id: "missingClients", label: "Clients deleted in FreshBooks" },
   { kind: "finalize", id: "finalize", label: "Linking records and business settings" },
   { kind: "files", id: "files", label: "Receipts and logo" },
 ];
@@ -138,6 +148,8 @@ export type ResourceProgress = {
   failed?: number;
   /** Deleted in FreshBooks since an earlier import, and marked deleted here (#389). */
   deleted?: { count: number; ids: string[] };
+  /** Deleted in FreshBooks, imported as archived because live records still point to them. */
+  archivedDeleted?: { count: number; ids: string[] };
   /** Kept here as it is: deleted in FreshBooks but used in BosBooks, or a template that issued here. */
   inUse?: number;
   /** Why records were not imported, with a few of their FreshBooks ids (for the summary). */
@@ -212,10 +224,11 @@ export type ImportJobDeps = {
   /** Runs once the job completes (the Durable Object records imported invoices' stock: inventory.ts). */
   onCompleted?: () => void;
   /**
-   * Runs after records deleted in FreshBooks were marked deleted here, with FreshBooks' copies, so
-   * the Durable Object can bring the balances that depend on them up to date (#389).
+   * Runs after records deleted in FreshBooks were marked deleted here, with FreshBooks' copies, and
+   * for the payments of paymentsOutsideBalances, so the Durable Object can bring the balances that
+   * depend on them up to date (#389).
    */
-  onRecordsDeleted?: (endpointId: string, records: JsonRecord[]) => void;
+  refreshBalances?: (endpointId: string, records: JsonRecord[]) => void;
   /**
    * The same database through Drizzle. The importers use it to compare the books on or before the
    * lock date before and after each write, and roll back any write that changes them (#211).
@@ -620,11 +633,15 @@ async function prepareStep(
       return prepareList(deps, client, row, step);
     case "dependent":
       return prepareDependent(deps, client, row, step);
+    case "missingClients":
+      return prepareMissingClients(deps, client, row, step);
     case "finalize":
       return () => {
         const identity = identityOf(row);
         const ctx = importContext(deps, row, identity);
         linkTimeEntriesToInvoices(deps.sqlite);
+        for (const { endpointId, records } of paymentsOutsideBalances(deps.sqlite, row.id))
+          if (records.length) deps.refreshBalances?.(endpointId, records);
         const logoId = importLogoFile(ctx, findImportedLogoSrc(deps.sqlite));
         importBusinessSettings(deps.sqlite, identity, logoId);
         return { advance: true };
@@ -632,6 +649,33 @@ async function prepareStep(
     case "files":
       return prepareFiles(deps, client, row);
   }
+}
+
+/**
+ * Payments that the invoice, credit or bill they belong to doesn't count yet: this run added the
+ * payment and kept the record from an earlier import, or replaced the record with FreshBooks' copy,
+ * which doesn't know a payment recorded in BosBooks.
+ */
+function paymentsOutsideBalances(sqlite: SqliteDatabase, jobId: string) {
+  const find = (endpointId: string, table: string, parent: string, column: string, as: string) => ({
+    endpointId,
+    records: sqlite
+      .prepare(
+        `SELECT 1 AS added, p.${column} AS ${as}, ${table === "payments" ? "p.client_source_id" : "NULL"} AS clientid
+           FROM "${table}" p
+           JOIN source_records r ON r.endpoint_id = '${parent}' AND r.source_id = p.${column}
+           LEFT JOIN source_records s ON s.endpoint_id = '${endpointId}' AND s.source_id = p.source_id
+          WHERE COALESCE(p.visibility_state, 0) != 1
+            AND ((s.export_id = @jobId AND r.export_id != @jobId)
+              OR (s.source_id IS NULL AND r.export_id = @jobId))`,
+      )
+      .all({ jobId }) as JsonRecord[],
+  });
+  return [
+    find("payments", "payments", "invoices", "invoice_source_id", "invoiceid"),
+    find("payments", "payments", "creditNotes", "credit_note_source_id", "creditid"),
+    find("billPayments", "bill_payments", "bills", "bill_source_id", "billid"),
+  ];
 }
 
 async function prepareIdentity(
@@ -725,18 +769,28 @@ async function prepareList(
     }
   }
   const fetched = page;
+  // One saved copy per report, replaced by the next import. Asking for every year, currency and
+  // basis is left to `freshbooks:export`: here it would cost hundreds of requests and rows.
+  const records = endpoint.id.startsWith("report:")
+    ? fetched.data.map((r) => (isRecord(r) ? { ...r, id: `${endpoint.id}:default` } : r))
+    : fetched.data;
   return (state) => {
     const ctx = importContext(deps, row, identityOf(row));
     const result = importRecordBatch(
       ctx,
       { exportId: row.id, mode: row.mode },
       endpoint.id,
-      fetched.data,
+      records,
     );
     const resource = state.progress.resources.find((r) => r.id === step.id)!;
     resource.pages = row.page;
     resource.totalPages = endpoint.supportsPagination ? Math.max(fetched.pages || 1, row.page) : 1;
-    resource.fetched += fetched.data.length;
+    // Deleted clients in a list response (e.g. an older snapshot or mock with --deleted) are
+    // handled in missingClients only when a live record needs them.
+    resource.fetched +=
+      endpoint.id === "clients"
+        ? fetched.data.filter((r) => !isRecord(r) || numberOrNull(r.vis_state) !== 1).length
+        : fetched.data.length;
     addBatch(state, resource, result, new Date(nowOf(deps)).toISOString());
     const more =
       endpoint.supportsPagination && row.page < (fetched.pages || 1) && fetched.data.length > 0;
@@ -794,7 +848,7 @@ async function prepareDeleted(
     );
     const resource = state.progress.resources.find((r) => r.id === step.id)!;
     addDeleted(state, resource, result, new Date(nowOf(deps)).toISOString());
-    if (result.deleted.length) deps.onRecordsDeleted?.(endpoint.id, result.deleted);
+    if (result.deleted.length) deps.refreshBalances?.(endpoint.id, result.deleted);
     const more =
       endpoint.supportsPagination && row.page < (fetched.pages || 1) && fetched.data.length > 0;
     return more ? { advance: false, page: row.page + 1 } : { advance: true };
@@ -843,6 +897,98 @@ function addDeleted(
       `Deleted in FreshBooks, but kept here because ${why} uses it. Delete it in BosBooks if it should go.`,
     );
   }
+}
+
+async function prepareMissingClients(
+  deps: ImportJobDeps,
+  client: FreshBooksClient,
+  row: JobRow,
+  step: Extract<Step, { kind: "missingClients" }>,
+): Promise<Commit> {
+  const progress = parseJson<JobProgress>(row.progress_json, emptyProgress());
+  if (progress.resources.find((r) => r.id === "clients")?.status === "skipped")
+    return () => ({ advance: true });
+  if (missingReferencedClientIds(deps.sqlite).size === 0) return () => ({ advance: true });
+  const endpoint = allFreshBooksEndpoints.find((e) => e.id === "clients");
+  if (!endpoint) return () => ({ advance: true });
+  let page;
+  try {
+    page = await client.fetchPage(endpoint, row.page, 100, { vis_state: 1 });
+  } catch (error) {
+    if (!isSkippable(error)) throw error;
+    if (endpoint.includes?.length) {
+      try {
+        page = await client.fetchPageWithoutIncludes(endpoint, row.page, 100, { vis_state: 1 });
+      } catch (retryError) {
+        if (!isSkippable(retryError)) throw retryError;
+        return (state) => {
+          state.errors.push({
+            at: new Date(nowOf(deps)).toISOString(),
+            step: step.label,
+            message: `Could not look up clients deleted in FreshBooks: ${errorMessage(retryError)}`,
+          });
+          return { advance: true };
+        };
+      }
+    } else {
+      return (state) => {
+        state.errors.push({
+          at: new Date(nowOf(deps)).toISOString(),
+          step: step.label,
+          message: `Could not look up clients deleted in FreshBooks: ${errorMessage(error)}`,
+        });
+        return { advance: true };
+      };
+    }
+  }
+  const fetched = page;
+  return (state) => {
+    const result = importNeededDeletedClients(
+      importContext(deps, row, identityOf(row)),
+      { exportId: row.id, mode: row.mode },
+      fetched.data,
+    );
+    const resource = state.progress.resources.find((r) => r.id === "clients");
+    const at = new Date(nowOf(deps)).toISOString();
+    if (resource) {
+      resource.fetched += result.imported;
+      resource.imported += result.imported;
+      if (result.ids.length) {
+        const entry = (resource.archivedDeleted ??= { count: 0, ids: [] });
+        entry.count += result.ids.length;
+        for (const id of result.ids) if (entry.ids.length < MAX_EXAMPLE_IDS) entry.ids.push(id);
+      }
+      if (result.conflicts.length) {
+        resource.conflicts = (resource.conflicts ?? 0) + result.conflicts.length;
+        noteNotImported(
+          state,
+          resource,
+          at,
+          "conflict",
+          result.conflicts,
+          "A record created in BosBooks already uses the same id, so it was kept.",
+          "Not imported, because records created in BosBooks already use these ids",
+        );
+      }
+      for (const failure of result.failed) {
+        resource.failed = (resource.failed ?? 0) + 1;
+        noteNotImported(
+          state,
+          resource,
+          at,
+          "failed",
+          [failure.id],
+          `Could not be saved: ${failure.message}`,
+        );
+      }
+    }
+    const more =
+      endpoint.supportsPagination &&
+      row.page < (fetched.pages || 1) &&
+      fetched.data.length > 0 &&
+      missingReferencedClientIds(deps.sqlite).size > 0;
+    return more ? { advance: false, page: row.page + 1 } : { advance: true };
+  };
 }
 
 async function prepareDependent(
@@ -1049,6 +1195,14 @@ function addBatch(state: StepState, resource: ResourceProgress, result: BatchRes
       result.locked,
       "Dated on or before the lock date (Settings → Accounting), so the closed period was left unchanged.",
       "Not imported, because they would change the books on or before the lock date",
+    );
+  }
+  if (result.matchedHere?.length) {
+    resource.inUse = (resource.inUse ?? 0) + result.matchedHere.length;
+    note(
+      "in_use",
+      result.matchedHere,
+      "Kept to preserve a match between several bank transactions and one record in BosBooks.",
     );
   }
   if (result.issuedHere?.length) {

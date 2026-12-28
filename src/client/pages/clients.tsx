@@ -36,6 +36,7 @@ import {
   apiGet,
   apiSend,
   clientNameMap,
+  newRequestId,
   useCreateResource,
   useDeleteResource,
   useExpenses,
@@ -43,6 +44,7 @@ import {
   useResourceList,
   useUpdateResource,
 } from "../lib/api";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import type { ClientRow, EstimateRow, ExpenseRow, GenericRow, InvoiceRow, Raw } from "../lib/api";
 import { Dropdown, Loading, PageHeader, StatusBadge } from "../components/ui";
 import { isSyncedTimerRow } from "../../shared/timer";
@@ -50,6 +52,7 @@ import {
   AmountStatusCell,
   FolderSubTabs,
   ListTable as DataTable,
+  NarrowRowSummary,
   OnboardingBanner,
   PaperDocumentSheet,
   RecentCardsSection,
@@ -132,7 +135,7 @@ import type { ClientBalancesJson, SentEmailListRow } from "../../shared/client-l
 import { expenseBilledAmount, isUnbilledBillableExpense } from "../../shared/project-expenses";
 import type { ProjectExpenseRow } from "../../shared/project-expenses";
 import { DecimalInput } from "../components/decimal-input";
-import { DialogBox, ModalBackdrop, TextField } from "../components/form-bits";
+import { DialogBox, Field, ModalBackdrop, TextField } from "../components/form-bits";
 import { DatePicker } from "../components/date-input";
 
 type CurrencyCode = string;
@@ -483,9 +486,19 @@ export function ClientsPage() {
       subHeader: "Primary Contact",
       sortable: true,
       sortValue: (c) => clientDisplayName(c).toLowerCase(),
-      render: (c) => (
-        <StackedCell primary={clientDisplayName(c)} secondary={clientContactDisplay(c)} />
-      ),
+      render: (c) => {
+        const out = seesBalances ? bal(c)?.outstanding : undefined;
+        return (
+          <>
+            <StackedCell primary={clientDisplayName(c)} secondary={clientContactDisplay(c)} />
+            {hasAny(out) ? (
+              <NarrowRowSummary>
+                <span>{formatCurrencyThousandths(out, clientCurrency(c))} outstanding</span>
+              </NarrowRowSummary>
+            ) : null}
+          </>
+        );
+      },
     },
     {
       key: "note",
@@ -890,6 +903,7 @@ export function ClientsPage() {
           title="Sent Emails"
           rows={sentEmails}
           columns={emailColumns}
+          defaultSortKey="date"
           rowKey={(e) => e.id}
           loading={emailQuery === null || emailsPage.isLoading}
           server={{ total: emailsPage.data?.total ?? 0, onQueryChange: setEmailQuery }}
@@ -1445,8 +1459,9 @@ export function ClientDetailPage() {
   const contactsQuery = useResourceList<GenericRow>("clientContacts", undefined, {
     list: forClient,
   });
+  // Archived credits too: archiving only tidies the list; archived credits are still on account.
   const creditsQuery = useResourceList<GenericRow>("creditNotes", undefined, {
-    list: { clientSourceId: forClient.clientSourceId },
+    list: { clientSourceId: forClient.clientSourceId, includeArchived: true },
   });
   // Archived templates still bill (as in FreshBooks), so they're listed with the rest.
   const recurringQuery = useResourceList<GenericRow>("recurringProfiles", undefined, {
@@ -2540,6 +2555,7 @@ export function ClientDetailPage() {
           title={`Invoices for ${name}`}
           rows={clientInvoices}
           columns={invoiceColumns}
+          defaultSortKey="date"
           rowKey={(i) => i.sourceId}
           loading={invoicesQuery.isLoading}
           // List active and archived invoices together here (deleted are already excluded, #1075).
@@ -3144,7 +3160,8 @@ export function ClientDetailPage() {
                 currencyCode: credit.currencyCode,
                 date: credit.date,
                 description: credit.description,
-                credit_type: "prepayment",
+                credit_type: credit.creditType,
+                [CLIENT_REQUEST_ID_KEY]: credit.clientRequestId,
               });
             } catch (err) {
               toast(`Could not create credit: ${(err as Error).message}`, "error");
@@ -3816,18 +3833,26 @@ function NewCreditModal({
   onClose: () => void;
   onSave: (credit: {
     creditNumber: string;
+    creditType: string;
     amount: string;
     currencyCode: string;
     date: string;
     description: string;
+    clientRequestId: string;
   }) => Promise<void>;
 }) {
   const today = useToday();
+  const [requestId] = useState(newRequestId);
   const [creditNumber, setCreditNumber] = useState("");
   const [amount, setAmount] = useState("");
   const [currencyCode, setCurrencyCode] = useState(defaultCurrency || defaultCurrencyFn());
   const [date, setDate] = useState(today);
-  const [description, setDescription] = useState(`Prepayment credit for ${clientName}`);
+  // Asked, never assumed: only a prepayment counts as money received.
+  const [creditType, setCreditType] = useState("");
+  const [typedDescription, setDescription] = useState<string | null>(null);
+  const description =
+    typedDescription ??
+    `${creditType === "prepayment" ? "Prepayment credit" : "Credit"} for ${clientName}`;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -3857,10 +3882,12 @@ function NewCreditModal({
             try {
               await onSave({
                 creditNumber,
+                creditType,
                 amount: formatCurrencyMinor(minor, currencyCode),
                 currencyCode,
                 date,
                 description,
+                clientRequestId: requestId,
               });
             } finally {
               setSaving(false);
@@ -3869,6 +3896,29 @@ function NewCreditModal({
         >
           <div className="modal-body">
             <div className="form-grid">
+              <Field
+                label="Credit Type"
+                required
+                full
+                hint={
+                  creditType === "prepayment"
+                    ? "Money your client paid you ahead of an invoice."
+                    : creditType === "credit"
+                      ? "An amount you take off what your client owes, now or later."
+                      : undefined
+                }
+              >
+                <select
+                  className="select"
+                  required
+                  value={creditType}
+                  onChange={(e) => setCreditType(e.target.value)}
+                >
+                  <option value="">— Choose —</option>
+                  <option value="credit">Credit Note</option>
+                  <option value="prepayment">Prepayment</option>
+                </select>
+              </Field>
               <div className="field">
                 <label htmlFor="new-credit-number">Credit Note #</label>
                 <input

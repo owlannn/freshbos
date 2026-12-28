@@ -211,13 +211,14 @@ export const validBankMatchOn = (m: string, lockDate: string | null) => {
 export const validBankMatch = (db: DatabaseClient) =>
   sql.raw(validBankMatchOn("bank_transaction_matches", financialLockDate(db)));
 
-function bankTransactionMatch(db: DatabaseClient, sourceId: string) {
+export function bankTransactionMatch(db: DatabaseClient, sourceId: string) {
   const tx = db
     .select({
       connection: bankTransactions.bankConnectionSourceId,
       date: bankTransactions.date,
       expense: bankTransactions.matchedExpenseSourceId,
       type: bankTransactionMatches.matchType,
+      id: bankTransactionMatches.matchSourceId,
     })
     .from(bankTransactions)
     .leftJoin(

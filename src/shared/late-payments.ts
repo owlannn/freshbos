@@ -45,6 +45,8 @@ export const LEGACY_IMPORT_ADJUSTMENT_KEY = "freshbos_import_adjustment";
 /** The line the importer adds to hold an unexplained difference in a source document's total. */
 export function isImportAdjustmentLine(line: unknown): boolean {
   if (!isRecord(line)) return false;
+  // `importAdjustment: true` on the editor's and API's lines, like `lateFee`.
+  if (line.importAdjustment === true) return true;
   const raw = isRecord(line.rawJson) ? line.rawJson : line;
   return raw[IMPORT_ADJUSTMENT_KEY] === true || raw[LEGACY_IMPORT_ADJUSTMENT_KEY] === true;
 }
@@ -55,6 +57,17 @@ export function isImportAdjustmentLine(line: unknown): boolean {
  */
 export function isDiscountableLine(line: unknown): boolean {
   return !isLateFeeLine(line) && !isImportAdjustmentLine(line);
+}
+
+export const BAD_DEBT_DESCRIPTION = "Written off as uncollectible";
+
+/** A write-off can also be positive when it reverses a return in a separate tax group. */
+export function isBadDebtLine(line: unknown): boolean {
+  if (!isRecord(line) || !/^\s*bad debt\s*$/i.test(String(line.name ?? ""))) return false;
+  if (line.description === BAD_DEBT_DESCRIPTION) return true;
+  const number = (v: unknown) => Number(isRecord(v) ? v.amount : v) || 0;
+  const cost = line.unitCostAmount ?? line.unit_cost ?? line.unitCost ?? line.rate;
+  return number(line.qty ?? line.quantity ?? 1) * number(cost) < 0;
 }
 
 function isLateFeeName(name: unknown): boolean {
@@ -269,16 +282,24 @@ export function normalizeLateFee(input: unknown): LateFee | null {
 }
 
 /**
- * Why a flat late fee can't be saved in `currency` (#804): more decimals than the currency keeps
- * ("10.005" USD, "1.5" JPY), so it's refused rather than rounded when it's added to an invoice.
- * Null for a percent fee, no fee, or a fee that fits.
+ * Why a late fee can't be saved in `currency`: not a number ("12,50" would be saved as no fee at
+ * all), or a flat fee with more decimals than the currency keeps ("10.005" USD, "1.5" JPY), refused
+ * rather than rounded when it's added to an invoice (#804). Null for no fee, or a fee that fits.
  */
 export function lateFeeProblem(input: unknown, currency?: string | null): string | null {
   const fee = parseJson(input);
-  if (!isRecord(fee) || String(fee.type ?? "").toLowerCase() !== "flat") return null;
+  if (!isRecord(fee)) return null;
   const value = fee.value;
+  for (const rate of [
+    fee.first_tax_percent ?? fee.firstTaxPercent,
+    fee.second_tax_percent ?? fee.secondTaxPercent,
+  ]) {
+    if (rate != null && !Number.isFinite(Number(rate)))
+      return "Late fee: Enter the tax rate as a number, like 7.50";
+  }
   if (typeof value !== "string" && typeof value !== "number") return null;
-  if (value === "" || !(Number(value) > 0)) return null;
+  if (!Number.isFinite(Number(value))) return "Late fee: Enter the amount as a number, like 12.50";
+  if (String(fee.type ?? "").toLowerCase() !== "flat" || !(Number(value) > 0)) return null;
   const problem = moneyAmountProblem(value, currency);
   return problem ? `Late fee: ${problem}` : null;
 }

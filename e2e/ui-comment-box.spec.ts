@@ -56,6 +56,17 @@ for (const kind of ["invoice", "estimate"] as const) {
     await expect(posted).toBeVisible();
     // innerText has the line break only when the page shows it.
     expect(await posted.innerText()).toBe("Called the client.\nSent a new copy.");
+    // A comment is marked as one; what happened to the document isn't.
+    await expect(page.locator(".history-comment")).toHaveCount(1);
+    await expect(page.locator(".history-comment")).toContainText("Comment");
+
+    // Too long: said while typing, not after Add Comment.
+    await box.fill("x".repeat(2003));
+    await expect(page.getByRole("alert")).toContainText("This one is 3 over.");
+    await expect(add).toBeDisabled();
+    await box.fill("x".repeat(2000));
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(add).toBeEnabled();
 
     const column = page.locator(".doc-side");
     await expect(column.getByRole("heading", { name: "Agreements" })).toBeVisible();

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import { eq } from "drizzle-orm";
 import { bankTransactions, expenses } from "../db/schema";
 import { runReport } from "./repositories/reports";
+import { parseStatementRaw } from "./services/banking-service";
 import { createTestApp, TEST_OWNER } from "./test-utils";
 
 let app: ReturnType<typeof createTestApp>;
@@ -81,6 +82,215 @@ const txRow = async (id: string) =>
       matchLabel?: string | null;
     }>
   ).find((t) => t.sourceId === id)!;
+
+const group = (tx: string, additionalTransactionIds: string[], record: Rec) =>
+  request("POST", `banking/transactions/${tx}/match-several`, {
+    records: [record],
+    additionalTransactionIds,
+  });
+
+describe("matching several bank transactions to one record", () => {
+  it("rolls back the first match if the second cannot be saved", async () => {
+    const a = await line(-60);
+    const b = await line(-40);
+    const record = await income("100");
+    app.sqlite.exec(
+      "CREATE UNIQUE INDEX reject_second ON bank_transaction_matches(match_source_id)",
+    );
+    expect(await failure(group(a, [b], record))).toContain("UNIQUE");
+    expect(app.sqlite.prepare("SELECT * FROM bank_transaction_matches").all()).toEqual([]);
+    for (const id of [a, b]) expect((await txRow(id)).status).not.toBe("matched");
+  });
+
+  it("does not match the whole expense again on a statement or suggest it for a duplicate", async () => {
+    const record = await fee("30");
+    await group(await line(10), [await line(20)], record);
+    const preview = parseStatementRaw(app.db, {
+      bankConnectionSourceId: bank,
+      content: "Date,Description,Debit,Credit\n2026-03-08,Example Processor,30.00,",
+    });
+    expect(preview.transactions[0]?.matchedExpenseSourceId).toBeNull();
+    const duplicates = await request("POST", "expenses/duplicates/check", {
+      vendor: "Example Processor",
+      date: "2026-03-08",
+      amount: "30.00",
+      onlyUnmatchedManual: true,
+    });
+    expect(JSON.stringify(duplicates)).not.toContain(`"sourceId":"${record.sourceId}"`);
+  });
+
+  it("uses distinct, free lines from the same account and currency, or changes none", async () => {
+    const a = await line(-50);
+    const b = await line(-50);
+    const other = await add("bankConnections", {
+      institutionName: "Example Bank",
+      accountName: "Savings",
+    });
+    const foreign = await add("bankTransactions", {
+      bankConnectionSourceId: other.sourceId,
+      amount: -50,
+      date: "2026-03-10",
+    });
+    const record = await income("100");
+    for (const id of [a, foreign.sourceId, await line(-49.99), await line(50)]) {
+      expect(await failure(group(a, [id], record))).toMatch(/^400/);
+    }
+    expect(await failure(group(a, [b], await income("100", { currencyCode: "EUR" })))).toMatch(
+      /^400/,
+    );
+    expect(await failure(group(a, ["missing"], record))).toMatch(/^404/);
+    await request("POST", `banking/transactions/${b}/match`, { type: "transfer" });
+    expect(await failure(group(a, [b], record))).toMatch(/^409/);
+    expect((await txRow(a)).status).not.toBe("matched");
+    expect((await txRow(b)).matchLabel).toBe("Transfer");
+  });
+
+  it("adds up in yen and dinars and excludes a line in a different currency", async () => {
+    for (const [currencyCode, amount, part] of [
+      ["JPY", 100, 1],
+      ["KWD", 1.005, 0.001],
+    ] as const) {
+      const deposit = async (n: number) =>
+        (
+          await add("bankTransactions", {
+            bankConnectionSourceId: bank,
+            date: "2026-03-01",
+            currencyCode,
+            amount: -n,
+          })
+        ).sourceId;
+      const a = await deposit(amount - part);
+      const record = await income(String(amount), { currencyCode });
+      expect(await failure(group(a, [await line(-1)], record))).toMatch(/^400/);
+      expect((await group(a, [await deposit(part)], record)).groupSize).toBe(2);
+    }
+  });
+
+  it("locks the entire match after the first statement, and clears each deposit on its own statement", async () => {
+    const a = await line(-99.99);
+    const b = await line(-0.01, "2026-04-01");
+    const record = await income("100");
+    await group(a, [b], record);
+    const finish = async (tx: string, statementEndDate: string, endingBalance: string) => {
+      const { reconciliation } = await request("POST", "banking/reconciliations", {
+        bankConnectionSourceId: bank,
+        statementEndDate,
+        endingBalance,
+        ...(tx === a ? { openingBalance: "0" } : {}),
+      });
+      const path = `banking/reconciliations/${reconciliation.sourceId}`;
+      await request("POST", path + "/clear", { transactionSourceIds: [tx], cleared: true });
+      await request("POST", path + "/finish");
+    };
+    await finish(a, "2026-03-31", "99.99");
+    expect(await request("GET", `banking/transactions/${b}/match`)).toMatchObject({
+      groupSize: 2,
+      groupReconciled: true,
+    });
+    expect(await failure(request("POST", `banking/transactions/${b}/unmatch`))).toMatch(/^409/);
+    expect(await failure(api("PUT", `resources/bankTransactions/${b}`, { amount: -2 }))).toMatch(
+      /^409/,
+    );
+    expect(await failure(api("DELETE", `resources/bankTransactions/${b}`))).toMatch(/^409/);
+    expect(await failure(api("DELETE", `resources/otherIncome/${record.sourceId}`))).toMatch(
+      /^409/,
+    );
+    await finish(b, "2026-04-30", "100.00");
+  });
+
+  it("releases all parts after a bank correction or deletion and never auto-books the expense twice", async () => {
+    const record = await fee("30");
+    const a = await line(10);
+    const b = await line(20);
+    const path = `resources/bankTransactions/${b}`;
+    for (const edit of [{ amount: 19 }, { date: "2026-03-12" }, { currencyCode: "EUR" }, null]) {
+      await group(a, [b], record);
+      await api("POST", `banking/connections/${bank}/sync`);
+      expect(app.db.select().from(expenses).all()).toHaveLength(1);
+      expect(
+        (await request("GET", `banking/transactions/${a}/match?several=1`)).candidates,
+      ).toEqual([]);
+      if (edit) {
+        await api("PUT", path, edit);
+        expect((await txRow(b)).status).toBe("unmatched");
+        await api("PUT", path, { amount: 20, date: "2026-03-10", currencyCode: "USD" });
+      } else await api("DELETE", path);
+      expect((await txRow(a)).status).toBe("unmatched");
+    }
+    await api("POST", `banking/connections/${bank}/sync`);
+    expect(app.db.select().from(expenses).all()).toHaveLength(1);
+  });
+
+  it("matches bill payments, tax payments and refunds, and credit refunds", async () => {
+    const vendor = await add("billVendors", { name: "Example Supplies" });
+    const bill = await add("bills", {
+      vendorSourceId: vendor.sourceId,
+      issueDate: "2026-03-01",
+      dueDate: "2026-03-31",
+      lines: [{ description: "Rent", quantity: 1, unitCost: "30.00" }],
+    });
+    const payment = await add("billPayments", {
+      billSourceId: bill.sourceId,
+      amount: "30.00",
+      date: "2026-03-02",
+    });
+    const client = await add("clients", { organization: "Maple Works" });
+    const credit = await add("creditNotes", {
+      clientSourceId: client.sourceId,
+      createDate: "2026-03-01",
+      amount: "30.00",
+      creditType: "prepayment",
+    });
+    const { refund } = await request(
+      "POST",
+      `resources/creditNotes/${credit.sourceId}/actions/refund_credit`,
+      { amount: "30", date: "2026-03-02" },
+    );
+    const tax = async (amount: string) =>
+      (await request("POST", "tax-payments", { taxName: "Sales Tax", date: "2026-03-02", amount }))
+        .sourceId;
+    for (const [type, sourceId, sign] of [
+      ["bill_payment", payment.sourceId, 1],
+      ["credit_refund", `${credit.sourceId}:${refund.id}`, 1],
+      ["tax_payment", await tax("30"), 1],
+      ["tax_payment", await tax("-30"), -1],
+    ] as const) {
+      const record = { type, sourceId };
+      const res = await group(
+        await line(sign * 10),
+        [await line(sign * 15), await line(sign * 5)],
+        record,
+      );
+      expect(res.transaction.match).toMatchObject(record);
+      expect(res.groupSize).toBe(3);
+    }
+  });
+
+  it("matches both deposits and unmatches them together", async () => {
+    const statement = () =>
+      request("POST", "banking/import-statement", {
+        bankConnectionSourceId: bank,
+        filename: "statement.csv",
+        amountSign: "positive-in",
+        content: "Date,Description,Amount\n2026-03-10,Payout,99.99\n2026-03-10,Payout,0.01\n",
+      });
+    const [{ id: a }, { id: b }] = (await statement()).transactions;
+    const record = await income("100");
+    await group(a, [b], record);
+    expect((await statement()).skippedDuplicatesCount).toBe(2);
+    for (const id of [a, b]) expect((await txRow(id)).status).toBe("matched");
+    const other = await line(-100);
+    expect((await request("GET", `banking/transactions/${other}/match`)).candidates).toEqual([]);
+    expect(await failure(request("POST", `banking/transactions/${other}/match`, record))).toMatch(
+      /^409/,
+    );
+    expect(
+      await failure(request("POST", `banking/transactions/${a}/match`, { type: "loan" })),
+    ).toMatch(/^409/);
+    await request("POST", `banking/transactions/${b}/unmatch`);
+    for (const id of [a, b]) expect((await txRow(id)).status).toBe("unmatched");
+  });
+});
 
 describe("matching one bank transaction to several records", () => {
   it("matches a payout to its payments less the fees", async () => {
@@ -261,7 +471,9 @@ describe("matching one bank transaction to several records", () => {
         .from(expenses)
         .where(eq(expenses.transactionSourceId, tx))
         .get()!;
-      await api("PUT", `resources/expenses/${made.sourceId}`, { amount: "30.00" });
+      // Editing an expense's amount unmatches its bank line; shrink the auto-created expense
+      // only when keeping it as part of the split match.
+      if (keep) await api("PUT", `resources/expenses/${made.sourceId}`, { amount: "30.00" });
       const rest = [await fee("20.00"), ...(keep ? [] : [await fee("30.00")])];
       const own = { type: "expense", sourceId: made.sourceId };
       const res = await several(tx, keep ? [own, ...rest] : rest);
@@ -334,7 +546,7 @@ describe("matching one bank transaction to several records", () => {
       const records = [await fee("40.00"), await fee("30.00")];
       await several(tx, records);
       await api("DELETE", `resources/expenses/${records[1]!.sourceId}`);
-      expect(deletedMatch(tx)).toEqual({ matchType: "multiple" });
+      expect(deletedMatch(tx)).toEqual({ matchType: "multiple", records, lines: [tx] });
       if (again === "several") await several(tx, [records[0]!, await fee("30.00")]);
       else await request("POST", `banking/transactions/${tx}/match`, await fee("70.00"));
       expect(deletedMatch(tx)).toBeUndefined();

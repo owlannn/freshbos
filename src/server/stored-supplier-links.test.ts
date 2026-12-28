@@ -243,3 +243,70 @@ it("refuses to review a payment that pays its bill", async () => {
   expect((await act("1", "keep_supplier_credit")).status).toBe(409);
   expect((await list())[0]).toMatchObject({ needsReview: false });
 });
+
+it("refuses to link a bill payment held by a completed bank reconciliation", async () => {
+  const orchid = await bill("Orchid");
+  const pine = await bill("Pine");
+  const bp = await add("billPayments", { ...orchid, amount: "100.00" });
+
+  expect(
+    (
+      await app.request("POST", "/api/banking/import-statement", {
+        content: `Date,Description,Amount\n${day},Check 101,-100.00`,
+        filename: "nov.csv",
+        institutionName: "Test Bank",
+        accountName: "Checking",
+        defaultCurrency: "CAD",
+        autoConvertExpenses: false,
+        amountSign: "positive-in",
+      })
+    ).status,
+  ).toBe(200);
+  const [conn] = (await app.request("GET", "/api/resources/bankConnections")).json.data as Array<{
+    sourceId: string;
+  }>;
+  const [tx] = (await app.request("GET", "/api/resources/bankTransactions")).json.data as Array<{
+    sourceId: string;
+  }>;
+  expect(
+    (
+      await app.request("POST", `/api/banking/transactions/${tx.sourceId}/match`, {
+        type: "bill_payment",
+        sourceId: bp.sourceId,
+      })
+    ).status,
+  ).toBe(200);
+
+  const rec = await app.request("POST", "/api/banking/reconciliations", {
+    bankConnectionSourceId: conn.sourceId,
+    statementStartDate: "2026-11-01",
+    statementEndDate: end,
+    openingBalance: "0.00",
+    endingBalance: "-100.00",
+  });
+  expect(rec.status).toBe(201);
+  const recId = rec.json.reconciliation.sourceId as string;
+  expect(
+    (
+      await app.request("POST", `/api/banking/reconciliations/${recId}/clear`, {
+        transactionSourceIds: [tx.sourceId],
+        cleared: true,
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (await app.request("POST", `/api/banking/reconciliations/${recId}/finish`, {})).status,
+  ).toBe(200);
+
+  const moved = await act(bp.sourceId, "link_bill", { billSourceId: pine.billSourceId });
+  expect(moved.status).toBe(409);
+
+  const orchidAfter = app.db
+    .select()
+    .from(bills)
+    .where(eq(bills.sourceId, orchid.billSourceId))
+    .get();
+  const pineAfter = app.db.select().from(bills).where(eq(bills.sourceId, pine.billSourceId)).get();
+  expect(orchidAfter?.status).toBe("paid");
+  expect(pineAfter?.status).toBe("unpaid");
+});

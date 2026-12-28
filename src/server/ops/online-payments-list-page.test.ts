@@ -77,10 +77,10 @@ describe("Online Payments list on the server", () => {
     });
     expect(page.summary.statusCounts).toMatchObject({ All: 6, Succeeded: 5, Refunded: 1 });
     expect(page.summary.currencies).toEqual(["EUR", "USD"]);
-    // Collected: succeeded only, per currency.
+    // Collected: succeeded and partially refunded, per currency (fully refunded excluded).
     expect(page.summary.totals).toEqual([
-      { currency: "EUR", gross: 10, fees: 0.59, hasFees: true },
-      { currency: "USD", gross: 40, fees: 2.36, hasFees: true },
+      { currency: "EUR", gross: 10, refunded: 0, fees: 0.59, hasFees: true },
+      { currency: "USD", gross: 40, refunded: 0, fees: 2.36, hasFees: true },
     ]);
 
     expect((await list("limit=4&offset=4")).rows).toHaveLength(2);

@@ -2,11 +2,15 @@
 // invoices) and the lines a saved credit note's preview shows. Taxable credit notes reduce the
 // tax owed (Sales Tax Summary), so the taxes must be entered per line, like FreshBooks.
 import { fromMinor, toMinor } from "../../../shared/business";
+import { booleanFlag } from "../../../shared/freshbooks-flags";
 import { formatUnitCost, moneyScale } from "../../../shared/money";
 import type { PaperLineItem } from "../../components/kit";
-import { computeDocumentTotals, storedDocumentTotals } from "./totals";
+import { computeDocumentTotals } from "./totals";
 import type { DocumentTotals } from "./totals";
-import { lineTaxPercent } from "./line-taxes";
+import { storedDocumentTotals } from "../../../shared/stored-totals";
+import { linesAfterDiscount } from "../../../shared/credit-from-invoice";
+import { isLateFeeLine } from "../../../shared/late-payments";
+import { lineQty, lineTaxPercent } from "./line-taxes";
 
 type Raw = Record<string, unknown>;
 
@@ -21,6 +25,7 @@ export type CreditLineDraft = {
   taxPercent1: number | null;
   taxName2: string;
   taxPercent2: number | null;
+  compoundedTax?: boolean;
   projectSourceId: string;
 };
 
@@ -111,6 +116,8 @@ export function clearInvalidCreditLineProjects(
 export function creditDraftsFromInvoice(
   invoice: {
     projectSourceId?: string | null;
+    amount?: unknown;
+    currencyCode?: string | null;
     lines?: unknown;
     rawJson?: Raw | null;
   },
@@ -126,9 +133,15 @@ export function creditDraftsFromInvoice(
     : Array.isArray(raw.lines)
       ? (raw.lines as Raw[])
       : [];
+  // The server's lines have their amounts and taxes: credit them after the invoice's discount.
+  const charged =
+    Array.isArray(invoice.lines) && invoice.amount != null
+      ? linesAfterDiscount(stored, invoice.amount, invoice.currencyCode)
+      : null;
   const drafts = stored
-    .filter((l) => l && typeof l === "object" && !l.lateFee && !l.late_fee)
-    .map((l, i) => {
+    .map((l, i) => ({ l, net: charged?.[i] }))
+    .filter(({ l }) => l && typeof l === "object" && !isLateFeeLine(l))
+    .map(({ l, net }, i) => {
       const lineRaw = l.rawJson && typeof l.rawJson === "object" ? (l.rawJson as Raw) : {};
       const unit =
         l.unitCost ??
@@ -137,10 +150,13 @@ export function creditDraftsFromInvoice(
         l.unitCostAmount ??
         lineRaw.unitCost ??
         lineRaw.unit_cost;
-      const rate = num(unit && typeof unit === "object" ? (unit as Raw).amount : unit);
-      const qty = num(l.qty ?? l.quantity ?? lineRaw.qty ?? lineRaw.quantity) || 1;
+      const rate =
+        net?.unitCost ?? num(unit && typeof unit === "object" ? (unit as Raw).amount : unit);
+      const qty =
+        net?.qty ?? lineQty({ qty: l.qty ?? l.quantity ?? lineRaw.qty ?? lineRaw.quantity });
       const taxName1 = l.taxName1 ? String(l.taxName1) : "";
       const taxName2 = l.taxName2 ? String(l.taxName2) : "";
+      const compounded = booleanFlag(l.compoundedTax ?? l.compounded_tax ?? lineRaw.compounded_tax);
       const candidateProject = creditLineProjectId(l) || invoiceProject;
       const projectSourceId =
         candidateProject && (!validProjectIds || validProjectIds.has(candidateProject))
@@ -156,10 +172,22 @@ export function creditDraftsFromInvoice(
         taxPercent1: taxName1 ? lineTaxPercent(l, 1) || lineTaxPercent(lineRaw, 1) || 0 : null,
         taxName2,
         taxPercent2: taxName2 ? lineTaxPercent(l, 2) || lineTaxPercent(lineRaw, 2) || 0 : null,
+        ...(compounded != null ? { compoundedTax: compounded } : {}),
         projectSourceId,
       };
     });
-  return drafts.length > 0 ? drafts : [emptyCreditLine("line-1")];
+  return creditedLines(drafts);
+}
+
+/** A zero quantity or a line discounted to zero has nothing to credit. */
+function creditedLines(drafts: CreditLineDraft[]): CreditLineDraft[] {
+  // The form accepts negative rates but only positive quantities.
+  const charged = drafts
+    .filter((l) => num(l.qty) !== 0 && num(l.rate) !== 0)
+    .map((l) =>
+      num(l.qty) < 0 ? { ...l, qty: String(-num(l.qty)), rate: String(-num(l.rate)) } : l,
+    );
+  return charged.length > 0 ? charged : [emptyCreditLine("line-1")];
 }
 
 function num(v: unknown): number {
@@ -172,6 +200,8 @@ export function creditDraftTotals(
   lines: readonly CreditLineDraft[],
   isCompound?: (taxName: string) => boolean,
   currency?: string,
+  /** The invoice it credits rounded each tax once (isTaxRoundedOnce). */
+  taxRoundedOnce?: boolean,
 ): DocumentTotals {
   return computeDocumentTotals(
     lines.map((l) => ({
@@ -182,8 +212,9 @@ export function creditDraftTotals(
       taxPercent1: l.taxName1 ? l.taxPercent1 : null,
       taxName2: l.taxName2 || null,
       taxPercent2: l.taxName2 ? l.taxPercent2 : null,
+      compoundedTax: l.compoundedTax,
     })),
-    { isCompound, currency },
+    { isCompound, currency, keepStoredCompounding: true, taxRoundedOnce },
   );
 }
 
@@ -192,7 +223,7 @@ export function creditDraftToApiLines(lines: readonly CreditLineDraft[], currenc
   return lines
     .filter((l) => num(l.rate) !== 0 || l.name.trim() || l.description.trim())
     .map((l) => {
-      const qty = num(l.qty) || 1;
+      const qty = num(l.qty);
       const unitCost = num(l.rate);
       const tax = (slot: 1 | 2) => {
         const name = (slot === 1 ? l.taxName1 : l.taxName2).trim();
@@ -215,6 +246,7 @@ export function creditDraftToApiLines(lines: readonly CreditLineDraft[], currenc
         unit_cost: { amount: formatUnitCost(unitCost), code: currencyCode },
         ...tax(1),
         ...tax(2),
+        ...(l.compoundedTax != null ? { compoundedTax: l.compoundedTax } : {}),
         ...(projectSourceId ? { projectSourceId, project_id: projectSourceId } : {}),
       };
     });
@@ -224,17 +256,17 @@ export function creditDraftToApiLines(lines: readonly CreditLineDraft[], currenc
 export function creditDraftProblem(
   lines: readonly CreditLineDraft[],
   currency?: string,
+  total = creditDraftTotals(lines, undefined, currency).total,
 ): string | null {
   const used = lines.filter((l) => num(l.rate) !== 0 || l.name.trim() || l.description.trim());
   if (used.length === 0) return "Add a line with an amount.";
   for (const l of used) {
     if (!(num(l.qty) > 0)) return "Each line's quantity must be more than zero.";
-    if (!(num(l.rate) > 0)) return "Each line needs a rate greater than zero.";
+    if (num(l.rate) === 0) return "Each line needs a nonzero rate.";
     if (l.taxName1 && l.taxName1.trim().toLowerCase() === l.taxName2.trim().toLowerCase())
       return "The same tax can't be added twice to a line.";
   }
-  if (!(creditDraftTotals(used, undefined, currency).total > 0))
-    return "The credit must be more than zero.";
+  if (!(total > 0)) return "The credit must be more than zero.";
   return null;
 }
 
@@ -264,7 +296,7 @@ export function creditNotePreviewLines(
   const lines: PaperLineItem[] = stored.map((l, i) => {
     const unit = l.unitCost ?? l.rate ?? l.unit_cost ?? l.unitCostAmount;
     const rate = num(unit && typeof unit === "object" ? (unit as Raw).amount : unit);
-    const qty = num(l.qty ?? l.quantity) || 1;
+    const qty = lineQty(l);
     const taxName1 = l.taxName1 ? String(l.taxName1) : undefined;
     const taxName2 = l.taxName2 ? String(l.taxName2) : undefined;
     const projectSourceId = creditLineProjectId(l) || undefined;
@@ -278,7 +310,7 @@ export function creditNotePreviewLines(
       taxPercent1: taxName1 ? lineTaxPercent(l, 1) || undefined : undefined,
       taxName2,
       taxPercent2: taxName2 ? lineTaxPercent(l, 2) || undefined : undefined,
-      ...((l.compoundedTax ?? l.compounded_tax) ? { compoundedTax: true } : {}),
+      compoundedTax: booleanFlag(l.compoundedTax ?? l.compounded_tax) === true,
       ...(projectSourceId ? { projectSourceId } : {}),
     };
   });
@@ -301,7 +333,7 @@ export function creditNotePreviewLines(
           taxRate1: lines[i].taxPercent1,
           taxRate2: lines[i].taxPercent2,
         })),
-        {},
+        { currencyCode: creditNote.currencyCode },
       );
       if (toMinor(saved.total, scale) === toMinor(amount, scale)) {
         return {
@@ -342,7 +374,7 @@ export function creditNoteToDrafts(creditNote: {
     name: "Credit",
     description: creditNote.description ? String(creditNote.description) : "",
   });
-  return lines.map((l, i) => ({
+  const drafts = lines.map((l, i) => ({
     id: `line-${i + 1}`,
     name: l.name ?? "",
     description: l.description ?? "",
@@ -352,6 +384,8 @@ export function creditNoteToDrafts(creditNote: {
     taxPercent1: l.taxName1 ? (l.taxPercent1 ?? 0) : null,
     taxName2: l.taxName2 ?? "",
     taxPercent2: l.taxName2 ? (l.taxPercent2 ?? 0) : null,
+    compoundedTax: l.compoundedTax,
     projectSourceId: l.projectSourceId ?? "",
   }));
+  return creditedLines(drafts);
 }

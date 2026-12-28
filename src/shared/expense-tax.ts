@@ -42,7 +42,7 @@ function cents(v: string | number | null | undefined, currency?: Currency): numb
 
 function fixed(minor: number, currency?: Currency): string {
   const scale = moneyScale(currency);
-  return scale === 2 ? fromMinor(minor).toFixed(2) : formatMinor(minor, scale);
+  return formatMinor(minor, scale);
 }
 
 /** Each tax's amount on `subtotalMinor`: from its rate, or its own amount when it has none. */

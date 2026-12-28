@@ -30,7 +30,7 @@ import type { InputHTMLAttributes } from "react";
 import { flushSync } from "react-dom";
 import { defaultLocale } from "../lib/format";
 import { isKnownCurrency } from "../../shared/currencies";
-import { moneyDecimals, shownQty } from "../../shared/money";
+import { holdsTwoNumbers, moneyDecimals, shownQty } from "../../shared/money";
 
 // useLayoutEffect warns during SSR; the attributes it sets only matter in the browser.
 const useIsoLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -182,6 +182,7 @@ function readPasted(
   decimalSeparator: DecimalSeparator,
   whole: boolean,
 ): Reading | null {
+  if (holdsTwoNumbers(raw)) return null;
   // Only a currency code comes off ("USD 100", "100 EUR"): "INV100" is refused, not read as 100.
   const code = (c: string) => (isKnownCurrency(c) ? "" : c);
   let text = raw
@@ -269,7 +270,8 @@ export function decimalChange(
   const problem = ruleProblem(r, rules);
   return problem
     ? { text: plain(r), refused: problem, pastedNumber: plain(r) }
-    : { text: plain(r) };
+    : // In the field's own separators: "1.250" there would be read again as 1,250.
+      { text: shown(plain(r), sep) };
 }
 
 /** What the field shows after a change (decimalChange without the reason). */

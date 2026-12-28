@@ -10,13 +10,24 @@
  */
 import { isRealIsoDay } from "../../shared/iso-date";
 import { entryLocalStart } from "../../shared/time-entry-times";
-import { and, asc, gte, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gte, lte, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
-import { timeEntries } from "../../db/schema";
+import { clients, timeEntries } from "../../db/schema";
 import { loadReportBusinessInfo } from "./business-info";
 import { createTypedResource, inTransaction } from "./resources";
 import type { ResourceActor } from "./resources";
 import { isEntryStart } from "./validation";
+import { closedClient } from "./client-standing";
+
+/** A client that no longer exists, was deleted, or was merged into another. */
+function clientTakesNoTime(db: DatabaseClient, clientSourceId: string): boolean {
+  const row = db
+    .select({ sourceId: clients.sourceId })
+    .from(clients)
+    .where(eq(clients.sourceId, clientSourceId))
+    .get();
+  return !row || closedClient(db, clientSourceId, "time entry") !== null;
+}
 
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -82,9 +93,20 @@ export function copyPreviousWeek(db: DatabaseClient, opts: CopyWeekOptions): Cop
 
     const created: unknown[] = [];
     let skipped = 0;
+    let skippedForClient = 0;
     for (const te of source) {
       if (te.projectSourceId && opts.canUseProject && !opts.canUseProject(te.projectSourceId)) {
         skipped++;
+        continue;
+      }
+      // Time for a client deleted or merged since takes no new entries (#1471): left out.
+      if (
+        te.clientSourceId &&
+        te.clientSourceId !== "0" &&
+        clientTakesNoTime(db, te.clientSourceId)
+      ) {
+        skipped++;
+        skippedForClient++;
         continue;
       }
       const raw = (te.rawJson ?? {}) as Record<string, unknown>;
@@ -114,11 +136,18 @@ export function copyPreviousWeek(db: DatabaseClient, opts: CopyWeekOptions): Cop
       );
     }
     if (created.length === 0)
-      return {
-        ok: false as const,
-        status: 403,
-        error: "The previous week's time is on projects you're no longer assigned to.",
-      };
+      return skippedForClient === skipped
+        ? {
+            ok: false as const,
+            status: 409,
+            error:
+              "The previous week's time is for clients that were deleted or merged. Restore the client first.",
+          }
+        : {
+            ok: false as const,
+            status: 403,
+            error: "The previous week's time is on projects you're no longer assigned to.",
+          };
     return { ok: true as const, copied: created.length, skipped, data: created };
   });
 }

@@ -11,6 +11,7 @@
  * Also holds the OAuth helpers (authorize URL, code/refresh-token exchange) and users/me parsing.
  */
 import type { EndpointDefinition, FreshBooksBase } from "../../shared/types";
+import freshbooksScopes from "../../shared/freshbooks-scopes.json";
 import { readLimitedBytes } from "../request-body";
 
 export const FRESHBOOKS_API_BASE = "https://api.freshbooks.com";
@@ -68,29 +69,8 @@ export function freshbooksHosts(env: {
   };
 }
 
-/** Read-only scopes the import needs. */
-export const FRESHBOOKS_IMPORT_SCOPES = [
-  "user:profile:read",
-  "user:account:read",
-  "user:clients:read",
-  "user:invoices:read",
-  "user:estimates:read",
-  "user:payments:read",
-  "user:expenses:read",
-  "user:billable_items:read",
-  "user:taxes:read",
-  "user:projects:read",
-  "user:time_entries:read",
-  "user:bills:read",
-  "user:bill_payments:read",
-  "user:bill_vendors:read",
-  "user:credit_notes:read",
-  "user:reports:read",
-  "user:journal_entries:read",
-  "user:other_income:read",
-  "user:retainers:read",
-  "user:teams:read",
-];
+/** Read-only scopes the import needs (shared with scripts/freshbooks-auth.mjs). */
+export const FRESHBOOKS_IMPORT_SCOPES: string[] = [...freshbooksScopes];
 
 const DEFAULT_MAX_ATTEMPTS = 6;
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -301,14 +281,15 @@ export class FreshBooksClient {
     };
   }
 
-  /** One page of a list. `search` adds filters, e.g. `{ vis_state: 1 }` for deleted records. */
+  /** One page of a list. `search` adds `search[k]=v` filters; `extraQuery` adds plain `k=v` params (used by reports). */
   async fetchPage(
     endpoint: EndpointDefinition,
     page = 1,
     perPage = 100,
     search: Record<string, string | number> = {},
+    extraQuery: Record<string, string | number | boolean> = {},
   ): Promise<FreshBooksPage> {
-    return this.fetchPageWithOptions(endpoint, page, perPage, true, search);
+    return this.fetchPageWithOptions(endpoint, page, perPage, true, search, extraQuery);
   }
 
   async fetchPageWithoutIncludes(
@@ -316,8 +297,9 @@ export class FreshBooksClient {
     page = 1,
     perPage = 100,
     search: Record<string, string | number> = {},
+    extraQuery: Record<string, string | number | boolean> = {},
   ): Promise<FreshBooksPage> {
-    return this.fetchPageWithOptions(endpoint, page, perPage, false, search);
+    return this.fetchPageWithOptions(endpoint, page, perPage, false, search, extraQuery);
   }
 
   private async fetchPageWithOptions(
@@ -326,8 +308,9 @@ export class FreshBooksClient {
     perPage: number,
     withIncludes: boolean,
     search: Record<string, string | number> = {},
+    extraQuery: Record<string, string | number | boolean> = {},
   ): Promise<FreshBooksPage> {
-    const query: Query = { ...endpoint.query };
+    const query: Query = { ...endpoint.query, ...extraQuery };
     for (const [key, value] of Object.entries(search)) query[`search[${key}]`] = value;
     if (endpoint.supportsPagination) {
       query[endpoint.pageQuery?.page ?? "page"] = page;
@@ -370,9 +353,11 @@ export function parsePage(
   const collection = keys.map((key) => getNested(result, key)).find((v) => v !== undefined);
   const data = Array.isArray(collection)
     ? collection
-    : endpoint.collectionKey
-      ? []
-      : [result].filter(Boolean);
+    : isRecord(collection) && !Array.isArray(collection) && Object.keys(collection).length > 0
+      ? [collection]
+      : endpoint.collectionKey
+        ? []
+        : [result].filter(Boolean);
   const pagination = getPagination(result);
   // Some lists (team members) give page, per_page and total but no page count.
   const pages =

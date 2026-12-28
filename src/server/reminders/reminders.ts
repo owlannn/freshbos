@@ -131,15 +131,19 @@ export function isDraft(inv: OpenFields): boolean {
   return Boolean(raw && typeof raw === "object" && raw.draft_until_paid === true);
 }
 
-/** The invoice's client was deleted: no reminders or late fees go to them (#342). */
+/** The invoice's client was deleted (or imported archived from FreshBooks' deleted list): no reminders or late fees go to them (#342). */
 function clientDeleted(db: DatabaseClient, clientSourceId: string | null | undefined): boolean {
   if (!clientSourceId) return false;
   const row = db
-    .select({ v: clients.visibilityState })
+    .select({
+      v: clients.visibilityState,
+      deletedInFb: sql<unknown>`CASE WHEN json_valid(${clients.rawJson}) THEN json_extract(${clients.rawJson}, '$.deleted_in_freshbooks') END`,
+    })
     .from(clients)
     .where(eq(clients.sourceId, clientSourceId))
     .get();
-  return Number(row?.v ?? 0) === 1;
+  const vis = Number(row?.v ?? 0);
+  return vis === 1 || (vis === 2 && Boolean(row?.deletedInFb));
 }
 
 function isOpen(inv: OpenFields): boolean {

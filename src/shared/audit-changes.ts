@@ -165,6 +165,48 @@ export function auditFieldLabel(field: string): string {
 
 const LONG_TEXT_FIELDS = new Set(["notes", "note", "terms"]);
 
+/** The most of a text one line shows. The stored value is whole. */
+const SHOWN_TEXT = 120;
+/** How much unchanged text shows on each side of a change. */
+const CONTEXT = 24;
+
+/** `at`, or the character before it when it falls inside an emoji. */
+function cut(text: string, at: number): number {
+  const code = text.charCodeAt(at);
+  return code >= 0xdc00 && code <= 0xdfff ? at - 1 : at;
+}
+
+function clip(text: string): string {
+  return text.length > SHOWN_TEXT ? `${text.slice(0, cut(text, SHOWN_TEXT - 3))}…` : text;
+}
+
+/** Two versions of a long text, each as the part that differs with a few words around it. */
+function changedParts(from: string, to: string): [string, string] {
+  const shorter = Math.min(from.length, to.length);
+  let start = 0;
+  while (start < shorter && from[start] === to[start]) start++;
+  let end = 0;
+  while (end < shorter - start && from[from.length - 1 - end] === to[to.length - 1 - end]) end++;
+  // From the first whole word before the change to the last one after it.
+  if (start <= CONTEXT) start = 0;
+  else {
+    const word = from.slice(start - CONTEXT, start).search(/\s/) + 1;
+    start += word - CONTEXT;
+  }
+  if (end <= CONTEXT) end = 0;
+  else {
+    const after = from.length - end;
+    const word = from.slice(after, after + CONTEXT).search(/\s\S*$/);
+    end -= word < 0 ? CONTEXT : word;
+  }
+  const part = (text: string) => {
+    const first = cut(text, start);
+    const last = cut(text, text.length - end);
+    return `${first > 0 ? "…" : ""}${clip(text.slice(first, last))}${last < text.length ? "…" : ""}`;
+  };
+  return [part(from), part(to)];
+}
+
 const VISIBILITY: Record<string, string> = { "0": "Active", "1": "Deleted", "2": "Archived" };
 
 export function formatAuditValue(field: string, value: AuditValue): string {
@@ -172,13 +214,30 @@ export function formatAuditValue(field: string, value: AuditValue): string {
   if (field === "visibilityState") return VISIBILITY[String(value)] ?? String(value);
   if (typeof value === "boolean") return value ? "Yes" : "No";
   const text = String(value);
-  // Notes can be long: the stored value is whole, the line shows the start of it.
-  if (LONG_TEXT_FIELDS.has(field) && text.length > 120) return `"${text.slice(0, 117)}…"`;
-  return LONG_TEXT_FIELDS.has(field) ? `"${text}"` : text;
+  return LONG_TEXT_FIELDS.has(field) || text.length > SHOWN_TEXT ? `"${clip(text)}"` : text;
+}
+
+/** A change's two values as one line shows them, and whether that left some of the text out. */
+export function auditChangeValues(c: AuditFieldChange): {
+  from: string;
+  to: string;
+  shortened: boolean;
+} {
+  const long = [c.from, c.to].some((v) => typeof v === "string" && v.length > SHOWN_TEXT);
+  if (long && typeof c.from === "string" && typeof c.to === "string") {
+    const [from, to] = changedParts(c.from, c.to);
+    return { from: `"${from}"`, to: `"${to}"`, shortened: true };
+  }
+  return {
+    from: formatAuditValue(c.field, c.from),
+    to: formatAuditValue(c.field, c.to),
+    shortened: long,
+  };
 }
 
 export function describeAuditChange(c: AuditFieldChange): string {
-  return `${auditFieldLabel(c.field)}: ${formatAuditValue(c.field, c.from)} → ${formatAuditValue(c.field, c.to)}`;
+  const { from, to } = auditChangeValues(c);
+  return `${auditFieldLabel(c.field)}: ${from} → ${to}`;
 }
 
 /** A save that changed none of the tracked fields (accounting fields, notes and terms). */

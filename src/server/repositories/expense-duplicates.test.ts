@@ -216,6 +216,33 @@ describe("a bank line for an expense already entered by hand", () => {
       onlyUnmatchedManual: true,
     });
     expect(r.json.data.map((h: Rec) => h.sourceId)).toEqual([manual]);
+
+    const charge = async () => {
+      const res = await app.request("GET", "/api/banking/transactions/list?connection=bank-1");
+      return res.json.data.rows.find((tx: Rec) => tx.description.startsWith("PAPER"));
+    };
+    const tx = await charge();
+    expect(tx.rawJson.suggestedExpenseSourceId).toBe(manual);
+    const match = await app.request(
+      "POST",
+      `/api/banking/transactions/${encodeURIComponent(tx.sourceId)}/match`,
+      {
+        type: "expense",
+        sourceId: manual,
+      },
+    );
+    expect(match.status).toBe(200);
+    // A released match must not reappear as a suggestion that can't be accepted.
+    for (const edit of [{ amount: "20.00" }, { amount: "19.00", currencyCode: "EUR" }]) {
+      expect((await app.request("PUT", `/api/expenses/${manual}`, edit)).status).toBe(200);
+      expect((await charge()).rawJson.suggestedExpenseSourceId).toBeUndefined();
+    }
+    expect(
+      (await app.request("PUT", `/api/expenses/${manual}`, { currencyCode: "USD" })).status,
+    ).toBe(200);
+    expect((await charge()).rawJson.suggestedExpenseSourceId).toBe(manual);
+    expect((await app.request("DELETE", `/api/expenses/${manual}`)).status).toBe(200);
+    expect((await charge()).rawJson.suggestedExpense).toBeUndefined();
   });
 });
 

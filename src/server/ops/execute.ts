@@ -113,7 +113,7 @@ export async function executeOp(
   const headers: Array<[string, string]> = [];
   const fail = (status: number, error: string, details?: Record<string, unknown>): OpResult => {
     if (
-      status === 429 &&
+      (status === 429 || status === 503) &&
       typeof details?.retryAfterSeconds === "number" &&
       !headers.some(([h]) => h.toLowerCase() === "retry-after")
     ) {

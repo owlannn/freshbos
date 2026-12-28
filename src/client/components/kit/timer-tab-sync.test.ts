@@ -29,6 +29,20 @@ describe("timer tab sync", () => {
     expect(acceptsIncoming(a, b)).toBe(false);
   });
 
+  // #1446: one tab notes its clear reached the server as another starts the timer, same revision.
+  it("lets a change to the timer win a tie against a note about the server, in both tabs", () => {
+    const started = { rev: 5, tabId: "a" };
+    const cleared = { rev: 5, tabId: "b", sync: true as const };
+    expect(acceptsIncoming(cleared, started)).toBe(false);
+    expect(acceptsIncoming(started, cleared)).toBe(true);
+    expect(acceptsIncoming({ rev: 6, tabId: "a", sync: true }, started)).toBe(true);
+  });
+
+  it("reads back a note about the server", () => {
+    const raw = stampTimer({ note: "Hello" }, { rev: 4, tabId: "a", sync: true });
+    expect(readTimerStamp(raw)).toEqual({ rev: 4, tabId: "a", sync: true });
+  });
+
   it("always takes a copy without a stamp (an older build or a reset)", () => {
     expect(acceptsIncoming(null, { rev: 99, tabId: "a" })).toBe(true);
   });

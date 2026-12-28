@@ -13,7 +13,7 @@ import { entryLocalStart, entryStartMs } from "../../shared/time-entry-times";
 import type { ServerTimerState, TimerPreset } from "../../shared/timer";
 import { isSyncedTimerRow } from "../../shared/timer";
 import { loadReportBusinessInfo } from "../repositories/business-info";
-import { nextNumericSourceId } from "../repositories/resources";
+import { assertSavedClientExists, nextNumericSourceId } from "../repositories/resources";
 import { canSeeProject } from "../services/record-scope";
 import {
   assertClientRefsVisible,
@@ -267,6 +267,7 @@ export const save = defineOp({
       assertClientRefsVisible(ctx, { clientSourceId: resolvedClient }, { scope });
     }
     const resumeEntryId = input.resumeEntryId?.trim() || null;
+    let resumedClient: string | null = null;
     if (resumeEntryId) {
       const target = ctx.db
         .select()
@@ -276,11 +277,18 @@ export const save = defineOp({
       if (!target) throw new OpError(404, "Not found");
       assertVisible(ctx, "timeEntries", target);
       scopeWriteBody(ctx, "timeEntries", {}, target);
+      resumedClient = target.clientSourceId;
     }
 
     const existingRows = userActiveTimerRows(ctx);
     const existingScratch = existingRows.find(
       (r) => isSyncedTimerRow(r.rawJson) || !r.duration || r.duration <= 0,
+    );
+    assertSavedClientExists(
+      ctx.db,
+      "timeEntries",
+      { clientSourceId: resolvedClient },
+      resumeEntryId ? resumedClient : existingScratch?.clientSourceId,
     );
     const prevUpdatedAtMs = existingRows.reduce((max, r) => {
       const raw = isRecord(r.rawJson) ? r.rawJson : {};

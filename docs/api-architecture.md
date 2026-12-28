@@ -252,6 +252,16 @@ Better Auth's endpoints (`/api/auth/two-factor/*`, the OAuth consent) also check
 
 Changes made with a personal access token or over MCP are marked in Reports → Audit Log (`Jane Doe (via API token "…")`, `(via MCP: <app>)`): `executeOp` adds `via` to the events an op records.
 
+## Idempotent money saves
+
+Always send a unique `clientRequestId` in the JSON body when creating money records through the API: payments (`POST /api/resources/payments`), invoices (`POST /api/resources/invoices`), expenses (`POST /api/resources/expenses` or `POST /api/expenses`), credit notes (`POST /api/resources/creditNotes`), credit refunds (`POST /api/resources/creditNotes/:id/actions/refund_credit`), credit applications (`apply_credit`), copies of any of these (`duplicate`), invoices made from a project, from time or from a retainer (`generate_invoice`, `invoice_excess`), other income (`POST /api/resources/otherIncomes`), bills (`POST /api/resources/bills`), bill payments (`POST /api/resources/billPayments`), manual journal entries (`POST /api/resources/manualJournalEntries`), and tax payments (`POST /api/tax-payments`).
+
+- Generate one id (such as a UUID) per intended save — not per retry — and reuse it if the request times out or the connection drops.
+- The server records the id in SQLite (`request_receipts`, `src/server/request-receipts.ts`) in the same transaction as the money record, so a repeat returns the original record with `replayed: true` even across restarts.
+- Reusing the same id with different details returns `409 Conflict` instead of silently keeping the first save or recording a second one.
+- A refused save (validation error, locked period, permission error) writes nothing, so you can fix the input and send it again with the same id.
+- Ids are scoped to the signed-in user and record kind; omitting `clientRequestId` (or sending an empty string) creates a new record every time.
+
 No per-business state in module variables. Cloudflare can run several Durable Objects in one isolate, and they share its module globals. Anything that belongs to one database (its storage, a cached report, a setup code, a charge in flight) is kept with the database handle through `perDatabase()` (`src/server/runtime/per-database.ts`), or passed in. `src/server/module-state.test.ts` fails on new module-level mutable state that isn't on its allowlist, and `src/server/shared-isolate.test.ts` runs two businesses side by side.
 
 ## Testing routes in Node

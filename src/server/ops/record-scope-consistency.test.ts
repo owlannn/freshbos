@@ -812,6 +812,23 @@ describe("secondary records named in request bodies", () => {
         },
       );
       expect(severalRes.status).toBe(404);
+      const grouped = await as(who).request(
+        "POST",
+        `/api/banking/transactions/${txInMismatch}/match-several`,
+        {
+          additionalTransactionIds: [txInVisible],
+          records: [{ type: "payment", sourceId: globexPayment }],
+        },
+      );
+      expect(grouped.status).toBe(404);
+      const choices = await as(who).request(
+        "GET",
+        `/api/banking/transactions/${txInMismatch}/match?several=1`,
+      );
+      expect(choices.status).toBe(200);
+      expect(choices.json.candidates).not.toContainEqual(
+        expect.objectContaining({ type: "payment", sourceId: globexPayment }),
+      );
 
       const candidates = await as(who).request(
         "GET",
@@ -829,6 +846,30 @@ describe("secondary records named in request bodies", () => {
       { type: "payment", sourceId: acmePayment },
     );
     expect(okMatch.status).toBe(200);
+    const balance = await as("owner").request("POST", "/api/resources/bankTransactions", {
+      bankConnectionSourceId: conn,
+      date: "2026-06-02",
+      amount: -115,
+    });
+    const path = `/api/banking/transactions/${txInMismatch}`;
+    expect(
+      (
+        await as("owner").request("POST", path + "/match-several", {
+          additionalTransactionIds: [balance.json.data.sourceId],
+          records: [{ type: "payment", sourceId: globexPayment }],
+        })
+      ).status,
+    ).toBe(200);
+    for (const who of ["admin", "adminExclude"] as const) {
+      const current = await as(who).request("GET", path + "/match");
+      expect(current.json.groupSize).toBeUndefined();
+      expect(current.json.transaction.match).toEqual({
+        type: "payment",
+        sourceId: null,
+        label: "Payment",
+      });
+      expect((await as(who).request("POST", path + "/unmatch", {})).status).toBe(404);
+    }
   });
 });
 

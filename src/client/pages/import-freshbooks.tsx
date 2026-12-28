@@ -43,6 +43,8 @@ type ResourceProgress = {
   failed?: number;
   /** Deleted in FreshBooks since an earlier import, and marked deleted here. */
   deleted?: { count: number; ids: string[] };
+  /** Deleted in FreshBooks, imported as archived because live records still point to them. */
+  archivedDeleted?: { count: number; ids: string[] };
   /** Kept here as it is: deleted in FreshBooks but used in BosBooks, or a template that issued here. */
   inUse?: number;
   notImported?: Array<{
@@ -701,6 +703,9 @@ function ImportSummary({ job }: { job: Job }) {
     (r.notImported ?? []).map((n) => ({ ...n, resource: r.label })),
   );
   const deleted = job.progress.resources.filter((r) => r.deleted?.count);
+  const archivedDeletedClients = job.progress.resources.find(
+    (r) => r.id === "clients",
+  )?.archivedDeleted;
   const files = job.progress.files;
   const missing = notImported.reduce((n, x) => n + x.count, 0) + files.failed;
   return (
@@ -739,6 +744,14 @@ function ImportSummary({ job }: { job: Job }) {
             </li>
           ) : null}
         </ul>
+      ) : null}
+      {archivedDeletedClients?.count ? (
+        <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+          {archivedDeletedClients.count} {archivedDeletedClients.count === 1 ? "client" : "clients"}{" "}
+          deleted in FreshBooks {archivedDeletedClients.count === 1 ? "was" : "were"} imported as
+          archived because live records still point to{" "}
+          {archivedDeletedClients.count === 1 ? "it" : "them"}.
+        </p>
       ) : null}
       {deleted.length ? (
         <div className="notice" style={{ display: "grid", gap: 6 }}>

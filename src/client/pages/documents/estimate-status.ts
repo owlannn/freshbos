@@ -41,7 +41,7 @@ export function isAcceptedNotInvoiced(est: EstimateState): boolean {
 function lineKey(l: Pick<PaperLineItem, "name" | "qty" | "rate" | "taxPercent1" | "taxPercent2">) {
   return [
     (l.name || "Item").trim().toLowerCase(),
-    Number(l.qty) || 1,
+    Number(l.qty) || 0,
     Number(l.rate) || 0,
     Number(l.taxPercent1) || 0,
     Number(l.taxPercent2) || 0,

@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vite-plus/test";
 import { importDomainRecord } from "../../importers";
+import { billLinesBody, billLinesFromRaw } from "../../client/pages/bill-lines";
 import { createTestApp, TEST_OWNER } from "../test-utils";
 import { runReport } from "./reports";
 
@@ -204,6 +205,252 @@ describe("editing a bill", () => {
     expect((await get(open)).issueDate).toBe("2026-12-05");
     expect((await edit(open, { amount: "315.00", notes: "Still open" })).status).toBe(200);
   });
+
+  it("lets the bill form correct a description after tax rates or compounding change", async () => {
+    await api("POST", "resources/taxes", { name: "Local", amount: "10", compound: true });
+    const bill = await newBill({
+      issue_date: "2026-12-01",
+      due_date: "2026-12-31",
+      lines: [
+        { description: "Parts", amount: "100", taxName: "GST", taxPercent: "4" },
+        { description: "Tools", amount: "100", taxName: "GST", taxName2: "Local" },
+      ],
+    });
+    await pay(bill, "52.00", "2026-11-10");
+    await api("PUT", "settings/accounting", { financialLockDate: "2026-11-30" });
+    app.sqlite.exec("UPDATE taxes SET compound = (name = 'GST')");
+    const lines = billLinesFromRaw(
+      bill.rawJson,
+      bill.amount,
+      [
+        { name: "GST", percent: "5", compound: true },
+        { name: "Local", percent: "10" },
+      ],
+      [],
+      "CAD",
+    );
+    lines[0].description = "Replacement parts";
+    const body = billLinesBody(lines, true);
+    const result = await edit(bill, { lines: body });
+    expect(result.status, JSON.stringify(result.json.error)).toBe(200);
+    expect((await get(bill)).rawJson.lines).toEqual([
+      { ...bill.rawJson.lines[0], description: "Replacement parts" },
+      bill.rawJson.lines[1],
+    ]);
+    expect((await edit(bill, { lines: [{ ...body[0], taxPercent: "5" }, body[1]] })).status).toBe(
+      409,
+    );
+  });
+
+  it("refuses money edits on an open bill with a payment in the locked period", async () => {
+    await api("POST", "resources/taxes", { name: "Field", amount: "10", recoverable: true });
+    const bill = await api("POST", "resources/bills", {
+      vendorSourceId: vendor.sourceId,
+      bill_number: "B-LOCK",
+      issue_date: "2026-12-01",
+      due_date: "2026-12-31",
+      currencyCode: "CAD",
+      lines: [{ category: "Supplies", description: "Original", amount: "100.00" }],
+    });
+    const payment = await pay(bill, "55.00", "2026-11-10");
+    await api("PUT", "settings/accounting", { financialLockDate: "2026-11-30" });
+
+    const novCash = () => {
+      const pl = runReport(app.db, "profit-loss", {
+        start: "2026-11-01",
+        end: "2026-11-30",
+        currency: "CAD",
+        method: "cash",
+      });
+      const tax = runReport(app.db, "tax-summary", {
+        start: "2026-11-01",
+        end: "2026-11-30",
+        currency: "CAD",
+        method: "cash",
+      });
+      return {
+        expenses: pl.summaryCards?.find((c) => c.label === "Total Expenses")?.value,
+        tax: tax.summaryCards?.find((c) => c.label === "Net Tax Owing")?.value,
+      };
+    };
+    const before = novCash();
+    expect(before).toEqual({ expenses: 55, tax: 0 });
+
+    // Adding tax, changing amount, changing category, currency, vendor, draft or deleting are refused.
+    const taxEdit = await edit(bill, {
+      lines: [
+        {
+          category: "Supplies",
+          description: "Original",
+          amount: "100.00",
+          taxName: "Field",
+          taxPercent: 10,
+        },
+      ],
+    });
+    expect(taxEdit.status).toBe(409);
+    expect(taxEdit.json.error).toContain(payment.sourceId);
+    expect(taxEdit.json.error).toMatch(/Nov 10, 2026|2026-11-10/);
+    expect(taxEdit.json.error).toContain("Settings → Accounting");
+
+    expect((await edit(bill, { lines: [{ category: "Supplies", amount: "120.00" }] })).status).toBe(
+      409,
+    );
+    expect((await edit(bill, { lines: [{ category: "Travel", amount: "100.00" }] })).status).toBe(
+      409,
+    );
+    expect((await edit(bill, { currencyCode: "USD" })).status).toBe(409);
+    expect((await edit(bill, { status: "draft" })).status).toBe(409);
+    const otherVendor = await api("POST", "resources/billVendors", { name: "Other Supplier" });
+    expect((await edit(bill, { vendorSourceId: otherVendor.sourceId })).status).toBe(409);
+    expect((await app.request("DELETE", "/api/resources/bills/" + bill.sourceId)).status).toBe(409);
+    expect(novCash()).toEqual(before);
+
+    // Non-money edits (note, due date, bill number, line description) still work.
+    expect(
+      (
+        await edit(bill, {
+          notes: "Memo",
+          dueDate: "2027-01-15",
+          billNumber: "B-LOCK-2",
+          lines: [{ category: "Supplies", description: "Clarified", amount: "100.00" }],
+        })
+      ).status,
+    ).toBe(200);
+    expect(novCash()).toEqual(before);
+
+    // A bill whose payments are all after the lock date can still be edited.
+    const openBill = await api("POST", "resources/bills", {
+      vendorSourceId: vendor.sourceId,
+      bill_number: "B-OPEN",
+      issue_date: "2026-12-01",
+      currencyCode: "CAD",
+      lines: [{ category: "Supplies", amount: "100.00" }],
+    });
+    await pay(openBill, "55.00", "2026-12-05");
+    expect(
+      (
+        await edit(openBill, {
+          lines: [
+            {
+              category: "Supplies",
+              amount: "100.00",
+              taxName: "Field",
+              taxPercent: 10,
+            },
+          ],
+        })
+      ).status,
+    ).toBe(200);
+  });
+
+  it("keeps a line's saved compound tax order and total when editing after tax settings change", async () => {
+    const qst = await api("POST", "resources/taxes", {
+      name: "QST",
+      amount: "10",
+      recoverable: true,
+      compound: true,
+    });
+    const bill = await newBill({
+      bill_number: "B-CMP",
+      issue_date: "2026-11-10",
+      due_date: "2026-11-30",
+      lines: [
+        {
+          description: "Parts",
+          quantity: 1,
+          unitCost: 100,
+          taxName1: "GST",
+          taxPercent1: "5",
+          taxName2: "QST",
+          taxPercent2: "10",
+        },
+      ],
+    });
+    expect(bill.amount).toBe("115.50");
+
+    // Turn QST compound OFF: total and QST taxable purchases must stay 115.50 / 105.00.
+    await api("PUT", `resources/taxes/${qst.sourceId}`, { compound: false });
+    const resOff = await edit(bill, {
+      notes: "Reviewed",
+      lines: [
+        {
+          description: "Parts",
+          quantity: 1,
+          unitCost: 100,
+          taxName1: "GST",
+          taxPercent1: "5",
+          taxName2: "QST",
+          taxPercent2: "10",
+          compoundedTax: true,
+        },
+      ],
+    });
+    expect(resOff.status).toBe(200);
+    expect((await get(bill)).amount).toBe("115.50");
+
+    // Even if GST becomes compound instead, the saved order (GST first, QST second) holds.
+    const gst = (await api("GET", "resources/taxes")).find(
+      (t: { name: string }) => t.name === "GST",
+    );
+    await api("PUT", `resources/taxes/${gst.sourceId}`, { compound: true });
+
+    const res = await edit(bill, {
+      notes: "Reviewed again",
+      lines: [
+        {
+          description: "Parts",
+          quantity: 1,
+          unitCost: 100,
+          taxName1: "GST",
+          taxPercent1: "5",
+          taxName2: "QST",
+          taxPercent2: "10",
+          compoundedTax: true,
+        },
+      ],
+    });
+    expect(res.status).toBe(200);
+    const after = await get(bill);
+    expect(after.amount).toBe("115.50");
+    expect(after.rawJson.lines[0]).toMatchObject({
+      tax_name1: "GST",
+      tax_amount1: { amount: "5.00" },
+      tax_name2: "QST",
+      tax_amount2: { amount: "10.50" },
+      compounded_tax: true,
+    });
+
+    const summary = runReport(app.db, "tax-summary", {
+      start: "2026-11-01",
+      end: "2026-11-30",
+      currency: "CAD",
+      method: "accrual",
+    });
+    const qstRow = summary.rows.find((r) => r.label === "QST");
+    expect(qstRow?.cells[3]).toBe(105);
+    expect(qstRow?.cells[4]).toBe(10.5);
+
+    // Explicit compoundedTax: false also keeps the line non-compound even while GST is compound.
+    const nonCompound = await edit(bill, {
+      lines: [
+        {
+          description: "Parts",
+          quantity: 1,
+          unitCost: 100,
+          taxName1: "GST",
+          taxPercent1: "5",
+          taxName2: "QST",
+          taxPercent2: "10",
+          compoundedTax: false,
+        },
+      ],
+    });
+    expect(nonCompound.status).toBe(200);
+    const plain = await get(bill);
+    expect(plain.amount).toBe("115.00");
+    expect(plain.rawJson.lines[0].compounded_tax).toBeUndefined();
+  });
 });
 
 describe("bills with several category lines", () => {
@@ -348,6 +595,34 @@ function importBill(raw: Record<string, unknown>) {
   );
   return api("GET", "resources/bills/901") as Promise<Bill>;
 }
+
+it("copies an imported line with a quantity, no rate and tax only on the bill", async () => {
+  const bill = await importBill({
+    lines: [{ description: "Paper", quantity: "4", amount: money("200.00") }],
+  });
+  const copy = await api("POST", `resources/bills/${bill.sourceId}/actions/duplicate`, {});
+  expect(copy.amount).toBe("210.00");
+  expect(copy.rawJson.lines[0]).toMatchObject({
+    description: "Paper",
+    quantity: "4",
+    amount: money("200.00"),
+    tax_amount1: money("10.00"),
+  });
+});
+
+it("does not save a smaller bill when imported lines cannot account for its total", async () => {
+  const bill = await importBill({
+    lines: [{ amount: money("80.00") }, { amount: money("120.00") }],
+  });
+  const res = await app.request(
+    "POST",
+    `/api/resources/bills/${bill.sourceId}/actions/duplicate`,
+    {},
+  );
+  expect(res.status).toBe(409);
+  expect(res.json.error).toMatch(/enter.*manually/i);
+  expect(await api("GET", "resources/bills")).toHaveLength(1);
+});
 
 describe("bill category identity", () => {
   const name = "Raw Materials";

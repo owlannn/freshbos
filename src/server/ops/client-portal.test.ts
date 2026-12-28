@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import * as schema from "../../db/schema";
+import { importDomainRecord } from "../../importers";
 import { getOrCreatePublicToken } from "../services/auth-store";
 import { CLIENT_PORTAL_COOKIE_NAME } from "../services/client-portal-store";
 import { configureEmailBinding } from "../services/email-service";
@@ -309,6 +310,90 @@ describe("sign-in emails go out after the response", () => {
 });
 
 describe("client portal documents", () => {
+  it.each(["created", "draft", "sent", "viewed", "accepted"])(
+    "keeps an imported %s estimate's visibility through conversion without a display status",
+    async (uiStatus) => {
+      const { t, signIn } = await setup();
+      importDomainRecord(
+        {
+          sqlite: t.sqlite,
+          importedAt: "2026-01-01T00:00:00.000Z",
+          identity: {
+            userSourceId: "1",
+            businessSourceId: "1",
+            accountSourceId: "1",
+            baseCurrency: "USD",
+            timezone: "UTC",
+          },
+        },
+        "estimates",
+        {
+          id: 82,
+          customerid: "c-acme",
+          estimate_number: "E-82",
+          ui_status: uiStatus,
+          accepted: uiStatus === "accepted",
+          amount: { amount: "100.00", code: "USD" },
+          lines: [{ name: "Design", qty: 1, unit_cost: { amount: "100.00", code: "USD" } }],
+        },
+      );
+      const client = await signIn("ap@acme.example.com");
+      const checkVisible = async () => {
+        const docs = await client.call("GET", "/api/portal/documents");
+        expect(docs.json.data.estimates.some((e: any) => e.estimateNumber === "E-82")).toBe(
+          !["created", "draft"].includes(uiStatus),
+        );
+      };
+      await checkVisible();
+      const path = "/api/resources/estimates/82";
+      if (uiStatus === "created") {
+        expect((await t.request("PUT", path, { notes: "Updated" })).status).toBe(200);
+        await checkVisible();
+      }
+      const converted = await t.request("POST", `${path}/actions/convert_to_invoice`, {});
+      expect(converted.status).toBe(200);
+      await checkVisible();
+      expect((await t.request("PUT", path, { notes: "Thanks" })).status).toBe(200);
+      await checkVisible();
+      const invoice = `/api/resources/invoices/${converted.json.invoiceSourceId}`;
+      expect((await t.request("DELETE", invoice)).status).toBe(200);
+      await checkVisible();
+      expect((await t.request("POST", `${invoice}/actions/undelete`, {})).status).toBe(200);
+      await checkVisible();
+    },
+  );
+
+  it("lists a converted draft only after it is emailed, even if its invoice is later deleted", async () => {
+    const { t, signIn } = await setup();
+    const client = await signIn("ap@acme.example.com");
+    const created = await t.request("POST", "/api/resources/estimates", {
+      clientSourceId: "c-acme",
+      status: "draft",
+      lines: [{ name: "Design", qty: 1, unitCost: 100 }],
+    });
+    expect(created.status).toBe(201);
+    const { sourceId, estimateNumber } = created.json.data;
+    const path = `/api/resources/estimates/${sourceId}`;
+    const listed = async () =>
+      (await client.call("GET", "/api/portal/documents")).json.data.estimates.find(
+        (e: { estimateNumber: string }) => e.estimateNumber === estimateNumber,
+      );
+    const converted = await t.request("POST", `${path}/actions/convert_to_invoice`, {});
+    expect(converted.status).toBe(200);
+    expect((await t.request("PUT", path, { notes: "Updated" })).status).toBe(200);
+    expect(await listed()).toBeUndefined();
+    const sent = await t.request("POST", `${path}/actions/send_by_email`, {
+      to: "ap@acme.example.com",
+    });
+    expect(sent.status).toBe(200);
+    expect(await listed()).toMatchObject({ status: "invoiced" });
+    expect((await t.request("PUT", path, { notes: "Thanks" })).status).toBe(200);
+    expect(await listed()).toMatchObject({ status: "invoiced" });
+    const invoice = `/api/resources/invoices/${converted.json.invoiceSourceId}`;
+    expect((await t.request("DELETE", invoice)).status).toBe(200);
+    expect(await listed()).toMatchObject({ status: "sent" });
+  });
+
   it("combines older lowercase currencies for balances and invoice selection", async () => {
     const { t, signIn } = await setup();
     const old = { clientSourceId: "c-acme", currencyCode: "usd", status: "sent", rawJson: {} };

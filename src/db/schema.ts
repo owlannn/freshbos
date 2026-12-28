@@ -1406,7 +1406,7 @@ export const autobillRetries = sqliteTable(
     /** The charge attempt this row makes: 2 for the first retry. */
     attempt: integer("attempt").notNull(),
     dueAt: text("due_at").notNull(),
-    /** "scheduled", "running", "done", "skipped" or "canceled". */
+    /** "pending" while the first debit clears, then "scheduled", "running", "done", "skipped" or "canceled". */
     status: text("status").notNull(),
     /** "schedule" (the automatic retry) or "manual" (Retry payment). */
     trigger: text("trigger").notNull(),
@@ -1417,7 +1417,8 @@ export const autobillRetries = sqliteTable(
     /**
      * The client whose saved method was declined, and the amount declined (in the currency's minor
      * units) with its currency (migration 67): a scheduled retry charges only that client, for at
-     * most that amount. Null on rows from before.
+     * most that amount. A payment received since lowers the amount to what it left to pay (0: nothing
+     * is charged), and a refund doesn't raise it. Null on rows from before.
      */
     clientSourceId: text("client_source_id"),
     amountMinor: integer("amount_minor"),
@@ -2416,3 +2417,11 @@ export const agreementEvents = sqliteTable(
     agreementIdx: index("agreement_events_agreement_idx").on(table.agreementSourceId, table.id),
   }),
 );
+
+/** Durable idempotency receipts for money saves (src/server/request-receipts.ts, migration 69). */
+export const requestReceipts = sqliteTable("request_receipts", {
+  key: text("key").primaryKey(),
+  fingerprint: text("fingerprint").notNull(),
+  resultJson: text("result_json").notNull(),
+  createdAt: text("created_at").notNull(),
+});

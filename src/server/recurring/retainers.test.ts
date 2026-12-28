@@ -545,4 +545,101 @@ describe("usage per period, rollover and overage", () => {
     expect(full.periods).toHaveLength(1);
     expect(full.currentPeriod.periodStart).toBe("2020-01-01");
   });
+
+  it("refuses invoicing excess hours on a deleted retainer or for a deleted client", async () => {
+    const { deps, retainer, row, time, client } = setup();
+    const r = retainer({ monthlyHours: 10, excessRate: 150, amount: 1500 });
+    await runRetainer(deps, row(r.sourceId), { today: "2027-01-01" });
+    time({ startedAt: "2027-01-10T09:00:00Z", duration: 12 * HOUR });
+
+    // Deleted retainer is refused with the same message as generateRetainerInvoice.
+    deleteTypedResource(deps.db, "retainers", r.sourceId);
+    expect(
+      invoiceRetainerExcess(deps.db, r.sourceId, { periodStart: "2027-01-01" }, "2027-02-02"),
+    ).toEqual({ ok: false, error: "Retainer not found" });
+
+    // Restore retainer, delete client -> refused with the client billing block message.
+    updateTypedResource(deps.db, "retainers", r.sourceId, { visibilityState: 0 });
+    deleteTypedResource(deps.db, "clients", client.sourceId);
+    expect(
+      invoiceRetainerExcess(deps.db, r.sourceId, { periodStart: "2027-01-01" }, "2027-02-02"),
+    ).toEqual({
+      ok: false,
+      error: "This retainer's client was deleted. Restore the client to invoice them again.",
+    });
+
+    // Restore client -> excess hours can be invoiced again.
+    updateTypedResource(deps.db, "clients", client.sourceId, { visibilityState: 0 });
+    const ok = invoiceRetainerExcess(
+      deps.db,
+      r.sourceId,
+      { periodStart: "2027-01-01" },
+      "2027-02-02",
+    );
+    expect(ok.ok).toBe(true);
+    expect(any(ok.data).amount).toBe("300.00");
+  });
+
+  it("refuses moving a retainer's period or excess invoice to another client", async () => {
+    const { deps, client, retainer, row, time, periods } = setup();
+    const other = any(
+      createTypedResource(deps.db, "clients", {
+        organization: "Other Co.",
+        email: "other@example.com",
+      }),
+    );
+    const r = retainer();
+    await runRetainer(deps, row(r.sourceId), { today: "2027-01-01" });
+    const periodInvId = periods(r.sourceId, "2027-01-15")[0].invoiceSourceId!;
+    // Mark sent and pay the retainer period invoice.
+    updateTypedResource(deps.db, "invoices", periodInvId, { status: "sent" });
+    createTypedResource(deps.db, "payments", {
+      invoiceSourceId: periodInvId,
+      clientSourceId: client.sourceId,
+      amount: "1500.00",
+      date: "2027-01-05",
+      type: "Check",
+    });
+
+    // Moving the paid retainer invoice to another client is refused with 409.
+    let err: (Error & { status?: number }) | undefined;
+    try {
+      updateTypedResource(deps.db, "invoices", periodInvId, { clientSourceId: other.sourceId });
+    } catch (e) {
+      err = e as Error & { status?: number };
+    }
+    expect(err?.status).toBe(409);
+    expect(err?.message).toMatch(/retainer/i);
+    expect(any(getResource(deps.db, "invoices", periodInvId)).clientSourceId).toBe(client.sourceId);
+
+    // Editing notes or sending the same clientSourceId still works.
+    expect(
+      any(
+        updateTypedResource(deps.db, "invoices", periodInvId, {
+          clientSourceId: client.sourceId,
+          notes: "Monthly fee",
+        }),
+      ).notes,
+    ).toBe("Monthly fee");
+
+    // Excess-hours invoice for the retainer can't be moved to another client either.
+    time({ duration: 12 * HOUR });
+    const excess = invoiceRetainerExcess(
+      deps.db,
+      r.sourceId,
+      { periodStart: "2027-01-01" },
+      "2027-02-02",
+    );
+    expect(excess.ok).toBe(true);
+    let excessErr: (Error & { status?: number }) | undefined;
+    try {
+      updateTypedResource(deps.db, "invoices", excess.invoiceSourceId as string, {
+        clientSourceId: other.sourceId,
+      });
+    } catch (e) {
+      excessErr = e as Error & { status?: number };
+    }
+    expect(excessErr?.status).toBe(409);
+    expect(excessErr?.message).toMatch(/retainer/i);
+  });
 });

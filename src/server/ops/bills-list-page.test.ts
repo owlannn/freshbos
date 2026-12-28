@@ -3,7 +3,8 @@
  * (src/shared/bill-list.ts), with the stored payments that need review and the bills to link them to.
  */
 import { afterEach, describe, expect, it } from "vite-plus/test";
-import { billPayments } from "../../db/schema";
+import { eq } from "drizzle-orm";
+import { billPayments, bills } from "../../db/schema";
 import { filterBillList } from "../../shared/bill-list";
 import { businessToday, loadReportBusinessInfo } from "../repositories/business-info";
 import { createTestApp, TEST_BUSINESS, TEST_OWNER } from "../test-utils";
@@ -65,6 +66,18 @@ describe("Bills list on the server", () => {
     const byAmount = await list("sort=amount&dir=asc&limit=1");
     expect(byAmount.rows[0].sourceId).toBe(made[0]);
     expect((await list("all=1")).rows).toHaveLength(5);
+
+    // An archived bill still owed counts in the totals, and one with no due date is due on its issue date.
+    app.db.update(bills).set({ visibilityState: 2 }).where(eq(bills.sourceId, made[0])).run();
+    app.db.update(bills).set({ dueDate: null }).where(eq(bills.sourceId, made[2])).run();
+    const { totals } = await list("limit=1");
+    expect(totals.outstanding).toEqual({ USD: 1300000 });
+    expect(totals.overdue).toEqual({ USD: 400000 });
+    expect((await list("status=overdue")).total).toBe(2);
+    const vendors = (await app.request("GET", "/api/bills/vendors")).json.data;
+    expect(vendors.totals).toEqual(totals);
+    expect(vendors.byVendor[vendor.sourceId]).toEqual({ USD: 400000 });
+    app.db.update(bills).set({ visibilityState: 0 }).where(eq(bills.sourceId, made[0])).run();
 
     // A stored payment that pays no bill is listed for review, with the open bills to link it to.
     app.db

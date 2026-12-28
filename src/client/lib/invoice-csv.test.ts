@@ -229,6 +229,11 @@ describe("money", () => {
     });
   });
 
+  it("rounds an amount once, so 12.495 yen is ¥12", () => {
+    const head = "Invoice Number,Invoice Date,Customer,Amount,Currency";
+    expect(one(`${head}\n1,2025-01-01,Acme,12.495,JPY\n`).total).toBe("12.00");
+  });
+
   it("works a rate out of quantity and amount only when it gives the amount exactly", () => {
     const head = "Invoice Number,Invoice Date,Customer,Quantity,Amount";
     expect(one(`${head}\n1,2025-01-01,Acme,4,10\n`).lines[0]).toMatchObject({

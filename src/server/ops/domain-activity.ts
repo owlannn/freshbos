@@ -1110,8 +1110,11 @@ function buildNotification(
           ? `Created for the retainer "${retainerTitle(retainerId) || "Retainer"}" and emailed to the client.`
           : "Created from a recurring template and emailed to the client.";
       } else if (ev.type === "recurring.send_failed") {
-        title = `${kind} ${number} couldn't be emailed`.replaceAll(/\s+/g, " ").trim();
-        message = String(p.message ?? "");
+        title =
+          `${kind} ${number} ${p.interrupted ? "may not have been emailed" : "couldn't be emailed"}`
+            .replaceAll(/\s+/g, " ")
+            .trim();
+        message = `${String(p.message ?? "")}${p.interrupted ? " It's saved as a draft." : ""}`;
       } else if (ev.type === "invoices.reminder") {
         title = `Payment reminder sent for invoice ${number}`.trim();
       } else {
@@ -1129,13 +1132,17 @@ function buildNotification(
       linkUrl = entitySourceId ? `/invoices/${entitySourceId}` : "/recurring-templates";
     } else if (ev.type === "recurring.error") {
       // An issue date whose invoice couldn't be made; it is tried again (#313).
-      entityType = "recurring_template";
-      entitySourceId = stringOrNull(p.profileSourceId);
-      title = `A recurring invoice${p.label ? ` for ${String(p.label)}` : ""} couldn't be created`;
-      message = `${String(p.message ?? "")} It will be tried again tomorrow, or as soon as the template is saved.`;
-      linkUrl = entitySourceId
-        ? `/recurring-templates/${entitySourceId}/edit`
-        : "/recurring-templates";
+      const retainerId = stringOrNull(p.retainerSourceId);
+      const kind = retainerId ? "retainer" : "template";
+      entityType = retainerId ? null : "recurring_template";
+      entitySourceId = retainerId ? null : stringOrNull(p.profileSourceId);
+      title = `A ${retainerId ? "retainer" : "recurring"} invoice${p.label ? ` for ${String(p.label)}` : ""} couldn't be created`;
+      message = `${String(p.message ?? "")} It will be tried again tomorrow, or as soon as the ${kind} is saved.`;
+      linkUrl = retainerId
+        ? "/retainers"
+        : entitySourceId
+          ? `/recurring-templates/${entitySourceId}/edit`
+          : "/recurring-templates";
     } else if (ev.type === "stripe.checkout_failed") {
       // A client's online payment couldn't start: tell the owner why (R5 bug 6).
       ({ title, message } = checkoutFailedNotification(p));

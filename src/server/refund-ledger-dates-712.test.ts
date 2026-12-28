@@ -351,4 +351,40 @@ describe("a refund posts on its own date in the books (#712)", () => {
       "Refund of Overpayment credit",
     );
   });
+
+  it("Sales Tax Summary keeps a closed period's tip intact and shows its refund on the refund date", async () => {
+    const s = await setup();
+    const d0 = s.paidOn;
+    writeSettingsSection(s.t.db, "accounting", { financialLockDate: d0 });
+    const totalInvoiced = (start: string, end: string, method: "accrual" | "cash") => {
+      const prefix = method === "cash" ? "Total Collected" : "Total Invoiced";
+      return Number(
+        s
+          .report("tax-summary", start, end, method)
+          .rows.find((r) => String(r.label).startsWith(prefix))?.cells?.[1] ?? 0,
+      );
+    };
+
+    expect(totalInvoiced("2026-01-01", d0, "accrual")).toBe(110);
+    expect(totalInvoiced(d0, d0, "accrual")).toBe(10);
+    expect(totalInvoiced(d0, d0, "cash")).toBe(110);
+
+    // Refund $30 of the payment on d1, then the remaining $70 payment + $10 tip on d2.
+    const d1 = await s.refundInStripe(3000, 40);
+    const d2 = await s.refundInStripe(8000, 70);
+
+    // Closed period stays unchanged on both accrual and cash.
+    expect(totalInvoiced("2026-01-01", d0, "accrual")).toBe(110);
+    expect(totalInvoiced(d0, d0, "accrual")).toBe(10);
+    expect(totalInvoiced(d0, d0, "cash")).toBe(110);
+    // d1 refunded only payment ($30): accrual unaffected (0), cash shows -$30.
+    expect(totalInvoiced(d1, d1, "accrual")).toBe(0);
+    expect(totalInvoiced(d1, d1, "cash")).toBe(-30);
+    // d2 refunded $70 payment + $10 tip: accrual shows -$10 tip refund, cash shows -$80.
+    expect(totalInvoiced(d2, d2, "accrual")).toBe(-10);
+    expect(totalInvoiced(d2, d2, "cash")).toBe(-80);
+    // Across the full range: accrual nets to $100 (invoice only), cash nets to $0.
+    expect(totalInvoiced("2026-01-01", d2, "accrual")).toBe(100);
+    expect(totalInvoiced(d0, d2, "cash")).toBe(0);
+  });
 });

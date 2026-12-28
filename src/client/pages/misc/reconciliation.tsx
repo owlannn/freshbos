@@ -26,6 +26,7 @@ import { formatDate, money } from "../../lib/format";
 import { useCanRequest } from "../../lib/can";
 import { BankExpenseDialog } from "./BankExpenseDialog";
 import { MatchSeveralModal } from "./match-several";
+import { useMediaQuery } from "../../lib/use-media-query";
 import { useDuplicateExpenseCheck } from "../../components/duplicate-expense-check";
 
 // ---------------------------------------------------------------------------
@@ -419,6 +420,7 @@ function StartModal({
 // ---------------------------------------------------------------------------
 
 export function ReconciliationDetailPage({ reconciliationId }: { reconciliationId: string }) {
+  const phone = useMediaQuery("(max-width: 640px)");
   const toast = useToast();
   const qc = useQueryClient();
   const navigate = useNavigate();
@@ -427,7 +429,7 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
   const url = `${BASE}/${encodeURIComponent(reconciliationId)}`;
   const q = useQuery({ queryKey: key, queryFn: () => apiGet<Detail>(url) });
   const [busy, setBusy] = useState(false);
-  const [matchTx, setMatchTx] = useState<Tx | null>(null);
+  const [matchId, setMatchId] = useState<string | null>(null);
   const [form, setForm] = useState<Record<string, string> | null>(null);
 
   const run = async (fn: () => Promise<Detail>, success?: string) => {
@@ -673,11 +675,11 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
                     />
                   ) : null}
                 </th>
-                <th>Date</th>
+                {!phone && <th>Date</th>}
                 <th>Description</th>
                 <th>In the books</th>
-                <th style={{ textAlign: "right" }}>{inLabel}</th>
-                <th style={{ textAlign: "right" }}>{outLabel}</th>
+                {!phone && <th style={{ textAlign: "right" }}>{inLabel}</th>}
+                {!phone && <th style={{ textAlign: "right" }}>{outLabel}</th>}
               </tr>
             </thead>
             <tbody>
@@ -694,9 +696,15 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
                         onChange={() => clear([tx.sourceId], !tx.cleared)}
                       />
                     </td>
-                    <td>{formatDate(tx.date)}</td>
-                    <td>
+                    {!phone && <td>{formatDate(tx.date)}</td>}
+                    <td style={{ overflowWrap: "anywhere" }}>
+                      {phone && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {formatDate(tx.date)}
+                        </div>
+                      )}
                       <div style={{ fontWeight: 600 }}>{tx.merchant || "—"}</div>
+                      {phone && <div>{money(-amount, cur)}</div>}
                       {tx.description && tx.description !== tx.merchant ? (
                         <div className="muted" style={{ fontSize: 12 }}>
                           {tx.description}
@@ -705,22 +713,32 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
                     </td>
                     <td>
                       {tx.match ? (
-                        <span style={{ fontSize: 13 }}>{tx.match.label}</span>
+                        <span style={{ fontSize: 13, overflowWrap: "anywhere" }}>
+                          {tx.match.label}
+                        </span>
                       ) : (
                         <StatusBadge status="Unmatched" />
                       )}{" "}
                       {editable ? (
-                        <button type="button" className="btn sm" onClick={() => setMatchTx(tx)}>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => setMatchId(tx.sourceId)}
+                        >
                           {tx.match ? "Change" : "Match"}
                         </button>
                       ) : null}
                     </td>
-                    <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
-                      {amount < 0 ? money(Math.abs(amount), cur) : ""}
-                    </td>
-                    <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
-                      {amount >= 0 ? money(amount, cur) : ""}
-                    </td>
+                    {!phone && (
+                      <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                        {amount < 0 ? money(Math.abs(amount), cur) : ""}
+                      </td>
+                    )}
+                    {!phone && (
+                      <td style={{ textAlign: "right", fontVariantNumeric: "tabular-nums" }}>
+                        {amount >= 0 ? money(amount, cur) : ""}
+                      </td>
+                    )}
                   </tr>
                 );
               })}
@@ -729,13 +747,14 @@ export function ReconciliationDetailPage({ reconciliationId }: { reconciliationI
         )}
       </section>
 
-      {matchTx ? (
+      {matchId ? (
         <MatchModal
-          tx={matchTx}
-          onClose={() => setMatchTx(null)}
+          transactionId={matchId}
+          onClose={() => setMatchId(null)}
           onDone={async (message) => {
-            setMatchTx(null);
-            await qc.invalidateQueries({ queryKey: key });
+            setMatchId(null);
+            await qc.invalidateQueries({ queryKey: ["reconciliation"] });
+            await qc.invalidateQueries({ queryKey: ["reconciliations"] });
             await qc.invalidateQueries({ queryKey: ["resources", "bankTransactions"] });
             await qc.invalidateQueries({ queryKey: ["expenses"] });
             await qc.invalidateQueries({ queryKey: ["bank-tx-candidates"] });
@@ -832,20 +851,26 @@ const MARKS: Array<{ type: string; label: string }> = [
   { type: "expense_refund", label: "Expense refund" },
 ];
 
-function MatchModal({
-  tx,
+export function MatchModal({
+  transactionId,
   onClose,
   onDone,
 }: {
-  tx: Tx;
+  transactionId: string;
   onClose: () => void;
   onDone: (message: string) => void;
 }) {
   const toast = useToast();
-  const txUrl = `/api/banking/transactions/${encodeURIComponent(tx.sourceId)}`;
+  const txUrl = `/api/banking/transactions/${encodeURIComponent(transactionId)}`;
   const q = useQuery({
-    queryKey: ["bank-tx-candidates", tx.sourceId],
-    queryFn: () => apiGet<{ candidates: Candidate[] }>(`${txUrl}/match`),
+    queryKey: ["bank-tx-candidates", transactionId],
+    queryFn: () =>
+      apiGet<{
+        transaction: Tx;
+        candidates: Candidate[];
+        groupSize?: number;
+        groupReconciled?: boolean;
+      }>(`${txUrl}/match`),
   });
   const [busy, setBusy] = useState(false);
   // An expense refund lowers an expense category (FreshBooks asks which); blank: Uncategorized.
@@ -853,8 +878,11 @@ function MatchModal({
     list: { includeArchived: true },
   });
   const currentRefundCategory =
-    tx.match?.type === "expense_refund" ? (tx.match.sourceId ?? "") : "";
-  const [refundCategory, setRefundCategory] = useState(currentRefundCategory);
+    q.data?.transaction.match?.type === "expense_refund"
+      ? (q.data.transaction.match.sourceId ?? "")
+      : "";
+  const [category, setRefundCategory] = useState<string>();
+  const refundCategory = category ?? currentRefundCategory;
 
   const send = async (path: string, body: unknown, message: string) => {
     setBusy(true);
@@ -872,15 +900,55 @@ function MatchModal({
     }
   };
 
+  const [creatingExpense, setCreatingExpense] = useState(false);
+  const duplicates = useDuplicateExpenseCheck();
+  const [matchingSeveral, setMatchingSeveral] = useState<"records" | "transactions" | null>(null);
+  if (!q.data || q.isError)
+    return (
+      <Modal title="Match transaction" onClose={onClose} footer={null}>
+        {q.isError ? <div role="alert">{errorMessage(q.error)}</div> : "Looking for records…"}
+      </Modal>
+    );
+  const { transaction: tx, groupSize } = q.data;
+  const locked = tx.reconciled || q.data.groupReconciled;
   const amount = Number(tx.amount);
+  if (groupSize || tx.reconciled)
+    return (
+      <Modal
+        title={`Match ${tx.merchant || "transaction"}`}
+        onClose={onClose}
+        footer={
+          <>
+            {!locked && (
+              <button
+                type="button"
+                className="btn"
+                disabled={busy || q.isFetching}
+                onClick={() => send(`${txUrl}/unmatch`, undefined, "Transactions unmatched")}
+              >
+                Unmatch all {groupSize} transactions
+              </button>
+            )}
+            <button type="button" className="btn" onClick={onClose}>
+              Close
+            </button>
+          </>
+        }
+      >
+        <p>
+          {formatDate(tx.date)} · {money(-amount, tx.currencyCode)} · {tx.match?.label}
+        </p>
+        {locked
+          ? "This match is part of a finished reconciliation."
+          : `Unmatching this transaction will unmatch all ${groupSize} transactions linked to this record.`}
+      </Modal>
+    );
   // The other side of a transfer in another of your accounts (#339) is listed apart from records.
-  const all = q.data?.candidates ?? [];
+  const all = q.data.candidates;
   const transfers = all.filter((c) => c.type === "transfer");
   const records = all.filter((c) => c.type !== "transfer");
   // "Add as new expense" opens the Create expense dialog in place of this one, after the duplicate
   // check (#301): an expense entered by hand for the same spending is offered as the match instead.
-  const [creatingExpense, setCreatingExpense] = useState(false);
-  const duplicates = useDuplicateExpenseCheck();
   const addAsNewExpense = async () => {
     const decision = await duplicates.check(
       {
@@ -890,6 +958,7 @@ function MatchModal({
         date: tx.date,
         taxInclusive: true,
         onlyUnmatchedManual: true,
+        bankTransactionSourceId: tx.sourceId,
       },
       { allowMatch: true },
     );
@@ -901,16 +970,22 @@ function MatchModal({
         "Matched to the expense",
       );
   };
-  const [matchingSeveral, setMatchingSeveral] = useState(false);
   if (duplicates.dialog) return <>{duplicates.dialog}</>;
   if (matchingSeveral)
     return (
       <MatchSeveralModal
         tx={tx}
         busy={busy}
-        onBack={() => setMatchingSeveral(false)}
-        onMatch={(records) =>
-          void send(`${txUrl}/match-several`, { records }, `Matched to ${records.length} records`)
+        multiple={matchingSeveral === "transactions"}
+        onBack={() => setMatchingSeveral(null)}
+        onMatch={(records, additionalTransactionIds) =>
+          void send(
+            `${txUrl}/match-several`,
+            { records, additionalTransactionIds },
+            additionalTransactionIds.length
+              ? `Matched ${additionalTransactionIds.length + 1} transactions`
+              : `Matched to ${records.length} records`,
+          )
         }
       />
     );
@@ -961,9 +1036,7 @@ function MatchModal({
         </ul>
       ) : null}
       <h4 style={{ margin: "8px 0" }}>Records with the same amount</h4>
-      {q.isLoading ? (
-        <div className="muted">Looking for records…</div>
-      ) : records.length === 0 ? (
+      {records.length === 0 ? (
         <div className="muted" style={{ fontSize: 13 }}>
           No unmatched{" "}
           {amount < 0
@@ -1005,7 +1078,7 @@ function MatchModal({
             type="button"
             className="btn sm"
             disabled={busy}
-            onClick={() => setMatchingSeveral(true)}
+            onClick={() => setMatchingSeveral("records")}
           >
             Match several records…
           </button>{" "}
@@ -1016,6 +1089,17 @@ function MatchModal({
       ) : null}
       {amount !== 0 && !tx.match ? (
         <>
+          <p style={{ margin: "8px 0 0", fontSize: 13 }}>
+            <button
+              type="button"
+              className="btn sm"
+              disabled={busy}
+              onClick={() => setMatchingSeveral("transactions")}
+            >
+              Match multiple transactions…
+            </button>{" "}
+            <span className="muted">For one payment split across deposits or charges.</span>
+          </p>
           <h4 style={{ margin: "16px 0 8px" }}>Or record it</h4>
           <div style={{ display: "flex", gap: 8 }}>
             {amount > 0 ? (

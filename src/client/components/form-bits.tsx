@@ -220,6 +220,7 @@ export function TextField({
   error,
   disabled,
   hint,
+  multiline,
 }: {
   label: string;
   value: string;
@@ -227,6 +228,8 @@ export function TextField({
   required?: boolean;
   full?: boolean;
   disabled?: boolean;
+  /** One line that grows with its text, for notes and descriptions. */
+  multiline?: boolean;
   /** Short help shown under the control (see Field). */
   hint?: ReactNode;
   /**
@@ -240,14 +243,25 @@ export function TextField({
 }) {
   return (
     <Field label={label} required={required} full={full} error={error} hint={hint}>
-      <input
-        className="input"
-        type={type}
-        value={value}
-        placeholder={placeholder}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value)}
-      />
+      {multiline ? (
+        <textarea
+          className="input note-input"
+          rows={1}
+          value={value}
+          placeholder={placeholder}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      ) : (
+        <input
+          className="input"
+          type={type}
+          value={value}
+          placeholder={placeholder}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
     </Field>
   );
 }

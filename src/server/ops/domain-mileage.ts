@@ -26,10 +26,17 @@ import {
   yearStartFor,
 } from "../../shared/mileage";
 import type { MileageCalculation, MileageSettings, MileageUnit } from "../../shared/mileage";
+import { withoutThousandsCommas } from "../../shared/money";
 import { ROLE_DEFINITIONS } from "../../shared/roles";
 import { checkApiEndpointPermission } from "../../shared/api-permissions";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import { auditSnapshot, recordAudit } from "../audit/record-changes";
-import { assertTransactionUnlocked, isDateLocked } from "../repositories/lock-date";
+import { normalizeRequestId, withMoneySaveReceipt } from "../request-receipts";
+import {
+  assertDateUnlocked,
+  assertTransactionUnlocked,
+  isDateLocked,
+} from "../repositories/lock-date";
 import { isRecordReconciled } from "../repositories/reconciliation-lock";
 import {
   compoundTaxes,
@@ -139,8 +146,18 @@ export const TripWriteSchema = z.object({
 });
 export type TripWrite = z.infer<typeof TripWriteSchema>;
 
+export const TripCreateSchema = TripWriteSchema.extend({
+  [CLIENT_REQUEST_ID_KEY]: z.unknown().optional(),
+});
+
 function parseDistance(value: string | number): number {
-  const n = typeof value === "number" ? value : Number(String(value).replaceAll(",", ""));
+  const text = withoutThousandsCommas(String(value).trim());
+  if (text === null)
+    throw new OpError(
+      400,
+      "Distance must be a number. Use a period for decimals (like 12.50), not a comma.",
+    );
+  const n = Number(text);
   if (!Number.isFinite(n) || n <= 0) throw new OpError(400, "Enter a distance greater than zero");
   if (n > 100_000) throw new OpError(400, "That distance is too long for one trip");
   return Math.round(n * 100) / 100;
@@ -281,7 +298,7 @@ function revalueLaterTrips(
     if (trip.date < date || !period || !trip.expense_source_id || trip.expense_amount === null)
       continue;
     if (trip.expense_invoice_source_id || Number(trip.expense_status ?? 0) >= 2) continue;
-    if (isDateLocked(ctx.db, trip.expense_date)) continue;
+    if (isDateLocked(ctx.db, trip.date) || isDateLocked(ctx.db, trip.expense_date)) continue;
     if (isRecordReconciled(ctx.db, "expenses", trip.expense_source_id)) continue;
     if (
       Number(trip.expense_amount) !== Number(trip.amount) ||
@@ -449,77 +466,111 @@ export const get = defineOp({
 
 export const create = defineOp({
   access: "session",
-  input: TripWriteSchema,
-  run: async (ctx, input) => {
-    assertClientRefsVisible(ctx, input);
-    assertExpenseProjectAssigned(ctx, input);
-    const actor = actorOf(ctx);
-    const sourceId = newId("trip");
-    const categorySourceId = input.categorySourceId ?? defaultMileageCategory(ctx);
-    const result = await asClientError(() =>
-      inTransaction(ctx.db, () => {
-        const valued = valueTrip(ctx, input, {
-          sourceId: null,
-          id: null,
-          staff: actor.userSourceId,
-        });
-        const expense = withStoredAmounts(() =>
-          createTypedResource(ctx.db, "expenses", expenseBody(input, valued, categorySourceId), {
-            actor,
-          }),
-        ) as Record<string, unknown> | undefined;
-        const expenseSourceId = expense ? String(expense.sourceId) : null;
-        // Settings → Accounting → Lock Date: a trip dated in the locked period is rolled back.
-        assertTransactionUnlocked(ctx.db, "expenses", expenseSourceId);
-        const now = new Date().toISOString();
-        ctx.sqlite
-          .prepare(
-            `INSERT INTO mileage_trips (source_id, date, distance, unit, rate_id, rate, rate_breakdown,
-              amount, currency_code, purpose, start_location, end_location, vehicle, client_source_id,
-              project_source_id, category_source_id, billable, expense_source_id, staff_source_id,
-              created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            sourceId,
-            input.date,
-            String(valued.distance),
-            valued.unit,
-            input.rateId,
-            valued.rate,
-            valued.breakdown,
-            valued.amount,
-            valued.currency,
-            input.purpose,
-            input.startLocation,
-            input.endLocation,
-            input.vehicle,
-            input.clientSourceId,
-            input.projectSourceId,
-            categorySourceId,
-            input.billable && input.clientSourceId ? 1 : 0,
-            expenseSourceId,
-            actor.userSourceId,
-            now,
-            now,
+  input: TripCreateSchema,
+  run: async (ctx, rawInput) => {
+    const { [CLIENT_REQUEST_ID_KEY]: rawBodyId, ...input } = rawInput;
+    const requestId = normalizeRequestId(rawBodyId);
+    const scope = [ctx.session?.userSourceId ?? "", "create", "mileageTrips"];
+    return withMoneySaveReceipt(ctx.db, scope, requestId, input, {
+      replay: (stored) => {
+        const { tripSourceId, laterTripsChanged = 0 } = stored as {
+          tripSourceId: string;
+          laterTripsChanged?: number;
+        };
+        if (
+          !ctx.sqlite.prepare("SELECT 1 FROM mileage_trips WHERE source_id = ?").get(tripSourceId)
+        )
+          throw new OpError(
+            409,
+            "This request was already saved, and the original trip was deleted.",
           );
-        const later = revalueLaterTrips(ctx, { ...input, staff: actor.userSourceId });
-        return { expenseSourceId, later };
-      }),
-    );
-    ctx.services.recordEvent("expenses.create", "mileage", {
-      userSourceId: actor.userSourceId,
-      sourceId: result.expenseSourceId,
-      tripSourceId: sourceId,
-      ...recordAudit(ctx.db, "expenses", result.expenseSourceId, null),
+        const trip = findTrip(ctx, tripSourceId);
+        ctx.setStatus(201);
+        return {
+          ok: true as const,
+          data: trip,
+          laterTripsChanged,
+          replayed: true,
+        };
+      },
+      create: async (saveReceipt) => {
+        assertClientRefsVisible(ctx, input);
+        assertExpenseProjectAssigned(ctx, input);
+        const actor = actorOf(ctx);
+        const sourceId = newId("trip");
+        const categorySourceId = input.categorySourceId ?? defaultMileageCategory(ctx);
+        const result = await asClientError(() =>
+          inTransaction(ctx.db, () => {
+            const valued = valueTrip(ctx, input, {
+              sourceId: null,
+              id: null,
+              staff: actor.userSourceId,
+            });
+            const expense = withStoredAmounts(() =>
+              createTypedResource(
+                ctx.db,
+                "expenses",
+                expenseBody(input, valued, categorySourceId),
+                {
+                  actor,
+                },
+              ),
+            ) as Record<string, unknown> | undefined;
+            const expenseSourceId = expense ? String(expense.sourceId) : null;
+            // Settings → Accounting → Lock Date: a trip dated in the locked period is rolled back.
+            assertTransactionUnlocked(ctx.db, "expenses", expenseSourceId);
+            const now = new Date().toISOString();
+            ctx.sqlite
+              .prepare(
+                `INSERT INTO mileage_trips (source_id, date, distance, unit, rate_id, rate, rate_breakdown,
+                  amount, currency_code, purpose, start_location, end_location, vehicle, client_source_id,
+                  project_source_id, category_source_id, billable, expense_source_id, staff_source_id,
+                  created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              )
+              .run(
+                sourceId,
+                input.date,
+                String(valued.distance),
+                valued.unit,
+                input.rateId,
+                valued.rate,
+                valued.breakdown,
+                valued.amount,
+                valued.currency,
+                input.purpose,
+                input.startLocation,
+                input.endLocation,
+                input.vehicle,
+                input.clientSourceId,
+                input.projectSourceId,
+                categorySourceId,
+                input.billable && input.clientSourceId ? 1 : 0,
+                expenseSourceId,
+                actor.userSourceId,
+                now,
+                now,
+              );
+            const later = revalueLaterTrips(ctx, { ...input, staff: actor.userSourceId });
+            saveReceipt({ tripSourceId: sourceId, laterTripsChanged: later.length });
+            return { expenseSourceId, later };
+          }),
+        );
+        ctx.services.recordEvent("expenses.create", "mileage", {
+          userSourceId: actor.userSourceId,
+          sourceId: result.expenseSourceId,
+          tripSourceId: sourceId,
+          ...recordAudit(ctx.db, "expenses", result.expenseSourceId, null),
+        });
+        recordRevalued(ctx, result.later);
+        ctx.setStatus(201);
+        return {
+          ok: true as const,
+          data: findTrip(ctx, sourceId),
+          laterTripsChanged: result.later.length,
+        };
+      },
     });
-    recordRevalued(ctx, result.later);
-    ctx.setStatus(201);
-    return {
-      ok: true as const,
-      data: findTrip(ctx, sourceId),
-      laterTripsChanged: result.later.length,
-    };
   },
 });
 
@@ -540,6 +591,7 @@ export const update = defineOp({
           )
           .get(existing.expense_source_id) as { source_id: string } | undefined)
       : undefined;
+    assertDateUnlocked(ctx.db, existing.date, "mileage trip");
     if (linked) assertTransactionUnlocked(ctx.db, "expenses", linked.source_id);
     const before = linked ? auditSnapshot(ctx.db, "expenses", linked.source_id) : null;
     const categorySourceId =
@@ -564,6 +616,7 @@ export const update = defineOp({
           const expense = withStoredAmounts(() =>
             createTypedResource(ctx.db, "expenses", expBody, {
               actor: actorOf(ctx),
+              keepsClient: body.clientSourceId === stringOrNull(existing.client_source_id),
             }),
           ) as Record<string, unknown>;
           expenseSourceId = String(expense.sourceId);
@@ -641,6 +694,7 @@ export const remove = defineOp({
           "SELECT 1 FROM expenses WHERE source_id = ? AND COALESCE(visibility_state, 0) <> 1",
         )
         .get(expenseId) !== undefined;
+    assertDateUnlocked(ctx.db, existing.date, "mileage trip");
     if (hasExpense) assertTransactionUnlocked(ctx.db, "expenses", expenseId);
     const before = hasExpense ? auditSnapshot(ctx.db, "expenses", expenseId) : undefined;
     const later = inTransaction(ctx.db, () => {

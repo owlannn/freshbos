@@ -40,6 +40,19 @@ describe("parseMoneyCell", () => {
   });
 });
 
+describe("thousands groups in a bank statement", () => {
+  it("reads groups of three, and lakhs", () => {
+    expect(parseMoneyCell("1,234,567.89")).toBe(1234567.89);
+    expect(parseMoneyCell("1.234.567,89")).toBe(1234567.89);
+    expect(parseMoneyCell("-12,34,567.00")).toBe(-1234567);
+  });
+
+  it("refuses commas and dots that don't group the digits", () => {
+    for (const cell of ["-12,34,56", "1,23.50", "1.23.456", "12,3456,789"])
+      expect(() => parseMoneyCell(cell), cell).toThrow(cell);
+  });
+});
+
 describe("bank statement CSV layouts", () => {
   // Was a bug: with one signed Amount column every row was a charge, so a +660 deposit imported
   // as "Money out $660" and the statement could never reconcile.
@@ -192,5 +205,21 @@ describe("bank statement CSV layouts", () => {
       "Date,Description,Amount\n2026-12-01,Acme Coffee,4.50\n2026-12-02,Refund Northwind,10.00\n",
     ).rows;
     expect(rows.map((r) => r.direction)).toEqual(["out", "in"]);
+  });
+
+  it("reads a negative Debit as money in when the Debit column also has positive debits (and vice versa for Credit)", () => {
+    const csv = [
+      "Date,Description,Debit,Credit",
+      "2026-02-01,Office Supplies,100.00,",
+      "2026-02-02,Debit Reversal,-50.00,",
+      "2026-02-03,Client Deposit,,200.00",
+      "2026-02-04,Returned Check,,-25.00",
+    ].join("\n");
+    expect(parseCsvStatement(csv).rows.map((r) => [r.direction, r.amount, r.description])).toEqual([
+      ["out", 100, "Office Supplies"],
+      ["in", 50, "Debit Reversal"],
+      ["in", 200, "Client Deposit"],
+      ["out", 25, "Returned Check"],
+    ]);
   });
 });

@@ -7,7 +7,10 @@
  * primary one is charged on the amount plus the primary tax (lineCompounding, as on invoices).
  */
 import { billLineCategory } from "../../shared/bill-category";
+import { booleanFlag } from "../../shared/freshbooks-flags";
 import { lineCompounding } from "../../shared/document-math";
+import { isActiveTax, uniqueTaxesByName } from "../../shared/tax-settings";
+import type { TaxRow } from "../../shared/tax-settings";
 import {
   lineAmountMinor,
   minorStep,
@@ -24,6 +27,7 @@ export type BillLineDraft = {
   category: string;
   /** The name shown in the form may differ from the name stored at import. */
   savedCategory?: { sourceId: string; name: string | null; label: string };
+  savedTaxes?: { first: string; second: string; compoundedTax: boolean };
   description: string;
   /** Unit cost (FreshBooks' Rate). */
   rate: string;
@@ -40,6 +44,16 @@ export type BillLineDraft = {
 };
 
 export type BillTaxOption = { name: string; percent: string | null; compound?: boolean };
+
+export function billEditorTaxes(rows: TaxRow[]) {
+  const options = (list: TaxRow[]): BillTaxOption[] =>
+    list.flatMap((t) => {
+      const name = t.name?.trim();
+      return name ? [{ name, percent: t.amount, compound: Boolean(t.compound) }] : [];
+    });
+  // Keep a deleted tax's saved amount as typed. Clearing it uses the server's rate again.
+  return { active: options(rows.filter(isActiveTax)), rates: options(uniqueTaxesByName(rows)) };
+}
 
 export type VendorTaxDefaults = { taxName: string; taxName2: string };
 
@@ -133,6 +147,13 @@ function taxOption(name: string, taxes: BillTaxOption[]): BillTaxOption | undefi
   return taxes.find((t) => t.name.toLowerCase() === name.toLowerCase());
 }
 
+function savedTaxRule(line: BillLineDraft) {
+  const saved = line.savedTaxes;
+  return saved && saved.first === line.taxName && saved.second === line.taxName2
+    ? { compoundedTax: saved.compoundedTax }
+    : undefined;
+}
+
 /**
  * A line's two taxes in minor units (`[first, second]`): each the typed amount, else the tax's rate
  * of the line's amount. A compound tax beside a primary one is charged on the amount plus the
@@ -144,10 +165,12 @@ export function billLineTaxesMinor(
   currency?: string | null,
 ): [number, number] {
   const amount = billLineAmountMinor(line, currency);
-  const { swap, compounded } = lineCompounding(
-    { taxName1: line.taxName, taxName2: line.taxName2 },
-    (name) => Boolean(taxOption(name, taxes)?.compound),
-  );
+  const saved = savedTaxRule(line);
+  const { swap, compounded } = saved
+    ? { swap: false, compounded: saved.compoundedTax }
+    : lineCompounding({ taxName1: line.taxName, taxName2: line.taxName2 }, (name) =>
+        Boolean(taxOption(name, taxes)?.compound),
+      );
   const slots = [
     { name: line.taxName, typed: line.taxAmount },
     { name: line.taxName2, typed: line.taxAmount2 },
@@ -213,6 +236,7 @@ export function billLinesBody(lines: BillLineDraft[], editing = false) {
       ...(l.taxAmount.trim() ? { taxAmount: l.taxAmount.trim() } : {}),
       ...(l.taxName2 ? { taxName2: l.taxName2 } : {}),
       ...(l.taxAmount2.trim() ? { taxAmount2: l.taxAmount2.trim() } : {}),
+      ...savedTaxRule(l),
     }));
 }
 
@@ -280,6 +304,13 @@ export function billLinesFromRaw(
       kept.push({ name: "", amount: slots[0].amount });
     line.taxName = kept[0]?.name ?? "";
     line.taxName2 = kept[1]?.name ?? "";
+    if (line.taxName && line.taxName2) {
+      line.savedTaxes = {
+        first: line.taxName,
+        second: line.taxName2,
+        compoundedTax: booleanFlag(l.compounded_tax ?? l.compoundedTax) === true,
+      };
+    }
     const auto = billLineTaxesMinor(line, taxes, currency);
     if (kept[0] && auto[0] !== saved(kept[0].amount))
       line.taxAmount = settleAmountText(kept[0].amount, currency);

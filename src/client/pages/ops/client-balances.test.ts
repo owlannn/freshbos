@@ -37,6 +37,21 @@ describe("computeClientBalances", () => {
     expect(sumThousandths(b?.draft, "USD")).toBe(20000);
   });
 
+  it("counts an invoice with no due date as due on its issue date", () => {
+    const overdue = (createDate: string) =>
+      sumThousandths(
+        computeClientBalances(
+          [inv({ sourceId: "1", dueDate: null, createDate })],
+          [],
+          "2026-12-18",
+          () => "USD",
+        ).get("c1")?.overdue,
+        "USD",
+      );
+    expect(overdue("2026-12-17")).toBe(100000);
+    expect(overdue("2026-12-18")).toBe(0);
+  });
+
   it("keeps a three-decimal currency's fils (KWD 38.982 owed, not 38.980)", () => {
     const balances = computeClientBalances(
       [inv({ sourceId: "1", amount: "38.982", outstanding: "38.982", currencyCode: "KWD" })],

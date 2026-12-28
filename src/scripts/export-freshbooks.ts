@@ -7,11 +7,23 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getConfig } from "./lib/config";
 import { createChecksum, FreshBooksClient } from "./lib/freshbooks-client";
-import { FRESHBOOKS_USERS_ME_PATH } from "../server/freshbooks/client";
-import { allFreshBooksEndpoints } from "../shared/freshbooks-endpoints";
+import { FreshBooksApiError, FRESHBOOKS_USERS_ME_PATH } from "../server/freshbooks/client";
+import { allFreshBooksEndpoints, buildReportRequests } from "../shared/freshbooks-endpoints";
+import { sourceId as recordSourceId } from "../importers/context";
+import { missingClientIdsFromRecords } from "../importers/records";
 import type { EndpointDefinition, SnapshotManifest, SnapshotManifestEntry } from "../shared/types";
 
-const args = new Set(process.argv.slice(2));
+const argValue = (name: string) =>
+  process.argv.find((arg) => arg.startsWith(`--${name}=`))?.slice(`--${name}=`.length);
+const reportStart = argValue("start");
+const reportEnd = argValue("end");
+const reportCurrencies = (argValue("currency") ?? "")
+  .split(",")
+  .map((c) => c.trim().toUpperCase())
+  .filter(Boolean);
+const reportBasisArg = argValue("basis");
+const reportBases: boolean[] =
+  reportBasisArg === "cash" ? [true] : reportBasisArg === "accrual" ? [false] : [false, true];
 const selected = process.argv
   .slice(2)
   .filter((arg) => arg.startsWith("--only="))
@@ -31,7 +43,8 @@ if (!accessToken) {
   process.exit(1);
 }
 
-const client = new FreshBooksClient({ ...config, freshBooksAccessToken: accessToken });
+// The same object, not a copy: the client reads the ids that are filled in below.
+const client = new FreshBooksClient(Object.assign(config, { freshBooksAccessToken: accessToken }));
 // The account id, business id and UUID are discovered from /users/me; set
 // FRESHBOOKS_BUSINESS_ID to choose a business when the login has several.
 const businessIdentity = await discoverBusinessIdentity();
@@ -65,6 +78,8 @@ for (const endpoint of endpoints) {
   manifest.entries.push(await exportEndpoint(endpoint));
 }
 
+await exportMissingDeletedClients();
+
 await writeFile(path.join(exportDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 console.log(`FreshBooks snapshot written to ${exportDir}`);
 
@@ -76,6 +91,7 @@ async function exportEndpoint(endpoint: EndpointDefinition): Promise<SnapshotMan
     return exportDependentEndpoint(endpoint, "services", "service/{id}/rate");
   if (endpoint.id === "invoicePaymentOptions")
     return exportDependentEndpoint(endpoint, "invoices", "invoice/{id}/payment_options");
+  if (endpoint.id.startsWith("report:")) return exportReportEndpoint(endpoint, endpointDir);
 
   const files: string[] = [];
   const allRecords: unknown[] = [];
@@ -118,7 +134,7 @@ async function exportEndpoint(endpoint: EndpointDefinition): Promise<SnapshotMan
       status: "ok",
     };
   } catch (error) {
-    if (!args.has("--strict")) {
+    if (!process.argv.includes("--strict")) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`${endpoint.id}: skipped (${message.split("\n")[0]})`);
 
@@ -137,6 +153,106 @@ async function exportEndpoint(endpoint: EndpointDefinition): Promise<SnapshotMan
       };
     }
 
+    throw error;
+  }
+}
+
+function exportedReportScope(): {
+  periods: Array<{ startDate: string; endDate: string }>;
+  currencies: string[];
+} {
+  const years = new Set<string>();
+  const currencies = new Set<string>(reportCurrencies);
+  const scan = (endpointId: string, dateKey: string) => {
+    for (const raw of exportedRecords.get(endpointId) ?? []) {
+      if (!isRecord(raw)) continue;
+      const d = typeof raw[dateKey] === "string" ? raw[dateKey] : "";
+      const y = d.slice(0, 4);
+      if (/^\d{4}$/.test(y)) years.add(y);
+      if (reportCurrencies.length === 0) {
+        const amt = isRecord(raw.amount) ? raw.amount : null;
+        const c =
+          (typeof raw.currency_code === "string" && raw.currency_code) ||
+          (amt && typeof amt.code === "string" && amt.code) ||
+          "";
+        if (c) currencies.add(c.toUpperCase());
+      }
+    }
+  };
+  scan("invoices", "create_date");
+  scan("payments", "date");
+  scan("expenses", "date");
+  scan("bills", "issue_date");
+  scan("creditNotes", "create_date");
+  scan("otherIncomes", "date");
+
+  const periods =
+    reportStart && reportEnd
+      ? [{ startDate: reportStart, endDate: reportEnd }]
+      : [...years].sort().map((y) => ({ startDate: `${y}-01-01`, endDate: `${y}-12-31` }));
+  return { periods, currencies: [...currencies].sort() };
+}
+
+async function exportReportEndpoint(
+  endpoint: EndpointDefinition,
+  endpointDir: string,
+): Promise<SnapshotManifestEntry> {
+  const { periods, currencies } = exportedReportScope();
+  const specs = buildReportRequests(endpoint.id, periods, currencies, reportBases);
+  const files: string[] = [];
+  const allRecords: unknown[] = [];
+
+  try {
+    for (let i = 0; i < specs.length; i += 1) {
+      const spec = specs[i]!;
+      const pageData = await client.fetchPage(endpoint, 1, 100, {}, spec.query);
+      const tagged = pageData.data.map((item) =>
+        isRecord(item) ? { ...item, id: spec.id, _query: spec.query } : item,
+      );
+      allRecords.push(...tagged);
+      const filename = `page-${String(i + 1).padStart(4, "0")}.json`;
+      const filePath = path.join(endpointDir, filename);
+      await writeFile(filePath, `${JSON.stringify(pageData.raw, null, 2)}\n`);
+      files.push(path.relative(exportDir, filePath));
+    }
+
+    const recordsPath = path.join(endpointDir, "records.json");
+    await writeFile(recordsPath, `${JSON.stringify(allRecords, null, 2)}\n`);
+    files.push(path.relative(exportDir, recordsPath));
+    exportedRecords.set(endpoint.id, allRecords);
+
+    console.log(`${endpoint.id}: exported ${allRecords.length} report run(s)`);
+
+    return {
+      endpointId: endpoint.id,
+      label: endpoint.label,
+      path: endpoint.path,
+      exportedAt: new Date().toISOString(),
+      pages: specs.length,
+      total: allRecords.length,
+      records: allRecords.length,
+      files,
+      checksum: createChecksum(allRecords),
+      status: "ok",
+    };
+  } catch (error) {
+    if (!process.argv.includes("--strict")) {
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(`${endpoint.id}: skipped (${message.split("\n")[0]})`);
+      return {
+        endpointId: endpoint.id,
+        label: endpoint.label,
+        path: endpoint.path,
+        exportedAt: new Date().toISOString(),
+        pages: 0,
+        total: 0,
+        records: 0,
+        files,
+        checksum: createChecksum([]),
+        status: "skipped",
+        error: message,
+      };
+    }
     throw error;
   }
 }
@@ -165,10 +281,10 @@ async function exportDependentEndpoint(
         files.push(path.relative(exportDir, filePath));
         allRecords.push({ parentEndpointId, parentSourceId: id, response: raw });
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (message.includes("404 Not Found")) {
+        if (error instanceof FreshBooksApiError && error.status === 404) {
           continue;
         }
+        const message = error instanceof Error ? error.message : String(error);
         errors.push(`${parentEndpointId}:${id}: ${message}`);
         allRecords.push({ parentEndpointId, parentSourceId: id, error: message });
       }
@@ -265,17 +381,76 @@ async function discoverBusinessIdentity(): Promise<{
   return {};
 }
 
-async function fetchEndpointPage(endpoint: EndpointDefinition, page: number) {
+async function fetchEndpointPage(
+  endpoint: EndpointDefinition,
+  page: number,
+  search: Record<string, string | number> = {},
+) {
   try {
-    return await client.fetchPage(endpoint, page, 100);
+    return await client.fetchPage(endpoint, page, 100, search);
   } catch (error) {
     if ((endpoint.includes?.length ?? 0) === 0) throw error;
     const message = error instanceof Error ? error.message : String(error);
     console.warn(
       `${endpoint.id}: retrying page ${page} without includes after ${message.split("\n")[0]}`,
     );
-    return client.fetchPageWithoutIncludes(endpoint, page, 100);
+    return client.fetchPageWithoutIncludes(endpoint, page, 100, search);
   }
+}
+
+async function exportMissingDeletedClients(): Promise<void> {
+  const clientsEntry = manifest.entries.find(
+    (entry) => entry.endpointId === "clients" && entry.status === "ok",
+  );
+  const clientsEndpoint = endpoints.find((endpoint) => endpoint.id === "clients");
+  if (!clientsEntry || !clientsEndpoint) return;
+
+  const missing = missingClientIdsFromRecords(exportedRecords);
+  if (missing.size === 0) return;
+
+  const remaining = new Set(missing);
+  const endpointDir = path.join(exportDir, "clients");
+  const matched: unknown[] = [];
+  const addedFiles: string[] = [];
+  let page = 1;
+  let totalPages = 1;
+
+  try {
+    do {
+      const pageData = await fetchEndpointPage(clientsEndpoint, page, { vis_state: 1 });
+      totalPages = pageData.pages || 1;
+      const filename = `deleted-page-${String(page).padStart(4, "0")}.json`;
+      const filePath = path.join(endpointDir, filename);
+      await writeFile(filePath, `${JSON.stringify(pageData.raw, null, 2)}\n`);
+      addedFiles.push(path.relative(exportDir, filePath));
+
+      for (const raw of pageData.data) {
+        if (!isRecord(raw)) continue;
+        const id = recordSourceId(raw);
+        if (!remaining.has(id)) continue;
+        matched.push(raw);
+        remaining.delete(id);
+      }
+
+      page += 1;
+    } while (clientsEndpoint.supportsPagination && page <= totalPages && remaining.size > 0);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`clients: could not fetch deleted clients (${message.split("\n")[0]})`);
+  }
+
+  if (matched.length === 0) return;
+
+  const combined = [...(exportedRecords.get("clients") ?? []), ...matched];
+  const recordsPath = path.join(endpointDir, "records.json");
+  await writeFile(recordsPath, `${JSON.stringify(combined, null, 2)}\n`);
+  exportedRecords.set("clients", combined);
+  clientsEntry.records = combined.length;
+  clientsEntry.total = combined.length;
+  clientsEntry.pages += addedFiles.length;
+  clientsEntry.files = [...clientsEntry.files, ...addedFiles];
+  clientsEntry.checksum = createChecksum(combined);
+  console.log(`clients: exported ${matched.length} deleted client(s) referenced by live records`);
 }
 
 function deepFindArray(value: unknown, key: string): unknown[] | undefined {

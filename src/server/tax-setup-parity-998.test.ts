@@ -83,6 +83,12 @@ describe("#998 tax setup parity", () => {
     expect(updatedSvc.tax1).toBe(gst.sourceId);
     expect(updatedSvc.tax2).toBeNull();
 
+    const noTax = { tax1SourceId: null, tax2SourceId: null };
+    const exempt = await api("PUT", `resources/items/${item.sourceId}`, noTax);
+    expect.soft(exempt).toMatchObject({ tax1SourceId: "0", tax2SourceId: "0" });
+    const service = await api("PUT", `resources/services/${svc.sourceId}`, { tax1: null });
+    expect(service.tax1).toBeNull();
+
     // Duplicate tax1/tax2 on service update refused
     const dupSvc = await call("PUT", `resources/services/${svc.sourceId}`, {
       tax1: gst.sourceId,

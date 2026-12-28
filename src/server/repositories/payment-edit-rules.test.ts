@@ -89,6 +89,7 @@ describe("editing an online payment", () => {
       { date: "2024-04-01" },
       { currencyCode: "CAD" },
       { invoiceSourceId: other.sourceId },
+      { invoiceSourceId: null },
     ]) {
       expect(() => updateTypedResource(db, "payments", payment.sourceId, body)).toThrow(
         /made online through Stripe/,

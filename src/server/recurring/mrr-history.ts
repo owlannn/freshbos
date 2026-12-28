@@ -39,11 +39,20 @@ export type RecurringEvent = RecurringState & {
   kind: string;
 };
 
+export const retainerHistoryKey = (sourceId: string) => `retainer:${sourceId}`;
+
 export function isRecurringActive(p: {
   status: string | null;
   visibilityState: number | null;
 }): boolean {
   return p.visibilityState !== 1 && !INACTIVE_RECURRING_STATUS.test(p.status ?? "");
+}
+
+export function isRetainerActive(r: {
+  status: string | null;
+  visibilityState: number | null;
+}): boolean {
+  return isRecurringActive(r) && !/archiv/i.test(r.status ?? "");
 }
 
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}/;
@@ -197,6 +206,67 @@ function insertEvent(
   );
 }
 
+type HistoryTarget = {
+  historyKey: string;
+  now: RecurringState;
+  startDate: string | null;
+  updatedAt: string | null;
+};
+
+function recordHistoryTarget(
+  db: DatabaseClient,
+  target: HistoryTarget,
+  today: string,
+  opts: { backfill?: boolean; backfillOnly?: boolean; inactiveSince?: string } = {},
+) {
+  const last = db.get<{
+    event_date: string;
+    active: number;
+    status: string | null;
+    amount: string | null;
+    frequency: string | null;
+    currency_code: string | null;
+  }>(
+    sql`SELECT event_date, active, status, amount, frequency, currency_code
+        FROM recurring_profile_events WHERE profile_source_id = ${target.historyKey}
+        ORDER BY event_date DESC, id DESC LIMIT 1`,
+  );
+  if (!last) {
+    const start = day(target.startDate) ?? today;
+    if (opts.backfill && !target.now.active) {
+      insertEvent(db, target.historyKey, start, "started", { ...target.now, active: true });
+      const stopped = maxDay(
+        start,
+        minDay(opts.inactiveSince ?? day(target.updatedAt) ?? today, today),
+      );
+      insertEvent(
+        db,
+        target.historyKey,
+        stopped,
+        eventKind({ ...target.now, active: true }, target.now),
+        target.now,
+      );
+    } else insertEvent(db, target.historyKey, start, eventKind(null, target.now), target.now);
+    return;
+  }
+  if (opts.backfillOnly) return;
+  const prev: RecurringState = {
+    active: Boolean(last.active),
+    status: last.status,
+    amount: last.amount,
+    frequency: last.frequency,
+    currencyCode: last.currency_code,
+  };
+  if (sameRecurringState(prev, target.now)) return;
+  insertEvent(
+    db,
+    target.historyKey,
+    maxDay(last.event_date, today),
+    eventKind(prev, target.now),
+    target.now,
+  );
+}
+
 /**
  * Records the templates' current state when it changed since their last event (dated `today`, the
  * business's date). A template with no history yet gets it: from a BosBooks create that is its
@@ -223,45 +293,66 @@ export function recordRecurringHistory(
           FROM recurring_profiles WHERE source_id = ${sourceId}`,
     );
     if (!p) continue;
-    const now: RecurringState = {
-      active: isRecurringActive({ status: p.status, visibilityState: p.visibility_state }),
-      status: p.status,
-      amount: p.amount,
-      frequency: p.frequency,
-      currencyCode: p.currency_code,
-    };
-    const last = db.get<{
-      event_date: string;
-      active: number;
+    recordHistoryTarget(
+      db,
+      {
+        historyKey: sourceId,
+        now: {
+          active: isRecurringActive({ status: p.status, visibilityState: p.visibility_state }),
+          status: p.status,
+          amount: p.amount,
+          frequency: p.frequency,
+          currencyCode: p.currency_code,
+        },
+        startDate: p.create_date,
+        updatedAt: p.updated_at,
+      },
+      today,
+      opts,
+    );
+  }
+}
+
+/**
+ * Records retainers' state changes in recurring_profile_events under `retainer:<sourceId>`, so
+ * editing, pausing, completing or deleting a retainer leaves past months' MRR intact.
+ */
+export function recordRetainerHistory(
+  db: DatabaseClient,
+  sourceIds: string[],
+  today: string,
+  opts: { backfill?: boolean; backfillOnly?: boolean; inactiveSince?: string } = {},
+): void {
+  for (const sourceId of new Set(sourceIds)) {
+    const r = db.get<{
       status: string | null;
       amount: string | null;
       frequency: string | null;
       currency_code: string | null;
+      visibility_state: number | null;
+      start_date: string | null;
+      updated_at: string | null;
     }>(
-      sql`SELECT event_date, active, status, amount, frequency, currency_code
-          FROM recurring_profile_events WHERE profile_source_id = ${sourceId}
-          ORDER BY event_date DESC, id DESC LIMIT 1`,
+      sql`SELECT status, amount, frequency, currency_code, visibility_state, start_date, updated_at
+          FROM retainers WHERE source_id = ${sourceId}`,
     );
-    if (!last) {
-      const start = day(p.create_date) ?? today;
-      if (opts.backfill && !now.active) {
-        insertEvent(db, sourceId, start, "started", { ...now, active: true });
-        const stopped = maxDay(
-          start,
-          minDay(opts.inactiveSince ?? day(p.updated_at) ?? today, today),
-        );
-        insertEvent(db, sourceId, stopped, eventKind({ ...now, active: true }, now), now);
-      } else insertEvent(db, sourceId, start, eventKind(null, now), now);
-      continue;
-    }
-    const prev: RecurringState = {
-      active: Boolean(last.active),
-      status: last.status,
-      amount: last.amount,
-      frequency: last.frequency,
-      currencyCode: last.currency_code,
-    };
-    if (sameRecurringState(prev, now)) continue;
-    insertEvent(db, sourceId, maxDay(last.event_date, today), eventKind(prev, now), now);
+    if (!r) continue;
+    recordHistoryTarget(
+      db,
+      {
+        historyKey: retainerHistoryKey(sourceId),
+        now: {
+          active: isRetainerActive({ status: r.status, visibilityState: r.visibility_state }),
+          status: r.status,
+          amount: r.amount,
+          frequency: r.frequency,
+          currencyCode: r.currency_code,
+        },
+        startDate: r.start_date,
+        updatedAt: r.updated_at,
+      },
+      today,
+      opts,
+    );
   }
 }

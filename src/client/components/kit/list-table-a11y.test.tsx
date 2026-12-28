@@ -35,6 +35,18 @@ describe("ListTable accessibility", () => {
     expect(html).toMatch(/<th class=" "><span>Note<\/span><\/th>/);
   });
 
+  it("opens sorted by defaultSortKey, descending, unless the URL names a sort (#1382)", () => {
+    const html = render({ defaultSortKey: "amount" });
+    expect(html).toMatch(/<th[^>]*aria-sort="descending"[^>]*><button[^>]*>Amount/);
+    expect(html).toMatch(/<th[^>]*aria-sort="none"[^>]*><button[^>]*>Name/);
+    const fromUrl = render({
+      defaultSortKey: "amount",
+      urlState: { values: { sort: "name", dir: "asc" }, onChange: () => {} },
+    });
+    expect(fromUrl).toMatch(/<th[^>]*aria-sort="ascending"[^>]*><button[^>]*>Name/);
+    expect(fromUrl).toMatch(/<th[^>]*aria-sort="none"[^>]*><button[^>]*>Amount/);
+  });
+
   it("says a failed load couldn't load, with Retry, instead of the empty state", () => {
     const html = render({ rows: [], loadError: new Error("500"), onRetry: () => {} });
     expect(html).toContain("Couldn&#x27;t load things.");

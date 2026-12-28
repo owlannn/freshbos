@@ -6,7 +6,9 @@ import { createTypedResource } from "../repositories/resources";
 import { runReport } from "../repositories/reports";
 import {
   completeReconciliation,
+  findMatchCandidates,
   matchBankTransaction,
+  matchBankTransactionToSeveral,
   setCleared,
   startReconciliation,
   undoReconciliation,
@@ -452,9 +454,114 @@ describe("refunding a Stripe payment", () => {
     );
     expect(reports.status, JSON.stringify(reports.json)).toBe(200);
     const report = reports.json.data ?? reports.json;
-    const line = report.rows.find((r: { kind: string }) => r.kind === "line");
-    // Status, gross, refunded, fee, net.
-    expect(line.cells.slice(4)).toEqual(["REFUNDED", 100, 100, 0, 0]);
+    const lines = report.rows.filter((r: { kind: string }) => r.kind === "line");
+    const total = report.rows.find((r: { kind: string }) => r.kind === "total");
+    // Payment on its own day, refund on its own day, and totals match.
+    expect(lines.map((l: { cells: unknown[] }) => l.cells.slice(4))).toEqual([
+      ["REFUND", 0, 100, 0, -100],
+      ["PAID", 100, 0, 0, 100],
+    ]);
+    expect(total.cells.slice(5)).toEqual([100, 100, 0, 0]);
+  });
+
+  it("keeps an imported order's refund total when the linked payment has unreadable details", async () => {
+    const s = await setup();
+    const id = s.payment().sourceId;
+    s.t.db
+      .update(schema.onlinePaymentOrders)
+      .set({ transactionDate: "2026-01-15", rawJson: { refunded_amount: "10.00" } })
+      .where(eq(schema.onlinePaymentOrders.paymentSourceId, id))
+      .run();
+    s.t.sqlite.prepare("UPDATE payments SET raw_json = 'broken' WHERE source_id = ?").run(id);
+    const report = runReport(s.t.db, "online-payments", {
+      start: "2026-01-01",
+      end: "2026-01-31",
+      currency: "USD",
+    });
+    expect(report.rows.find((r) => r.kind === "total")?.cells.slice(5)).toEqual([100, 10, 0, 90]);
+  });
+
+  it("dates refunds on their own day in Online Payments report so closed months stay unchanged", async () => {
+    const s = await setup();
+    const order = s.t.db
+      .select()
+      .from(schema.onlinePaymentOrders)
+      .where(eq(schema.onlinePaymentOrders.paymentSourceId, s.payment().sourceId))
+      .get()!;
+    s.t.db
+      .update(schema.payments)
+      .set({ date: "2026-01-15" })
+      .where(eq(schema.payments.sourceId, s.payment().sourceId))
+      .run();
+    s.t.db
+      .update(schema.onlinePaymentOrders)
+      .set({ transactionDate: "2026-01-15", feeAmount: "3.20", netAmount: "96.80" })
+      .where(eq(schema.onlinePaymentOrders.sourceId, order.sourceId))
+      .run();
+    expect(
+      (await s.t.request("PUT", "/api/settings/accounting", { financialLockDate: "2026-01-31" }))
+        .status,
+    ).toBe(200);
+
+    const reportOf = (start: string, end: string) =>
+      runReport(s.t.db, "online-payments", { start, end, currency: "USD" });
+    const janBefore = reportOf("2026-01-01", "2026-01-31");
+    expect(janBefore.rows.find((r) => r.kind === "total")?.cells.slice(5)).toEqual([
+      100, 0, 3.2, 96.8,
+    ]);
+
+    // Refund $10.00 in February (open month).
+    const stripe = fakeStripe();
+    stripe.dashboardRefund(
+      1000,
+      "succeeded",
+      Math.floor(Date.parse("2026-02-10T12:00:00Z") / 1000),
+    );
+    await s.webhook({
+      id: "evt_feb_ref",
+      type: "charge.refunded",
+      data: {
+        object: {
+          id: "ch_1",
+          payment_intent: "pi_1",
+          currency: "usd",
+          amount: 10000,
+          amount_refunded: 1000,
+          refunds: { data: stripe.refunds },
+        },
+      },
+    });
+
+    // Closed January stays identical.
+    const janAfter = reportOf("2026-01-01", "2026-01-31");
+    expect(janAfter.rows.find((r) => r.kind === "line")?.cells.slice(4)).toEqual([
+      "PAID",
+      100,
+      0,
+      3.2,
+      96.8,
+    ]);
+    expect(janAfter.rows.find((r) => r.kind === "total")?.cells.slice(5)).toEqual([
+      100, 0, 3.2, 96.8,
+    ]);
+
+    // February shows the refund on its own day.
+    const feb = reportOf("2026-02-01", "2026-02-28");
+    const febLines = feb.rows.filter((r) => r.kind === "line");
+    expect(febLines).toHaveLength(1);
+    expect(febLines[0].label).toBe("2026-02-10");
+    expect(febLines[0].cells.slice(4)).toEqual(["REFUND", 0, 10, 0, -10]);
+    expect(feb.rows.find((r) => r.kind === "total")?.cells.slice(5)).toEqual([0, 10, 0, -10]);
+
+    // Full quarter equals Jan + Feb.
+    const q1 = reportOf("2026-01-01", "2026-03-31");
+    expect(q1.rows.find((r) => r.kind === "total")?.cells.slice(5)).toEqual([100, 10, 3.2, 86.8]);
+
+    // Online Payments list keeps the partially refunded payment in its totals.
+    const list = (await s.t.request("GET", "/api/online-payments/list")).json.data;
+    expect(list.summary.totals).toEqual([
+      { currency: "USD", gross: 100, refunded: 10, fees: 3.2, hasFees: true },
+    ]);
   });
 
   it("won't refund more than is left, and checks before calling Stripe", async () => {
@@ -726,13 +833,12 @@ describe("refunding a Stripe payment", () => {
   it("only refunds Stripe payments", async () => {
     const s = await setup();
     const stripe = fakeStripe();
-    const manual = (
-      await s.t.request("POST", "/api/resources/payments", {
-        clientSourceId: s.client.sourceId,
-        amount: "10.00",
-        type: "Check",
-      })
-    ).json.data;
+    // A payment recorded by hand (the API makes one with no invoice the client's credit, #1407).
+    const manual = createTypedResource(s.t.db, "payments", {
+      clientSourceId: s.client.sourceId,
+      amount: "10.00",
+      type: "Check",
+    }) as Record<string, unknown>;
     expect((await s.t.request("POST", `/api/payments/${manual.sourceId}/refund`, {})).status).toBe(
       409,
     );
@@ -867,5 +973,226 @@ describe("refunding a bank debit (Canadian pre-authorized debit) through Stripe 
     // A webhook for it later changes nothing.
     expect((await s.chargeRefunded("evt_pyr_late")).status).toBe(200);
     expect(s.payment().amount).toBe("0.00");
+  });
+
+  it("keeps the two original deposits matched when a refund posts separately", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const pay = s.payment();
+    const bank = (
+      await s.t.request("POST", "/api/resources/bankConnections", {
+        institutionName: "Example Bank",
+        accountName: "Checking",
+      })
+    ).json.data;
+    s.t.db
+      .insert(schema.bankTransactions)
+      .values(
+        ["-99.99", "-0.01"].map((amount, i) => ({
+          sourceId: `part-${i}`,
+          bankConnectionSourceId: bank.sourceId,
+          date: pay.date,
+          amount,
+          currencyCode: "USD",
+          rawJson: {},
+        })),
+      )
+      .run();
+    const record = { type: "payment" as const, sourceId: pay.sourceId };
+    matchBankTransactionToSeveral(s.t.db, "part-0", [record], ["part-1"]);
+    stripe.dashboardRefund(4000);
+    expect((await s.chargeRefunded("evt_split_payout")).status).toBe(200);
+    expect(s.payment().amount).toBe("60.00");
+    for (const id of ["part-0", "part-1"])
+      expect(findMatchCandidates(s.t.db, id)).toMatchObject({
+        groupSize: 2,
+        transaction: { match: record },
+      });
+  });
+
+  it("matches a partially or fully refunded payment (and refunded tip) to its original bank deposit", async () => {
+    const s = await setup();
+    const stripe = fakeStripe();
+    const pay = s.payment();
+    stripe.dashboardRefund(4000);
+    expect((await s.chargeRefunded("evt_bank_refund_1")).status).toBe(200);
+    expect(s.payment().amount).toBe("60.00");
+
+    s.t.db
+      .insert(schema.bankConnections)
+      .values({
+        sourceId: "acct-ref",
+        institutionName: "Example Bank",
+        currencyCode: "USD",
+        rawJson: {},
+      })
+      .run();
+    s.t.db
+      .insert(schema.bankTransactions)
+      .values([
+        {
+          sourceId: "tx-100",
+          bankConnectionSourceId: "acct-ref",
+          date: pay.date,
+          amount: "-100.00",
+          currencyCode: "USD",
+          rawJson: {},
+        },
+        {
+          sourceId: "tx-60",
+          bankConnectionSourceId: "acct-ref",
+          date: pay.date,
+          amount: "-60.00",
+          currencyCode: "USD",
+          rawJson: {},
+        },
+        {
+          sourceId: "tx-payout",
+          bankConnectionSourceId: "acct-ref",
+          date: pay.date,
+          amount: "-97.00",
+          currencyCode: "USD",
+          rawJson: {},
+        },
+      ])
+      .run();
+
+    // Candidate search suggests the $100.00 original deposit, not the $60.00 left after refund.
+    expect(findMatchCandidates(s.t.db, "tx-100").candidates).toEqual([
+      expect.objectContaining({ type: "payment", sourceId: pay.sourceId, amount: "100.00" }),
+    ]);
+    expect(findMatchCandidates(s.t.db, "tx-60").candidates).toEqual([]);
+
+    // Single match against the $100.00 bank deposit succeeds.
+    matchBankTransaction(s.t.db, "tx-100", { type: "payment", sourceId: pay.sourceId });
+
+    // Multi-match: $100.00 payment less $3.00 fee expense matches a $97.00 bank payout.
+    const fee = createTypedResource(s.t.db, "expenses", {
+      vendor: "Stripe Fee",
+      amount: "3.00",
+      date: pay.date,
+      currencyCode: "USD",
+    }) as { sourceId: string };
+    // Unmatch tx-100 first so pay can be matched in tx-payout.
+    expect((await s.t.request("POST", "/api/banking/transactions/tx-100/unmatch", {})).status).toBe(
+      200,
+    );
+    const several = findMatchCandidates(s.t.db, "tx-payout", { several: true }).candidates;
+    expect(several).toContainEqual(
+      expect.objectContaining({ type: "payment", sourceId: pay.sourceId, amount: "100.00" }),
+    );
+    matchBankTransactionToSeveral(s.t.db, "tx-payout", [
+      { type: "payment", sourceId: pay.sourceId },
+      { type: "expense", sourceId: fee.sourceId },
+    ]);
+  });
+});
+
+describe("refunding a checkout link payment", () => {
+  it("lowers the checkout link's totalCollected on partial and full refunds and stays idempotent", async () => {
+    const t = createTestApp({ stripeSecretKey: "sk_test_x", stripeWebhookSecret: WEBHOOK_SECRET });
+    apps.push(t);
+    expect(
+      (await t.request("POST", "/api/setup", { business: TEST_BUSINESS, owner: TEST_OWNER }))
+        .status,
+    ).toBe(200);
+    writeSettingsSection(t.db, "payments", { stripe: true });
+
+    const link = (
+      await t.request("POST", "/api/resources/checkoutLinks", {
+        name: "Workshop Ticket",
+        amount: "100.00",
+        currencyCode: "USD",
+      })
+    ).json.data;
+
+    const webhook = async (event: Record<string, unknown>) => {
+      const body = JSON.stringify(event);
+      const ts = Math.floor(Date.now() / 1000);
+      const sig = createHmac("sha256", WEBHOOK_SECRET).update(`${ts}.${body}`).digest("hex");
+      return t.request("POST", "/api/webhooks/stripe", event, {
+        "Stripe-Signature": `t=${ts},v1=${sig}`,
+      });
+    };
+
+    const paid = await webhook({
+      id: "evt_cl_paid",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_cl_1",
+          payment_status: "paid",
+          status: "complete",
+          amount_total: 10000,
+          currency: "usd",
+          payment_intent: "pi_cl_1",
+          customer_details: { name: "Buyer One", email: "buyer@example.com" },
+          metadata: {
+            bosbooks_kind: "checkout_link",
+            bosbooks_business: "primary",
+            checkout_link_source_id: link.sourceId,
+            base_amount: "100.00",
+          },
+        },
+      },
+    });
+    expect(paid.status, JSON.stringify(paid.json)).toBe(200);
+
+    const readLink = async () =>
+      (await t.request("GET", `/api/resources/checkoutLinks/${link.sourceId}`)).json.data;
+    expect((await readLink()).totalCollected).toBe("100.00");
+
+    const payment = t.db.select().from(schema.payments).all()[0]!;
+    const stripe = fakeStripe();
+
+    // Partial refund ($35.00) drops totalCollected to $65.00.
+    expect(
+      (await t.request("POST", `/api/payments/${payment.sourceId}/refund`, { amount: "35.00" }))
+        .status,
+    ).toBe(200);
+    expect((await readLink()).totalCollected).toBe("65.00");
+
+    // Repeated webhook for the same refund leaves totalCollected at $65.00.
+    expect(
+      (
+        await webhook({
+          id: "evt_cl_ref_dup",
+          type: "charge.refunded",
+          data: { object: { id: "ch_cl_1", object: "charge", payment_intent: "pi_cl_1" } },
+        })
+      ).status,
+    ).toBe(200);
+    expect((await readLink()).totalCollected).toBe("65.00");
+
+    // Refund the remaining $65.00: totalCollected drops to $0.00, matching Payments Collected and Cash P&L.
+    expect(
+      (await t.request("POST", `/api/payments/${payment.sourceId}/refund`, { amount: "65.00" }))
+        .status,
+    ).toBe(200);
+    expect(stripe.refunds).toHaveLength(2);
+    const linkAfter = await readLink();
+    expect(linkAfter.totalCollected).toBe("0.00");
+    expect((linkAfter.rawJson as Record<string, unknown>).total_collected).toBe("0.00");
+
+    const pc = runReport(t.db, "payments-collected", {
+      start: "2020-01-01",
+      end: "2099-12-31",
+      paymentFor: "checkout-links",
+      currency: "USD",
+    });
+    expect(pc.rows.at(-1)?.cells.at(-1)).toBe(0);
+
+    // If a bank refund later fails, totalCollected goes back up.
+    stripe.refunds[1].status = "failed";
+    expect(
+      (
+        await webhook({
+          id: "evt_cl_ref_fail",
+          type: "refund.updated",
+          data: { object: stripe.refunds[1] },
+        })
+      ).status,
+    ).toBe(200);
+    expect((await readLink()).totalCollected).toBe("65.00");
   });
 });

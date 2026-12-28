@@ -7,6 +7,7 @@
  * in the currency it was paid in, and the owner is told. The caller's once-only event marker, in the
  * same transaction, keeps a retried webhook from recording it twice.
  */
+import { CARD_ROUNDING_CATEGORY, TIPS_CATEGORY } from "../../shared/other-income-categories";
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { DatabaseClient } from "../../db/client";
 import { creditNotes } from "../../db/schema";
@@ -306,12 +307,6 @@ export function recordTip(
 
 /** Recorded when a payment's card rounding or tip couldn't be booked and became the client's credit instead. */
 export const CARD_ROUNDING_FAILED_EVENT = "payments.card_rounding_failed";
-
-/** The Other Income category a tip paid with an invoice is recorded in. */
-export const TIPS_CATEGORY = "Tips";
-
-/** The Other Income category card rounding is recorded in (#523). */
-export const CARD_ROUNDING_CATEGORY = "Card Rounding";
 
 /**
  * What a gateway refund took off a payment kept as credit: on the credit's `unapplied_payment`.

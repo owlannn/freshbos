@@ -3,13 +3,16 @@
  * was a bug found by importing the fake business in src/server/freshbooks/fake-freshbooks.ts.
  */
 import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import { migrateDatabase } from "../db/migrations";
+import * as schema from "../db/schema";
 import { parsePage } from "../server/freshbooks/client";
+import { clearCardChargeFor } from "../server/payments/saved-cards";
 import { allFreshBooksEndpoints } from "../shared/freshbooks-endpoints";
 import { refOrNull, sourceId } from "./context";
 import type { ImportContext } from "./context";
-import { normalizeEstimateStatus, normalizeInvoiceStatus } from "./index";
+import { importDomainRecord, normalizeEstimateStatus, normalizeInvoiceStatus } from "./index";
 import { importDeletedRecords, importRecordBatch, recordSourceExport } from "./records";
 
 let sqlite: Database.Database | undefined;
@@ -219,6 +222,36 @@ describe("the category that comes with an expense", () => {
     expect(categories()).toEqual([{ id: "4", category: "Rent" }]);
   });
 
+  it("keeps a payment still going through when an import overwrites its invoice", () => {
+    const c = ctx();
+    const amount = { amount: "100.00", code: "USD" };
+    const invoice = (notes: string) => ({
+      id: 5,
+      invoiceid: 5,
+      invoice_number: "INV-5",
+      amount,
+      outstanding: amount,
+      notes,
+      create_date: "2026-01-02",
+    });
+    const raw = () =>
+      sqlite!.prepare("SELECT raw_json AS raw FROM invoices").get() as { raw: string };
+    importInto(c, "merge", "invoices", invoice("first"));
+    const autobill = { status: "pending", paymentIntentId: "pi_1" };
+    // Stripe's answer was lost, so the charge's id isn't known yet.
+    const card_charge = { status: "pending", paymentIntentId: null, requestId: "request-1" };
+    c.sqlite
+      .prepare(
+        "UPDATE invoices SET raw_json = json_set(raw_json, '$.autobill', json(?), '$.card_charge', json(?), '$.old', 1)",
+      )
+      .run(JSON.stringify(autobill), JSON.stringify(card_charge));
+    importInto(c, "refresh", "invoices", invoice("second"));
+    expect(JSON.parse(raw().raw)).toMatchObject({ ...invoice("second"), autobill });
+    expect(JSON.parse(raw().raw)).not.toHaveProperty("old");
+    clearCardChargeFor(drizzle(sqlite!, { schema }), "5", "pi_2", "request-1");
+    expect(JSON.parse(raw().raw)).toEqual({ ...invoice("second"), autobill });
+  });
+
   it.each(["merge", "refresh"] as const)(
     "doesn't replace a category made here with the same id, and the clash is reported (%s)",
     (mode) => {
@@ -368,6 +401,84 @@ describe("manual journal amounts", () => {
           .raw()
           .all(),
       ).toEqual([[expected, null, expected], ...amounts.map((v) => [null, v, "-" + v])]);
+    },
+  );
+});
+
+describe("compounded_tax flag", () => {
+  it.each(["false", "0"])(
+    "reads compounded_tax %j as non-compound on invoices, estimates and credit notes",
+    (flag) => {
+      const c = ctx();
+      const line = {
+        lineid: 1,
+        type: 0,
+        name: "Consulting",
+        qty: "1",
+        unit_cost: { amount: "100.00", code: "CAD" },
+        amount: { amount: "100.00", code: "CAD" },
+        taxName1: "GST",
+        taxAmount1: "5",
+        taxName2: "QST",
+        taxAmount2: "9.975",
+        compounded_tax: flag,
+      };
+      // Non-compound: 100.00 + 5.00 + 9.98 = 114.98 (compound would be 115.47).
+      importDomainRecord(c, "invoices", {
+        id: 201,
+        invoice_number: "INV-1",
+        customerid: 101,
+        create_date: "2026-01-15",
+        currency_code: "CAD",
+        amount: { amount: "114.98", code: "CAD" },
+        paid: { amount: "0.00", code: "CAD" },
+        outstanding: { amount: "114.98", code: "CAD" },
+        vis_state: 0,
+        lines: [line],
+      });
+      importDomainRecord(c, "estimates", {
+        id: 202,
+        estimate_number: "EST-1",
+        customerid: 101,
+        create_date: "2026-01-15",
+        currency_code: "CAD",
+        amount: { amount: "114.98", code: "CAD" },
+        vis_state: 0,
+        lines: [line],
+      });
+      importDomainRecord(c, "creditNotes", {
+        id: 203,
+        credit_number: "CN-1",
+        clientid: 101,
+        credit_type: "goodwill",
+        create_date: "2026-01-15",
+        currency_code: "CAD",
+        amount: { amount: "114.98", code: "CAD" },
+        paid: { amount: "0.00", code: "CAD" },
+        vis_state: 0,
+        lines: [line],
+      });
+
+      const invLines = sqlite!
+        .prepare(
+          "SELECT name, tax_amount_1, tax_amount_2, compounded_tax FROM invoice_lines WHERE invoice_source_id = '201'",
+        )
+        .all();
+      expect(invLines).toEqual([
+        { name: "Consulting", tax_amount_1: "5.00", tax_amount_2: "9.98", compounded_tax: 0 },
+      ]);
+      const estLines = sqlite!
+        .prepare(
+          "SELECT tax_amount_1, tax_amount_2, compounded_tax FROM estimate_lines WHERE estimate_source_id = '202'",
+        )
+        .all();
+      expect(estLines).toEqual([{ tax_amount_1: "5.00", tax_amount_2: "9.98", compounded_tax: 0 }]);
+      const cnLines = sqlite!
+        .prepare(
+          "SELECT tax_amount_1, tax_amount_2 FROM credit_note_lines WHERE credit_note_source_id = '203'",
+        )
+        .all();
+      expect(cnLines).toEqual([{ tax_amount_1: "5.00", tax_amount_2: "9.98" }]);
     },
   );
 });

@@ -11,8 +11,10 @@ import {
   apiSend,
   errorMessage,
   invalidateFinancialViews,
+  newRequestId,
   useResourceList,
 } from "../lib/api";
+import { CLIENT_REQUEST_ID_KEY } from "../../shared/record-version";
 import type { GenericRow } from "../lib/api";
 import { changedFields } from "../lib/changed-fields";
 import { EmptyState, Loading, PageHeader } from "../components/ui";
@@ -218,6 +220,7 @@ function TaxPaymentModal({
   const [dueDate, setDueDate] = useState(payment?.dueDate ?? "");
   const [reference, setReference] = useState(payment?.reference ?? "");
   const [notes, setNotes] = useState(payment?.notes ?? "");
+  const [requestId] = useState(newRequestId);
   const [busy, setBusy] = useState(false);
 
   const taxOptions = useMemo(() => {
@@ -262,7 +265,10 @@ function TaxPaymentModal({
         );
         onSaved("Tax payment updated");
       } else {
-        await apiSend("/api/tax-payments", "POST", body);
+        await apiSend("/api/tax-payments", "POST", {
+          ...body,
+          [CLIENT_REQUEST_ID_KEY]: requestId,
+        });
         onSaved(refund ? "Tax refund recorded" : "Tax payment recorded");
       }
     } catch (err) {
